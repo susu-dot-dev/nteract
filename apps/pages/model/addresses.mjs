@@ -23,13 +23,14 @@
 import * as A from "@automerge/automerge/slim";
 import { textPath } from "./richtext-format.mjs";
 import { orderedBlockIds } from "./order.mjs";
-import { MAX_NODE_ID, spanNodeIds } from "./node-ids.mjs";
+import { spanNodeIds } from "./node-ids.mjs";
 import { spanImageIds } from "./image-ids.mjs";
 import { blockAddresses } from "./node-addresses.mjs";
 import { nativeRead, readKind } from "./native-read.mjs";
+import { refused } from "./edit-refusals.mjs";
+import { ADDRESS_PATTERN, MAX_ADDRESS } from "./address-shape.mjs";
 
-export const ADDRESS_PATTERN = /^[0-9]+@[0-9a-f]+$/;
-export const MAX_ADDRESS = MAX_NODE_ID;
+export { ADDRESS_PATTERN, MAX_ADDRESS };
 
 /** The address of block `key`: the id of its map object. */
 export function blockAddress(doc, key) {
@@ -39,13 +40,14 @@ export function blockAddress(doc, key) {
 /** The node and image addresses in block `key`: `{ nodes, byId }`, `nodes`
  * as nodeIds gives them (none for a block with a node this build can't
  * place), and `byId` each address's entry. Never throws for content a merge
- * or a newer build left. */
-function indexBlock(doc, key) {
+ * or a newer build left. `reads`, when given, are a batch's reads
+ * (model/block-reads.mjs). */
+function indexBlock(doc, key, reads) {
   const path = textPath(key);
-  const spans = A.spans(doc, path);
+  const spans = reads ? reads.spans(key) : A.spans(doc, path);
   let nodes;
   try {
-    nodes = spanNodeIds(doc, path, spans);
+    nodes = reads ? reads.nodeIds(key) : spanNodeIds(doc, path, spans);
   } catch {
     nodes = [];
   }
@@ -63,8 +65,11 @@ function indexBlock(doc, key) {
  * order, once per block, only as far as the address it is looking for.
  *
  * After a write to block `key` (or one that adds, deletes or moves it)
- * inside the same change, call `forget(key)` before the next lookup. */
-export function addressIndex(doc) {
+ * inside the same change, call `forget(key)` before the next lookup. Inside
+ * an edit_page batch, `reads` are the batch's block reads
+ * (model/block-reads.mjs), so a block the batch already read isn't read
+ * again. */
+export function addressIndex(doc, reads) {
   let blocks = null;
   const indexed = new Map();
   return {
@@ -84,7 +89,7 @@ export function addressIndex(doc) {
     find(address) {
       this.block(address);
       for (const key of blocks.order) {
-        if (!indexed.has(key)) indexed.set(key, indexBlock(doc, key));
+        if (!indexed.has(key)) indexed.set(key, indexBlock(doc, key, reads));
         const { byId, nodes } = indexed.get(key);
         const entry = byId.get(address);
         if (entry) return { key, entry, nodes };
@@ -115,7 +120,8 @@ export function nodeAddresses(doc, key) {
   }
 }
 
-const notFound = (message) => Object.assign(Error(message), { code: "node_not_found" });
+const notFound = (message, field) =>
+  Object.assign(Error(message), { code: "node_not_found", editField: field });
 
 /** What kind of thing `address` names in `index`'s document, and the key
  * of its block: `{ kind, key }`, without a node's range or an image's
@@ -123,8 +129,10 @@ const notFound = (message) => Object.assign(Error(message), { code: "node_not_fo
  * argument that held the address. */
 export function addressKind(index, address, field = "node_id") {
   if (typeof address !== "string" || address.length > MAX_ADDRESS || !ADDRESS_PATTERN.test(address))
-    throw Error(
+    throw refused(
+      "address_malformed",
       `${field} must be an id from read_page: <counter>@<actor hex>, up to ${MAX_ADDRESS} characters`,
+      field,
     );
   const key = index.block(address);
   if (key !== undefined) return { kind: "block", key };
@@ -132,6 +140,7 @@ export function addressKind(index, address, field = "node_id") {
   if (!found)
     throw notFound(
       `${field} doesn't name a block, node or image in this Page: it was deleted, or it is not an id read_page gave. Read the Page again for current ids. A node read_page reports with node_id null is reached through its block's id.`,
+      field,
     );
   return { kind: found.entry.kind, key: found.key, found };
 }
@@ -155,7 +164,7 @@ export function resolveAddress(index, address, field) {
 // What each kind of address is for, in a wrong_address_kind refusal.
 const KIND_USES = {
   block: "delete_block, move_block and replace_block_markdown take it",
-  node: "delete_node removes it, and an insert's after_node_id puts new content after it",
+  node: "delete_node removes it, move_nodes moves it, and an insert's after_node_id puts new content after it",
   image: "set_image changes it; to insert after it, name the node that holds it",
 };
 const WANTED = {
@@ -190,6 +199,6 @@ export function resolveAddressFor(index, doc, address, { op, field, kinds }) {
         .map((kind) => WANTED[kind])
         .join(", or ")} as ${field}.`,
     ),
-    { status: 400, code: "wrong_address_kind" },
+    { status: 400, code: "wrong_address_kind", editField: field },
   );
 }

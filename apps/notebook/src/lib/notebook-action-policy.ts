@@ -88,6 +88,12 @@ export function isLaunchErrorHandledByRuntimeBanner(error: string): boolean {
   return (
     error.includes("ipykernel not found in pixi.toml") ||
     error.includes("ipykernel not found in prepared ") ||
+    // Classified prepared-environment diagnostics from
+    // crates/runtimed/src/ipykernel_error.rs; the daemon also records them
+    // on the runtime lifecycle, so the runtime banner renders them.
+    error.includes("ipykernel is not importable from the prepared ") ||
+    error.includes("ipykernel is installed outside the interpreter's importable site-packages") ||
+    error.includes("Could not inspect ipykernel in the prepared ") ||
     error.includes("environment.yml declares conda env")
   );
 }
@@ -285,7 +291,9 @@ export function useNotebookActionPolicy({
           return false;
         }
         if (response.result === "guard_rejected") {
-          setTrustActionNotice(response.reason);
+          // A parked project launch replies guard_rejected. Tie the notice to
+          // the retained action so project trust recovery can retire it.
+          setTrustActionNotice({ message: response.reason, blockedLaunchAction: blockedAction });
           return false;
         }
         if (response.result === "environment_selection_rejected") {
@@ -622,8 +630,11 @@ export function useNotebookActionPolicy({
           return;
         }
         if (response.result === "guard_rejected") {
+          // Project folder trust can still gate the launch after notebook
+          // trust. Keep the action for that dialog's guarded replay.
           setTrustApprovalHandoffPending(false);
-          setTrustActionNotice(response.reason);
+          setBlockedTrustAction(action);
+          setTrustActionNotice({ message: response.reason, blockedLaunchAction: action });
           return;
         }
         if (response.result === "environment_selection_rejected") {

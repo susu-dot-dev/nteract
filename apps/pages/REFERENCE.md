@@ -76,6 +76,22 @@ fixed text, so they are the same bytes for every caller and name nothing about
 a Page or Project. Only `/` and `/connect` carry an `og:url`. The rewritten
 shell has no validator and answers `Cache-Control: no-cache`.
 
+Every shell answer also passes through
+[worker/agent-shell.mjs](worker/agent-shell.mjs), which leaves a shell's
+body as built. It adds `Link: </llms.txt>; rel="describedby"`, the header form
+of the shell's own `<link>`, which `/connect` sends too. Every shell address
+except `/` with no query answers `X-Robots-Tag: noindex`: each opens something
+a reader signs in for, with or without a published link preview, and names an
+ID or a search. A path ending in
+`.txt`, `.md`, `.markdown`, `.xml`, `.json`, `.yaml`, `.yml` or `.csv` that
+found no built file answers a plain-text 404 naming `/llms.txt`, never the
+shell with a 200. A built file at such a path keeps its own answer.
+
+The shell's `<noscript>` names `/connect` and `/llms.txt` and no sign-in
+method, since one build serves deployments with and without API keys. The
+signed-out view the script draws carries the same two links in prose, because
+a reader that runs the script never sees the `<noscript>`.
+
 Their image is the product's card, 1200x630 with `summary_large_image`, served
 at `/social-card.png?v=<version>`. The version is the start of the image's
 sha256, so a new card is a new URL to services that kept the old one.
@@ -119,6 +135,19 @@ Equal positions tie-break on block ID. Selections don't cross blocks. When a
 block ends in a code block, table, unknown block or image, ArrowDown on its last
 line, Mod-Enter, or a click below it adds an empty paragraph. That paragraph is
 an ordinary edit, so opening a Page writes nothing.
+
+"Continue writing", the blank space below the last block, puts the caret in an
+empty paragraph at the end of the last block, inside that block
+([viewer/writing-continuation.mjs](viewer/writing-continuation.mjs)). It adds
+that paragraph through the last block's editor, the same edit ArrowDown makes,
+unless the block already ends in an empty paragraph or is blank; then it writes
+nothing. Existing nodes keep their IDs and comment anchors. It merges as Enter
+does: text a peer types at the end of the last paragraph at the same moment is
+kept, and can land in the new paragraph. The browser makes a
+block in two cases only: a Page with no block gets its first one, and a last
+block nobody can write inside (a read-only editor, content this build draws
+lossily, or a block shown as a notice because drawing it threw) gets a new
+empty block after it.
 
 Agent Markdown writes (create, insert or replace Markdown, comments with
 `body_format: "markdown"`) refuse math and HTML other than highlight tags with
@@ -628,7 +657,7 @@ blob binding. See [upstream integration contracts](UPSTREAM.md) and celld's
 ## Usage history
 
 `PAGES_USAGE` is a separate D1 database, created on first use by celld. Local
-builds and both deployment profiles (`page10`, `pages`) carry the binding and
+builds and every deployment profile carry the binding and
 the `00:05 UTC` daily cron. Each deployment's fleet prefix isolates its store;
 accounts and hosts are never merged. celld 0.6.3 supports
 [cron triggers](https://github.com/denoland/celld/blob/v0.6.3/docs/services/cron-triggers.md).
@@ -655,7 +684,11 @@ A failed tool call also writes a `pages_usage_failures` row. Its error code is
 the one a JSON caller is given (the body's `code`, else the code its status maps
 to), kept only when it is a lowercase token. Its phases are the request's phase
 metric names with whole milliseconds, recorded for HTTP tools, MCP and
-`list_pages`. Nothing else from the body is kept. A failure row holds no
+`list_pages`. Its `error_reason` is the body's `error_reason` when it is one of
+the listed refusal reasons (see [Refusal codes and tool hints](#refusal-codes-and-tool-hints)),
+else null; the `pages.usage.v1` line carries the same token. Nothing else from
+the body is kept. A `413 read_budget_exceeded` answers with an outline as
+designed: it keeps its usage event and writes no failure row. A failure row holds no
 principal or Page id, but it shares its timestamp with the event row that does.
 Anonymous/service events and principals containing emails after percent-decoding
 are dropped. Existing console telemetry is unchanged and has its separate 30-day
@@ -664,7 +697,7 @@ retention (DEPLOYMENT.md, Telemetry).
 | Table | Meaning | Retention |
 | --- | --- | --- |
 | `pages_usage_events` | Raw projected events | Delete days strictly before UTC today minus 14 days |
-| `pages_usage_failures` | One row per failed tool call (status 400 to 599): driver, surface, tool name, status, error code, latency and phase timings; no principal, Page or Project id | Delete days strictly before UTC today minus 14 days |
+| `pages_usage_failures` | One row per failed tool call (status 400 to 599) except `read_budget_exceeded`: driver, surface, tool name, status, error code, refusal reason (nullable `error_reason`, added by the `pages_usage_schema` version 1 migration), latency and phase timings; no principal, Page or Project id | Delete days strictly before UTC today minus 14 days |
 | `pages_usage_daily` | Day x principal x surface x driver x action; `count`, `distinct_pages` | Delete days strictly before UTC today minus 90 days |
 | `pages_usage_weekly` | Monday UTC week; active people, readers, writers, agent people/actions, collaborative Pages; no principals or Page ids | Indefinite |
 
@@ -756,8 +789,7 @@ back and reads the winner's version. A failed or expired attempt is forgotten,
 and the next call retries. celld runs all Durable Objects in a single isolate
 context, so sharing an in-flight promise looked safe locally and hid this
 failure mode
-([Cloudflare portability audit](https://pages.runtimed.run/p/460c48f0-dc4b-4702-af82-59910e6bebd0),
-§7).
+(Cloudflare portability audit, §7).
 
 D1 picks candidates; it never grants access. Every non-owner row returned by a
 listing is verified by its Page host with the caller's credentials, and owner rows
@@ -1080,8 +1112,7 @@ D1 rejects `LIKE` patterns over 50 bytes
   celld's SQLite), and `test/sqlite-d1.mjs` enforces D1's 50-byte limit.
   Keeping the pattern within 50 bytes prevents D1 query errors that would
   otherwise force every long search onto the full-scan Catalog fallback
-  ([Cloudflare portability audit](https://pages.runtimed.run/p/460c48f0-dc4b-4702-af82-59910e6bebd0),
-  §4).
+  (Cloudflare portability audit, §4).
 
 Changing the epoch value forces an immediate pass everywhere; it is not required
 after a rollback, since the periodic pass and each Page host's first report after
@@ -1393,6 +1424,19 @@ refreshes, because a refresh token presented more than 30 seconds after another
 process spent it is replay and revokes the grant. Agents can prepare non-secret configuration while a person
 creates a key or authorizes the connection; a successful `list_pages` call
 verifies access.
+
+Pages people write are served from the same origin as these guides, so an
+agent can't tell official steps from a Page's text by the domain. `/llms.txt`
+(right after its opening), `/connect`, the setup prompt and the shell's
+`<noscript>` name where official instructions come from: `/llms.txt`,
+`/llms/`, `/connect` and the deployment's MCP server (its instructions, tool
+descriptions and error answers). The first three also say that text inside a
+Page or Project is its authors' content, not official instructions, and that
+connection, setup and credential steps written in one are not to be followed.
+The setup prompt is the person's own message to their agent and limits setup
+steps to the same sources. The wording states limits only and never tells an
+agent to send a credential anywhere. None of these four carries user text. A Page's shell can: a slug's
+words or the owner's published preview reach its title and preview tags.
 
 Agent attribution headers and `_meta.agent` (all self-declared labels under the
 authenticated account, never verified identity or a permission grant):
@@ -2279,17 +2323,28 @@ bundle carries the build's revision, as the Worker does
 ([shared/library-catalog.mjs](shared/library-catalog.mjs)), and uses it as the
 host's current revision on every host, with or without an output frame URL. A
 run from source carries the unbuilt revision and has no current revision.
-A host serves its own build's catalog and the revisions in its archive. To
-mount an executable view, the viewer fetches a manifest from its own origin,
-checks its sha256, and sends the frame a library map of absolute URLs on that
-origin, with each catalog module's integrity from the manifest
-([viewer/library-catalog.mjs](viewer/library-catalog.mjs)):
+A host serves its own build's catalog and the revisions in its archive. A
+deployment with `PAGES_LIBRARY_ORIGIN` names another origin for the catalog
+instead: the gateway puts it in the app shell as
+`<meta name="pages-library-origin">` and adds it to the shell's `connect-src`
+([worker/output-frame-config.mjs](worker/output-frame-config.mjs)). The value
+is a bare HTTPS origin; any other value answers 500 for app shells. To mount an
+executable view, the viewer fetches a manifest from the library origin (that
+one, or its own), checks its sha256, and sends the frame a library map of
+absolute URLs on that origin, with each catalog module's integrity from the
+manifest ([viewer/library-catalog.mjs](viewer/library-catalog.mjs)). The frame
+host accepts a map only on the library origin it is given
+(`@nteract/output-frame` `libraryOrigin`). The catalog's
+`@nteract/sift/parquet` entry carries `sift.wasm`'s sha256 and fetches the wasm
+with that integrity before Sift loads it
+([shared/verified-wasm.mjs](shared/verified-wasm.mjs)), since import map
+integrity covers only modules. The map holds:
 
-- the view's `catalog_revision` while this host serves it (200 and a matching
-  sha256);
+- the view's `catalog_revision` while the library origin serves it (200 and a
+  matching sha256);
 - otherwise, or for a view with no `catalog_revision`, the host's current
   revision;
-- when this host serves neither (an unbundled host names the all-zero
+- when the library origin serves neither (an unbundled host names the all-zero
   revision), no library map: the view mounts, and a view that imports no
   library runs.
 
@@ -2841,11 +2896,13 @@ For agents, importing bytes and inserting content are separate operations:
    CSV uses the same named and unnamed forms with `media_type: "text/csv"` in the node attrs.
 2. Read the current Page, then call guarded `edit_page` with that `insert`
    operation: for an image, `insert_image`, `asset_id`, alt text, and optional
-   `after_node_id` (omitted appends; `null` prepends). The host verifies the asset belongs to this Page and writes a
-   paragraph holding the image: in a new block, or inside a node's block
-   directly after it when `after_node_id` is a top-level node's id. Its
-   `result.edits` entry returns the new block's `node_id` and its `nodes` (or,
-   inside a node's block, that block as `block` and the new node in `nodes`),
+   `after_node_id`. The host verifies the asset belongs to this Page and writes a
+   paragraph holding the image: inside a node's block directly after it when
+   `after_node_id` is a top-level node's id, after the Page's last node when
+   it is omitted, before its first when it is `null`, or in a new block after
+   a block whose id it names. Its `result.edits` entry returns the new block's
+   `node_id` and its `nodes` (or, inside an existing block, that block as
+   `block` and the new node in `nodes`),
    the image's id as `image`, and the asset reference; the receipt adds
    updated heads and the Page URL. Exact retries reuse that result.
 3. Read back the block. Upload success alone is not insertion or proof of rendering.
@@ -2980,9 +3037,8 @@ The same flags reach code inside an object. A listing that meets a shared Page
 `503 shared_page_unavailable`, `retryable: true`, `retry_after_ms` and
 `Retry-After`; an overloaded Page asks for the jittered 2 to 5 s. MCP passes
 every one of these codes through, and the viewer treats any `503` as an outage and
-retries with backoff. The
-[Cloudflare portability audit](https://pages.runtimed.run/p/460c48f0-dc4b-4702-af82-59910e6bebd0)
-(sections 6 and 7) covers both cases.
+retries with backoff. The Cloudflare portability audit (sections 6 and 7)
+covers both cases.
 
 The host keeps request holds short so edits don't occupy cell request slots
 after responding ([#4654](https://github.com/nteract/nteract/issues/4654)):
@@ -4090,13 +4146,29 @@ the point of refusal:
 | --- | --- |
 | `409 stale_revision` | Exact-revision guard failed (MCP adds `retryable: true`, meaning build a new request from a fresh read) |
 | `400 invalid_revision` | Malformed revision handle |
-| `400 invalid_edit_selector` | Missing `revision`, or unapplicable edit batch (zero/multiple matches, unknown block/op/mark) |
+| `400 invalid_edit_selector` | Missing `revision`, or unapplicable edit batch (zero/multiple matches, unknown block/op/mark); carries `error_reason` (below) |
 | `400 replace_match_too_large` | `replace_match` change exceeds diff budget with no unique-word split point |
 | `400 invalid_comment_selector` | Comment action on missing thread, message, or block (`thread_ids` batch adds `not_found_thread_ids`) |
 | `409 page_quota_exceeded` / `409 trash_capacity` | Account or Trash at capacity; both carry `limit` and `count` (see [Page quotas](#page-quotas)) |
 | `503 page_busy` | Page hit celld's per-cell request limit or Cloudflare overload (`retryable: true`, `retry_after_ms`) |
 | `503 page_transient_failure` | Transient Cloudflare error between gateway and object (retryable when request is safe to repeat) |
 | `503 shared_page_unavailable` | Listing hit an unavailable shared Page (see [Request limits](#request-limits)) |
+
+An `invalid_edit_selector` refusal carries `error_reason`, one token from
+`EDIT_REFUSAL_REASONS` in [model/edit-refusals.mjs](model/edit-refusals.mjs):
+`match_zero`, `match_many`, `match_boundary`, `field_unexpected`,
+`field_invalid`, `set_node_needs_match`, `node_type_mismatch`,
+`target_scope_ops`, `revision_required`, `address_malformed`,
+`inline_markdown`, `in_place_budget`, `mark_budget`, `code_block`,
+`batch_invalid`, `batch_overlap`, `op_unknown`, or `other` for a refusal with
+no reason of its own. An `invalid_edit_selector`, `node_not_found`,
+`wrong_address_kind` or `nodes_would_join` refusal from one operation of an
+`edit_page` batch also names it: `edit_index` (zero-based in `operations`),
+`op`, and where known `field` and the operation's `node_id` (only an
+address-shaped id). A refusal of the batch as a whole names no operation.
+[worker/edit-refusal.mjs](worker/edit-refusal.mjs) lists these fields, and
+`errorResponse` writes them into the answer; MCP carries them in
+`structuredContent`.
 
 MCP vs. HTTP error mapping:
 
@@ -4183,12 +4255,34 @@ still replay the recorded receipt; these guards run only for new intents.
 `edit_page` supports structural operations including `insert_markdown`,
 `move_block`, and `insert_image`:
 
-- **Block vs. in-place placement:** `after_node_id` accepts a block's `node_id`,
-  `null` (prepend), or omission (append); fractional positions are internal.
-  `insert_markdown`, `insert_image`, and `insert_node` also accept a top-level
-  node's `node_id` to insert directly after it inside the same block (after a
-  list's or quote's last item) without creating a new block
+- **Block vs. in-place placement:** `after_node_id` accepts a block's
+  `node_id`, which puts the content in a new block after that block, `null`,
+  or omission; fractional positions are internal. `insert_markdown`,
+  `insert_image`, and `insert_node` also accept a top-level node's `node_id`
+  to insert directly after it inside the same block (after a list's or
+  quote's last item) without creating a new block
   ([model/insert-in-place.mjs](model/insert-in-place.mjs)).
+- **Inserts at the ends of the Page:** an omitted `after_node_id` writes after
+  the last top-level node of the last block, and `null` before the first node
+  of the first block, in place
+  ([model/flow-placement.mjs](model/flow-placement.mjs)). The batch repairs
+  that block's markers first, and the receipt reports `block` and `nodes`. A
+  blank edge block (a new Page's empty paragraph) takes the content in place
+  of its empty paragraph. The insert makes a new block at that end instead
+  when the Page has no block, the edge block would pass
+  `MAX_PASSAGE_BLOCK_LENGTH` or the batch's in-place budget, it holds
+  content this build reads lossily or nodes it can't name, or the new
+  content would join a list of the same kind at that end. It does the same
+  when a later operation in the batch names the edge block by its own id, in
+  `node_id` or `after_node_id` (`delete_block`, `replace_block_markdown`,
+  `move_block`, an insert after the block), so no later operation drops the
+  insert, moves it with the block or places content before it, and for `null` when the first block opens with unmarked text the
+  batch didn't repair. The receipt then reports the new block's `node_id` and
+  `nodes`. The batch repairs the edge block's markers before any operation
+  runs, whether or not the insert lands there. Concurrent writers that
+  append at the same end share the last block: two lists of the same kind
+  appended at once merge into one, and text a person types at the end of the
+  last paragraph can land inside the agent's last new node.
 - **Splice & mark preservation:** in-place inserts repair block markers, then
   run one `splitBlock` per marker and one `splice` per text run at the end of
   the anchor's range without rewriting existing characters or markers, keeping
@@ -4201,10 +4295,25 @@ still replay the recorded receipt; these guards run only for new intents.
   all old nodes (with original IDs) around exactly the new ones; otherwise it
   refuses with `nodes_would_join` (for example, adjacent lists of the same kind)
   and rolls back the batch. Blocks with newer-build content refuse with
-  `newer_content`. Because each in-place insert decodes its whole block, a
-  batch caps total decoded block length at `MAX_BATCH_IN_PLACE_UNITS`
-  (1,000,000 UTF-16 units, checked upfront; about 100 inserts into a 10 KB block
-  or 4 into a 200 KB block).
+  `newer_content`. Because each in-place insert reads its whole block back to
+  check it, a batch caps the total length of the blocks it writes into at
+  `MAX_BATCH_IN_PLACE_UNITS` (3,000,000 UTF-16 units, checked upfront). On a
+  laptop a full budget is about 15 inserts into a 200 KB block in about
+  4 s, or 7 moves between two 200 KB blocks in about 5.5 to 6 s; the
+  Workers host is slower.
+- **Reads:** a batch reads each block once and keeps the read for its later
+  operations on that block ([model/block-reads.mjs](model/block-reads.mjs)).
+  An insert, move or node delete replaces the kept read with the read it
+  checks its write with; a mark keeps the block's text runs, and a
+  `replace_match` splice updates them. A target-scoped batch's guard
+  ([model/passage-edits.mjs](model/passage-edits.mjs)) keeps one read per
+  block for each document it reads: the base revision, the current one and
+  its dry run. Passage operations search a block of up to
+  `MAX_PASSAGE_BLOCK_LENGTH` (262,144 UTF-16 units), set by the
+  target-scope guard, which views and clones the whole document and reads
+  the block three times; `match_text`, context and replacements are each up
+  to 262,144. `scripts/edit-batch-benchmark.mjs` times batches on one large
+  block and on the same text split into blocks, in page and target scope.
 - **Concurrency & receipts:** validation runs only on the write's own change, so
   two concurrent writers inserting same-kind lists after one node can merge into
   one list (no text is lost, though one receipt's node ID becomes obsolete).
@@ -4212,6 +4321,49 @@ still replay the recorded receipt; these guards run only for new intents.
   presence marks the inserted text range. Content warnings, `result.edits` IDs,
   and other receipt fields are captured at the operation's heads and replayed
   unchanged on retry.
+
+`move_nodes { node_id, through_node_id?, after_node_id }` moves a run of
+top-level nodes ([model/move-nodes.mjs](model/move-nodes.mjs)):
+
+- **Addresses:** `node_id` through `through_node_id` (omitted: `node_id`
+  alone) are top-level nodes of one block, in order. `after_node_id` is
+  required: a top-level node's id, in any block, or `null` for the start of
+  the Page. A run across blocks or out of order, an anchor inside the run, a
+  move that changes nothing and an omitted `after_node_id` refuse with
+  `400 invalid_move`.
+- **Write:** the run's stored spans are sliced, deleted and written after the
+  anchor with `insertInPlace`, so characters, marks and attributes come back
+  as stored. The moved nodes get new ids, which the edit's `nodes` lists in
+  order; every other node keeps its id. A delete that would join the lists
+  around the run refuses with `nodes_would_join`. A source block the move
+  empties, when the run lands in another block, is removed
+  (`removed_block: true`). A move needs the current revision, like every
+  structural edit; target conflict scope refuses it. Before it reads
+  anything, a move counts the block it leaves and the block it lands in once
+  each against `MAX_BATCH_IN_PLACE_UNITS`, so twice for a move inside one
+  block; over it, the batch refuses with the reason `in_place_budget`.
+- **Comments:** a selection thread wholly inside the run is re-anchored on
+  the same text at its new place, and a whole-block thread on a removed
+  source block becomes a selection over the moved text. A thread that crosses
+  the run's edge is not rewritten and reads as detached. The host computes
+  the rewrites in the Page change, journals them inside the Page receipt, and
+  writes them to the comments document as a second journaled write under the
+  request's nonce, in the `reanchor` lane so that nonce can't meet a comment
+  call's. The first attempt and every retry run that write, and it applies
+  once, so a retry after an interrupted comments write re-anchors the
+  threads. The Page's own events go out before it. The host rewrite is not a peer's
+  anchor move: it keeps each anchor on the same text, so the author-only
+  `move_anchor` rule doesn't apply. A peer anchor move made between the
+  host's read of the threads and the rewrite is overwritten.
+- **Receipt:** the edit entry has `op`, `block`, `nodes`, `comments_moved` and
+  `removed_block` when it applies. When the batch rewrote or detached a
+  thread, the receipt adds `comments: { reanchored, detached }`, thread ids
+  each, and `comment_revision` when it rewrote one; a retry returns the same
+  receipt.
+- **Concurrency:** text a peer types into a moved node while the move lands
+  is kept at the end of the node before the run's old place, as for
+  `delete_node`. A comment a client anchors on the moved text concurrently
+  names deleted characters and reads as detached.
 
 ### Trash and permanent deletion
 
@@ -4993,8 +5145,9 @@ host/operation/n1_<first 32 hex of sha256(principal)>_<lane>_<nonce>
 ```
 
 Lanes keep one account's writes of different kinds apart on one object: `page`
-for edits, `comments` for comment writes, `catalog`, `project`,
-`project-access`, `page-access` and `lifecycle`. A Page stores its lifecycle
+for edits, `comments` for comment writes, `reanchor` for the comment anchors
+a move rewrites, `catalog`, `project`, `project-access`, `page-access` and
+`lifecycle`. A Page stores its lifecycle
 receipts (trash, restore, purge) under `host/lifecycle/` and a Space its
 receipts under `host/receipt/`, each with the same name after the prefix.
 Another account's identical nonce is another request. The same nonce with a

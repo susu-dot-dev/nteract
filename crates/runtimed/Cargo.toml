@@ -1,6 +1,6 @@
 [package]
 name = "runtimed"
-version = "2.10.1"
+version = "2.11.0"
 edition.workspace = true
 description = "Central daemon for managing Jupyter runtimes and prewarmed environments"
 repository.workspace = true
@@ -57,7 +57,6 @@ rattler_cache = { workspace = true }
 rattler_conda_types = { workspace = true }
 rattler_solve = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
-reqwest-middleware = { workspace = true }
 tokio-tungstenite = { workspace = true, features = ["native-tls"] }
 
 # Content-addressed blob store
@@ -82,7 +81,7 @@ http-body-util = "0.1"
 hyper-util = { version = "0.1", features = ["tokio"] }
 # ReaderStream lets the blob HTTP server stream from a tokio::fs::File handle
 # instead of reading the whole blob into Vec<u8> per request. Punchlist BS-1.
-tokio-util = { version = "0.7", features = ["io"] }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
 
 # Automerge CRDT for settings sync
 automerge = { workspace = true }

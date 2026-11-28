@@ -11,6 +11,7 @@ import { clientProvenance } from "./client-provenance.mjs";
 import { REVISION_PATTERN } from "./revisions.mjs";
 import { kiloIdentity } from "./kilo-config.mjs";
 import { kiloToken, kiloTokenAccount } from "./kilo-token.mjs";
+import { tailscalePrincipalAllowed } from "./tailscale-config.mjs";
 import {
   organizationDirectory,
   organizationLeases,
@@ -18,6 +19,7 @@ import {
 } from "./organization-memberships.mjs";
 import { rememberedServerAppSession } from "./session-memo.mjs";
 import { timingFor } from "./server-timing.mjs";
+import { editRefusalFields } from "./edit-refusal.mjs";
 
 export class HttpError extends Error {
   constructor(status, message, code) {
@@ -302,6 +304,16 @@ async function authenticateRequest(request, env) {
         readAccessToken(env, token, { resource: pagesPublicOrigin(env) + "/mcp" }),
       );
       if (!grant) throw new HttpError(401, "Reconnect your Pages client", "oauth_invalid_token");
+      // A Tailscale deployment admits a grant only while its login is listed.
+      if (!tailscalePrincipalAllowed(env, request, grant.identity.principal)) {
+        await logAuthEvent({
+          action: "oauth.token_refused",
+          principal: grant.identity.principal,
+          credential: "oauth",
+          reason: "tailscale_login_not_listed",
+        });
+        throw new HttpError(401, "Reconnect your Pages client", "oauth_invalid_token");
+      }
       const scopes = new Set(grant.scope.split(" "));
       if (
         ["/internal/space/access", "/internal/access"].includes(new URL(request.url).pathname) &&
@@ -558,6 +570,7 @@ export const CLIENT_ERROR_CODES = Object.freeze([
   "purge_preview_required",
   "purge_preview_invalid",
   "invalid_edit_selector",
+  "invalid_move",
   "replace_match_too_large",
   "invalid_comment_selector",
   "stale_revision",
@@ -730,6 +743,7 @@ export function errorResponse(error, stage = "request") {
       ...(coded && { code: error.code, retryable }),
       ...(retryAfterMs !== undefined && { retry_after_ms: retryAfterMs }),
       ...(CLIENT_ERROR_CODES.includes(error?.code) && { code: error.code }),
+      ...editRefusalFields(error),
       ...(error?.code === "unsupported_markdown" &&
         error.details?.unsupported && {
           unsupported: {

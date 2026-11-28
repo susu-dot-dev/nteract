@@ -1,7 +1,6 @@
 # Pages direction
 
-**Status:** the one direction for Pages work, set November 10, 2026. Where
-another document or an older plan disagrees, this one wins.
+Where another document disagrees, this one wins.
 [REFERENCE.md](REFERENCE.md) describes what the code does today.
 
 ## Destination
@@ -37,6 +36,10 @@ text as flat markers; formatting lives in marks. Moving a block changes its
 `position` and nothing else. `decode(spans)` builds the Wordgard tree and
 `encode(tree)` writes spans back ([model/wordgard-doc.mjs](model/wordgard-doc.mjs)).
 Comments live in their own document and anchor to the Page with cursors.
+
+To people and agents, a Page is one flow of nodes: paragraphs, headings,
+lists, images, views and dataframes in order. Blocks are a storage detail
+(item 6 below). A Page made in the browser already has one block.
 
 ## What changes from today
 
@@ -92,10 +95,12 @@ Comments live in their own document and anchor to the Page with cursors.
      it resolves an id by comparing it against the ids minted from the live
      document ([model/addresses.mjs](model/addresses.mjs)). Each field takes
      the kinds it acts on and refuses another with `wrong_address_kind`.
+     Item 6 takes the block kind out of the agent contract, so the address
+     becomes a node's or an image's.
    - `edit_page` and `patch_page` become one tool with one operation list. Done on `main`.
      Every operation stays: text and formatting edits, images, Parquet
-     dataframes, node insert, delete and retype, and block moves. Uploads
-     keep their flow.
+     dataframes, node insert, delete and retype, and block moves, until
+     item 6 retires the block operations. Uploads keep their flow.
    - Tool schemas stay in a portable subset: an operation is one object with
      an `op` enum, and no schema uses `oneOf`, `anyOf`, `allOf`, `const` or
      `$ref`. A test walks the schemas and enforces it.
@@ -114,6 +119,111 @@ Comments live in their own document and anchor to the Page with cursors.
      nonce alone. After its receipt is gone, a retried `create_page` can make
      a second Page. `purge_page` and `delete_project` keep their preview
      token. Done.
+6. **One flow per Page.** The stored model is node-first: structure lives in
+   markers. An insert without a node anchor still makes a block, so a Page
+   an agent builds in pieces is stacked editors. A selection can't cross
+   them, Backspace can't join them, and a person can't remove an empty one.
+   On a 15-Page sample, a block is in practice one agent write, not a unit
+   anyone chose.
+   - **Inserts go in place.** Done for an anchor node:
+     `insert_markdown`, `insert_image` and `insert_node` write after a
+     top-level node inside its block
+     ([model/insert-in-place.mjs](model/insert-in-place.mjs)), with no text moved and every
+     node id and comment anchor kept. Done without one too: an omitted
+     `after_node_id` writes after the last node of the last block, and `null`
+     before the first node of the first
+     ([model/flow-placement.mjs](model/flow-placement.mjs)). Such an insert
+     makes a block only where it can't go inside: the Page has none, the
+     content would join a list of the same kind at that end, a later operation
+     in the batch names the edge block by its id, or that block is past the passage
+     limit or holds content this build can't write in. A block's id as `after_node_id` still makes one, until block
+     ids leave the contract.
+   - **`node_id` names nodes only.** Block ids leave the agent contract.
+     `replace_block_markdown` gives way to node-scoped writes (item 4),
+     `delete_block` to `delete_node` over a range, and `move_block` to a
+     section move (below). The block key stays the internal name in
+     storage, sync, presence and the comments document.
+   - **The browser makes no block.** "Continue writing" adds an empty
+     paragraph at the end of the last block
+     ([viewer/writing-continuation.mjs](viewer/writing-continuation.mjs)),
+     not an empty block. It still makes one when the Page has no block or
+     this build can't write the last one.
+   - **Large Pages are fixed in the decoder, not with more blocks.** The
+     host reads each block once per batch
+     ([model/block-reads.mjs](model/block-reads.mjs)). On one block of
+     112 KB, a batch of 20 `format_match` takes 0.1 s (7.0 s before; 0.03 s
+     split across 85 blocks), 20 `replace_match` 0.2 s (5.7 s before), and
+     20 target-scoped `replace_match` 0.9 s (21.6 s before)
+     ([scripts/edit-batch-benchmark.mjs](scripts/edit-batch-benchmark.mjs),
+     on a laptop; the Workers host is slower).
+     The editor still reads the whole block again for every structural or
+     formatting write ([viewer/wordgard-binding.mjs](viewer/wordgard-binding.mjs)):
+     one block of about 115 KB costs 199 ms per line break (17 ms at
+     16 KB). Carry the editor's tree through structural and formatting
+     writes as it already does for typing. If a measured Page
+     still needs it after that, the host starts a new block when the last
+     one passes a size, on append only. The host never splits existing
+     text on its own, since a split detaches the comments on the moved tail
+     and drops edits in flight to it.
+   - **Per-block limits become per-Page limits.** Passage operations
+     search a block of up to 262,144 UTF-16 units
+     ([model/replace-match.mjs](model/replace-match.mjs)). Page scope could
+     take four times that (20 `replace_match` in 3.2 s at 1,035,285
+     units), but the target-scope guard
+     ([model/passage-edits.mjs](model/passage-edits.mjs)) takes 12.6 s
+     there: it views and clones the whole document and reads the block at
+     the base revision, the current one and a dry run. Raising the limit
+     waits on a guard whose cost doesn't follow the whole document. A
+     batch's in-place inserts and moves count up to 3,000,000 units of the
+     blocks they write into
+     ([model/insert-in-place.mjs](model/insert-in-place.mjs)). Each insert
+     still reads its block back to check it, at about 1.2 µs a unit (8 µs
+     before the host read once per batch), so a full budget of inserts
+     takes about 4 s on a laptop. Moves between two large blocks cost 1.8
+     to 2 µs for each unit they count, so a full budget of them takes about
+     5.5 to 6 s. One
+     node from a newer build makes in-place inserts and Markdown rewrites
+     of its block refuse with `newer_content`.
+     In one flow each of these covers the whole Page: about 15 inserts
+     into a 200 KB Page per batch, and no passage edit on a Page past
+     262,144 units.
+   - **A join costs what a split costs.** Writing later blocks into the
+     first deletes their text objects, so an edit in flight to them is lost,
+     a comment made offline on them detaches, and their nodes get new ids.
+     The host never joins on its own. A join is an explicit action that
+     refuses at a stale revision, rewrites the comment anchors it can see,
+     and returns the new ids. Multi-block Pages that nobody joins stay
+     readable and editable node by node. A join is a content edit inside
+     format 3, as a section move is, not a format conversion: it needs no
+     format number or new document.
+   - **Re-anchoring is a host write.** A peer may move a thread's anchor
+     only if it wrote the thread
+     ([model/comment-authority.mjs](model/comment-authority.mjs)). A join or
+     a section move puts the anchor on the same text at its new place, so
+     the host writes it as its own write for the same request as the
+     content change, outside that rule. Moving an anchor to different text
+     stays the author's alone. An author's own anchor move that lands
+     between the host's read of the threads and its rewrite is overwritten.
+   - **A section moves with a host move.** Automerge text has no move, so
+     `move_nodes` deletes a run of nodes and writes the same spans after
+     another node: characters, marks and attributes come back as stored, the
+     moved nodes get new ids, and the host re-anchors the comment threads on
+     the moved text. In an eval of 100 agent runs (five move tasks on
+     commented Pages, two models, a local celld and Pages), agents with it
+     kept every thread on the moved text. With today's tools they kept them
+     in 18 of 50 runs, and telling them to keep comments doubled their calls
+     and cost without closing the gap.
+     - The host journals the planned rewrites with the Page change and
+       writes them to the comments document as a second write for the same
+       request. Every retry runs that write, so a restart between the two
+       leaves the threads detached only until the retry. One journal entry
+       for both documents would close that window. It changes the rule that
+       an entry covers one document, and is open.
+     - Text someone types into a moved node while the move lands is kept at
+       the end of the node before the run's old place, as for `delete_node`.
+       The eval had one writer; a concurrent-writer task is still to run.
+     - A thread that crosses the run's edge loses its anchor and is
+       reported. Whether a move should refuse instead is open.
 
 ## Order of work
 
@@ -122,12 +232,8 @@ Comments live in their own document and anchor to the Page with cursors.
    it reads, and a release to a target is refused when the target's
    documents are in a format the build does not read. Both landed on
    format 1.
-2. **The last format 1 commit is tagged `pages-format-1`.**
-   `pages.runtimed.run` runs that commit, and `main` is never promoted to
-   that service. A fix for it goes on a maintenance branch cut from the tag,
-   built from that branch and promoted by hand.
-3. **Delete what a new service does not need** (list below).
-4. **Formats 2 and 3**, deployed to a new, empty service. Done: `main`
+2. **Delete what a new service does not need** (list below).
+3. **Formats 2 and 3**, deployed to a new, empty service. Done: `main`
    writes `pages.page` 3 and `pages.comments` 2, and `page10` is the lab
    target that takes them. A target is emptied for format 3, because its
    markers move node ids, the golden node addresses and the editor's caret
@@ -140,23 +246,46 @@ Comments live in their own document and anchor to the Page with cursors.
      build does not write, or a record without the stamp, while its owner
      can still delete the Page. `TARGET_DOCUMENT_FORMATS` stays the release
      gate. A missed reset is refused Page by Page.
-5. **Agent tools on the current format.** Done on `main`: agent tools run on
+4. **Agent tools on the current format.** Done on `main`: agent tools run on
    format 3 with `node_id` addressing, unified `edit_page`, revision handles,
    and nonces (item 5 above).
-6. **A second document type**, once Pages runs on the type boundary. The
+5. **A second document type**, once Pages runs on the type boundary. The
    host runs on it: plain sync asks each document's type module for its
    write access, feature gates, admission and revision handles
    ([worker/document-modules.mjs](worker/document-modules.mjs)), with the
    Page and comments documents as its first two modules. Started: a Page's
    named sources are a third module, `pages.sources`, a document only the
    host writes ([model/sources-doc.mjs](model/sources-doc.mjs)).
+6. **One flow per Page** (item 6 above). Done: in-place insert after a
+   node and at either end of the Page, "Continue writing" adds a paragraph,
+   and `move_nodes` moves a section with its comments
+   ([model/move-nodes.mjs](model/move-nodes.mjs)).
+   Then, each its own change:
+   1. The host reads each block once per batch, and the editor carries its
+      tree through structural and formatting writes. Measure the 115 KB
+      case again after, and restate the per-block limits for a Page.
+      Done on the host, with the limits restated above. Left: the editor.
+      `A.spans` alone costs about 80 ms on a 100,000-unit block, and a
+      structural write in the editor calls it twice (in
+      `updateSpansExactly` and in the read that checks the write) after a
+      whole-block `updateSpans`.
+   2. Omitted and `null` `after_node_id` write into the last and first
+      blocks. Done. Left: the guides still teach a block's id as an
+      insert's anchor.
+   3. The explicit join for multi-block Pages, with comment re-anchoring.
+   4. Block ids leave the agent contract. This waits on node-scoped writes
+      (item 4 above), which need their own design first.
+   `scripts/project-transfer.mjs` writes a body with
+   `replace_block_markdown` and `delete_block`, then inserts with no anchor,
+   which a host that writes in place keeps in one block. It moves off the
+   block operations with step 6.4.
 
 ### Delete
 
 | When | What | Why it can go |
 | --- | --- | --- |
 | Any time | A snapshot file with no regenerate command, or a test that compares against a fixed commit | It pins code that no longer exists and cannot follow an intended change |
-| After the format 1 tag | The `PageRecords` declaration and binding, `recordStorage` stamps and guards, `stored-form.mjs` | They protect documents and open tabs on `pages.runtimed.run`. A new service has neither. The `PageRecords` Durable Object class already has an empty body and nothing calls it; it stays declared while a deployed target still binds it, because removing it takes a `deleted_classes` migration |
+| After the format 1 tag | The `PageRecords` declaration and binding, `recordStorage` stamps and guards, `stored-form.mjs` | They protect documents and open tabs on the deployed targets that still hold format 1. A new service has neither. The `PageRecords` Durable Object class already has an empty body and nothing calls it; it stays declared while a deployed target still binds it, because removing it takes a `deleted_classes` migration |
 
 Keep tests that state behavior: concurrent edits, comment anchors, access
 decisions, receipts, persistence and recovery, and the property tests.
@@ -185,7 +314,7 @@ records the node addresses agents use.
   editable), and its owner upgrades it with one action that writes the new
   document from the old one under the same Page, with no outright refusal or
   forced deletion.
-  - *In place:* host records stamp `documentFormats` (order of work, step 4),
+  - *In place:* host records stamp `documentFormats` (order of work, step 3),
     and the viewer keeps cached copies readable and copyable when the host
     refuses a Page's format ([viewer/format-gate.mjs](viewer/format-gate.mjs)).
   - *Remaining:* host read-only serving for older formats (currently refused)
@@ -197,15 +326,10 @@ records the node addresses agents use.
   tree. It does not copy comments, sharing, Trash or history. Copying more,
   such as comments, is a change to that script. Copying is optional and is
   not a gate.
-- **`pages.runtimed.run` holds documents people use.** Do not reset it, and do
-  not build a migration from it. It runs the commit tagged `pages-format-1`.
-  Nothing from `main` deploys to it: a fix is a commit on a maintenance
-  branch cut from that tag.
-- **The other targets in this list are demos.** Keep this list current.
+- **The targets in this list are demos.** Keep this list current.
 
   | Target | Host | State |
   | --- | --- | --- |
-  | `pages` | lab1 | In use. Runs `pages-format-1`. Takes fixes from its maintenance branch only |
   | `page10` | lab1 | Preview. Deployed from `main` automatically. Reset freely |
   | `pages2` (`page2.runtimed.run`) | lab2 | Demo. Reset freely |
   | `page11` | lab2 | Profile in source only; nothing is deployed |
@@ -269,7 +393,7 @@ records the node addresses agents use.
   admission checks and the Markdown and outline projections are the first
   candidates, because the host, the tools and a Rust client can then share
   one codec. Moving the editor's document into WASM is a larger step.
-- How small blocks get. Marker `parents` stays a list: a scalar parents
+- How marker nesting merges. Marker `parents` stays a list: a scalar parents
   value and one path scalar for type and parents each merged no better in a
   census of concurrent writers. As lists, two writers that change one marker's parents at once merge into
   parents neither wrote. Every reader draws any stored spans, whatever their

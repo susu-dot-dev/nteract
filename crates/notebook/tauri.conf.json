@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "nteract",
-  "version": "2.10.1",
+  "version": "2.11.0",
   "identifier": "org.nteract.desktop",
   "build": {
     "devUrl": "http://localhost:5174",
@@ -70,7 +70,6 @@
       "minimumSystemVersion": "11.0"
     },
     "windows": {
-      "signCommand": "trusted-signing-cli -e https://eus.codesigning.azure.net -a NumFOCUS -c TrustedCertificateProfileForALLNumFOCUS -d nteract %1",
       "nsis": {
         "installerIcon": "icons/icon.ico",
         "installMode": "currentUser",
@@ -88,7 +87,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEREODExMjdBRTEwMTgxODEKUldTQmdRSGhlaEtCM2Mwek9ZcXZUVE5ISFdvbnVWa2wrbWFNb3dZNVVILzhTWGZwYUhHLzhEeEcK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEU0MjA5RDREOUY0NDMxM0MKUldROE1VU2ZUWjBnNUoxWCtpR01hUjJHVFpnTE91RFVuVFNHSE5XNUIvd2t0T1FZdU93Ykg0UlAK",
       "endpoints": [
         "https://github.com/nteract/nteract/releases/download/stable-latest/latest.json"
       ]

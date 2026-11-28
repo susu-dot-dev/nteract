@@ -13,21 +13,35 @@ import {
 } from "./marks.mjs";
 import { stampMarks } from "./schema-features.mjs";
 import { refuseUnreadableText } from "./richtext-spans.mjs";
+import { refused } from "./edit-refusals.mjs";
 
+/** The longest match_text, context or replacement, in UTF-16 units. */
 const MAX_TEXT_LENGTH = 262144;
+/** The longest block a passage operation searches, in UTF-16 units. The
+ * slower path is conflict_scope target: its guard reads the block at the
+ * base revision, the current one and a dry run (model/passage-edits.mjs),
+ * and views and clones the whole document. 20 target-scoped replace_match on
+ * a block this long take about 2.5 s on a laptop, and 12.6 s at four times
+ * the length, against 3.2 s in page scope (scripts/edit-batch-benchmark.mjs).
+ * The Workers host is slower. */
+export const MAX_PASSAGE_BLOCK_LENGTH = 262_144;
 const MAX_MATCHES = 10000;
 
 export function replacementLiteral(value, name, optional = false) {
   if (optional && value === undefined) return undefined;
   if (typeof value !== "string" || value.length > MAX_TEXT_LENGTH)
-    throw Error(`${name} must be a string of at most ${MAX_TEXT_LENGTH} UTF-16 units`);
+    throw refused(
+      "field_invalid",
+      `${name} must be a string of at most ${MAX_TEXT_LENGTH} UTF-16 units`,
+      name,
+    );
   if (
     [...value].some((char) => {
       const point = char.codePointAt(0);
       return point >= 0xd800 && point <= 0xdfff;
     })
   )
-    throw Error(`${name} must not contain an unpaired surrogate`);
+    throw refused("field_invalid", `${name} must not contain an unpaired surrogate`, name);
   return value;
 }
 
@@ -40,12 +54,14 @@ export const withinNode = Symbol("withinNode");
 
 /** The top-level node holding the visible range `[start, end)`, its text
  * range, and the containers around its first and last characters, which a
- * target-scoped edit compares across revisions. */
-export function visibleRangeAddress(doc, id, start, end) {
-  const addresses = blockAddresses(A.spans(doc, textPath(id)));
+ * target-scoped edit compares across revisions. `reads`, when given, are the
+ * reads of `doc` (model/block-reads.mjs). */
+export function visibleRangeAddress(doc, id, start, end, reads) {
+  const addresses = reads ? reads.addresses(id) : blockAddresses(A.spans(doc, textPath(id)));
   const last = end - (/^[\udc00-\udfff]$/.test(doc.blocks[id].richText[end - 1]) ? 2 : 1);
   const nodeIndex = nodeIndexAt(addresses, start);
-  if (nodeIndex !== nodeIndexAt(addresses, last)) throw Error("Match crosses top-level nodes");
+  if (nodeIndex !== nodeIndexAt(addresses, last))
+    throw refused("match_boundary", "Match crosses top-level nodes", "match_text");
   const { start: nodeStart, end: nodeEnd } = addresses.nodes[nodeIndex];
   return {
     index: nodeIndex,
@@ -58,14 +74,16 @@ export function visibleRangeAddress(doc, id, start, end) {
 // Mark boundaries do not interrupt visible text, but rich block/embed markers
 // do. Never expose their object-replacement characters to a literal text edit.
 // Each segment records whether a code block holds it: the nearest block
-// marker before it, as inCodeBlock decides.
-export function textSegments(block) {
-  if (block.richText.length > MAX_TEXT_LENGTH) throw Error("Block is too large for replace_match");
+// marker before it, as inCodeBlock decides. `spans` are the block's stored
+// spans, or its text runs (model/block-reads.mjs); marks don't matter here.
+export function textSegments(block, spans) {
+  if (block.richText.length > MAX_PASSAGE_BLOCK_LENGTH)
+    throw Error("Block is too large for replace_match");
   const segments = [];
   let offset = 0;
   let segment;
   let code = false;
-  for (const span of A.spans(block, ["richText"])) {
+  for (const span of spans ?? A.spans(block, ["richText"])) {
     if (span.type === "block") {
       code = markerType(span.value) === "code-block";
       segment = undefined;
@@ -107,27 +125,37 @@ export function occurrenceOf(input) {
     input.occurrence < 1 ||
     input.occurrence > MAX_OCCURRENCE
   )
-    throw Error(`occurrence must be an integer from 1 to ${MAX_OCCURRENCE}`);
-  if (input.all !== undefined) throw Error("Use occurrence or all, not both");
+    throw refused(
+      "field_invalid",
+      `occurrence must be an integer from 1 to ${MAX_OCCURRENCE}`,
+      "occurrence",
+    );
+  if (input.all !== undefined)
+    throw refused("field_invalid", "Use occurrence or all, not both", "all");
   return input.occurrence;
 }
+
+/** Block `id`'s text runs from the batch's reads (model/block-reads.mjs),
+ * or its spans read now when there are none. */
+const runsOf = (doc, id, reads) => (reads ? reads.runs(id) : A.spans(doc, textPath(id)));
 
 /** Every visible occurrence of match_text in the block that its context and
  * node scope (withinNode) allow, in document order. Occurrences may overlap. Context is
  * searched between occurrences and cannot cross a paragraph or embedded-node
  * boundary. */
-function visibleMatches(doc, id, input) {
+function visibleMatches(doc, id, input, reads) {
   const match = replacementLiteral(input.match_text, "match_text");
   const before = replacementLiteral(input.context_before, "context_before", true);
   const after = replacementLiteral(input.context_after, "context_after", true);
   const scope = input[withinNode] ?? null;
-  if (!match) throw Error("match_text must not be empty");
+  if (!match) throw refused("field_invalid", "match_text must not be empty", "match_text");
   const matches = [];
   let candidates = 0;
-  for (const segment of textSegments(doc.blocks[id])) {
+  for (const segment of textSegments(doc.blocks[id], reads?.runs(id))) {
     const offsets = [];
     for (let at = segment.text.indexOf(match); at >= 0; at = segment.text.indexOf(match, at + 1)) {
-      if (++candidates > MAX_MATCHES) throw Error("Too many matches; use a longer match_text");
+      if (++candidates > MAX_MATCHES)
+        throw refused("match_many", "Too many matches; use a longer match_text", "match_text");
       offsets.push(at);
     }
     for (let i = 0; i < offsets.length; i++) {
@@ -156,30 +184,42 @@ function matchRange(id, input, { at: start, segment, local }) {
   const op = input.op ?? "replace_match";
   const length = input.match_text.length;
   if (!graphemeBoundary(segment, local))
-    throw Error(`${op} match_text starts inside a character; include the whole character`);
+    throw refused(
+      "match_boundary",
+      `${op} match_text starts inside a character; include the whole character`,
+      "match_text",
+    );
   if (!graphemeBoundary(segment, local + length))
-    throw Error(`${op} match_text ends inside a character; include the whole character`);
+    throw refused(
+      "match_boundary",
+      `${op} match_text ends inside a character; include the whole character`,
+      "match_text",
+    );
   return { path: textPath(id), start, end: start + length, code: segment.code };
 }
 
 /** Resolve one visible range without changing the document: the only match,
  * or the one-based `occurrence` among the matches context and node scope
  * allow. */
-export function findUniqueVisibleRange(doc, id, input) {
+export function findUniqueVisibleRange(doc, id, input, reads) {
   const occurrence = occurrenceOf(input);
   const op = input.op ?? "replace_match";
-  if (input.all !== undefined) throw Error(`${op} does not take all`);
-  const matches = visibleMatches(doc, id, input);
+  if (input.all !== undefined) throw refused("field_invalid", `${op} does not take all`, "all");
+  const matches = visibleMatches(doc, id, input, reads);
   if (occurrence !== undefined) {
     if (occurrence > matches.length)
-      throw Error(
+      throw refused(
+        "match_zero",
         `${op} found ${matches.length} matches; occurrence ${occurrence} doesn't exist. Read the block again.`,
+        "occurrence",
       );
     return matchRange(id, input, matches[occurrence - 1]);
   }
   if (matches.length !== 1)
-    throw Error(
+    throw refused(
+      matches.length ? "match_many" : "match_zero",
       `${op} found ${matches.length} matches; exactly one is required. Use occurrence, context_before/context_after or a longer match_text.`,
+      "match_text",
     );
   return matchRange(id, input, matches[0]);
 }
@@ -187,18 +227,24 @@ export function findUniqueVisibleRange(doc, id, input) {
 /** Every non-overlapping match, in document order, for an operation with
  * `all: true`. A match that starts or ends inside a character is skipped. At
  * least one match is required. */
-export function findAllVisibleRanges(doc, id, input) {
-  if (input.all !== true) throw Error("all takes the value true");
-  if (input.occurrence !== undefined) throw Error("Use occurrence or all, not both");
+export function findAllVisibleRanges(doc, id, input, reads) {
+  if (input.all !== true) throw refused("field_invalid", "all takes the value true", "all");
+  if (input.occurrence !== undefined)
+    throw refused("field_invalid", "Use occurrence or all, not both", "occurrence");
   const ranges = [];
   const length = input.match_text.length;
-  for (const match of visibleMatches(doc, id, input)) {
+  for (const match of visibleMatches(doc, id, input, reads)) {
     if (ranges.length && match.at < ranges.at(-1).end) continue;
     if (!graphemeBoundary(match.segment, match.local)) continue;
     if (!graphemeBoundary(match.segment, match.local + length)) continue;
     ranges.push(matchRange(id, input, match));
   }
-  if (!ranges.length) throw Error(`${input.op} found 0 matches; at least one is required`);
+  if (!ranges.length)
+    throw refused(
+      "match_zero",
+      `${input.op} found 0 matches; at least one is required`,
+      "match_text",
+    );
   return ranges;
 }
 
@@ -208,8 +254,8 @@ const lastWidth = (text) => (/^[\udc00-\udfff]$/.test(text.at(-1)) ? 2 : 1);
  * batch's starting snapshot. Agents count occurrences from what they read, so
  * an earlier operation in the batch never shifts which match a later one
  * means. */
-export function anchorOccurrence(doc, id, input) {
-  const { path, start, end } = findUniqueVisibleRange(doc, id, input);
+export function anchorOccurrence(doc, id, input, reads) {
+  const { path, start, end } = findUniqueVisibleRange(doc, id, input, reads);
   return {
     path,
     first: A.getCursor(doc, path, start),
@@ -220,8 +266,8 @@ export function anchorOccurrence(doc, id, input) {
 /** The range an operation addresses now: its anchored occurrence when it has
  * one, otherwise its unique match. An anchored match an earlier operation in
  * the batch changed is refused rather than retargeted. */
-export function locateRange(doc, id, input, anchor) {
-  if (!anchor) return findUniqueVisibleRange(doc, id, input);
+export function locateRange(doc, id, input, anchor, reads) {
+  if (!anchor) return findUniqueVisibleRange(doc, id, input, reads);
   const { path } = anchor;
   const start = A.getCursorPosition(doc, path, anchor.first);
   const end = A.getCursorPosition(doc, path, anchor.last) + lastWidth(input.match_text);
@@ -229,8 +275,10 @@ export function locateRange(doc, id, input, anchor) {
     A.getCursor(doc, path, start) !== anchor.first ||
     doc.blocks[id].richText.slice(start, end) !== input.match_text
   )
-    throw Error(
+    throw refused(
+      "batch_overlap",
       `${input.op ?? "replace_match"} occurrence ${input.occurrence} was changed by an earlier operation in this batch`,
+      "occurrence",
     );
   return { path, start, end };
 }
@@ -244,7 +292,8 @@ export function spendMarkWrites(budget, writes) {
   if (!budget) return;
   budget.writes += writes;
   if (budget.writes > MAX_BATCH_MARK_WRITES)
-    throw Error(
+    throw refused(
+      "mark_budget",
       `This batch writes formatting on more than ${MAX_BATCH_MARK_WRITES} ranges; split it into smaller batches.`,
     );
 }
@@ -429,13 +478,15 @@ function marksDroppedWarning(partial, start, end) {
  * inserted strictly inside one, continues the run; a partial mark none of
  * whose words changed still covers every character it did; neither is
  * reported. */
-export function replaceMatch(doc, id, input, trace, { anchor, budget } = {}) {
+export function replaceMatch(doc, id, input, trace, { anchor, budget, reads } = {}) {
   const { text: replacement, runs } = replacementOf(input);
-  const { path, start, end } = locateRange(doc, id, input, anchor);
-  refuseUnreadableText(A.spans(doc, path), start, "replace_match");
-  if (runs && inCodeBlock(doc, path, start))
-    throw Error(
+  const { path, start, end } = locateRange(doc, id, input, anchor, reads);
+  refuseUnreadableText(runsOf(doc, id, reads), start, "replace_match");
+  if (runs && inCodeBlock(doc, path, start, reads?.runs(id)))
+    throw refused(
+      "code_block",
       "replacement_markdown can't format text inside a code block; code text is unformatted. Use replacement.",
+      "replacement_markdown",
     );
   const overlapping = A.marks(doc, path).filter((mark) => mark.start < end && mark.end > start);
   const covers = (mark) => mark.start <= start && mark.end >= end;
@@ -470,6 +521,7 @@ export function replaceMatch(doc, id, input, trace, { anchor, budget } = {}) {
   for (const splice of splices) {
     const at = start + splice.at + shift;
     A.splice(doc, path, at, splice.remove, splice.insert);
+    reads?.spliced(id, at, splice.remove, splice.insert);
     if (splice.insert.length)
       inserted.push({
         start: at,
@@ -504,6 +556,8 @@ export function replaceMatch(doc, id, input, trace, { anchor, budget } = {}) {
   if (inserted.length)
     stampMarks(doc, [...new Set(inserted.flatMap(({ keep }) => keep.map((mark) => mark.name)))]);
   if (runs) applyRuns(doc, path, start, runs, commonMarks, budget);
+  // The splices above stay inside the match's text, and the rest are marks.
+  reads?.marked(id);
   // The caret covers the words that changed; a replacement that changed
   // nothing shows the match it addressed.
   trace?.push({
@@ -525,7 +579,11 @@ export function replaceMatch(doc, id, input, trace, { anchor, budget } = {}) {
 export function replacementOf(input) {
   const literal = input.replacement !== undefined;
   if (literal === (input.replacement_markdown !== undefined))
-    throw Error("replace_match takes replacement or replacement_markdown, not both");
+    throw refused(
+      "field_invalid",
+      "replace_match takes replacement or replacement_markdown, not both",
+      "replacement",
+    );
   if (literal) return { text: replacementLiteral(input.replacement, "replacement"), runs: null };
   const source = replacementLiteral(input.replacement_markdown, "replacement_markdown");
   const runs = parseInlineMarkdown(source);
@@ -569,12 +627,14 @@ function applyRuns(doc, path, start, runs, commonMarks, budget) {
 export function formatMarks(add) {
   if (add === undefined) return {};
   if (!add || typeof add !== "object" || Array.isArray(add))
-    throw Error("add must map mark names to values");
+    throw refused("field_invalid", "add must map mark names to values", "add");
   return Object.fromEntries(
     Object.entries(add).map(([name, value]) => {
-      if (!isKnownMark(name)) throw Error(`Unsupported rich mark: ${name}`);
+      if (!isKnownMark(name))
+        throw refused("field_invalid", `Unsupported rich mark: ${name}`, "add");
       const rule = markSpec(name).value;
-      if (rule.type === "flag" && value !== true) throw Error(`${name} takes the value true`);
+      if (rule.type === "flag" && value !== true)
+        throw refused("field_invalid", `${name} takes the value true`, "add");
       if (name === "highlight") return [name, normalizeHighlight(value)];
       return [name, encodeMarkValue(name, value)];
     }),
@@ -587,12 +647,14 @@ export function formatChanges(input) {
   const add = formatMarks(input.add);
   const remove = input.remove ?? [];
   if (!Array.isArray(remove) || remove.some((name) => typeof name !== "string"))
-    throw Error("remove must be a list of mark names");
-  for (const name of remove) if (!isKnownMark(name)) throw Error(`Unsupported rich mark: ${name}`);
+    throw refused("field_invalid", "remove must be a list of mark names", "remove");
+  for (const name of remove)
+    if (!isKnownMark(name))
+      throw refused("field_invalid", `Unsupported rich mark: ${name}`, "remove");
   if (!Object.keys(add).length && !remove.length)
-    throw Error("format_match requires add or remove");
+    throw refused("field_invalid", "format_match requires add or remove", "add");
   if (remove.some((name) => Object.hasOwn(add, name)))
-    throw Error("A mark cannot be both added and removed");
+    throw refused("field_invalid", "A mark cannot be both added and removed", "remove");
   return { add, remove };
 }
 
@@ -603,29 +665,38 @@ export function formatChanges(input) {
  * Code text is unformatted. One addressed match inside a code block is
  * refused; with `all`, matches in code are left alone and counted in
  * `skipped_in_code`. */
-export function formatMatch(doc, id, input, trace, { anchor, budget } = {}) {
+export function formatMatch(doc, id, input, trace, { anchor, budget, reads } = {}) {
   const { add, remove } = formatChanges(input);
   const located = { ...input, op: "format_match" };
   const path = textPath(id);
   let ranges,
     skipped = 0;
   if (input.all === undefined) {
-    const range = locateRange(doc, id, located, anchor);
-    if (inCodeBlock(doc, path, range.start))
-      throw Error("format_match can't format text inside a code block; code text is unformatted.");
+    const range = locateRange(doc, id, located, anchor, reads);
+    if (inCodeBlock(doc, path, range.start, reads?.runs(id)))
+      throw refused(
+        "code_block",
+        "format_match can't format text inside a code block; code text is unformatted.",
+        "match_text",
+      );
     ranges = [range];
   } else {
-    const found = findAllVisibleRanges(doc, id, located);
+    const found = findAllVisibleRanges(doc, id, located, reads);
     if (found.length > MAX_ALL_RANGES)
-      throw Error(
+      throw refused(
+        "match_many",
         `format_match all found ${found.length} matches; at most ${MAX_ALL_RANGES} per operation. Narrow it with a node's node_id, context or a longer match_text.`,
       );
     ranges = found.filter((range) => !range.code);
     skipped = found.length - ranges.length;
     if (!ranges.length)
-      throw Error("format_match found matches only inside code blocks; code text is unformatted.");
+      throw refused(
+        "code_block",
+        "format_match found matches only inside code blocks; code text is unformatted.",
+        "match_text",
+      );
   }
-  const spans = A.spans(doc, path);
+  const spans = runsOf(doc, id, reads);
   for (const range of ranges) refuseUnreadableText(spans, range.start, "format_match");
   spendMarkWrites(budget, ranges.length * (Object.keys(add).length + remove.length));
   for (const { start, end } of ranges) {
@@ -634,6 +705,7 @@ export function formatMatch(doc, id, input, trace, { anchor, budget } = {}) {
       A.mark(doc, path, { start, end, expand: markExpand(name) }, name, value);
   }
   stampMarks(doc, Object.keys(add));
+  reads?.marked(id);
   const { start, end } = ranges.at(-1);
   trace?.push({ type: "text", block_id: id, start, end });
   return {
@@ -644,11 +716,12 @@ export function formatMatch(doc, id, input, trace, { anchor, budget } = {}) {
 }
 
 // Whether native position `at` sits in a code block: the nearest block marker
-// before it is a code-block marker.
-export function inCodeBlock(doc, path, at) {
+// before it is a code-block marker. `spans` are the text's stored spans or
+// its text runs, when the caller has them.
+export function inCodeBlock(doc, path, at, spans) {
   let pos = 0,
     code = false;
-  for (const span of A.spans(doc, path)) {
+  for (const span of spans ?? A.spans(doc, path)) {
     if (pos > at) break;
     if (span.type === "block") {
       code = markerType(span.value) === "code-block";

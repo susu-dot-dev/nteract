@@ -24,6 +24,7 @@ import {
   insertedViews,
   orderedBlockIds,
 } from "../model/page.mjs";
+import { atOperation, refusingOperation, withRefusal } from "../model/edit-refusals.mjs";
 import { insertOperation } from "../model/node-registry.mjs";
 import {
   documentFeatures,
@@ -134,6 +135,7 @@ import {
   handleProviderDocument,
   handleProviderSignIn,
 } from "./custom-providers.mjs";
+import { applyCommentRewrites, moveComments } from "../model/move-nodes.mjs";
 import { signInCallbackOptions } from "./sign-in-failure.mjs";
 import { localOidcStore } from "./local-oidc-store.mjs";
 import { MISSING_EDITS_MESSAGE } from "../shared/receipts.mjs";
@@ -228,6 +230,7 @@ import {
 import {
   COMMENTS_DOC,
   PAGE_DOC,
+  REANCHOR_LANE,
   SOURCES_DOC,
   documentMutation,
   recoverDocumentMutations,
@@ -505,6 +508,7 @@ import {
   linkUnavailable,
   readLinkRoute,
 } from "./link-previews.mjs";
+import { agentShellResponse } from "./agent-shell.mjs";
 import { pageShellSlug, slugShellResponse } from "./page-shell.mjs";
 import { SOCIAL_CARD_PATH } from "../shared/social-card.mjs";
 import { siteShellResponse, socialCard, socialCardResponse } from "./site-tags.mjs";
@@ -1587,7 +1591,8 @@ const FAILURE_BODY_LIMIT = 64 * 1024;
  * `error.code`), else what withRefusalCode adds for its status. The body is
  * read only when it is JSON and declares at most FAILURE_BODY_LIMIT bytes, or
  * declares no length. usageEvent keeps the code only when it is a code-shaped
- * token; nothing else from the body is kept. Phases come from the request's
+ * token, and the body's `error_reason` only when it is a listed reason
+ * (model/edit-refusals.mjs); nothing else from the body is kept. Phases come from the request's
  * own recorder, since `Server-Timing` is set on the answer after this runs. */
 async function failureDetail(response, timing) {
   const detail = { phases: timing.header() || undefined };
@@ -1600,6 +1605,7 @@ async function failureDetail(response, timing) {
     const body = JSON.parse(text);
     if (!body || typeof body !== "object" || Array.isArray(body)) return detail;
     detail.errorCode = body.code ?? body.error?.code ?? refusalCode(response.status, body);
+    detail.errorReason = body.error_reason;
   } catch {
     // An unreadable body records the status alone.
   }
@@ -2131,13 +2137,14 @@ const gateway = {
       // (link-previews.mjs). Only /p/<id>/{meta,card}.json and
       // /project/<id>/{meta,card}.json; everything else under /p/, /project/
       // and /s/ is the app's.
-      if (env.PAGES_OUTPUT_FRAME_URL !== undefined) {
+      if (env.PAGES_OUTPUT_FRAME_URL !== undefined || env.PAGES_LIBRARY_ORIGIN !== undefined) {
         env = Object.create(env, {
           ASSETS: {
             value: outputFrameAssets(
               env.ASSETS,
               env.PAGES_OUTPUT_FRAME_URL,
               env.NOTEBOOK_CLOUD_PUBLIC_ORIGIN || url.origin,
+              env.PAGES_LIBRARY_ORIGIN,
             ),
           },
         });
@@ -2147,8 +2154,14 @@ const gateway = {
       const publicPreview = /^\/p\/([^/]+)(?:\/(preview\.json|preview\.png))?\/?$/.exec(
         url.pathname,
       );
+      // Every app shell below passes through agentShellResponse
+      // (agent-shell.mjs), which adds the headers a reader that runs no
+      // script sees, and turns a missing file into a 404.
       if (publicPreview && validPageId(publicPreview[1]))
-        return await publicPreviewResponse(request, env, publicPreview[1], publicPreview[2]);
+        return agentShellResponse(
+          request,
+          await publicPreviewResponse(request, env, publicPreview[1], publicPreview[2]),
+        );
       if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/internal/"))
         return json({ error: "Not found" }, 404);
       // A chart Worker runs under the CSP delivered with its own script, so
@@ -2164,10 +2177,16 @@ const gateway = {
       const card = socialCard(env);
       const slug = pageShellSlug(request, url);
       if (slug)
-        return await publicPreviewResponse(request, env, url.pathname.split("/")[2], null, () =>
-          slugShellResponse(request, env.ASSETS, slug, publicOrigin, card),
+        return agentShellResponse(
+          request,
+          await publicPreviewResponse(request, env, url.pathname.split("/")[2], null, () =>
+            slugShellResponse(request, env.ASSETS, slug, publicOrigin, card),
+          ),
         );
-      return await siteShellResponse(request, env.ASSETS, publicOrigin, card);
+      return agentShellResponse(
+        request,
+        await siteShellResponse(request, env.ASSETS, publicOrigin, card),
+      );
     } catch (error) {
       // A browser opening a sign-in route while Pages starts gets a page
       // that loads it again, not the JSON refusal.
@@ -8101,7 +8120,21 @@ export class Page {
         // name the characters it wrote. A replayed receipt has no caret.
         let caret = null;
         let applied;
-        const receipt = await documentMutation({
+        // A move re-anchors the comment threads on the text it moves. The
+        // moves read and update this copy of the thread targets, and the
+        // planned rewrites are journaled inside the Page receipt
+        // (result.reanchor), so a replay knows them. The host then writes
+        // them to the comments document as a second journaled write under
+        // the same nonce, in a lane of its own so the nonce can't meet a
+        // comment call's: a first attempt and every retry, including one
+        // after a restart between the two writes, run it, and it applies
+        // once. The comments change names the caller as its writer. A peer
+        // that moves its own thread's anchor between this read and the
+        // rewrite is overwritten.
+        const moves = ops.some((op) => op?.op === "move_nodes")
+          ? moveComments(this.commentsView())
+          : null;
+        const pageReceipt = await documentMutation({
           storage: this.ctx.storage,
           hostActorPrefix: this.plain.hostActorPrefix,
           handle: this.handle,
@@ -8115,12 +8148,22 @@ export class Page {
           prepare: inserts.length
             ? async () => {
                 if (inserts.length > 100)
-                  throw new HttpError(400, "Provide up to 100 operations", "invalid_edit_selector");
+                  throw Object.assign(
+                    new HttpError(400, "Provide up to 100 operations", "invalid_edit_selector"),
+                    { editReason: "batch_invalid" },
+                  );
                 let assets;
                 try {
                   assets = insertedAssets(inserts, this.metadata.pageId);
                 } catch (error) {
-                  throw new HttpError(400, error.message, "invalid_edit_selector");
+                  const at = refusingOperation(ops, (one) =>
+                    insertedAssets(one, this.metadata.pageId),
+                  );
+                  throw atOperation(
+                    withRefusal(new HttpError(400, error.message, "invalid_edit_selector"), error),
+                    at,
+                    ops[at],
+                  );
                 }
                 // Each names an asset stored on this Page, of its kind. One
                 // the gateway holds an asset_from for, and this Page lacks,
@@ -8178,7 +8221,13 @@ export class Page {
                 arguments: effectiveArgs,
                 identity: publicIdentity(identity),
                 trace,
+                comments: moves,
               });
+              if (moves && (moves.rewrites.size || moves.detached.length))
+                result.reanchor = {
+                  rewrites: [...moves.rewrites],
+                  detached: [...new Set(moves.detached)],
+                };
               if (body.operation === "edit_page") {
                 try {
                   caret = writeTargets(doc, trace);
@@ -8193,15 +8242,21 @@ export class Page {
               // this build can't read is refused with 409 (newer_content), as
               // a target-scoped edit does.
               const status = error.code === "newer_content" ? 409 : 400;
-              throw Object.assign(
-                new HttpError(status, error.message, error.code ?? "invalid_edit_selector"),
-                error.details && { details: error.details },
+              throw withRefusal(
+                Object.assign(
+                  new HttpError(status, error.message, error.code ?? "invalid_edit_selector"),
+                  error.details && { details: error.details },
+                ),
+                error,
               );
             }
           },
           flush: () => this.flush(),
           onHeads: (heads) => (applied = heads),
         });
+        // The Page's own events go out before the comments write, so its
+        // peers hear of the edit even when that write fails and waits for
+        // the retry.
         this.cacheTitle();
         this.handle.broadcast({
           kind: "tool-edit",
@@ -8218,6 +8273,44 @@ export class Page {
               target.kind === "block" ? target : { ...target, heads: applied },
             ),
           );
+        let receipt = pageReceipt;
+        const reanchor = pageReceipt.result?.reanchor;
+        if (reanchor) {
+          const { reanchor: _planned, ...result } = pageReceipt.result;
+          const rewrites = new Map(reanchor.rewrites);
+          let reanchored;
+          if (rewrites.size) {
+            let commentHeads;
+            reanchored = await documentMutation({
+              storage: this.ctx.storage,
+              hostActorPrefix: this.plain.hostActorPrefix,
+              handle: this.commentsHandle,
+              doc: COMMENTS_DOC,
+              lane: REANCHOR_LANE,
+              pageId: this.metadata.pageId,
+              operation: "reanchor_comments",
+              args: { nonce: body.arguments.nonce, threads: [...rewrites.keys()] },
+              identity,
+              baseRevision: () => undefined,
+              guard: (input) => input,
+              apply: (draft) => applyCommentRewrites(draft, rewrites),
+              flush: () => this.flush(),
+              onHeads: (heads) => (commentHeads = heads),
+            });
+            this.commentsHandle.broadcast({
+              kind: "tool-edit",
+              identity: publicIdentity(identity),
+              heads: commentHeads,
+              comments: true,
+            });
+          }
+          receipt = {
+            ...pageReceipt,
+            result,
+            ...(reanchored?.comment_revision && { comment_revision: reanchored.comment_revision }),
+            comments: { reanchored: [...rewrites.keys()], detached: reanchor.detached },
+          };
+        }
         return json(receipt);
       }
       throw new HttpError(404, "Not found");

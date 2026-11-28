@@ -56,10 +56,11 @@ Triggers `release-stable.yml` which:
 1. Builds desktop app (macOS, Windows, Linux)
 2. Builds `runt` CLI binaries
 3. Builds Python wheels stamped to the base version from `crates/runt/Cargo.toml`
-4. Publishes `runtimed` wheels to PyPI (stable)
-5. Creates GitHub Release with all artifacts
-6. Updates `stable-latest` Tauri updater channel
-7. Posts to Discord
+4. Creates GitHub Release with all artifacts
+5. Updates `stable-latest` Tauri updater channel
+6. Posts to Discord
+7. Publishes agent plugins and the runtime-peer image
+8. Publishes `runtimed` wheels to PyPI (stable), with attestations, from the `publish-pypi` job in `release-stable.yml`
 
 ### Nightly Release
 
@@ -117,7 +118,7 @@ Desktop version: `{runt version}-{suffix}.{timestamp}` stamped into `tauri.conf.
 
 ### Trusted Publishing
 
-PyPI uses OIDC trusted publishing (no API tokens). GitHub Actions workflow identity registered as trusted publisher on PyPI for `runtimed` package.
+PyPI uses OIDC trusted publishing (no API tokens). The `publish-pypi` job is defined in `release-nightly.yml` and `release-stable.yml`, and the `runtimed` project has a trusted publisher for each: the workflow file with the environment of the same name (`release-nightly`, `release-stable`). The job cannot move into `release-common.yml`: PyPI matches the publisher on the file that defines the job and a wheel's attestation on the workflow that started the run, and only a job in the caller makes them agree.
 
 ## Pre-Release Checklist
 

@@ -1,28 +1,38 @@
 /** Where this deployment's sign-in providers plug into the gateway.
  *
- * The gateway and the OAuth routes call these three functions and nothing
- * else of ours, so a provider added here needs no edit to `index.mjs` or
+ * The gateway and the OAuth routes call these functions and no provider
+ * module directly, so a provider added here needs no edit to `index.mjs` or
  * `oauth.mjs`, and a merge from upstream only has to keep the hook lines.
- * Order is the order providers are tried; the first to answer wins. */
+ * A deployment turns on at most one method; each returns null or undefined
+ * when it isn't the one, and the first to answer wins. Every browser-session
+ * renewal passes `browserSessionProvider`, so a session a provider issued is
+ * never renewed through the generic OIDC token endpoint. */
 import {
   authsuClientDocumentResponse,
   handleAuthsuSignIn,
   authsuSessionProvider,
 } from "./authsu-signin.mjs";
 import { handleKiloSignIn, kiloSessionProvider } from "./kilo-handoff.mjs";
+import { handleTailscaleSignIn, tailscaleSessionProvider } from "./tailscale-signin.mjs";
 
 /** The renewal provider for this deployment's browser sessions, or undefined
- * when it signs in with plain OIDC. Every caller of `serverOidcSessionStatus`
- * for a browser session passes this, so a provider-issued session is never
- * renewed through the generic OIDC path. */
+ * when it signs in with plain OIDC. */
 export function browserSessionProvider(env, request) {
-  return authsuSessionProvider(env, request) ?? kiloSessionProvider(env, request);
+  return (
+    authsuSessionProvider(env, request) ??
+    tailscaleSessionProvider(env, request) ??
+    kiloSessionProvider(env, request)
+  );
 }
 
-/** Answers `/api/auth/login` and `/oidc` for a provider that owns them, or
- * null so the generic OIDC routes answer. */
+/** Answers `/api/auth/login` and the sign-in callback for a provider that
+ * owns them, or null so the generic OIDC routes answer. */
 export async function handleProviderSignIn(request, env) {
-  return (await handleAuthsuSignIn(request, env)) ?? (await handleKiloSignIn(request, env));
+  return (
+    (await handleAuthsuSignIn(request, env)) ??
+    (await handleTailscaleSignIn(request, env)) ??
+    (await handleKiloSignIn(request, env))
+  );
 }
 
 /** Answers GET requests for documents a provider fetches from this

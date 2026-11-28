@@ -2,7 +2,7 @@ import * as A from "@automerge/automerge/slim";
 import { textPath, updateSpansExactly } from "./richtext-format.mjs";
 import { quotableNodeType } from "./richtext-notices.mjs";
 import { markdownlessNode, newerContent, readableMarker } from "./richtext-spans.mjs";
-import { nativeRead, readKind } from "./native-read.mjs";
+import { readKind } from "./native-read.mjs";
 import {
   repairBlockMarkers,
   setRichEmpty,
@@ -16,9 +16,12 @@ import {
   nodeSpans,
 } from "./richtext-page.mjs";
 import { insertInPlace, spendInPlaceRead } from "./insert-in-place.mjs";
+import { moveNodes } from "./move-nodes.mjs";
+import { flowAnchor, flowBlock, flowEdge } from "./flow-placement.mjs";
 import { nodeIds } from "./node-ids.mjs";
-import { imageIds } from "./image-ids.mjs";
+import { imageIds, spanImageIds } from "./image-ids.mjs";
 import { addressIndex, blockAddress, nodeAddresses, resolveAddressFor } from "./addresses.mjs";
+import { blockReads } from "./block-reads.mjs";
 import { updateSpansConfig } from "./marks.mjs";
 import { stampSpans } from "./schema-features.mjs";
 import { imageAssetUrl, validAssetId } from "../shared/image-assets.mjs";
@@ -38,6 +41,7 @@ import { listStartWarning } from "./list-start-warning.mjs";
 import { insertOperation, insertedTypes } from "./node-registry.mjs";
 import { RESERVED_VIEW_IDS, VIEW_BLOCK, VIEW_ID_PATTERN, validViewId } from "../shared/views.mjs";
 import { stampFeatures } from "./schema-features.mjs";
+import { forOperation, refused } from "./edit-refusals.mjs";
 export { orderedBlockIds } from "./order.mjs";
 // A stored block holds its order and its text. Its id is its key in `blocks`.
 // Its text is written in the change that adds it, and always opens with a
@@ -100,7 +104,8 @@ export function validateImageInsertion(op) {
       (key) => !["op", "asset_id", "dark_asset_id", "alt", "title", "after_node_id"].includes(key),
     )
   )
-    throw Error(
+    throw refused(
+      "field_invalid",
       "insert_image requires an uploaded asset_id, alt text (up to 2048 characters), and optional after_node_id",
     );
 }
@@ -121,7 +126,8 @@ export function validateImageChange(op) {
       op.title !== null &&
       (typeof op.title !== "string" || op.title.length > 2048))
   )
-    throw Error(
+    throw refused(
+      "field_invalid",
       "set_image requires an image's node_id and asset_id, dark_asset_id (null removes), alt or title",
     );
 }
@@ -187,7 +193,7 @@ function nodeInsertionProblem(op) {
  * the attrs an agent may set. Returns the agent's attrs. */
 export function validateNodeInsertion(op) {
   const problem = nodeInsertionProblem(op);
-  if (problem) throw Error(problem);
+  if (problem) throw refused("field_invalid", problem);
   return op.node.attrs;
 }
 /** The view ids a batch's insert_node operations name, each once, in order.
@@ -275,6 +281,7 @@ const EDIT_FIELDS = new Map([
   ["move_block", ["node_id", "after_node_id"]],
   ["delete_block", ["node_id"]],
   ["delete_node", ["node_id"]],
+  ["move_nodes", ["node_id", "through_node_id", "after_node_id"]],
   ["replace_match", [...LOCATOR, "replacement", "replacement_markdown"]],
   ["format_match", [...LOCATOR, "all", "add", "remove"]],
   ["set_node", [...LOCATOR, "type", "attrs", "checked", "language", "heading_level", "align"]],
@@ -298,18 +305,22 @@ export function validateEditFields(op) {
   if (!fields) return;
   const unexpected = Object.keys(op).find((field) => !["op", ...fields].includes(field));
   if (unexpected)
-    throw Error(
+    throw refused(
+      "field_unexpected",
       `${op.op} does not take ${String(unexpected).slice(0, 64)}; its fields are ${takenFields(op.op)}`,
+      unexpected,
     );
   if (fields.includes("markdown") && typeof op.markdown !== "string")
-    throw Error(`${op.op} requires a markdown string`);
+    throw refused("field_invalid", `${op.op} requires a markdown string`, "markdown");
 }
 // The addresses each operation names, by field, and the kinds each field
 // takes (model/addresses.mjs). Kinds are strict: no operation acts on the
 // block that holds a node it was given. An insert's after_node_id takes a
 // block's id, which puts the new content in a block of its own after it, or a
 // top-level node's id, which writes it into that node's block directly after
-// the node (model/insert-in-place.mjs); omitted appends and null prepends.
+// the node (model/insert-in-place.mjs). Omitted writes after the Page's last
+// node and null before its first, inside the edge block where they can go
+// (model/flow-placement.mjs).
 // move_block's takes a block's id only.
 const BLOCK = ["block"];
 const PLACE = ["block", "node"];
@@ -327,10 +338,20 @@ const ADDRESSES = new Map([
   ["insert_image", [["after_node_id", PLACE]]],
   ["insert_node", [["after_node_id", PLACE]]],
   ["delete_node", [["node_id", ["node"]]]],
+  [
+    "move_nodes",
+    [
+      ["node_id", ["node"]],
+      ["through_node_id", ["node"]],
+      ["after_node_id", ["node"]],
+    ],
+  ],
   ["set_image", [["node_id", ["image"]]]],
   ...[...PASSAGE_OPS].map((name) => [name, [["node_id", ["block", "node"]]]]),
 ]);
-const anchorField = (field, value) => field === "after_node_id" && (value ?? null) === null;
+const anchorField = (field, value) =>
+  (field === "after_node_id" && (value ?? null) === null) ||
+  (field === "through_node_id" && value === undefined);
 /** The things `op` names, resolved in `index`'s document: `{ [field]:
  * resolved }` (resolveAddress), with an omitted or null after_node_id kept as
  * it is. Throws node_not_found or wrong_address_kind. */
@@ -352,12 +373,30 @@ const afterKey = (anchor) => (anchor && typeof anchor === "object" ? anchor.key 
 const inPlace = (anchor) => anchor?.kind === "node";
 /** Write `spans` into `anchor`'s block directly after it, recording the
  * block as touched and the inserted text range for agent presence. */
-function writeInPlace(doc, anchor, spans, op, { trace, touched, budget }) {
+function writeInPlace(doc, anchor, spans, op, { trace, touched, budget, reads }) {
   spendInPlaceRead(budget, doc, anchor.key);
-  const placed = insertInPlace(doc, anchor, spans, op);
+  const placed = insertInPlace(doc, anchor, spans, op, reads);
   touched.push(anchor.key);
   trace?.push({ type: "text", block_id: anchor.key, start: placed.start, end: placed.end });
   return placed;
+}
+
+/** Where an insert's `spans` go: the node `at.after_node_id` names, the
+ * edge of the Page for an omitted or null one (model/flow-placement.mjs),
+ * or null for a new block. */
+function insertAnchor(doc, op, at, spans, context) {
+  if (inPlace(at.after_node_id)) return at.after_node_id;
+  const edge = flowEdge(op);
+  return edge ? flowAnchor(doc, spans, edge, context) : null;
+}
+/** Write into a blank edge block in place of its empty paragraph, with
+ * `write(doc, key)`, reporting the block and its nodes as an in-place insert
+ * does. */
+function writeBlank(doc, key, write, { trace, touched }) {
+  write(doc, key);
+  touched.push(key);
+  trace?.push({ type: "block", block_id: key });
+  return { block: blockAddress(doc, key), nodes: nodeAddresses(doc, key) };
 }
 
 /** A new block's addresses, as an insert reports them so the next request
@@ -382,25 +421,40 @@ function applyEdit(doc, op, at, { trace, touched, ...context }) {
   if (op.op === "set_title") {
     // null clears an image's title; a Page always has a title, "" included.
     if (typeof op.title !== "string")
-      throw Error('set_title takes title as a string; "" leaves the Page untitled');
+      throw refused(
+        "field_invalid",
+        'set_title takes title as a string; "" leaves the Page untitled',
+        "title",
+      );
     // The limit is for new titles. A title already stored longer (a browser
     // merge admits one) can be sent back unchanged, as in a batch that
     // echoes it, and writes nothing.
     if (op.title === String(doc.title ?? "")) return;
     if (op.title.length > MAX_PAGE_TITLE)
-      throw Error(
+      throw refused(
+        "field_invalid",
         `set_title's title is at most ${MAX_PAGE_TITLE} characters; this one has ${op.title.length}`,
+        "title",
       );
     A.updateText(doc, ["title"], op.title);
     return;
   }
   if (op.op === "insert_markdown") {
-    if (inPlace(at.after_node_id)) {
-      const spans = markdownSpans(op.markdown);
-      const { block, nodes } = writeInPlace(doc, at.after_node_id, spans, op.op, {
+    const spans = markdownSpans(op.markdown);
+    const anchor = insertAnchor(doc, op, at, spans, context);
+    if (anchor?.blank) {
+      const placed = writeBlank(doc, anchor.key, (d, k) => setRichMarkdown(d, k, op.markdown), {
+        trace,
+        touched,
+      });
+      return withListWarning({ op: "insert_markdown", ...placed }, op.markdown);
+    }
+    if (anchor) {
+      const { block, nodes } = writeInPlace(doc, anchor, spans, op.op, {
         trace,
         touched,
         budget: context.budget,
+        reads: context.reads,
       });
       return withListWarning({ op: "insert_markdown", block, nodes }, op.markdown);
     }
@@ -417,15 +471,23 @@ function applyEdit(doc, op, at, { trace, touched, ...context }) {
     const dark_src = op.dark_asset_id ? imageAssetUrl(doc.page_id, op.dark_asset_id) : null;
     const image = { src: asset_url, dark_src, alt: op.alt, title: op.title };
     let placed;
-    if (inPlace(at.after_node_id)) {
-      const { block, nodes, start, end } = writeInPlace(
-        doc,
-        at.after_node_id,
-        imageSpans(image),
-        op.op,
-        { trace, touched, budget: context.budget },
-      );
-      const id = imageIds(doc, at.after_node_id.key).find(
+    const spans = imageSpans(image);
+    const anchor = insertAnchor(doc, op, at, spans, context);
+    if (anchor?.blank) {
+      const { block, nodes } = writeBlank(doc, anchor.key, (d, k) => setRichImage(d, k, image), {
+        trace,
+        touched,
+      });
+      placed = { op: "insert_image", block, nodes, image: imageIds(doc, anchor.key)[0].id };
+    } else if (anchor) {
+      const { block, nodes, start, end } = writeInPlace(doc, anchor, spans, op.op, {
+        trace,
+        touched,
+        budget: context.budget,
+        reads: context.reads,
+      });
+      const key = anchor.key;
+      const id = spanImageIds(doc, textPath(key), context.reads.spans(key)).find(
         (entry) => entry.at >= start && entry.at < end,
       ).id;
       placed = { op: "insert_image", block, nodes, image: id };
@@ -451,11 +513,20 @@ function applyEdit(doc, op, at, { trace, touched, ...context }) {
     const attrs = NODE_INSERTIONS[op.node.type].stored(doc.page_id, input);
     const node = { type: op.node.type, attrs };
     let placed;
-    if (inPlace(at.after_node_id)) {
-      const { block, nodes } = writeInPlace(doc, at.after_node_id, nodeSpans(node), op.op, {
+    const spans = nodeSpans(node);
+    const anchor = insertAnchor(doc, op, at, spans, context);
+    if (anchor?.blank) {
+      const { block, nodes } = writeBlank(doc, anchor.key, (d, k) => setRichNode(d, k, node), {
+        trace,
+        touched,
+      });
+      placed = { op: "insert_node", block, nodes };
+    } else if (anchor) {
+      const { block, nodes } = writeInPlace(doc, anchor, spans, op.op, {
         trace,
         touched,
         budget: context.budget,
+        reads: context.reads,
       });
       placed = { op: "insert_node", block, nodes };
     } else {
@@ -473,7 +544,7 @@ function applyEdit(doc, op, at, { trace, touched, ...context }) {
     };
   }
   const target = at.node_id;
-  if (!target) throw Error("Unsupported edit operation");
+  if (!target) throw refused("op_unknown", "Unsupported edit operation");
   const id = target.key;
   touched.push(id);
   if (op.op === "set_node" && target.kind === "node" && op.match_text === undefined) {
@@ -486,19 +557,27 @@ function applyEdit(doc, op, at, { trace, touched, ...context }) {
     });
     const marker = spans[index];
     if (String(marker?.value?.type) !== DATAFRAME_BLOCK)
-      throw Error("set_node without match_text requires a dataframe node's id");
+      throw refused(
+        "set_node_needs_match",
+        "set_node without match_text requires a dataframe node's id",
+        "match_text",
+      );
     if (
       op.type !== undefined ||
       ["context_before", "context_after", "occurrence"].some((k) => op[k] !== undefined)
     )
-      throw Error("A dataframe edit takes node_id and attrs only");
+      throw refused("field_unexpected", "A dataframe edit takes node_id and attrs only");
     const changes = op.attrs;
     if (
       !isPlainObject(changes) ||
       !Object.keys(changes).length ||
       extraKey(changes, ["asset_id", "binding", "media_type", "title"]) !== undefined
     )
-      throw Error("A dataframe edit takes attrs: {asset_id or binding, media_type?, title?}");
+      throw refused(
+        "field_invalid",
+        "A dataframe edit takes attrs: {asset_id or binding, media_type?, title?}",
+        "attrs",
+      );
     const previous = readDataframe(
       Object.fromEntries(
         Object.entries(marker.value.attrs).map(([k, v]) => [
@@ -594,8 +673,15 @@ function applyEdit(doc, op, at, { trace, touched, ...context }) {
     delete doc.blocks[id];
     return;
   }
-  if (op.op === "delete_node") return deleteNode(doc, op, target, trace);
-  throw Error("Unsupported edit operation");
+  if (op.op === "delete_node") return deleteNode(doc, op, target, trace, context.reads);
+  if (op.op === "move_nodes")
+    return moveNodes(
+      doc,
+      op,
+      { first: target, last: at.through_node_id ?? target, anchor: at.after_node_id ?? null },
+      { trace, touched, ...context },
+    );
+  throw refused("op_unknown", "Unsupported edit operation");
 }
 /** Delete the top-level node `target` names: its marker through the next
  * node's marker, so its text, marks and children go with it and its
@@ -606,12 +692,12 @@ function applyEdit(doc, op, at, { trace, touched, ...context }) {
  * has, with a marker of its own, and keeps the block: removing the block's
  * map entry would discard what a peer writes into it concurrently. An agent
  * that wants the block gone uses delete_block. */
-function deleteNode(doc, op, { key: id, index, start, end }, trace) {
-  const tree = nativeRead(doc.blocks[id], doc.page_id);
+function deleteNode(doc, op, { key: id, index, start, end }, trace, reads) {
+  const tree = reads.tree(id);
   // The node's type comes from the readable tree, which must name the same
   // nodes as the stored markers.
   try {
-    nodeIds(doc, id, tree);
+    nodeIds(doc, id, tree, reads.nodeIds(id));
   } catch {
     throw Object.assign(
       Error(
@@ -623,9 +709,10 @@ function deleteNode(doc, op, { key: id, index, start, end }, trace) {
   const type = readKind(tree.nodes[index]);
   A.splice(doc, textPath(id), start, end - start);
   if (!doc.blocks[id].richText.length) setRichEmpty(doc, id);
+  reads.wrote(id);
   // Removing whole top-level nodes keeps the tree valid; check it anyway, so
   // a malformed result can never be committed.
-  const result = nativeRead(doc.blocks[id], doc.page_id);
+  const result = reads.tree(id);
   if (result.nodes.length < tree.nodes.length - 1) {
     const name = (offset) => readKind(tree.nodes[index + offset]);
     // Throwing aborts the whole change, the splice included.
@@ -657,16 +744,19 @@ const nodeBlockOf = (index, address) =>
     : undefined;
 const INSERTS = new Set(["insert_markdown", "insert_image", "insert_node"]);
 
-function applyOperation(doc, { operation, arguments: args = {}, trace }) {
+function applyOperation(doc, { operation, arguments: args = {}, trace, comments }) {
   // Comments are written to the comments document, never the Page.
   if (operation !== "edit_page") throw Error("Unsupported Page operation");
   if (!Array.isArray(args.operations) || args.operations.length > 100)
-    throw Error("Provide up to 100 operations");
+    throw refused("batch_invalid", "Provide up to 100 operations");
   if (args.operations.some((op) => !op || typeof op !== "object" || Array.isArray(op)))
-    throw Error("Each operation is an object with an op");
+    throw refused("batch_invalid", "Each operation is an object with an op");
   const { operations } = args;
-  for (const op of operations) validateEditFields(op);
-  const index = addressIndex(doc);
+  for (const [i, op] of operations.entries()) forOperation(i, op, () => validateEditFields(op));
+  // Each block is read once and kept for the batch's later operations on it
+  // (model/block-reads.mjs).
+  const reads = blockReads(doc);
+  const index = addressIndex(doc, reads);
   // Every block the batch edits has its markers repaired first, in this
   // change: nodes stored under parents no writer wrote get the parents they
   // are drawn with, and unmarked text gets its marker, so every node an
@@ -679,42 +769,81 @@ function applyOperation(doc, { operation, arguments: args = {}, trace }) {
       op.op === "delete_block"
         ? undefined
         : INSERTS.has(op.op)
-          ? nodeBlockOf(index, op.after_node_id)
+          ? (nodeBlockOf(index, op.after_node_id) ?? flowBlock(doc, op))
           : blockOf(index, op.node_id);
-    if (key === undefined) continue;
-    repairBlockMarkers(doc, key);
-    index.forget(key);
+    // An insert with no anchor has its edge block repaired here even when it
+    // then falls back to a new block; the repair is the same normalization
+    // any edit to that block makes. A move writes into its anchor's block as
+    // well as its own. A null
+    // anchor is the start of the Page, in its first block.
+    const keys =
+      op.op === "move_nodes"
+        ? [
+            key,
+            op.after_node_id === null
+              ? orderedBlockIds(doc)[0]
+              : nodeBlockOf(index, op.after_node_id),
+          ]
+        : [key];
+    for (const each of new Set(keys)) {
+      if (each === undefined) continue;
+      if (repairBlockMarkers(doc, each, reads)) reads.forget(each);
+      index.forget(each);
+    }
   }
   // Every address names something live, of the kind its operation takes,
   // before any operation runs.
   const imageTargets = new Set();
-  const starts = operations.map((op) => {
-    if (op.op === "set_image") {
-      validateImageChange(op);
-      if (imageTargets.has(op.node_id)) throw Error("A batch cannot set the same image twice");
-      imageTargets.add(op.node_id);
-    }
-    return resolveOperation(index, doc, op);
-  });
+  const starts = operations.map((op, i) =>
+    forOperation(i, op, () => {
+      if (op.op === "set_image") {
+        validateImageChange(op);
+        if (imageTargets.has(op.node_id))
+          throw refused("batch_invalid", "A batch cannot set the same image twice", "node_id");
+        imageTargets.add(op.node_id);
+      }
+      return resolveOperation(index, doc, op);
+    }),
+  );
   // Every occurrence names a match in the batch's starting snapshot, the one
   // the caller read. Resolve them all before any operation runs.
   const anchors = operations.map((op, i) => {
     if (!PASSAGE_OPS.has(op.op) || op.occurrence === undefined) return undefined;
     const target = starts[i].node_id;
-    return anchorOccurrence(doc, target.key, scoped(op, target));
+    return forOperation(i, op, () => anchorOccurrence(doc, target.key, scoped(op, target), reads));
   });
+  // For each operation, the blocks a later operation in the batch names by
+  // the block's own id, in node_id or after_node_id: an insert with no anchor
+  // never writes into one. That later operation acts on the whole block, so
+  // content appended into it would be deleted, rewritten, moved with it, or
+  // put before what the later operation places after the block.
+  const replaced = operations.map(() => new Set());
+  for (let i = operations.length - 1; i > 0; i--) {
+    const op = operations[i];
+    for (const key of replaced[i]) replaced[i - 1].add(key);
+    for (const address of [op.node_id, op.after_node_id]) {
+      const key = typeof address === "string" ? index.block(address) : undefined;
+      if (key !== undefined) replaced[i - 1].add(key);
+    }
+  }
   const budget = { writes: 0 };
   const edits = [];
   for (const [i, op] of operations.entries()) {
     // Resolved again where the batch has reached: an earlier operation can
     // move the node's range, or delete what this one names.
     const touched = [];
-    const edit = applyEdit(doc, op, i ? resolveOperation(index, doc, op) : starts[i], {
-      trace,
-      touched,
-      anchor: anchors[i],
-      budget,
-    });
+    const edit = forOperation(i, op, () =>
+      applyEdit(doc, op, i ? resolveOperation(index, doc, op) : starts[i], {
+        trace,
+        touched,
+        anchor: anchors[i],
+        budget,
+        comments,
+        reads,
+        replaced: replaced[i],
+      }),
+    );
+    reads.settle(touched);
     for (const key of touched) index.forget(key);
     if (edit) edits.push(edit);
   }

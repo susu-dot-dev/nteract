@@ -25,6 +25,10 @@ export const SOURCES_DOC = "sources";
 // A view's entries name its document `view:<view_id>` (document-modules.mjs
 // keyedDoc).
 const entryDoc = (entry) => entry?.doc ?? PAGE_DOC;
+/** The receipt lane of the comment anchors an edit_page move rewrites. That
+ * write goes to the comments document under edit_page's nonce, and a comment
+ * call may carry the same nonce in the `comments` lane. */
+export const REANCHOR_LANE = "reanchor";
 
 function reject(status, message, code, details) {
   const error = new Error(message);
@@ -69,7 +73,11 @@ export async function fingerprint(operation, args, identity, agent) {
 function editWarnings(result) {
   if (!Array.isArray(result?.edits)) return [];
   return result.edits.flatMap((edit, edit_index) =>
-    (edit?.warnings ?? []).map((warning) => ({ ...warning, edit_index, node_id: edit.node_id })),
+    (edit?.warnings ?? []).map((warning) => ({
+      ...warning,
+      edit_index,
+      node_id: edit.node_id ?? edit.block,
+    })),
   );
 }
 /** Refuse unless `heads` are exactly `doc`'s heads. The refusal carries the
@@ -192,6 +200,7 @@ export async function documentMutation({
       throw Object.assign(Error("conflict_scope must be page or target"), {
         status: 400,
         code: "invalid_edit_selector",
+        editReason: "field_invalid",
       });
     if (
       targetScope &&
@@ -206,6 +215,7 @@ export async function documentMutation({
         {
           status: 400,
           code: "invalid_edit_selector",
+          editReason: "target_scope_ops",
         },
       );
     const base = baseRevision(args);

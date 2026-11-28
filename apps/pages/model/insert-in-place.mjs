@@ -23,27 +23,36 @@ import { textPath } from "./richtext-format.mjs";
 import { markExpand } from "./marks.mjs";
 import { stampSpans } from "./schema-features.mjs";
 import { newerContent } from "./richtext-spans.mjs";
-import { decode } from "./wordgard-doc.mjs";
-import { nativeRead, nativeReadSpans, readFingerprint, readKind } from "./native-read.mjs";
+import { nativeReadSpans, readFingerprint, readKind } from "./native-read.mjs";
 import { nodeIds } from "./node-ids.mjs";
 import { blockAddress } from "./addresses.mjs";
+import { refused } from "./edit-refusals.mjs";
+import { blockReads } from "./block-reads.mjs";
 
 const width = (span) => (span.type === "text" ? span.value.length : 1);
 
-/** The most block text, in UTF-16 units, one batch's in-place inserts may
- * read. Each insert decodes its whole block to place the new nodes and again
- * to check them, so its cost follows the block's length, not the insert's:
- * about 100 inserts into a 10 KB block, or 4 into a 200 KB one. */
-export const MAX_BATCH_IN_PLACE_UNITS = 1_000_000;
-/** Count block `key`'s length against the batch before an insert reads it,
- * refusing before anything is written. */
-export function spendInPlaceRead(budget, doc, key) {
+/** The most block text, in UTF-16 units, one batch's in-place writes may
+ * count. Each insert reads its whole block back after the write to check it,
+ * so its cost follows the block's length, not the insert's. On a laptop
+ * (scripts/edit-batch-benchmark.mjs), a full budget of inserts costs about
+ * 4 s (1.2 µs a unit), and a full budget of moves between two large blocks
+ * about 5.5 to 6 s (1.8 to 2 µs for each unit a move counts). The Workers
+ * host is slower. That is about 15 inserts into a 200 KB block, or 7 moves
+ * between two 200 KB blocks; a batch's 100 operations bound inserts into
+ * small blocks first. The unit is one block written in, not one read: a
+ * move counts its source block and its destination block once each
+ * (move-nodes.mjs). */
+export const MAX_BATCH_IN_PLACE_UNITS = 3_000_000;
+const INSERT_BUDGET =
+  "This batch inserts inside blocks too many times for their size. Send fewer inserts per request, or put several nodes in one insert_markdown.";
+/** Count block `key`'s length against the batch before an operation reads
+ * it, refusing before anything is written. `message` is the refusal for an
+ * operation other than an insert. */
+export function spendInPlaceRead(budget, doc, key, message = INSERT_BUDGET) {
   if (!budget) return;
   budget.inPlace = (budget.inPlace ?? 0) + doc.blocks[key].richText.length;
   if (budget.inPlace > MAX_BATCH_IN_PLACE_UNITS)
-    throw Error(
-      "This batch inserts inside blocks too many times for their size. Send fewer inserts per request, or put several nodes in one insert_markdown.",
-    );
+    throw refused("in_place_budget", message, "after_node_id");
 }
 const article = (kind) => `${/^[aeiou]/.test(kind) ? "an" : "a"} ${kind}`;
 // Stored attrs come back in whatever key order Automerge keeps.
@@ -62,18 +71,19 @@ const canonical = (value) =>
 const LISTS = new Set(["bullet-list", "ordered-list", "task-list"]);
 
 /** The top-level nodes of block `key` as the readers draw them, with their
- * ids. Throws node_not_found when the stored markers and the readable tree
- * disagree, as delete_node does: no id can then be checked. */
-function readBlock(doc, key, op) {
-  const tree = nativeRead(doc.blocks[key], doc.page_id);
+ * ids, from the batch's `reads`. Throws node_not_found when the stored
+ * markers and the readable tree disagree, as delete_node does: no id can
+ * then be checked. */
+function readBlock(key, op, doc, reads) {
+  const tree = reads.tree(key);
   try {
-    return { tree, ids: nodeIds(doc, key, tree).map(({ id }) => id) };
+    return { tree, ids: nodeIds(doc, key, tree, reads.nodeIds(key)).map(({ id }) => id) };
   } catch {
     throw Object.assign(
       Error(
         `This block holds nodes this version of Pages reads differently from how they're stored, so ${op} can't write inside it. Give after_node_id the block's id to insert after the block instead.`,
       ),
-      { code: "node_not_found" },
+      { code: "node_not_found", editField: "after_node_id" },
     );
   }
 }
@@ -88,18 +98,21 @@ function readBlock(doc, key, op) {
  * in order, and the text range they occupy. Throws `newer_content` for a
  * block holding content from a newer build, and `nodes_would_join` when a
  * new node would join the anchor or the node after it; a throw aborts the
- * whole change. */
-export function insertInPlace(doc, target, spans, op) {
+ * whole change.
+ *
+ * `reads` are the batch's reads (model/block-reads.mjs). The block is read
+ * from them before the write and read again after it, which leaves the
+ * fresh read there for the batch's next operation on the block. */
+export function insertInPlace(doc, target, spans, op, reads = blockReads(doc)) {
   const { key, index } = target;
   const path = textPath(key);
-  const stored = A.spans(doc, path);
-  const decoded = decode(stored);
+  const decoded = reads.decoded(key);
   if (decoded.lossy && decoded.newer)
     throw newerContent(
       `This block holds content from a newer version of Pages that this version can't read, so ${op} can't write inside it. Give after_node_id the block's id to insert after the block instead.`,
     );
   if (spans[0]?.type !== "block") throw Error("New content opens with a node marker");
-  const before = readBlock(doc, key, op);
+  const before = readBlock(key, op, doc, reads);
   const expected = nativeReadSpans(spans, doc.page_id);
   const added = expected.nodes.length;
 
@@ -138,10 +151,11 @@ export function insertInPlace(doc, target, spans, op) {
           run.marks[name],
         );
   stampSpans(doc, spans);
+  reads.wrote(key);
 
   // The old nodes, with their ids, around exactly the new ones; anything
   // else means a node joined a neighbour. Throwing aborts the whole change.
-  const after = readBlock(doc, key, op);
+  const after = readBlock(key, op, doc, reads);
   const fresh = after.ids.slice(index + 1, index + 1 + added);
   const kept =
     after.ids.length === before.ids.length + added &&
@@ -150,7 +164,7 @@ export function insertInPlace(doc, target, spans, op) {
   if (!kept) {
     const first = readKind(expected.nodes[0]);
     const last = readKind(expected.nodes.at(-1));
-    const anchor = readKind(before.tree.nodes[index]);
+    const anchor = index >= 0 ? readKind(before.tree.nodes[index]) : null;
     const next = before.tree.nodes[index + 1];
     const joined =
       LISTS.has(first) && first === anchor
@@ -162,7 +176,7 @@ export function insertInPlace(doc, target, spans, op) {
       Error(
         `${op} would join ${joined} into one. Start the new content with a different kind of node, such as a paragraph, insert after another node, or give after_node_id the block's id to put it in a block of its own.`,
       ),
-      { status: 400, code: "nodes_would_join" },
+      { status: 400, code: "nodes_would_join", editField: "after_node_id" },
     );
   }
   // The new nodes read back as encoded: their content and marks.
@@ -176,7 +190,7 @@ export function insertInPlace(doc, target, spans, op) {
       Error(
         `${op} could not write ${article(readKind(expected.nodes[0]))} here as given. Give after_node_id the block's id to put it in a block of its own.`,
       ),
-      { status: 400, code: "nodes_would_join" },
+      { status: 400, code: "nodes_would_join", editField: "after_node_id" },
     );
   return { block: blockAddress(doc, key), nodes: fresh, start, end };
 }

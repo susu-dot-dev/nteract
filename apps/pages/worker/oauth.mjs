@@ -258,6 +258,9 @@ function publicClient(params, request, env) {
     );
   return requestClient(single(params, "client_id"), env);
 }
+/** The browser session on a consent request, renewed first if its proof
+ * lapsed. `sessionProvider` returns the deployment's renewal provider, the
+ * one every browser-session renewal uses (custom-providers.mjs). */
 async function currentSession(request, env, ctx, sessionProvider) {
   const refreshed = await serverOidcSessionStatus(request, env, async () => {}, {
     ...browserSessionOptions,
@@ -487,6 +490,9 @@ async function revoke(request, env) {
   return response(null);
 }
 
+/** The OAuth routes, or null for another path. `sessionProvider` returns the
+ * renewal provider for this deployment's browser sessions, as the gateway's
+ * own session route uses. */
 export async function handleOAuth(request, env, ctx, sessionProvider) {
   const url = new URL(request.url);
   if (!OAUTH_ROUTES.has(url.pathname)) {

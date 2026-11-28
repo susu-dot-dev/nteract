@@ -6,6 +6,7 @@ import {join} from "node:path";
 import {test} from "node:test";
 import {fileURLToPath} from "node:url";
 import {runInNewContext} from "node:vm";
+import {parse as parseYaml} from "yaml";
 
 function workflow(name) {
   return readFileSync(new URL(`../../.github/workflows/${name}.yml`, import.meta.url), "utf8");
@@ -424,7 +425,7 @@ test("the final tag check uses the built source and precedes release publication
   assert.match(step, /SOURCE_SHA: \$\{\{ needs\.compute-version\.outputs\.source_sha \}\}/);
   assert.match(step, /run: bash scripts\/ci\/check-release-tag\.sh "\$TAG_NAME" "\$SOURCE_SHA"/);
   assert.doesNotMatch(step, /^\s+(?:if|continue-on-error):/m);
-  for (const publication of ["run: uv publish ", "uses: softprops/action-gh-release@", "gh release upload "]) {
+  for (const publication of ["uses: softprops/action-gh-release@", "gh release upload "]) {
     assert.ok(body.indexOf(publication) > check, `${publication} must follow tag verification`);
   }
 });
@@ -441,10 +442,11 @@ test("reserve the immutable tag before any build and require it at publication",
   assert.doesNotMatch(body, /^\s+target_commitish:/m);
   const github = body.indexOf("      - name: Create GitHub Release\n");
   const recheck = body.indexOf("      - name: Verify published release tag still matches built source\n");
-  const pypi = body.indexOf("      - name: Publish runtimed to PyPI\n");
-  const updater = body.indexOf("      - name: Update ");
-  assert.ok(github >= 0 && recheck > github && pypi > recheck && updater > pypi);
-  assert.match(body.slice(pypi, updater), /--trusted-publishing always --check-url/);
+  const updater = body.indexOf("      - name: Update ${{ inputs.updater_channel_tag }} updater channel\n");
+  const notify = body.indexOf("      - name: Notify Discord\n");
+  // The updater channel follows the confirmed GitHub release, in the same job.
+  assert.ok(github >= 0 && recheck > github && updater > recheck && notify > updater);
+  assert.match(body.slice(updater, notify), /gh release upload "\$RELEASE_UPDATER_CHANNEL_TAG" release-assets\/latest\.json --clobber/);
 });
 
 test("changelog excludes reserved tags without touching the remote", () => {
@@ -496,15 +498,254 @@ test("all three release consumers apply the shared identity guard before using s
     const source = readFileSync(new URL(`../ci/${name}`, import.meta.url), "utf8");
     assert.match(source, /import[^;]*releaseIdentity[^;]*from ["']\.\/npm-release\.mjs["']/);
     assert.match(source, /releaseIdentity\(/);
+    // A tag-started stable release counts only with evidence that main contains its commit.
+    assert.match(source, /releaseTagEvidence\([^)]*refLookupsFrom\(/);
+    assert.match(source, /\btag(?:: | = )await releaseTagEvidence\(/);
   }
   assert.match(validation, /scripts\/ci\/nightly-wheel-recovery\.mjs/);
   assert.match(validation, /scripts\/tests\/nightly-wheel-recovery\.test\.mjs/);
   assert.match(validation, /node --test[^\n]*scripts\/tests\/nightly-wheel-recovery\.test\.mjs/);
 });
 
+const parsedWorkflow = name => parseYaml(workflow(name));
+const parsedRelease = parsedWorkflow("release-common");
+const oneLine = value => String(value ?? "").replace(/\s+/g, " ").trim();
+const publishEnvironment = "${{ inputs.version_suffix == 'stable' && 'release-stable' || 'release-nightly' }}";
+const signingEnvironment = "${{ inputs.version_suffix == 'stable' && 'release-signing-stable' || 'release-signing' }}";
+
+test("every release job that reads a secret or mints an OIDC token runs in its environment", () => {
+  const gated = [];
+  for (const [id, job] of Object.entries(parsedRelease.jobs)) {
+    const secrets = [...JSON.stringify(job).matchAll(/secrets\.([A-Z0-9_]+)/g)].map(match => match[1]).filter(name => name !== "GITHUB_TOKEN");
+    if (secrets.length === 0 && job.permissions?.["id-token"] !== "write") continue;
+    // The attestation job mints an OIDC token with no environment: the token
+    // reaches only Sigstore and the attestations API, and cannot satisfy the
+    // Azure credentials or PyPI publishers, which name release environments.
+    // The exemption covers the environment rule only; it never reads a secret.
+    if (id === "attest-release-assets") {
+      assert.deepEqual(secrets, [], `${id} must not read secrets`);
+      assert.equal(job.environment, undefined, `${id} runs outside the release environments`);
+      continue;
+    }
+    gated.push(id);
+    const environment = id === "recover-nightly-wheel"
+      ? "release-nightly"
+      : id.startsWith("build-notebook-") || id === "sign-release-checksums" ? signingEnvironment : publishEnvironment;
+    assert.equal(job.environment, environment, `${id} must run in its release environment`);
+  }
+  assert.deepEqual(gated.sort(), [
+    "build-notebook-linux", "build-notebook-macos-arm64", "build-notebook-macos-x64",
+    "build-notebook-windows-arm64", "build-notebook-windows-x64",
+    "prerelease", "publish-plugin", "recover-nightly-wheel", "sign-release-checksums",
+  ]);
+});
+
+test("PyPI publishes from a job in each caller, after the whole pipeline, with attestations", () => {
+  // The updater channel never waits on PyPI: the reusable pipeline has no
+  // PyPI step and its prerelease job mints no OIDC token.
+  assert.doesNotMatch(release.replace(/^  recover-nightly-wheel:[\s\S]*?^  compute-version:/m, ""), /uv publish|gh-action-pypi-publish|setup-uv/);
+  assert.deepEqual(parsedRelease.jobs.prerelease.permissions, {contents: "write"});
+  assert.equal(parsedRelease.on.workflow_call.outputs.version.value, "${{ jobs.compute-version.outputs.version }}");
+  assert.equal(parsedRelease.on.workflow_call.outputs.source_sha.value, "${{ jobs.compute-version.outputs.source_sha }}");
+
+  const bodies = [];
+  for (const channel of ["nightly", "stable"]) {
+    const pypi = parsedWorkflow(`release-${channel}`).jobs["publish-pypi"];
+    // PyPI matches the trusted publisher on job_workflow_ref and an
+    // attestation on workflow_ref. Both name the caller only for a job the
+    // caller defines, in the environment its publisher names.
+    assert.equal(pypi.uses, undefined, `${channel} publish-pypi must not be a reusable workflow call`);
+    assert.equal(pypi.environment, `release-${channel}`);
+    assert.equal(pypi.needs, "release");
+    // The job runs exactly when the pipeline succeeded. Only a wheel-recovery
+    // run, which makes no release, may skip the upload on a successful run. A
+    // guard on a release output would skip it silently if the output were
+    // ever empty, and the run would end green with nothing on PyPI.
+    const ran = "!cancelled() && needs.release.result == 'success'";
+    assert.equal(pypi.if, channel === "nightly" ? `\${{ ${ran} && (inputs.recovery_run_id || '') == '' }}` : `\${{ ${ran} }}`);
+    assert.equal(pypi["continue-on-error"], undefined);
+    assert.deepEqual(pypi.permissions, {contents: "read", "id-token": "write"});
+    assert.doesNotMatch(JSON.stringify(pypi), /secrets\./);
+    for (const step of pypi.steps) {
+      if (step.uses) assert.match(step.uses, /@[0-9a-f]{40}$/, `${step.uses} must be pinned to a commit`);
+      // A skipped or tolerated step would end the release without a
+      // verified, complete upload.
+      assert.equal(step.if, undefined, `${step.name} must be unconditional`);
+      assert.equal(step["continue-on-error"], undefined, `${step.name} must fail closed`);
+    }
+    const names = pypi.steps.map(step => step.name);
+    assert.deepEqual(names, [
+      "Checkout", "Download Python wheels", "Download release checksums",
+      "Verify wheels against release checksums", "Verify release tag matches built source",
+      "Publish runtimed to PyPI",
+    ]);
+    assert.equal(pypi.steps[0].with.ref, "${{ needs.release.outputs.source_sha }}");
+    assert.equal(pypi.steps[0].with["persist-credentials"], false);
+    assert.deepEqual(pypi.steps[1].with, {pattern: "wheels-*", path: "./wheels", "merge-multiple": true});
+    assert.deepEqual(pypi.steps[2].with, {name: "release-checksums", path: "release-checksums"});
+    // The upload is the wheel set the release checksums list, no more and no less.
+    const verify = pypi.steps[3];
+    assert.match(verify.run, /sha256sum --check --strict "\$RUNNER_TEMP\/wheel-sums"/);
+    assert.match(verify.run, /present=\$\(find wheels -type f \| wc -l\)/);
+    assert.match(verify.run, /test "\$listed" -eq "\$present"/);
+    // The job can be rerun alone, long after the pipeline checked the tag.
+    assert.equal(pypi.steps[4].run, 'bash scripts/ci/check-release-tag.sh "$TAG_NAME" "$SOURCE_SHA" --require');
+    assert.deepEqual(pypi.steps[4].env, {TAG_NAME: "v${{ needs.release.outputs.version }}", SOURCE_SHA: "${{ needs.release.outputs.source_sha }}"});
+    const publish = pypi.steps[5];
+    assert.match(publish.uses, /^pypa\/gh-action-pypi-publish@[0-9a-f]{40}$/);
+    // Trusted publishing only: no token input. Attestations stay at the
+    // action's default, on. skip-existing would accept other bytes under a
+    // filename PyPI already holds.
+    assert.deepEqual(publish.with, {"packages-dir": "wheels"});
+    bodies.push(JSON.stringify({...pypi, if: undefined}).replaceAll(`release-${channel}`, "release-<channel>"));
+  }
+  assert.equal(bodies[0], bodies[1], "the two publish-pypi jobs differ only in their environment and the recovery guard");
+});
+
+test("release checksums are written before publication, signed apart from publishing, and attested", () => {
+  const prerelease = jobs.get("prerelease");
+  const write = prerelease.indexOf("      - name: Write release checksums\n");
+  const create = prerelease.indexOf("      - name: Create GitHub Release\n");
+  assert.ok(write >= 0 && write < create, "SHA256SUMS is written before the release is created");
+  assert.match(workflowStep(prerelease, "Write release checksums"), /release-checksums\.sh write release-assets wheels$/m);
+  assert.match(workflowStep(prerelease, "Create GitHub Release"), /^            \.\/release-assets\/SHA256SUMS$/m);
+
+  const sign = parsedRelease.jobs["sign-release-checksums"];
+  const publish = parsedRelease.jobs["publish-release-checksums-signature"];
+  const attest = parsedRelease.jobs["attest-release-assets"];
+  assert.deepEqual(sign.permissions, {contents: "read"});
+  assert.deepEqual(publish.permissions, {contents: "write"});
+  assert.equal(publish.environment, publishEnvironment);
+  assert.deepEqual(attest.permissions, {contents: "read", "id-token": "write", attestations: "write"});
+  assert.equal(attest.environment, undefined);
+  assert.ok(sign.needs.includes("prerelease") && publish.needs.includes("sign-release-checksums") && attest.needs.includes("prerelease"));
+
+  // A public release is signed and attested even when a later prerelease
+  // step fails, and these jobs never fail the run downstream publishers watch.
+  assert.equal(parsedRelease.jobs.prerelease.outputs.release_published, "${{ steps.release-published.outputs.release_published }}");
+  const recorded = prerelease.indexOf("      - name: Record that the GitHub release is published\n");
+  assert.ok(recorded > create && recorded < prerelease.indexOf("      - name: Verify published release tag still matches built source\n"), "the publication output is set right after the release is created");
+  const afterRelease = "${{ !cancelled() && needs.compute-version.result == 'success' && needs.prerelease.outputs.release_published == 'true' }}";
+  assert.equal(sign.if, afterRelease);
+  assert.equal(attest.if, afterRelease);
+  assert.equal(publish.if, "${{ !cancelled() && needs.sign-release-checksums.outputs.signed == 'true' }}");
+  assert.equal(sign.outputs.signed, "${{ steps.signed.outputs.signed }}");
+  assert.equal(sign.steps.at(-2).id, "signed", "the signed output is the last step that can fail");
+  for (const [id, job] of [["sign-release-checksums", sign], ["publish-release-checksums-signature", publish], ["attest-release-assets", attest]]) {
+    assert.equal(job["continue-on-error"], true, `${id} must not fail the release run`);
+    const report = job.steps.at(-1);
+    assert.equal(report.if, "failure()", `${id} reports its failure`);
+    assert.match(report.run, /::error::.*rerun /, `${id} failure names the job to rerun`);
+  }
+
+  // Only the sign job reads the checksum key, and it checks the signature
+  // against the key the installer pins before anything is published.
+  for (const [id, job] of Object.entries(parsedRelease.jobs)) {
+    assert.equal(JSON.stringify(job).includes("RELEASE_CHECKSUMS_SIGNING_KEY"), id === "sign-release-checksums", `${id} checksum key access`);
+  }
+  const signBody = jobs.get("sign-release-checksums");
+  assert.match(signBody, /public-key scripts\/install-linux-release "\$RUNT_BUILD_CHANNEL"/);
+  assert.match(workflowStep(signBody, "Remove the decoded signing key"), /if: always\(\)/);
+  assert.match(workflowStep(jobs.get("publish-release-checksums-signature"), "Confirm the published SHA256SUMS is the signed one"), /cmp signed\/SHA256SUMS published\/SHA256SUMS/);
+
+  for (const id of ["sign-release-checksums", "publish-release-checksums-signature", "attest-release-assets"]) {
+    for (const step of parsedRelease.jobs[id].steps.filter(step => step.uses)) {
+      assert.match(step.uses, /^actions\/[a-z-]+@[0-9a-f]{40}$/, `${id} pins ${step.uses} to a commit`);
+    }
+  }
+});
+
+test("Windows signing exchanges a GitHub OIDC token, with no client secret", () => {
+  assert.doesNotMatch(release, /AZURE_CLIENT_SECRET|trusted-signing-cli/);
+  for (const id of ["build-notebook-windows-x64", "build-notebook-windows-arm64"]) {
+    const body = jobs.get(id);
+    assert.match(body, /^      id-token: write$/m, `${id} must mint an OIDC token`);
+    assert.match(body, /uses: \.\/\.github\/actions\/prepare-artifact-signing/);
+    assert.match(body, /args: --bundles nsis --config \$\{\{ steps\.signing\.outputs\.tauri-config \}\}/);
+  }
+  const tauri = JSON.parse(readFileSync(new URL("../../crates/notebook/tauri.conf.json", import.meta.url), "utf8"));
+  assert.equal(tauri.bundle.windows.signCommand, undefined, "only release jobs configure Windows signing");
+  const action = readFileSync(new URL("../../.github/actions/prepare-artifact-signing/action.yml", import.meta.url), "utf8");
+  assert.match(action, /CLIENT_SHA512: "[A-Za-z0-9+\/]{86}=="/);
+  assert.match(action, /scripts\\ci\\windows-sign\.ps1/);
+});
+
+test("release callers run only from main, and stable also from v tags", () => {
+  const nightly = parsedWorkflow("release-nightly");
+  assert.deepEqual(Object.keys(nightly.on).sort(), ["schedule", "workflow_dispatch"]);
+  assert.equal(oneLine(nightly.jobs.release.if), "github.repository == 'nteract/nteract' && github.ref == 'refs/heads/main'");
+  const stable = parsedWorkflow("release-stable");
+  assert.deepEqual(stable.on.push, {tags: ["v*"]});
+  assert.equal(oneLine(stable.jobs.release.if), "github.repository == 'nteract/nteract' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))");
+  for (const caller of [nightly, stable]) {
+    // publish-pypi runs only on a successful release job, so a skipped guard skips it too.
+    assert.deepEqual(Object.keys(caller.jobs), ["release", "publish-pypi"], "every job waits on the guarded pipeline");
+    assert.equal(caller.jobs["publish-pypi"].needs, "release");
+    assert.match(caller.jobs["publish-pypi"].if, /^\$\{\{ !cancelled\(\) && needs\.release\.result == 'success'(?: &&| \}\}$)/);
+    assert.doesNotMatch(caller.jobs["publish-pypi"].if, /always\(\)|failure\(\)|\|\| *needs|\|\| *!/);
+    assert.equal(caller.jobs.release.uses, "./.github/workflows/release-common.yml");
+  }
+});
+
+// A job-level `if:` that is false skips the job before any step, checkout
+// included. A job that needs a skipped job is skipped too, unless its own
+// condition asks for always(), failure() or !cancelled().
+function assertGuardedBefore(name, guards) {
+  const {jobs: workflowJobs} = parsedWorkflow(name);
+  for (const [id, guard] of Object.entries(guards)) {
+    assert.equal(oneLine(workflowJobs[id].if), guard, `${name} ${id} guard`);
+    assert.equal(workflowJobs[id].needs, undefined, `${name} ${id} must be a root job`);
+  }
+  const needs = id => [workflowJobs[id].needs ?? []].flat();
+  const guarded = id => id in guards || (needs(id).length > 0 && needs(id).some(guarded));
+  for (const [id, job] of Object.entries(workflowJobs)) {
+    assert.ok(guarded(id), `${name} ${id} must wait on a guarded job`);
+    assert.doesNotMatch(String(job.if ?? ""), /always\(\)|failure\(\)|cancelled\(\)/, `${name} ${id} must not run past a skipped guard`);
+  }
+}
+
+const upstreamGuard = "github.repository == 'nteract/nteract' && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && (github.event.workflow_run.head_branch == 'main' || startsWith(github.event.workflow_run.head_branch, 'v'))))";
+
+test("workflow_run publishers and builders skip refs other than main and upstream releases from other branches", () => {
+  assertGuardedBefore("publish-npm", {
+    "resolve-wasm": `${upstreamGuard} && inputs.packages != 'sift'`,
+    "resolve-release": upstreamGuard,
+  });
+  assertGuardedBefore("build-wasm-npm", {resolve: upstreamGuard});
+  assertGuardedBefore("build-editor-assets", {resolve: upstreamGuard});
+  assertGuardedBefore("publish-editor-assets", {
+    publish: "github.repository == 'nteract/nteract' && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main'))",
+  });
+});
+
+test("npm OIDC publishers run in npm-publish", () => {
+  const publishers = Object.entries(parsedWorkflow("publish-npm").jobs).filter(([, job]) => job.permissions?.["id-token"] === "write");
+  assert.deepEqual(publishers.map(([id]) => id).sort(), ["publish-native", "publish-pi", "publish-sift", "publish-sift-csv", "publish-wasm", "publish-wrapper"]);
+  for (const [id, job] of publishers) assert.equal(job.environment, "npm-publish", `${id} must run in npm-publish`);
+});
+
+test("no workflow or composite action splices inputs or event fields into a run script", () => {
+  const directory = new URL("../../.github/", import.meta.url);
+  const files = [
+    ...readdirSync(new URL("workflows/", directory)).filter(file => file.endsWith(".yml")).map(file => new URL(`workflows/${file}`, directory)),
+    ...readdirSync(new URL("actions/", directory)).map(dir => new URL(`actions/${dir}/action.yml`, directory)),
+  ];
+  for (const file of files) {
+    const parsed = parseYaml(readFileSync(file, "utf8"));
+    const steps = [
+      ...Object.values(parsed.jobs ?? {}).flatMap(job => job.steps ?? []),
+      ...(parsed.runs?.steps ?? []),
+    ];
+    for (const step of steps) {
+      assert.doesNotMatch(String(step.run ?? ""), /\$\{\{[^}]*\b(inputs\.|github\.event\.|github\.head_ref)/, `${file.pathname} step ${step.name ?? step.id ?? "?"}`);
+    }
+  }
+});
+
 test("stable and nightly keep publishing their own plugin slice", () => {
   const plugin = jobs.get("publish-plugin");
-  assert.match(plugin, /--channel "\$\{\{ inputs\.publish_plugin_channel \}\}"/);
+  assert.match(plugin, /--channel "\$RELEASE_PLUGIN_CHANNEL"/);
+  assert.match(release, /^  RELEASE_PLUGIN_CHANNEL: \$\{\{ inputs\.publish_plugin_channel \}\}$/m);
   for (const channel of ["stable", "nightly"]) {
     const caller = workflow(`release-${channel}`);
     assert.match(caller, /uses: \.\/\.github\/workflows\/release-common\.yml/);
@@ -717,7 +958,7 @@ test("runtime-peer image publication keeps packages:write scoped to the two imag
   for (const name of ["release-nightly", "release-stable"]) {
     const caller = workflow(name);
     assert.doesNotMatch(caller, /^permissions:/m, `${name} must not grant workflow-wide permissions`);
-    assert.match(workflowJobs(caller).get("release"), /^    permissions:\n      contents: write\n      id-token: write\n      packages: write\n      actions: read\n/m, `${name} release job ceiling includes recovery metadata access`);
+    assert.match(workflowJobs(caller).get("release"), /^    permissions:\n      contents: write\n      id-token: write\n      packages: write\n      actions: read\n      attestations: write\n/m, `${name} release job ceiling includes recovery metadata access`);
   }
 });
 
