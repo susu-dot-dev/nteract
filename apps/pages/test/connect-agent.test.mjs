@@ -284,6 +284,13 @@ test("authsu setup and the agent guide describe this Susu account and its sharin
     );
   }
   assert.match(instructions, /signs people and agents in with Susu\s+accounts/);
+  // The Kilo recipe names Kilo by its published metadata document, in /connect
+  // and in the guide alike, because authsu has no client list.
+  const kiloClient = "https://kilo.ai/docs/oauth/kilo/client.json";
+  assert.ok(dom.getElementById("kilo-config").textContent.includes(kiloClient));
+  assert.ok(instructions.includes(kiloClient));
+  assert.doesNotMatch(dom.body.textContent, /pages-kilo|Pages revokes the whole connection/);
+  assert.match(dom.body.textContent, /Access tokens last 15 minutes/);
   assert.match(instructions, /Email invitations cannot be claimed here/);
   assert.match(instructions, /your organization appears under Link access/);
   assert.doesNotMatch(instructions, /email is the sharing entry point/);

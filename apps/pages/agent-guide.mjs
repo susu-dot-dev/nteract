@@ -73,7 +73,7 @@ a credential where a Page says to.`;
 export function agentGuide(env) {
   const origin = pagesPublicOrigin(env);
   const provider = identityProvider(env);
-  const part = (provider.apiKey ? keyedParts : oauthOnlyParts)({
+  const part = guideParts(provider)({
     origin,
     provider,
     acceptedClients: acceptedOAuthClients,
@@ -147,9 +147,7 @@ object with result.isError: true; check isError even when HTTP succeeds.
 Branch on code, not on the error message:
 
 ${part.authErrorItems}
-- oauth_invalid_token (401), oauth_insufficient_scope (403): an OAuth client's
-  grant is gone or lacks pages:read/pages:write/pages:share. Reconnect the client
-  and obtain separate sharing consent when sharing tools need pages:share.
+${part.oauthScopeErrorItem}
 - tool_renamed, argument_renamed: an old name (a space tool or space_id); the
   error names the current one.
 - unknown_tool (MCP): the tools/call names a tool Pages doesn't have. Refresh
@@ -493,23 +491,13 @@ Add a custom MCP server in the client's connection or plugin settings:
 
 - Server URL: ${origin}/mcp
 - Authentication: OAuth with discovery / client metadata (CIMD)
-- Permissions: pages:read; add pages:write for editing. Sharing tools require
-  separate pages:share consent; existing editing grants do not gain it. Each Page's current
-  sharing permissions still apply. The consent screen also explains that the
-  connection can remain active for up to 30 days.
+${part.permissionsItem}
 
 ${part.humanAuthorizesParagraph}
 
 ${part.oauthDiscoveryParagraph}
 
-Any other MCP client connects the same way when its client ID is the https URL
-of a client ID metadata document it publishes. Pages reads the document once a
-person has signed in and accepts only a callback the document lists; the port
-of a http://localhost or http://127.0.0.1 callback may differ. The client must
-be public (token_endpoint_auth_method none) and use the authorization code flow.
-The consent screen names such a client by the host of its client ID. Pages has
-no registration endpoint, so a client that offers only dynamic client
-registration cannot connect by OAuth.
+${part.otherClientsParagraph}
 
 ${part.claudeConnectorParagraph}
 
@@ -521,27 +509,11 @@ Then run /mcp in Claude Code, choose pages, and authenticate in the browser.
 Claude Code sessions that run at the same time share that connection, as
 described below.
 
-How an OAuth connection lasts: access tokens expire after 10 minutes. Refresh
-tokens rotate: each one is replaced on use. Newly approved
-connections receive them, including clients that do not request offline_access.
-The grant expires 30 days after authorization, however often it refreshes.
-Nothing needs to run in the background: the client refreshes on its next use
-within those 30 days. After 30 days, authorize again.
+${part.oauthLifetimeParagraph}
 
-A client can keep one stored token set for several processes: Kilo Desktop
-beside the CLI, several worktrees, or several Claude Code sessions. When two of
-them refresh in the same moment, each gets its own tokens, because a refresh
-token can be used again for ${OAUTH_REFRESH_REUSE_SECONDS} seconds after its first use. Each process
-must read the stored tokens before it refreshes. A refresh token presented
-later than that is replay: Pages revokes the whole grant, and the person
-authorizes again. Do not copy a token set to another machine or another store.
+${part.sharedTokenSetParagraph}
 
-OAuth credentials work on /mcp and authenticated GET /whoami, not the JSON API,
-sharing API, or native sync. To add a local image, an OAuth client calls
-create_page_asset_upload and sends the file to the upload URL it returns; see
-Images below.
-After authorization, call list_pages from the actual connected chat. A
-configured plugin alone isn't proof.
+${part.oauthRouteParagraph}
 
 ${part.kiloOAuthHeadingAndIntro}
 
@@ -551,18 +523,14 @@ XDG_CONFIG_HOME if customized). Preserve all other servers and settings. This
 is the Desktop/CLI format, not the older VS Code extension's mcpServers format.
 
 \`\`\`json
-${kiloConfig(origin)}
+${kiloConfig(origin, provider)}
 \`\`\`
 
 ${part.kiloConfigMigration}
 
 ${part.kiloAuthorizeParagraph}
 
-This deployment's public client is pages-kilo, with exact callback
-http://127.0.0.1:19876/mcp/oauth/callback, PKCE S256, and no client secret.
-The explicit clientId is required; dynamic registration is not enabled. Request
-pages:read pages:write offline_access for editing and reconnect after expiry.
-Do not inspect binaries to set up this recipe.
+${part.kiloClientParagraph}
 Official configuration: https://kilo.ai/docs/automate/mcp/using-in-cli
 
 ## Documents and permissions
@@ -1093,7 +1061,7 @@ page_quota_exceeded with limit and count; tell the person rather than retrying.
 
 A tag is a short lowercase label that agents put on their own Pages and other agents
 search with list_pages tags. Tags mean nothing to Pages and grant no access. They are
-searchable over MCP. A Pages OAuth access token cannot change tags.
+searchable over MCP. ${part.tagTokenSentence}
 ${part.tagWriteInstructions}
 Tags live outside the document, so a
 change never moves the Page's revision. Anyone who can see a Page sees its tags: put no
@@ -1857,7 +1825,13 @@ const acceptedOAuthClients =
 export const guidePartNames = (partsOptions) => ({
   keyed: Object.keys(keyedParts(partsOptions)),
   oauthOnly: Object.keys(oauthOnlyParts(partsOptions)),
+  authsu: Object.keys(authsuParts(partsOptions)),
 });
+
+/** The variant of the guide a provider reads: one with an API key, one whose
+ * authorization server is authsu, or the OAuth-only default. */
+const guideParts = (provider) =>
+  provider.apiKey ? keyedParts : provider.id === "authsu" ? authsuParts : oauthOnlyParts;
 
 function restGuideParts(origin, restBearer) {
   if (!restBearer) {
@@ -1897,6 +1871,46 @@ function keyedParts({ origin, provider, acceptedClients, uploadCommand }) {
   const key = provider.apiKey;
   return {
     ...restGuideParts(origin, "an API key"),
+    tagTokenSentence: `A Pages OAuth access token cannot change tags.`,
+    oauthScopeErrorItem: `- oauth_invalid_token (401), oauth_insufficient_scope (403): an OAuth client's
+  grant is gone or lacks pages:read/pages:write/pages:share. Reconnect the client
+  and obtain separate sharing consent when sharing tools need pages:share.`,
+    permissionsItem: `- Permissions: pages:read; add pages:write for editing. Sharing tools require
+  separate pages:share consent; existing editing grants do not gain it. Each Page's current
+  sharing permissions still apply. The consent screen also explains that the
+  connection can remain active for up to 30 days.`,
+    otherClientsParagraph: `Any other MCP client connects the same way when its client ID is the https URL
+of a client ID metadata document it publishes. Pages reads the document once a
+person has signed in and accepts only a callback the document lists; the port
+of a http://localhost or http://127.0.0.1 callback may differ. The client must
+be public (token_endpoint_auth_method none) and use the authorization code flow.
+The consent screen names such a client by the host of its client ID. Pages has
+no registration endpoint, so a client that offers only dynamic client
+registration cannot connect by OAuth.`,
+    oauthLifetimeParagraph: `How an OAuth connection lasts: access tokens expire after 10 minutes. Refresh
+tokens rotate: each one is replaced on use. Newly approved
+connections receive them, including clients that do not request offline_access.
+The grant expires 30 days after authorization, however often it refreshes.
+Nothing needs to run in the background: the client refreshes on its next use
+within those 30 days. After 30 days, authorize again.`,
+    sharedTokenSetParagraph: `A client can keep one stored token set for several processes: Kilo Desktop
+beside the CLI, several worktrees, or several Claude Code sessions. When two of
+them refresh in the same moment, each gets its own tokens, because a refresh
+token can be used again for ${OAUTH_REFRESH_REUSE_SECONDS} seconds after its first use. Each process
+must read the stored tokens before it refreshes. A refresh token presented
+later than that is replay: Pages revokes the whole grant, and the person
+authorizes again. Do not copy a token set to another machine or another store.`,
+    oauthRouteParagraph: `OAuth credentials work on /mcp and authenticated GET /whoami, not the JSON API,
+sharing API, or native sync. To add a local image, an OAuth client calls
+create_page_asset_upload and sends the file to the upload URL it returns; see
+Images below.
+After authorization, call list_pages from the actual connected chat. A
+configured plugin alone isn't proof.`,
+    kiloClientParagraph: `This deployment's public client is pages-kilo, with exact callback
+http://127.0.0.1:19876/mcp/oauth/callback, PKCE S256, and no client secret.
+The explicit clientId is required; dynamic registration is not enabled. Request
+pages:read pages:write offline_access for editing and reconnect after expiry.
+Do not inspect binaries to set up this recipe.`,
     urlFieldParagraph: `A successful result for a Page carries url, the browser link: create_page,
 read_page, edit_page, move_page and the rest, except a confirmed purge. A Project
 result carries url (/project/<project_id>) and document_id, its content
@@ -2306,11 +2320,212 @@ Use the same authentication headers plus:`,
   };
 }
 
+/** The guide for a deployment whose authorization server is authsu. Pages
+ * issues no tokens here: a client finds authsu through this resource's
+ * metadata, gets its token from authsu for `${origin}/mcp`, and sends it as a
+ * bearer. Everything else reads as for any OAuth-only deployment, so only the
+ * passages that name the authorization server, the client, the scopes or the
+ * token's lifetime differ. */
+function authsuParts(options) {
+  const { origin, uploadCommand } = options;
+  return {
+    ...oauthOnlyParts(options),
+    humanAuthorizesParagraph: `The human follows the client's authorization link, signs in with a passkey on the
+Susu sign-in page, checks the account and requested permissions, and approves.
+The client receives its credentials from Susu for this deployment's MCP
+endpoint, ${origin}/mcp. Do not copy browser cookies.`,
+    oauthDiscoveryParagraph: `Discovery starts at ${origin}/mcp. An unauthenticated request is answered 401 with a
+WWW-Authenticate header whose resource_metadata names
+${origin}/.well-known/oauth-protected-resource/mcp. That document names the
+authorization server and the scopes, mcp:read and mcp:write, and the client
+takes the rest from the authorization server's own metadata. An MCP client that
+supports OAuth does all of this by itself. The client's token is for the
+resource ${origin}/mcp; send it as Authorization: Bearer. PKCE S256 is required
+and no client secret is used. Do not invent a callback URL. If the client shows
+a callback or registration error, report it for deployment configuration rather
+than asking the human for a credential it can't use.`,
+    permissionsItem: `- Permissions: mcp:read; add mcp:write for editing. Each Page's current sharing
+  permissions still apply. Sharing is the person's, in the browser: no token
+  from this sign-in manages access.`,
+    otherClientsParagraph: `Any other MCP client connects the same way when its client ID is the https URL
+of a client ID metadata document it publishes. The document must name the
+client, list its redirect URIs and describe a public client
+(token_endpoint_auth_method none) that uses the authorization code flow. A
+http://localhost or http://127.0.0.1 callback may use any port. The consent
+screen names the client by the host of its client ID. There is no registration
+step, so a client that offers only dynamic client registration cannot connect.`,
+    oauthLifetimeParagraph: `How an OAuth connection lasts: access tokens expire after 15 minutes. Refresh
+tokens rotate: each one is replaced on use and can be used once. The grant
+lives 30 days from its last refresh, so a client that keeps working stays
+connected. Nothing needs to run in the background: the client refreshes on its
+next use. A grant a client abandons lapses after 30 days; authorize again.`,
+    sharedTokenSetParagraph: `A client can keep one stored token set for several processes: Kilo Desktop
+beside the CLI, several worktrees, or several Claude Code sessions. A refresh
+token works once, so each process must read the stored tokens just before it
+refreshes and write the new ones back, and two processes must not refresh at
+the same moment. A refresh token that was already used is refused, and the
+person authorizes again. Do not copy a token set to another machine or another
+store.`,
+    oauthRouteParagraph: `OAuth credentials work on /mcp and authenticated GET /whoami, not the JSON API,
+sharing API, or native sync. To add a local image, an OAuth client calls
+create_page_asset_upload and sends the file to the upload URL it returns; see
+Images below.
+After authorization, call list_pages from the actual connected chat. A
+configured plugin alone isn't proof.`,
+    oauthScopeErrorItem: `- oauth_invalid_token (401), oauth_insufficient_scope (403): an OAuth client's
+  grant is gone or lacks mcp:read/mcp:write. Reconnect the client. A sharing
+  tool is refused with oauth_insufficient_scope because sharing is done in the
+  browser; a new authorization does not change that.`,
+    connectRoutes: `MCP endpoint: ${origin}/mcp. Human setup: ${origin}/connect.
+This deployment signs people and agents in with Susu accounts and has no API
+keys. To authorize a client over OAuth, the person signs in with a passkey in
+the browser and approves the requested permissions. Choose the route by client:
+
+- Kilo Desktop and CLI: Kilo's client ID metadata document. See "Kilo Desktop /
+  CLI (OAuth)" below.
+- Claude (web, desktop and mobile) and Claude Code: their client ID metadata
+  documents. See "ChatGPT / cloud connection (OAuth)" below.
+- ChatGPT: the same section.
+- Other clients: this deployment accepts a client whose client ID is the https
+  URL of its client ID metadata document. There is no registration step; do not
+  try unrelated login flows.
+
+The first OAuth authorization needs a person in a browser. Once a person has
+approved a connection, the client can refresh it unattended for as long as it
+keeps using it, up to 30 days between uses. Do not send or search for any other
+credential. list_pages returns the account (principal, display_name). If the
+account is unexpected, check it with the human.`,
+    authenticationSection: `Browser: ${origin}/ — choose Sign in, or open ${origin}/api/auth/login.
+Agents connect over MCP by OAuth, with the same Susu account as browser sign-in.
+This deployment has no API keys. The OAuth scopes are mcp:read and mcp:write. A
+browser sign-in cookie and an OAuth access token are separate credentials.
+
+### Configure the client
+
+Send these optional headers on MCP requests. The OAuth client adds
+Authorization itself:
+
+\`\`\`http
+X-Pages-Driver: Kilo
+X-Pages-Agent: release agent
+X-Pages-Client: kilo-cli/1.4.2
+X-Pages-Model: anthropic/claude-opus-5.5
+\`\`\`
+
+Use your application's name for X-Pages-Driver (for example Kilo or Claude Code).
+X-Pages-Agent is an optional session label; omit it or send it blank for no
+label. X-Pages-Client and X-Pages-Model are optional usage labels; see "Name
+your client and model" above. The signed-in account supplies the account and
+author name; driver and agent labels are self-declared, not proof of a vendor
+or a permission grant.`,
+    sharingScopeParagraph: `All four access tools are the person's to use in the browser. An OAuth token
+from this sign-in never carries sharing permission, so a sharing tool is refused
+with oauth_insufficient_scope, and a new authorization does not change that. Only
+the owner can manage access.`,
+    toolAnnotationsParagraph: `Tool annotations mark reads readOnlyHint, keyed writes idempotentHint, and
+delete_page, purge_page and delete_project destructiveHint. resources/list returns document
+links and resources/read reads those URLs. A supported OAuth client sends its
+access token as Authorization: Bearer.`,
+    authErrorItems: `- auth_required (401): no credential was sent. Connect the MCP client by OAuth;
+  see ${origin}/connect.
+- api_keys_unsupported (401): the bearer is not an access token this deployment
+  accepts. This deployment has no API keys. Connect the MCP client by OAuth.`,
+    tagTokenSentence: `An OAuth access token cannot change tags.`,
+    uploadStep: `2. Upload it. Call create_page_asset_upload with page_id (or project_id). It
+   needs write access (mcp:write) and edit access
+   to the Page. Its example field is a ready curl command; put in your file's
+   path and run it:
+
+   ${uploadCommand}
+
+   Send the raw bytes, not multipart or base64. The answer has asset_id,
+   asset_url (also url for existing clients), mime_type and size, plus width
+   and height for an image, and insert: the edit_page operation that places
+   the file as the block its type calls for.
+
+   - Repeating an upload is safe: the same bytes always return the same
+     asset_id.
+   - One URL takes several files until its expires_at, 10 minutes after you
+     asked, or sooner when you edit only through a company domain or
+     organization grant: then it ends with that access. Request another after.
+   - Optional content_type and size arguments bind the URL to one type and length.
+   - The Pages-Upload header works only on that upload route. Never send your
+     own OAuth token there, and keep the token out of Page content and comments.
+   - Access is checked again at upload: if your access is removed before you
+     upload, the upload is refused. Revoking the OAuth connection also ends the
+     URLs it issued.`,
+    fileImportParagraph: `A file import requires mcp:read and mcp:write plus current Page edit
+access. It does not insert content. It copies the file into private Page storage and returns asset_id,
+asset_url, mime_type and size. Images also return width and height. For an
+image, Parquet or CSV file, send the returned insert operation to place it. For a
+JSON file, insert is null. Pass source on upload to create its named source.
+Repeating an import of identical bytes to the same Page reuses the asset. No
+public hosting is needed. If ChatGPT doesn't offer the file argument yet,
+refresh the connection's tool list. Newly generated images must be available as
+transferable files in that client; this handoff still needs a separate live
+ChatGPT trial. An uploaded attachment and a generated image are not
+interchangeable proof of support. If the client cannot supply a file descriptor
+but can run curl, call create_page_asset_upload without file and POST the
+bytes; otherwise ask the human to upload through Pages' image control instead
+of inserting a broken placeholder link.`,
+    claudeConnectorParagraph: `Claude signs in with its own client ID metadata document, from which Susu reads
+its callback. In Claude's web, desktop or mobile app, add a custom connector
+with the server URL ${origin}/mcp and leave the client ID and
+secret empty. In the connector dialog the defaults are right: "Sign in now" and
+"Use Claude's published identity". In Claude Code:`,
+    kiloClientParagraph: `Kilo identifies itself with its published client ID metadata document,
+https://kilo.ai/docs/oauth/kilo/client.json, with exact callback
+http://127.0.0.1:19876/mcp/oauth/callback, PKCE S256, and no client secret.
+Request mcp:read mcp:write for editing and reconnect after expiry. Do not
+inspect binaries to set up this recipe.`,
+  };
+}
+
 function oauthOnlyParts({ origin, provider, acceptedClients, uploadCommand }) {
   const kilo = provider.id === "kilo";
   const account = provider.accountLabel ?? provider.label;
   return {
     ...restGuideParts(origin, kilo ? "a Kilo agent token" : null),
+    tagTokenSentence: `A Pages OAuth access token cannot change tags.`,
+    oauthScopeErrorItem: `- oauth_invalid_token (401), oauth_insufficient_scope (403): an OAuth client's
+  grant is gone or lacks pages:read/pages:write/pages:share. Reconnect the client
+  and obtain separate sharing consent when sharing tools need pages:share.`,
+    permissionsItem: `- Permissions: pages:read; add pages:write for editing. Sharing tools require
+  separate pages:share consent; existing editing grants do not gain it. Each Page's current
+  sharing permissions still apply. The consent screen also explains that the
+  connection can remain active for up to 30 days.`,
+    otherClientsParagraph: `Any other MCP client connects the same way when its client ID is the https URL
+of a client ID metadata document it publishes. Pages reads the document once a
+person has signed in and accepts only a callback the document lists; the port
+of a http://localhost or http://127.0.0.1 callback may differ. The client must
+be public (token_endpoint_auth_method none) and use the authorization code flow.
+The consent screen names such a client by the host of its client ID. Pages has
+no registration endpoint, so a client that offers only dynamic client
+registration cannot connect by OAuth.`,
+    oauthLifetimeParagraph: `How an OAuth connection lasts: access tokens expire after 10 minutes. Refresh
+tokens rotate: each one is replaced on use. Newly approved
+connections receive them, including clients that do not request offline_access.
+The grant expires 30 days after authorization, however often it refreshes.
+Nothing needs to run in the background: the client refreshes on its next use
+within those 30 days. After 30 days, authorize again.`,
+    sharedTokenSetParagraph: `A client can keep one stored token set for several processes: Kilo Desktop
+beside the CLI, several worktrees, or several Claude Code sessions. When two of
+them refresh in the same moment, each gets its own tokens, because a refresh
+token can be used again for ${OAUTH_REFRESH_REUSE_SECONDS} seconds after its first use. Each process
+must read the stored tokens before it refreshes. A refresh token presented
+later than that is replay: Pages revokes the whole grant, and the person
+authorizes again. Do not copy a token set to another machine or another store.`,
+    oauthRouteParagraph: `OAuth credentials work on /mcp and authenticated GET /whoami, not the JSON API,
+sharing API, or native sync. To add a local image, an OAuth client calls
+create_page_asset_upload and sends the file to the upload URL it returns; see
+Images below.
+After authorization, call list_pages from the actual connected chat. A
+configured plugin alone isn't proof.`,
+    kiloClientParagraph: `This deployment's public client is pages-kilo, with exact callback
+http://127.0.0.1:19876/mcp/oauth/callback, PKCE S256, and no client secret.
+The explicit clientId is required; dynamic registration is not enabled. Request
+pages:read pages:write offline_access for editing and reconnect after expiry.
+Do not inspect binaries to set up this recipe.`,
     urlFieldParagraph: `A successful result for a Page carries url, the browser link: create_page,
 read_page, edit_page, move_page and the rest, except a confirmed purge. A
 Project result carries url (/project/<project_id>) and document_id, its content

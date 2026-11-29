@@ -547,4 +547,46 @@ test("both provider variants of the guide define the same passages", () => {
   });
   assert.ok(names.keyed.length > 20);
   assert.deepEqual([...names.keyed].sort(), [...names.oauthOnly].sort());
+  assert.deepEqual([...names.authsu].sort(), [...names.oauthOnly].sort());
+});
+
+test("the authsu guide sends a client to authsu through this resource's metadata", () => {
+  const origin = "https://pages.example";
+  const guide = agentGuide({
+    NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
+    PAGES_AUTHSU_URL: "https://auth.example",
+  });
+  const prose = guide.replace(/\s+/g, " ");
+  // Discovery starts at the MCP resource and follows its protected-resource metadata.
+  assert.match(prose, new RegExp(`Discovery starts at ${origin}/mcp`));
+  assert.match(
+    prose,
+    /resource_metadata names https:\/\/pages\.example\/\.well-known\/oauth-protected-resource\/mcp/,
+  );
+  assert.match(prose, /scopes, mcp:read and mcp:write/);
+  assert.match(prose, new RegExp(`The client's token is for the resource ${origin}/mcp`));
+  // Kilo is named by its published metadata document, which authsu can fetch.
+  assert.match(guide, /"clientId": "https:\/\/kilo\.ai\/docs\/oauth\/kilo\/client\.json"/);
+  assert.match(guide, /"scope": "mcp:read mcp:write"/);
+  // Pages issues no token under authsu, so nothing of its own server is described.
+  assert.doesNotMatch(
+    guide,
+    /pages:(read|write|share)|pages-kilo|pages-chatgpt|offline_access|oauth-authorization-server|Pages OAuth|Pages access token|Pages issues|Pages reads|Pages has no registration/,
+  );
+  // Sharing is done in the browser: no token from this sign-in carries it.
+  assert.match(prose, /refused with oauth_insufficient_scope/);
+});
+
+test("the Pages-issued OAuth guides still describe the Pages authorization server", () => {
+  const origin = "https://pages.example";
+  for (const env of [
+    { NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin, PAGES_KILO_APP_URL: "https://kilo.example" },
+    { NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin, PAGES_TAILSCALE_LOGINS: "a@example.com" },
+  ]) {
+    const guide = agentGuide(env);
+    assert.match(guide, /\/\.well-known\/oauth-authorization-server/);
+    assert.match(guide, /pages-kilo/);
+    assert.match(guide, /pages:read pages:write offline_access/);
+    assert.doesNotMatch(guide, /mcp:read|mcp:write|kilo\.ai\/docs\/oauth\/kilo\/client\.json/);
+  }
 });
