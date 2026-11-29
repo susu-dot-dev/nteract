@@ -171,6 +171,10 @@ export interface OidcIdTokenVerificationOptions {
   allowMissingNonce?: boolean;
   /** On refresh, require the original authenticated subject without normalization. */
   subject?: string;
+  /** Names of non-standard string claims to copy into the result when the
+   * token carries them (authsu's `oid`). Standard claims are always copied
+   * as before; any other claim is dropped unless named here. */
+  extensionClaims?: readonly string[];
   nowSeconds?: number;
 }
 
@@ -1174,6 +1178,11 @@ export async function verifyOidcIdToken(
   }
   if (claims.email && typeof payload.email_verified === "boolean") {
     claims.email_verified = payload.email_verified;
+  }
+  for (const key of options.extensionClaims ?? []) {
+    const value = (payload as Record<string, unknown>)[key];
+    if (!(key in claims) && typeof value === "string" && value.trim())
+      (claims as unknown as Record<string, string>)[key] = value;
   }
   return claims;
 }
