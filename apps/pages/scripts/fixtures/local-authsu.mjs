@@ -9,7 +9,8 @@
 // key only the fake holds, so Pages verifies them against the published key
 // set.
 //
-// An account is `{ id, name?, email? }`. `signIn(account)` sets who the browser
+// An account is `{ id, name?, email?, orgId? }`; `orgId` is the `oid` claim, authsu's
+// extension claim for the account's one organization. `signIn(account)` sets who the browser
 // is at authsu, or nobody with `null`. `claims(fn)` rewrites the claims of the
 // next ID token, and `respond(fn)` replaces the next token answer.
 import { createServer } from "node:http";
@@ -50,6 +51,7 @@ export async function startLocalAuthsu({ port = 0, now = Date.now, accessSeconds
       iat: at,
       exp: at + 300,
       auth_time: at,
+      ...(grant.account.orgId ? { oid: grant.account.orgId } : {}),
       ...(grant.nonce ? { nonce: grant.nonce } : {}),
       ...(grant.account.name ? { name: grant.account.name } : {}),
       ...(grant.account.email ? { email: grant.account.email, email_verified: false } : {}),

@@ -14,8 +14,9 @@
  * started with, so a callback opened in another browser signs nobody in.
  *
  * Pages keeps authsu's refresh token sealed in the session row, and nothing
- * else of authsu's: the access token is not needed once the ID token proves
- * who signed in, so it is never stored. The session renews by exchanging the
+ * else of authsu's but the account's organization id (`oid`): the access token
+ * is not needed once the ID token proves who signed in, so it is never
+ * stored. The session renews by exchanging the
  * refresh token; authsu rotates it on every exchange, so a renewal whose
  * answer was lost can't be repeated, and authsu ending the grant (a revoked
  * Pages agent or account) ends the session here at its next renewal.
@@ -48,6 +49,11 @@ import {
   authsuSignIn,
 } from "./authsu-config.mjs";
 import { html } from "./oauth.mjs";
+import { AUTHSU_ORGANIZATION_CLAIM, authsuOrganizationId } from "./authsu-directory.mjs";
+import {
+  organizationDirectory,
+  recordOrganizationMemberships,
+} from "./organization-memberships.mjs";
 
 const BINDING_COOKIE = "__Host-pages_authsu_login";
 const LOGIN_PATH = "/api/auth/login";
@@ -348,7 +354,11 @@ function profileOf(claims) {
     typeof value === "string" && value.trim()
       ? value.trim().slice(0, MAX_PROFILE_LENGTH)
       : undefined;
+  const organizationId = authsuOrganizationId(claims);
   return {
+    // authsu's organization id for the account. It is fixed for the account's
+    // life, so the copy kept at sign-in stays right across renewals.
+    ...(organizationId && { [AUTHSU_ORGANIZATION_CLAIM]: organizationId }),
     ...(keep(claims.name) && { name: keep(claims.name) }),
     ...(keep(claims.email) && {
       email: keep(claims.email),
@@ -362,6 +372,7 @@ function profileOf(claims) {
 async function grantFrom(env, config, tokens, { nonce, subject, expiresInCap }) {
   if (!tokens.id_token) throw new AuthsuProtocolError("missing ID token");
   const claims = await verifyOidcIdToken(idTokenEnvironment(env, config), tokens.id_token, {
+    extensionClaims: [AUTHSU_ORGANIZATION_CLAIM],
     // A refresh may omit the nonce, but a nonce it returns must match.
     nonce,
     ...(subject ? { subject, allowMissingNonce: true } : {}),
@@ -371,8 +382,28 @@ async function grantFrom(env, config, tokens, { nonce, subject, expiresInCap }) 
     identity: authsuIdentity(config, claims),
     subject: claims.sub,
     profile: profileOf(claims),
+    organizationId: authsuOrganizationId(claims),
     expiresAt: now + Math.min(tokens.expires_in, expiresInCap),
   };
+}
+
+/** Records the organization authsu named for `identity`'s account as
+ * membership evidence, so the person and any Pages agent they connect hold a
+ * lease for it (organization-memberships.mjs). An account authsu named no
+ * organization for records none. A failed write is the caller's to handle:
+ * a session over a missing record would read an older listing. */
+async function recordOrganization(env, identity, organizationId, sentAt) {
+  const directory = organizationDirectory(env);
+  if (!directory) return;
+  const { organizations, credential, capabilities } = directory.memberships({ organizationId });
+  await recordOrganizationMemberships(
+    env,
+    identity.principal,
+    organizations,
+    sentAt,
+    credential,
+    capabilities,
+  );
 }
 
 // A session's proof is renewed this often. authsu's access token lives 15
@@ -459,6 +490,12 @@ async function completeLogin(request, env, config, fetcher) {
     if (error?.name === "AuthError") return signInFailed(403, "id_token_invalid", returnTo);
     throw error;
   }
+  // A session is created only over a stored answer, as for Kilo.
+  try {
+    await recordOrganization(env, grant.identity, grant.organizationId, Date.now());
+  } catch {
+    return signInFailed(503, "membership_unrecorded", returnTo);
+  }
   const sessionCookie = await createServerSession(
     request,
     env,
@@ -528,6 +565,7 @@ export function authsuSessionProvider(env, request, fetcher = fetch) {
       // token replaces the old: authsu rotates it once only.
       const claims = tokens.id_token
         ? await verifyOidcIdToken(idTokenEnvironment(env, config), tokens.id_token, {
+            extensionClaims: [AUTHSU_ORGANIZATION_CLAIM],
             subject: bundle.subject,
             allowMissingNonce: true,
           }).catch((error) => {
@@ -539,8 +577,17 @@ export function authsuSessionProvider(env, request, fetcher = fetch) {
             throw new AuthsuUnavailable();
           })
         : { ...profileOf(bundle.profile ?? {}), sub: bundle.subject };
+      const identity = authsuIdentity(config, claims);
+      // authsu's refresh answer carries no ID token, so the organization is the
+      // one kept at sign-in. Recording it renews the evidence for as long as
+      // the session lives. A failed write is an outage: the renewal is retried.
+      try {
+        await recordOrganization(env, identity, authsuOrganizationId(claims), Date.now());
+      } catch {
+        throw new AuthsuUnavailable();
+      }
       return {
-        identity: authsuIdentity(config, claims),
+        identity,
         expiresAt: Math.floor(Date.now() / 1000) + Math.min(tokens.expires_in, PROOF_CAP_SECONDS),
         bundle: {
           ...bundle,

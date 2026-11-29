@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { readServerAppSession, SERVER_SESSION_COOKIE } from "@nteract/session";
+import { openServerSecret, readServerAppSession, SERVER_SESSION_COOKIE } from "@nteract/session";
 import { serverOidcSessionStatus } from "@cloud/server-oidc.ts";
 import { startLocalAuthsu } from "../scripts/fixtures/local-authsu.mjs";
 import { identityProvider } from "../identity-provider.mjs";
@@ -19,6 +19,16 @@ import {
 } from "./authsu-signin.mjs";
 import { browserSessionProvider, handleProviderDocument } from "./custom-providers.mjs";
 import { handleOAuth } from "./oauth.mjs";
+import { authenticate } from "./auth.mjs";
+import { AUTHSU_ORGANIZATION_NAME, authsuDirectory } from "./authsu-directory.mjs";
+import {
+  organizationDirectory,
+  organizationLeases,
+  organizationProof,
+  resetMembershipCache,
+} from "./organization-memberships.mjs";
+import { issueAuthorizationCode, exchangeAuthorizationCode } from "./oauth-store.mjs";
+import { secretHash } from "@nteract/session";
 
 const BINDING = "__Host-pages_authsu_login";
 const person = {
@@ -619,7 +629,7 @@ test("the Pages provider description for authsu holds what the guide and connect
   assert.equal(provider.id, "authsu");
   assert.equal(provider.apiKey, null);
   assert.deepEqual(provider.companyDomains, []);
-  assert.equal(provider.organizations, false);
+  assert.equal(provider.organizations, true);
   assert.equal(provider.verifiedEmail, false);
 });
 
@@ -702,4 +712,198 @@ test("the client document hook answers only GET on its path, and only for authsu
     }),
     null,
   );
+});
+
+// --- organization (the `oid` claim) -----------------------------------------
+
+const orgId = "0190a0b0-0000-7000-8000-00000000a0a0";
+const withOrg = { ...person, orgId };
+const principalFor = (account) => `user:authsu:${encodeURIComponent(account.id)}`;
+const leaseNames = (identity) =>
+  (identity.organizations ?? []).map(({ id, name }) => ({ id, name }));
+
+async function signInWithOrg(f, account = withOrg) {
+  f.authsu.signIn(account);
+  resetMembershipCache();
+  const started = await begin(f);
+  const done = await callback(f, await throughAuthsu(started.authorize), started.cookie);
+  assert.equal(done.status, 303);
+  return setCookie(done, SERVER_SESSION_COOKIE);
+}
+const dueForRenewal = (f) =>
+  f.env.DB.sqlite
+    .prepare("UPDATE oidc_server_sessions SET access_expires_at = ?, retry_after = 0")
+    .run(Math.floor(Date.now() / 1000) + 5);
+async function renew(f, cookie) {
+  dueForRenewal(f);
+  const status = await serverOidcSessionStatus(
+    f.request("/api/auth/session", { cookie }),
+    f.env,
+    async () => {},
+    { provider: authsuSessionProvider(f.env, f.request("/")) },
+  );
+  return status.json();
+}
+
+test("authsu reports organizations, through its own directory", async (t) => {
+  const f = await fixture(t);
+  assert.equal(identityProvider(f.env).organizations, true);
+  const directory = organizationDirectory(f.env);
+  assert.equal(directory.provider, "authsu");
+  assert.equal(directory.namespace, "user:authsu");
+  assert.deepEqual(directory.memberships({ organizationId: orgId }), {
+    organizations: [{ id: orgId, name: AUTHSU_ORGANIZATION_NAME }],
+    credential: null,
+    capabilities: [],
+  });
+  // A name is never taken from the account: evidence holds the placeholder.
+  assert.equal(
+    directory.memberships({ organizationId: orgId, organizationName: "Acme" }).organizations[0]
+      .name,
+    AUTHSU_ORGANIZATION_NAME,
+  );
+  // An account authsu named no usable organization for holds none.
+  for (const organizationId of [undefined, "", "  ", 7, "x".repeat(200)])
+    assert.deepEqual(directory.memberships({ organizationId }).organizations, []);
+  // authsu has no member lookup: nothing is advertised and nothing is searched.
+  assert.deepEqual(authsuDirectory(f.env).memberships({}).capabilities, []);
+  await assert.rejects(directory.search({}), { name: "DirectoryUnavailable" });
+  await assert.rejects(directory.resolve({}), { name: "DirectoryUnavailable" });
+});
+
+test("a sign-in turns the oid claim into one organization lease for the browser", async (t) => {
+  const f = await fixture(t);
+  const cookie = await signInWithOrg(f);
+  const identity = await authenticate(f.request("/", { cookie }), f.env);
+  assert.equal(identity.principal, principalFor(withOrg));
+  assert.deepEqual(leaseNames(identity), [{ id: orgId, name: AUTHSU_ORGANIZATION_NAME }]);
+  const [lease] = identity.organizations;
+  assert.equal(lease.namespace, "user:authsu");
+  assert.ok(lease.expiresAt <= identity.expiresAt);
+  assert.deepEqual(await organizationProof(f.env, identity, [orgId, "other"]), {
+    [orgId]: "verified",
+    other: "missing",
+  });
+});
+
+test("the organization id is kept in the sealed session bundle and never in the session identity", async (t) => {
+  const f = await fixture(t);
+  await signInWithOrg(f);
+  const row = f.env.DB.sqlite.prepare("SELECT * FROM oidc_server_sessions").get();
+  assert.doesNotMatch(JSON.stringify(row.session_json), new RegExp(orgId));
+  const bundle = await openServerSecret(f.env, row.sealed, `session:${row.id}:${row.context}`);
+  assert.equal(bundle.profile.oid, orgId);
+  // No name is kept either: authsu's token carries only the id.
+  assert.equal("orgName" in bundle.profile, false);
+  assert.equal("accessToken" in bundle, false, "the access token is never stored");
+  assert.doesNotMatch(
+    JSON.stringify(f.env.DB.sqlite.prepare("SELECT * FROM pages_organization_memberships").all()),
+    /Ada/,
+  );
+});
+
+test("a renewal, which brings no ID token, keeps the organization and renews its evidence", async (t) => {
+  const f = await fixture(t);
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock);
+  const cookie = await signInWithOrg(f);
+  const before = f.env.DB.sqlite
+    .prepare("SELECT verified_at_ms FROM pages_organization_memberships")
+    .get();
+  clock += 20 * 60 * 1000;
+  resetMembershipCache();
+  assert.ok((await renew(f, cookie)).session);
+  const after = f.env.DB.sqlite
+    .prepare("SELECT verified_at_ms FROM pages_organization_memberships")
+    .get();
+  assert.ok(after.verified_at_ms > before.verified_at_ms, "the renewal wrote fresh evidence");
+  const identity = await authenticate(f.request("/", { cookie }), f.env);
+  assert.deepEqual(leaseNames(identity), [{ id: orgId, name: AUTHSU_ORGANIZATION_NAME }]);
+  assert.equal(f.authsu.exchanges().filter((e) => e.grant_type === "refresh_token").length, 1);
+});
+
+test("a Pages OAuth agent holds its person's organization from the evidence, with no field in its grant", async (t) => {
+  const f = await fixture(t);
+  await signInWithOrg(f);
+  const verifier = "v".repeat(43);
+  const redirectUri = "https://chatgpt.com/connector_platform/oauth_redirect";
+  const clientId = "https://chatgpt.com/oauth/client.json";
+  const resource = `${f.origin}/mcp`;
+  const { code } = await issueAuthorizationCode(f.env, {
+    clientId,
+    redirectUri,
+    resource,
+    scope: "pages:read pages:write",
+    codeChallenge: await secretHash(verifier),
+    // consentIdentity (oauth.mjs) names the person and nothing about an organization.
+    identity: { principal: principalFor(withOrg), namespace: "user:authsu", displayName: "Ada" },
+  });
+  const { access_token } = await exchangeAuthorizationCode(f.env, {
+    code,
+    clientId,
+    redirectUri,
+    resource,
+    codeVerifier: verifier,
+  });
+  const agent = await authenticate(
+    new Request(`${f.origin}/mcp`, { headers: { authorization: `Bearer ${access_token}` } }),
+    f.env,
+  );
+  assert.equal(agent.credentialKind, "oauth");
+  assert.deepEqual(leaseNames(agent), [{ id: orgId, name: AUTHSU_ORGANIZATION_NAME }]);
+  assert.equal(agent.organizations[0].namespace, "user:authsu");
+});
+
+test("an account whose ID token has no oid holds no organization, and still signs in", async (t) => {
+  const f = await fixture(t);
+  const cookie = await signInWithOrg(f, person);
+  const identity = await authenticate(f.request("/", { cookie }), f.env);
+  assert.equal(identity.principal, principalFor(person));
+  assert.equal(identity.organizations, undefined);
+});
+
+test("a malformed oid claim is ignored, not trusted", async (t) => {
+  const f = await fixture(t);
+  f.authsu.signIn(withOrg);
+  f.authsu.claims((claims) => ({ ...claims, oid: { id: orgId } }));
+  const started = await begin(f);
+  const done = await callback(f, await throughAuthsu(started.authorize), started.cookie);
+  assert.equal(done.status, 303);
+  const identity = await authenticate(
+    f.request("/", { cookie: setCookie(done, SERVER_SESSION_COOKIE) }),
+    f.env,
+  );
+  assert.equal(identity.organizations, undefined);
+});
+
+test("organization evidence that can't be stored fails the sign-in with no session", async (t) => {
+  const f = await fixture(t);
+  f.authsu.signIn(withOrg);
+  const started = await begin(f);
+  const address = await throughAuthsu(started.authorize);
+  const prepare = f.env.DB.prepare.bind(f.env.DB);
+  f.env.DB.prepare = (sql) => {
+    if (/INSERT INTO pages_organization_memberships/.test(sql)) throw new Error("d1 down");
+    return prepare(sql);
+  };
+  const done = await callback(f, address, started.cookie);
+  assert.equal(done.status, 503);
+  assert.equal(setCookie(done, SERVER_SESSION_COOKIE), undefined);
+});
+
+test("a person's evidence ends with the evidence window, and a lease never outlives its credential", async (t) => {
+  const f = await fixture(t);
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock);
+  const cookie = await signInWithOrg(f);
+  const identity = await authenticate(f.request("/", { cookie }), f.env);
+  const seconds = organizationDirectory(f.env).evidenceSeconds;
+  // The session proof (15 minutes) ends long before the evidence (hours).
+  assert.ok(seconds * 1000 > identity.expiresAt - clock);
+  assert.equal((await organizationLeases(f.env, identity, clock))[0].expiresAt, identity.expiresAt);
+  clock += seconds * 1000 + 1;
+  resetMembershipCache();
+  const stale = { ...identity, expiresAt: clock + 60_000 };
+  assert.deepEqual(await organizationLeases(f.env, stale, clock), []);
+  assert.deepEqual(await organizationProof(f.env, stale, [orgId], clock), { [orgId]: "expired" });
 });

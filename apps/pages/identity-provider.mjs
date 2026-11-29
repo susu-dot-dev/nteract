@@ -136,8 +136,9 @@ const AUTHSU = Object.freeze({
   label: "Susu",
   /** Email domains an owner may open a Page to. authsu has none. */
   companyDomains: reviewedDomains([]),
-  /** authsu doesn't report organizations to Pages yet. */
-  organizations: false,
+  /** authsu names an account's one organization in its ID token
+   * (worker/authsu-directory.mjs). */
+  organizations: true,
   /** authsu has no long-lived key Pages accepts yet: agents connect by OAuth. */
   apiKey: null,
   /** authsu reports an address but doesn't verify it, so no account carries
