@@ -1,4 +1,4 @@
-import { pagePath, readPageRoute } from "./shared/routes.mjs";
+import { pagePath, readPageRoute, projectIdPattern } from "./shared/routes.mjs";
 import { hasNonce } from "./model/nonce.mjs";
 import { pagesPublicOrigin } from "./agent-guide.mjs";
 import { AUTHSU_READ_SCOPE, AUTHSU_WRITE_SCOPE } from "./worker/authsu-resource.mjs";
@@ -57,7 +57,7 @@ const page = {
 const project = {
   ...string,
   // sp_ IDs predate the Project name and stay valid.
-  pattern: "^(prj|sp)_",
+  pattern: projectIdPattern.source,
   description: "Project ID (prj_…), never a Page ID.",
 };
 /**
