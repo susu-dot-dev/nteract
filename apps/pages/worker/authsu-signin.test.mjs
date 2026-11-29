@@ -633,7 +633,7 @@ test("the Pages provider description for authsu holds what the guide and connect
   assert.equal(provider.verifiedEmail, false);
 });
 
-test("the OAuth authorize route renews an authsu session through authsu, not generic OIDC", async (t) => {
+test("an authsu deployment renews a session through authsu, and serves no OAuth authorize route", async (t) => {
   const f = await fixture(t);
   const started = await begin(f);
   const done = await callback(f, await throughAuthsu(started.authorize), started.cookie);
@@ -641,10 +641,9 @@ test("the OAuth authorize route renews an authsu session through authsu, not gen
   f.env.DB.sqlite
     .prepare("UPDATE oidc_server_sessions SET access_expires_at = ?, retry_after = 0")
     .run(Math.floor(Date.now() / 1000) + 5);
-  // The same call the gateway makes for /oauth/authorize, with the provider
-  // the gateway selects. Without it the session check reaches for an OIDC
-  // issuer this deployment doesn't have and answers 503.
-  const response = await handleOAuth(
+  // Tokens for /mcp come from authsu itself (authsu-resource.mjs), so Pages
+  // answers no authorization request and never reaches the session check.
+  const authorize = await handleOAuth(
     f.request(
       "/oauth/authorize?" +
         new URLSearchParams({
@@ -662,9 +661,17 @@ test("the OAuth authorize route renews an authsu session through authsu, not gen
     { waitUntil() {} },
     () => browserSessionProvider(f.env, f.request("/")),
   );
-  const text = await response.clone().text();
-  assert.doesNotMatch(text, /renewal is temporarily unavailable/);
-  assert.notEqual(response.status, 503, text);
+  assert.equal(authorize.status, 404);
+  assert.equal(f.authsu.exchanges().filter((e) => e.grant_type === "refresh_token").length, 0);
+  // The browser session still renews through authsu, with the provider the
+  // gateway selects, never through a generic OIDC issuer this deployment lacks.
+  const renewed = await serverOidcSessionStatus(
+    f.request("/api/auth/session", { cookie }),
+    f.env,
+    async () => {},
+    { provider: browserSessionProvider(f.env, f.request("/")) },
+  );
+  assert.equal(renewed.ok, true);
   assert.equal(f.authsu.exchanges().filter((e) => e.grant_type === "refresh_token").length, 1);
 });
 
