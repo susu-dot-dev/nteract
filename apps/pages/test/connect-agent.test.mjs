@@ -278,7 +278,10 @@ test("authsu setup and the agent guide describe this Susu account and its sharin
     assert.match(text, /kilo mcp auth pages/);
     // People know authsu as Susu, so that is the name copy uses; "authsu" means
     // nothing to them.
-    assert.doesNotMatch(text, /Anaconda|authsu account|Kilo account|Kilo agent token|use an API key/i);
+    assert.doesNotMatch(
+      text,
+      /Anaconda|authsu account|Kilo account|Kilo agent token|use an API key/i,
+    );
   }
   assert.match(instructions, /signs people and agents in with Susu\s+accounts/);
   assert.match(instructions, /Email invitations cannot be claimed here/);

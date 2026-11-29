@@ -842,11 +842,8 @@ test("Pages serves no authorization server under authsu: authsu issues the MCP t
     "/oauth/revoke",
     "/.well-known/oauth-authorization-server",
   ]) {
-    const response = await handleOAuth(
-      f.request(path),
-      f.env,
-      { waitUntil() {} },
-      () => browserSessionProvider(f.env, f.request("/")),
+    const response = await handleOAuth(f.request(path), f.env, { waitUntil() {} }, () =>
+      browserSessionProvider(f.env, f.request("/")),
     );
     assert.equal(response.status, 404, path);
   }
