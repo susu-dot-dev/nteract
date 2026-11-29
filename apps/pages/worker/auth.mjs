@@ -1,20 +1,20 @@
 import { readServerAppSessionByLookup, serverSessionLookup } from "@nteract/session";
 import { pagesPublicOrigin } from "../agent-guide.mjs";
 import { readAccessToken } from "./oauth-store.mjs";
-import { oauthDriverName } from "./oauth-clients.mjs";
 import { domainAccessForIdentity } from "./domain-access.mjs";
 import { withAdmissionReason } from "./admission-reasons.mjs";
 import { verifyApiKey } from "./api-key-verifier.mjs";
 import { identityProvider } from "../identity-provider.mjs";
 import { firstApiKeyUse, logAuthEvent } from "./auth-events.mjs";
-import { clientProvenance } from "./client-provenance.mjs";
 import { REVISION_PATTERN } from "./revisions.mjs";
 import { kiloIdentity } from "./kilo-config.mjs";
 import { kiloToken, kiloTokenAccount } from "./kilo-token.mjs";
 import { authsuIdentity } from "./authsu-config.mjs";
+import { requireActor } from "../model/author.mjs";
 import {
   AUTHSU_READ_SCOPE,
   AUTHSU_WRITE_SCOPE,
+  AuthsuActorInvalid,
   AuthsuIntrospectionUnavailable,
   authsuResource,
   introspectAccessToken,
@@ -39,52 +39,25 @@ export class HttpError extends Error {
   }
 }
 
-export function driverLabel(request) {
-  const value =
-    request.headers.get("x-pages-driver") ??
-    new URL(request.url).searchParams.get("driver") ??
-    (request.headers.has("authorization") ? "API" : "Browser");
-  // Reject control characters in labels sent to other clients.
-  // eslint-disable-next-line no-control-regex
-  if (!value.trim() || value.length > 80 || /[\x00-\x1f\x7f]/.test(value))
-    throw new HttpError(400, "Invalid driver label");
-  return value.trim();
-}
-
-/** "Browser" means a person in the Pages web app, signed in with a cookie;
- * viewers show such a session by name alone (viewer/activity.mjs). A request
- * that carries a bearer credential (API key, Pages OAuth token or Kilo agent
- * token) is a client acting for the account, so a "Browser" label from it reads as "API".
- * Other labels pass through. */
-export function bearerDriver(driver) {
-  return driver.toLowerCase() === "browser" ? "API" : driver;
-}
-
-/** An agent's optional session label, such as "release agent", so two
- * sessions of one account and harness show and key as separate agents. It is
- * trusted like the driver: it always sits under the authenticated account.
- * A blank label means no label. Clients fill the header from config
- * templates such as `{env:PAGES_AGENT}`, which send "" when the variable is
- * unset. */
-const MAX_AGENT_LABEL = 80;
-export function agentLabel(request) {
-  const value =
-    request.headers.get("x-pages-agent") ?? new URL(request.url).searchParams.get("agent");
-  if (value === null || !value.trim()) return undefined;
-  // eslint-disable-next-line no-control-regex
-  if (value.length > MAX_AGENT_LABEL || /[\x00-\x1f\x7f]/.test(value))
-    throw new HttpError(
-      400,
-      `The X-Pages-Agent label is at most ${MAX_AGENT_LABEL} characters, with no control characters; this one has ${value.length}`,
-      "invalid_agent_label",
-    );
-  return value.trim();
-}
+/** The label the host gives how a request arrived. It is the host's own
+ * word, never the caller's: no header or query parameter sets it.
+ *
+ * - `Browser`: a person in the Pages web app, signed in with a cookie.
+ * - `Agent`: an authsu agent token, whose (user, agent) pair authsu verified.
+ * - `API`: any other bearer credential. It names the person alone and is
+ *   never an agent.
+ *
+ * Whether a writer is an agent is not read from this label: it is true when
+ * the identity carries a verified `actor` (model/author.mjs). */
+export const DRIVER_BROWSER = "Browser";
+export const DRIVER_AGENT = "Agent";
+export const DRIVER_API = "API";
 
 /** A presence tag for the MCP session a request belongs to. Pages issues the
- * `Mcp-Session-Id` on initialize and clients echo it, so two sessions on one
- * credential show as two agents. The tag is a digest scoped to the account,
- * so the raw session id never reaches other participants. */
+ * `Mcp-Session-Id` on initialize and clients echo it, so two sessions of one
+ * agent keep separate carets. It separates sessions only; it never names an
+ * agent. The tag is a digest scoped to the account, so the raw session id
+ * never reaches other participants. */
 export async function sessionTag(request, principal) {
   // Only the MCP endpoint, and the worker's own forwards from it to internal
   // routes, carry a session. Elsewhere the header is ignored, never rejected.
@@ -262,6 +235,10 @@ async function recordExchange(env, principal, account) {
  * from the credential; no identity carries them between hosts. A Page host
  * applies it to an upload capability's identity too (index.mjs `identify`). */
 export async function withDomainAccess(identity, env) {
+  // The (person, agent) pair is a hard boundary, checked where every identity
+  // is finished: an identity that has an `actor` and not a usable `{ id }`
+  // is an authentication failure, never the person alone.
+  requireVerifiedActor(identity);
   const domainAccess = await domainAccessForIdentity(env, identity);
   const organizations = await organizationLeases(env, identity);
   return Object.freeze({
@@ -271,10 +248,27 @@ export async function withDomainAccess(identity, env) {
   });
 }
 
+/** Refuses an identity whose `actor` is present but not a usable `{ id }`. */
+function requireVerifiedActor(identity) {
+  try {
+    requireActor(identity);
+  } catch {
+    void logAuthEvent({
+      action: "oauth.token_refused",
+      credential: "oauth",
+      reason: "actor_invalid",
+    });
+    throw withAdmissionReason(
+      new HttpError(401, "Reconnect your Pages client", "oauth_invalid_token"),
+      "credential_invalid",
+    );
+  }
+}
+
 /** The identity of a request carrying an authsu access token, or a refusal.
  * Limited to the MCP routes, like a Pages OAuth token: no sync socket, no
  * browser route and no raw asset read. */
-async function authenticateAuthsuToken(request, env, authsu, token, driver, agent, assertions) {
+async function authenticateAuthsuToken(request, env, authsu, token) {
   const timing = timingFor(request);
   if (!onAgentRoute(request))
     throw withAdmissionReason(
@@ -285,6 +279,17 @@ async function authenticateAuthsuToken(request, env, authsu, token, driver, agen
   try {
     answer = await timing.measure("auth_session", () => introspectAccessToken(authsu, token));
   } catch (error) {
+    if (error instanceof AuthsuActorInvalid) {
+      void logAuthEvent({
+        action: "oauth.token_refused",
+        credential: "oauth",
+        reason: "actor_invalid",
+      });
+      throw withAdmissionReason(
+        new HttpError(401, "Reconnect your Pages client", "oauth_invalid_token"),
+        "credential_invalid",
+      );
+    }
     if (!(error instanceof AuthsuIntrospectionUnavailable)) throw error;
     void logAuthEvent({
       action: "oauth.token_refused",
@@ -341,12 +346,11 @@ async function authenticateAuthsuToken(request, env, authsu, token, driver, agen
       // authsu's introspection names no person, so the principal stands in.
       displayName: identity.principal,
       accountDisplayName: null,
-      driver:
-        request.headers.has("x-pages-driver") || new URL(request.url).searchParams.has("driver")
-          ? bearerDriver(driver)
-          : oauthDriverName(answer.clientId ?? ""),
-      ...(agent && { agent }),
-      ...assertions,
+      driver: DRIVER_AGENT,
+      // The agent authsu issued the grant to, with the person above: one
+      // verified (user, agent) pair. Nothing the caller sends names or changes
+      // it.
+      actor: { id: answer.actorId },
       ...(await mcpSession(request, identity.principal)),
       canWrite: answer.scopes.has(AUTHSU_WRITE_SCOPE),
       canShare: false,
@@ -373,10 +377,6 @@ const accountAccess = (request, identity, env) =>
 async function authenticateRequest(request, env) {
   const timing = timingFor(request);
   requireSameOrigin(request, env);
-  const driver = driverLabel(request);
-  const agent = agentLabel(request);
-  const provenance = clientProvenance(request, agent);
-  const requestAssertions = provenance ? { clientProvenance: provenance } : {};
   const authorization = request.headers.get("authorization");
   if (authorization) {
     if (!/^Bearer \S+$/i.test(authorization)) throw new HttpError(401, "Use a bearer credential");
@@ -434,12 +434,7 @@ async function authenticateRequest(request, env) {
             grant.identity.displayName === grant.identity.principal
               ? null
               : grant.identity.displayName || null,
-          driver:
-            request.headers.has("x-pages-driver") || new URL(request.url).searchParams.has("driver")
-              ? bearerDriver(driver)
-              : oauthDriverName(grant.clientId),
-          ...(agent && { agent }),
-          ...requestAssertions,
+          driver: DRIVER_API,
           ...(await mcpSession(request, grant.identity.principal)),
           canWrite: scopes.has("pages:write"),
           canShare: scopes.has("pages:share"),
@@ -458,8 +453,7 @@ async function authenticateRequest(request, env) {
     // on every request (authsu-resource.mjs); revoking the grant ends access at
     // once. Only the shape is checked here: authsu decides the rest.
     const authsu = isAuthsuAccessToken(token) ? authsuResource(env, request) : null;
-    if (authsu)
-      return authenticateAuthsuToken(request, env, authsu, token, driver, agent, requestAssertions);
+    if (authsu) return authenticateAuthsuToken(request, env, authsu, token);
     // Tested after the prefixes Pages issues, which no JWT carries. A Kilo
     // deployment has no API keys, so no bearer below is shadowed.
     const kilo = identityProvider(env).id === "kilo" && kiloToken(env, request, token);
@@ -483,9 +477,7 @@ async function authenticateRequest(request, env) {
           principal,
           displayName: metadata.displayName || principal,
           accountDisplayName: metadata.displayName || null,
-          driver: bearerDriver(driver),
-          ...(agent && { agent }),
-          ...requestAssertions,
+          driver: DRIVER_API,
           ...(await mcpSession(request, principal)),
           canWrite: true,
           credentialKind: "kilo-token",
@@ -537,9 +529,7 @@ async function authenticateRequest(request, env) {
         principal: identity.principal,
         displayName: identity.metadata.displayName || identity.principal,
         accountDisplayName: identity.metadata.displayName || null,
-        driver: bearerDriver(driver),
-        ...(agent && { agent }),
-        ...requestAssertions,
+        driver: DRIVER_API,
         ...(await mcpSession(request, identity.principal)),
         canWrite: identity.scope === "editor",
         credentialKind: "api-key",
@@ -580,8 +570,7 @@ async function authenticateRequest(request, env) {
       principal: session.principal,
       displayName: session.displayName || session.principal,
       accountDisplayName: session.displayName || null,
-      driver,
-      ...requestAssertions,
+      driver: DRIVER_BROWSER,
       canWrite: true,
       credentialKind: "oidc",
       namespace: session.principalNamespace,
@@ -743,7 +732,8 @@ export const CLIENT_ERROR_CODES = Object.freeze([
   "operation_pending",
   "invalid_tag",
   "tag_limit_exceeded",
-  "invalid_agent_label",
+  // A credential claims an agent that isn't a usable `{ id }` (model/author.mjs).
+  "actor_invalid",
   // Organization member search and picks (organization-members.mjs).
   "member_search_unavailable",
   "member_not_found",

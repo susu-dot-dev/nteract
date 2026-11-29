@@ -5,6 +5,17 @@ import {
 } from "../model/presence.mjs";
 import { AGENT_PRESENCE, STATES } from "../model/agent-presence.mjs";
 import { monotonicNow } from "./monotonic.mjs";
+import { actorIdOf } from "./agent-identity.mjs";
+
+// The identity helpers live in agent-identity.mjs, which has no dependencies,
+// so comment cards can name an author without loading this module's.
+export {
+  actorIdOf,
+  activityIdentity,
+  agentDisplayName,
+  editorLabel,
+  presenceLabel,
+} from "./agent-identity.mjs";
 
 // Activity lifetimes are elapsed time on the session's monotonic clock
 // (PageSession.now, monotonic.mjs): `until` and a peer's `at` are readings of
@@ -88,7 +99,7 @@ export function activitySnapshot(message, now = monotonicNow()) {
         principal: item.principal,
         displayName: item.displayName,
         driver: item.driver,
-        agent: bounded(item.agent, 128) ? item.agent : null,
+        actor: actorIdOf(item),
         session: sessionTagOf(item.session),
         message: item.message,
         targets,
@@ -150,12 +161,7 @@ function agentSnapshot(agents, observedAt, now) {
       principal: item.principal,
       displayName: item.displayName,
       driver: item.driver,
-      agent:
-        item.agent === null || item.agent === undefined
-          ? null
-          : bounded(item.agent, 128)
-            ? item.agent
-            : null,
+      actor: actorIdOf(item),
       session: sessionTagOf(item.session),
       state: item.state,
       seq: item.seq,
@@ -170,21 +176,6 @@ function agentSnapshot(agents, observedAt, now) {
 /** An agent entry's state at `now`: idle once its fade time has passed. */
 export const agentStateAt = (item, now) =>
   item.state === "active" && item.fadesAt !== null && item.fadesAt <= now ? "idle" : item.state;
-
-export function activityIdentity(identity) {
-  const name = identity?.displayName?.trim() || "Collaborator";
-  const driver = identity?.driver?.trim();
-  const delegated = !!driver && driver.toLowerCase() !== "browser";
-  return { name, driver, delegated, label: delegated ? `${driver} on behalf of ${name}` : name };
-}
-
-/** The short name on a peer's caret: the person's name when they're in the
- * browser, otherwise their name and the client that holds the session
- * ("Kyle Kelley · Mobile"). The driver on the wire is unchanged. */
-export function presenceLabel(identity) {
-  const { name, driver, delegated } = activityIdentity(identity);
-  return delegated ? `${name} · ${driver}` : name;
-}
 
 export function progressPassages(session, now = sessionNow(session)) {
   const result = [];
@@ -204,11 +195,11 @@ export const newestProgressFirst = (a, b) =>
   b.updated - a.updated ||
   (a.progress_id < b.progress_id ? 1 : a.progress_id > b.progress_id ? -1 : 0);
 
-/** One key per agent session: account, harness, optional session label and
- * the host's MCP session tag.
- * A caret and a progress lease with the same key are one participant. */
+/** One key per agent session: the person, the agent the host verified for
+ * them, and the host's MCP session tag. A caret and a progress lease with the
+ * same key are one participant. The key never reads a name the client chose. */
 export const agentKey = (item) =>
-  [item.principal ?? "", item.driver ?? "", item.agent ?? "", item.session ?? ""].join("\u0000");
+  [item.principal ?? "", item.actor ?? "", item.session ?? ""].join("\u0000");
 
 /** Agents in this Page, merged: each has its caret or reading marker (if any)
  * and its live progress leases, newest first. */
@@ -222,7 +213,7 @@ export function agentParticipants(session, now = sessionNow(session)) {
         principal: item.principal,
         displayName: item.displayName,
         driver: item.driver,
-        agent: item.agent ?? null,
+        actor: item.actor ?? null,
         session: item.session ?? null,
         presence: null,
         progress: [],

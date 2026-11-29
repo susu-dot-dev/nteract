@@ -26,7 +26,6 @@ let a,
   b,
   pageId,
   stage = "local OIDC sign-in";
-const driver = "Presence QA agent";
 const anchorText = "shared passage 🌳";
 const selectionText = "Second writer selects this 🌊 passage";
 const content = (page) => page.locator("wg-content").first();
@@ -43,7 +42,7 @@ async function rawMcp(page, name, args = {}) {
   // Same-origin fetch supplies the real browser session cookie. No bearer key,
   // storageState, retry authority, or private lease is written to the report.
   return page.evaluate(
-    async ({ name, args, driver }) => {
+    async ({ name, args }) => {
       const response = await fetch("/mcp", {
         method: "POST",
         credentials: "same-origin",
@@ -51,7 +50,6 @@ async function rawMcp(page, name, args = {}) {
         headers: {
           "Content-Type": "application/json",
           Accept: "application/json, text/event-stream",
-          "X-Pages-Driver": driver,
         },
         body: JSON.stringify({
           jsonrpc: "2.0",
@@ -68,7 +66,7 @@ async function rawMcp(page, name, args = {}) {
       if (typeof text !== "string") throw Error(`${name}: missing MCP text result`);
       return { isError: result.isError === true, data: JSON.parse(text) };
     },
-    { name, args, driver },
+    { name, args },
   );
 }
 async function mcp(page, name, args = {}) {
@@ -270,7 +268,6 @@ try {
     await openActivity(page);
     await expect(popover(page)).toContainText(first.message);
     await expect(popover(page)).toContainText(second.message);
-    await expect(popover(page)).toContainText(driver);
     await expect(popover(page)).toContainText("on behalf of");
   }
   await update(first, { message: "Checking sources beside the passage" });
@@ -511,7 +508,6 @@ try {
   const phoneActivity = phone.getByRole("dialog", { name: "Page activity" });
   await expect(phoneActivity).toContainText("Checking sources beside the passage");
   await expect(phoneActivity).toContainText("Reviewing the introduction");
-  await expect(phoneActivity).toContainText(driver);
   await withinViewport(phoneActivity, "activity");
   await phone.screenshot({ path: output + "/phone-activity.png" });
   report.screenshots.push("phone-activity.png");

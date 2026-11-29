@@ -259,7 +259,7 @@ test("only signed host profile hints name edits, including hints arriving before
   const hint = {
     kind: "tool-edit",
     heads: A.getHeads(later),
-    identity: { displayName: "Kyle Kelley", driver: "ChatGPT" },
+    identity: { displayName: "Kyle Kelley", driver: "Agent", actor: { id: "019e2a77" } },
   };
   session.ephemeral({ senderId: "untrusted-client", message: hint });
   assert.equal(session.toolHints.length, 0);
@@ -268,9 +268,9 @@ test("only signed host profile hints name edits, including hints arriving before
   doc = later;
   session.resolveToolHints();
   assert.equal(session.toolHints.length, 0);
-  assert.equal(session.actorDisplayName(A.getActorId(later)), "Kyle Kelley · ChatGPT");
+  assert.equal(session.actorDisplayName(A.getActorId(later)), "Agent 019e2a · Kyle Kelley");
 });
-test("host tool-edit hints name each change by hash, with the session label", () => {
+test("host tool-edit hints name each change by hash, with the verified agent", () => {
   let doc = A.from({ text: "one" });
   const agentChange = A.change(A.clone(doc), (d) => A.updateText(d, ["text"], "two"));
   const session = new PageSession("fixture");
@@ -284,7 +284,9 @@ test("host tool-edit hints name each change by hash, with the session label", ()
       identity: {
         principal: "user:kyle",
         displayName: "Kyle Kelley",
-        driver: "Kilo",
+        driver: "Agent",
+        actor: { id: "agent-a" },
+        // A client's own label: never read.
         agent: "rich text",
       },
     },
@@ -294,8 +296,8 @@ test("host tool-edit hints name each change by hash, with the session label", ()
   assert.deepEqual(session.changeIdentity(A.getHeads(agentChange)[0]), {
     principal: "user:kyle",
     displayName: "Kyle Kelley",
-    driver: "Kilo",
-    agent: "rich text",
+    driver: "Agent",
+    actor: "agent-a",
     session: null,
   });
   // A browser can't attest an author: a selection's claimed actor is ignored,
@@ -535,7 +537,8 @@ test("presence rejects malformed causal heads and ignores claimed display identi
       value: { block_id: "b", start: "s", end: "e", heads: [] },
     },
   });
-  assert.equal(session.peers.get("peer").displayName, "Kyle Kelley · Mobile");
+  // A driver label is not an agent: a person is shown by name.
+  assert.equal(session.peers.get("peer").displayName, "Kyle Kelley");
   // A person in the browser is shown by name alone; the profile keeps the driver.
   session.profiles = { peer: { displayName: "Kyle Kelley", driver: "Browser" } };
   session.ephemeral({

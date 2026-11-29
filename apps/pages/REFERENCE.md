@@ -1442,33 +1442,45 @@ steps to the same sources. The wording states limits only and never tells an
 agent to send a credential anywhere. None of these four carries user text. A Page's shell can: a slug's
 words or the owner's published preview reach its title and preview tags.
 
-Agent attribution headers and `_meta.agent` (all self-declared labels under the
-authenticated account, never verified identity or a permission grant):
+### Who acted
 
-- **Headers:** API-key recipes send `X-Pages-Driver` (the harness, e.g., Kilo)
-  and an optional `X-Pages-Agent` session label (max 80 characters; blank means
-  none). Kilo's recipe sets `"X-Pages-Agent": "{env:PAGES_AGENT}"`, with each
-  worktree setting `PAGES_AGENT` in `.envrc`.
-- **Structured assertions (`_meta.agent`):** tool clients can assert `{name,
-  model, id}` (max 80, 120, and 128 characters; no control or bidi characters)
-  in MCP `params._meta` on `tools/call` or alongside `operation`/`arguments` on
-  `POST /api/tools`. When absent, `X-Pages-Agent` supplies `name` and
-  `X-Pages-Model` supplies `model`; headers conflicting with `_meta.agent`
-  return `invalid_arguments`. `id` is accepted and neither stored nor returned.
-- **Storage & fingerprinting:** `manage_page_comment` and `reply_page_comment`
-  store `{name?, model?}` once on `author.agent` (schema feature `comment-agent`
-  on the comments document; message edits never change it), include it in the
-  request fingerprint (changing labels under the same `nonce` returns
-  `nonce_conflict`), and expose it in `list_page_comments`, `read_page`, and
-  `read_page_changes`. Threads render `"<agent name> via <driver> for <person>"`
-  with the model in a tooltip. `edit_page` stores the assertion on its writer
-  ([Edit writers](#edit-writers)) but omits it from the fingerprint, so a retry
-  under the same `nonce` with different labels replays the original receipt and
-  keeps its writer.
+Who made an edit or comment is read from the credential and nothing else. There
+are two ways in through authsu, and they differ on purpose:
 
-`Browser` is the one driver a bearer credential can't claim: viewers show a
-browser session by the person's name alone, so on a request with an API key or
-OAuth token the server reads `X-Pages-Driver: Browser` (any case) as `API`.
+- **A person signing in as themselves** (browser OAuth, a cookie session) is the
+  person alone. The identity has `principal` and no `actor`, `driver` is
+  `Browser`, and the request is admitted. This path never asks authsu to
+  introspect a token, so the actor rule below does not apply to it.
+- **An MCP client's token** is a verified (person, agent) pair: authsu's
+  introspection answer has `sub` (the person) and `act.sub` (the agent). The
+  identity keeps the person as `principal` and carries the agent as
+  `actor: { id }`; every access check still runs as the person.
+  [worker/authsu-resource.mjs](worker/authsu-resource.mjs) refuses an active
+  token without a usable `act.sub` as `oauth_invalid_token` (401), and the host
+  does not fall back to the person alone for it. `requireActor`
+  ([model/author.mjs](model/author.mjs)) refuses, as the same 401, any identity
+  whose `actor` is present but not `{ id }`. An identity with no `actor` at all
+  is the person alone and is not refused.
+
+Because a person alone and a person's agent are told apart by `actor`, a Page
+can be limited to people by requiring that the request has no `actor` and
+arrived as `Browser`.
+
+Everything a client says about itself is ignored for attribution and is not
+stored: the `X-Pages-Agent`, `X-Pages-Driver`, `X-Pages-Client` and
+`X-Pages-Model` headers, `?agent=` and `?driver=`, `_meta.agent` on MCP
+`tools/call` and `POST /api/tools`, and the harness name an MCP client sends in
+`initialize`. A request carrying them still works; they change nothing. The one
+remaining use of the `initialize` client name is the `mcp_client` field of usage
+telemetry ([worker/usage.mjs](worker/usage.mjs)).
+
+`driver` is the host's own label for how a request arrived, set in
+[worker/auth.mjs](worker/auth.mjs): `Browser` for a cookie session, `Agent` for
+an authsu agent token, `API` for any other bearer credential. It is never read
+to decide whether a writer is an agent: that is true when the writer carries an
+`actor`. A credential with no agent (a browser session, or any other bearer
+Pages accepts) acts as the person alone and gets no agent presence, caret or
+byline.
 
 A Page starts private. Its immutable owner manages access, Trash, and permanent
 deletion, editors write/comment, commenters read and comment, and viewers read.
@@ -1726,8 +1738,11 @@ Trash, restore, permanent deletion and the purge preview cover both documents.
 
 Shape ([model/comments-doc.mjs](model/comments-doc.mjs)):
 `{ threads: { [id]: { target, author, createdAt, status, messages } } }`.
-A message's `author` is `{ principal, displayName, driver, agent? }`; `agent` is `{ name?, model? }`
-in the `_meta.agent` bounds, set when the message is created and admitted on any message.
+A message's `author` is `{ principal, displayName, driver, actor? }`; `actor` is `{ id }`, the
+agent authsu says wrote it for `principal`. The host sets it, under the `comment-agent` schema
+feature, when it writes the message. Sync admission refuses a synced author that carries one, so a
+browser can't claim an agent. Messages stored by earlier builds may hold `author.agent`
+(`{ name?, model? }`, what a client said about itself); it is read as nothing and never written.
 `target` is a cursor anchor into the Page document, `{ kind: "block", blockId }`
 or `{ kind: "selection", anchor, head }`, resolved against the Page on read.
 The Page's rich text carries no comment marks and no hint. Its first change is
@@ -2687,10 +2702,10 @@ the Page record's owner. A Project editor holds `read` and `create_items` on the
 Project itself. `decide()` already drops inherited paths when a project copy
 carries a `valid_until` in the past, but no built-in copy carries one.
 
-Built-in callers always pass `NO_ACTOR_CHAIN`. This build has no verified
-delegation, and driver labels (`x-operator`, `x-pages-driver`) are attribution
-only. An agent's API key or OAuth token authenticates as the person, and its
-scope is the credential ceiling.
+Built-in callers always pass `NO_ACTOR_CHAIN`. The verified agent (`actor`) is
+attribution only and does not yet enter the access check: it runs as the
+person, and the credential's scope is the ceiling. Caller-supplied labels
+(`x-operator` and the rest) never enter the chain.
 
 Project read checks require an unexpired credential against a fresh clock after
 reading the request body and record, matching Page checks. A credential that
@@ -3330,12 +3345,18 @@ A journaled mutation a caller asked for (`edit_page`, including a title or
 source write, and comment writes) records its writer
 ([worker/host-writers.mjs](worker/host-writers.mjs)). The writer is the
 `authorOf` shape comments and sources store: `{ principal, displayName,
-driver, agent? }`, its display name cut to `WRITER_LIMITS` as a source's is
-([model/author.mjs](model/author.mjs)). `agent` is the request's resolved
-`{ name?, model? }`. A comment or source write fingerprints it, as before; an
-`edit_page` request's fingerprint leaves it out, so a retry under the same
-nonce with other labels replays the first attempt and keeps its writer, and a
-build without writers computes the same fingerprint for the same request.
+driver, actor? }`, its display name cut to `WRITER_LIMITS` as a source's is
+([model/author.mjs](model/author.mjs)). `principal` is the person. `actor` is
+`{ id }`, the agent authsu issued the credential to (`act.sub` of its
+introspection answer, [worker/authsu-resource.mjs](worker/authsu-resource.mjs)),
+so a writer with an `actor` is "agent `id` on behalf of `principal`", and one
+without is the person alone ([Who acted](#who-acted)). The host sets `actor`
+from the verified credential; nothing a client sends can set or change it, and
+what a client says about itself (a name, a model, a harness) is not stored. An
+`actor` is part of the writer record, so it changes the writer id, and it joins
+the request fingerprint beside the person: a retry under the same `nonce` by
+another agent of the same person is a different request. A comment's
+`author.actor` needs the `comment-agent` schema stamp.
 
 The change keeps the host actor every journaled host edit has, the prefix
 and eight random bytes, and carries the writer id as its own Automerge
@@ -3711,8 +3732,8 @@ failed verification, retry and concurrent unsubscribe, then qualified in ChatGPT
 Page operations through Streamable HTTP MCP. Two REST routes run operations the
 gateway already has, as thin wrappers (`worker/rest-api.mjs`): `GET /api/pages`
 and `PUT|DELETE /api/pages/<page_id>/tags/<tag>` ([Page tags](#page-tags)). MCP accepts a Pages OAuth access
-token or Anaconda API key in `Authorization: Bearer ...`; `X-Pages-Driver` is an
-optional client label and `X-Pages-Agent` an optional session label. OAuth
+token or Anaconda API key in `Authorization: Bearer ...`; no header names the
+caller ([Who acted](#who-acted)). OAuth
 scopes and current Page permissions apply on every call. The public `/llms.txt`
 is the tool usage and authentication reference. Its media-authoring index links to
 `/llms/assets-and-sources.txt`, `/llms/views.txt`, `/llms/anywidget.txt`, and
@@ -4218,13 +4239,14 @@ fills each hit. Whole-page and outline reads show nothing.
   browser-side enforcement. The host prunes lazily on roster reads/publishes and
   sets no timers (under celld, timers keep their originating request counted
   against the per-cell request limit; see [Request limits](#request-limits)).
-- **Eligibility & identity:** only API credentials (API key or MCP OAuth)
-  publish agent presence; browser sign-ins show the user's own editor caret.
-  Carets format as `"Kyle's Kilo · release agent"` (account, `x-pages-driver`,
-  and optional `x-pages-agent`, trusted under the authenticated account) and key
-  by account, harness, and session label so concurrent sessions keep separate
-  carets. Colors come from nteract's cursor palette, keyed by principal and
-  driver.
+- **Eligibility & identity:** only a credential that names a verified agent
+  (an authsu agent token, `identity.actor`) publishes agent presence; browser
+  sign-ins show the user's own editor caret, and a credential with no agent is
+  the person alone and shows nothing. Carets read `"Agent 019e2a · Kyle"` (the
+  start of the verified agent id, then the person) until agent names are
+  resolved from authsu, and key by person, agent id and MCP session tag so
+  concurrent sessions keep separate carets. Colors come from nteract's cursor
+  palette, keyed by principal and agent id.
 - **Stateless session tagging:** MCP `initialize` returns an `Mcp-Session-Id`
   that clients echo while transport stays stateless; the worker hashes it into
   an account-scoped SHA-256 tag (`identity.session`, never exposing the raw ID)

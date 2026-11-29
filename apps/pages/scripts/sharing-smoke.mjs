@@ -47,7 +47,6 @@ async function keyRequest(key, path, body) {
       Authorization: `Bearer ${key}`,
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
-      "X-Pages-Driver": "E2E agent",
     },
     ...(body ? { body: JSON.stringify(body) } : {}),
     signal: AbortSignal.timeout(30000),

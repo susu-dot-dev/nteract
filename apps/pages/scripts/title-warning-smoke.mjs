@@ -201,7 +201,6 @@ try {
     ...authentication,
     Origin: origin,
     "Content-Type": "application/json",
-    "X-Pages-Driver": "Title warning QA",
   };
 
   stage = "HTTP create warns without changing the supplied body";

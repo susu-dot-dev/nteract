@@ -42,11 +42,7 @@ function Writer({ value }) {
   return (
     <>
       <span>{value?.displayName || "Unknown writer"}</span>
-      {value?.agent?.name && (
-        <small title="Agent labels are provided by the client.">
-          via {value.agent.name} · client-provided
-        </small>
-      )}
+      {value?.actor?.id && <small title="The agent that wrote it for them">via an agent</small>}
     </>
   );
 }

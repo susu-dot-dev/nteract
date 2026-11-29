@@ -28,8 +28,6 @@ except FileExistsError:
 print("Key saved privately. Tell your agent it is ready.")
 '`;
 
-export const pagesAgentEnvrc = `export PAGES_AGENT="release agent"`;
-
 export function checkAccountCommand(origin) {
   return `python3 - <<'PY'
 import http.client, json, pathlib, sys, urllib.error, urllib.request
@@ -86,7 +84,6 @@ export function kiloConfig(origin) {
             scope: "pages:read pages:write offline_access",
           },
           enabled: true,
-          headers: { "X-Pages-Driver": "Kilo" },
         },
       },
     },
@@ -106,8 +103,6 @@ export function kiloApiKeyConfig(origin) {
           enabled: true,
           headers: {
             Authorization: `Bearer {file:${keyFile}}`,
-            "X-Pages-Driver": "Kilo",
-            "X-Pages-Agent": "{env:PAGES_AGENT}",
           },
         },
       },
@@ -129,16 +124,10 @@ export const codexHeaderHelper = `import json, pathlib, sys
 ${readKeyForHelper}
 print(json.dumps({"Authorization": "Bearer " + key}))`;
 
-// Claude Code sends the helper's whole JSON object as request headers. The
-// session label comes from PAGES_AGENT in Claude Code's environment and is
-// dropped when blank, longer than 80 characters, or not printable ASCII.
-export const claudeCodeHeaderHelper = `import json, os, pathlib, sys
+// Claude Code sends the helper's whole JSON object as request headers.
+export const claudeCodeHeaderHelper = `import json, pathlib, sys
 ${readKeyForHelper}
-headers = {"Authorization": "Bearer " + key, "X-Pages-Driver": "Claude Code"}
-label = os.environ.get("PAGES_AGENT", "").strip()
-if label and len(label) <= 80 and label.isascii() and label.isprintable():
-    headers["X-Pages-Agent"] = label
-print(json.dumps(headers))`;
+print(json.dumps({"Authorization": "Bearer " + key}))`;
 
 /** The Authorization scheme of an upload capability (create_page_asset_upload). */
 export const ASSET_UPLOAD_SCHEME = "Pages-Upload";
@@ -155,8 +144,7 @@ export function assetUploadCommand({ file, contentType, token, uploadUrl }) {
 export function codexConfig(origin) {
   return `[mcp_servers.pages]
 url = ${JSON.stringify(origin + "/mcp")}
-http_headers_helper = "'<ABSOLUTE_PATH_TO_PYTHON3>' '<ABSOLUTE_PATH_TO_PAGES_MCP_HEADERS_PY>'"
-http_headers = { "X-Pages-Driver" = "Codex" }`;
+http_headers_helper = "'<ABSOLUTE_PATH_TO_PYTHON3>' '<ABSOLUTE_PATH_TO_PAGES_MCP_HEADERS_PY>'"`;
 }
 
 // Registers the helper at user scope. Project-scoped entries make Claude Code

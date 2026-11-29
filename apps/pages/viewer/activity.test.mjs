@@ -23,7 +23,8 @@ const message = () => ({
       progress_id: "agent-one",
       principal: "account",
       displayName: "Kyle Kelley",
-      driver: "ChatGPT",
+      driver: "Agent",
+      actor: { id: "agent-one" },
       message: "Checking the introduction",
       targets: [],
       expires_at: "2026-10-28T00:01:00Z",
@@ -62,25 +63,56 @@ test("activity uses server-relative expiry and keeps only presentation fields", 
   }
 });
 
-test("activity keeps account attribution explicit without calling browser selections typing", () => {
+test("an agent is a participant with a verified actor; the driver label never decides it", () => {
+  // A verified actor makes an agent, shown with the person it acts for. Until
+  // names are resolved from the identity provider it is "Agent" and the start
+  // of its id.
+  const acting = activityIdentity({
+    displayName: "Kyle Kelley",
+    driver: "Agent",
+    actor: { id: "019e2a77-agent" },
+  });
+  assert.equal(acting.delegated, true);
+  assert.equal(acting.agentName, "Agent 019e2a");
+  assert.equal(acting.label, "Agent 019e2a on behalf of Kyle Kelley");
+  // An already-parsed actor id (a participant) reads the same.
   assert.equal(
-    activityIdentity({ displayName: "Kyle Kelley", driver: "ChatGPT" }).label,
-    "ChatGPT on behalf of Kyle Kelley",
+    activityIdentity({ displayName: "Kyle Kelley", actor: "019e2a77-agent" }).label,
+    acting.label,
   );
-  assert.equal(
-    activityIdentity({ displayName: "Kyle Kelley", driver: "Browser" }).label,
-    "Kyle Kelley",
-  );
+  // No label makes an agent without an actor, and no label hides one.
+  for (const driver of [
+    "ChatGPT",
+    "Kilo",
+    "Mobile",
+    "Agent",
+    "API",
+    "Browser",
+    " browser ",
+    undefined,
+  ]) {
+    const person = activityIdentity({ displayName: "Kyle Kelley", driver });
+    assert.equal(person.delegated, false, String(driver));
+    assert.equal(person.label, "Kyle Kelley", String(driver));
+    assert.equal(
+      activityIdentity({ displayName: "Kyle Kelley", driver, actor: { id: "a" } }).delegated,
+      true,
+      String(driver),
+    );
+  }
+  // A malformed actor is no actor: it is never read as a label.
+  for (const actor of [{}, { id: "" }, { id: 7 }, "", null, { id: "x".repeat(300) }])
+    assert.equal(activityIdentity({ displayName: "Kyle", actor }).delegated, false);
   assert.equal(activityIdentity({}).label, "Collaborator");
 });
 
-test("a person in the browser is presented by name; other clients keep their label", () => {
+test("a person is presented by name; an agent by itself and the person it acts for", () => {
   assert.equal(presenceLabel({ displayName: "Kyle Kelley", driver: "Browser" }), "Kyle Kelley");
-  assert.equal(presenceLabel({ displayName: "Kyle Kelley", driver: " browser " }), "Kyle Kelley");
+  assert.equal(presenceLabel({ displayName: "Kyle Kelley", driver: "Mobile" }), "Kyle Kelley");
   assert.equal(presenceLabel({ displayName: "Kyle Kelley" }), "Kyle Kelley");
   assert.equal(
-    presenceLabel({ displayName: "Kyle Kelley", driver: "Mobile" }),
-    "Kyle Kelley · Mobile",
+    presenceLabel({ displayName: "Kyle Kelley", driver: "Agent", actor: { id: "019e2a77" } }),
+    "Agent 019e2a · Kyle Kelley",
   );
   assert.equal(presenceLabel({ driver: "Browser" }), "Collaborator");
 });
@@ -136,7 +168,8 @@ test("agent presence entries are validated one at a time", async () => {
     agent_id: "a1",
     principal: "user:kyle",
     displayName: "Kyle",
-    driver: "Kilo",
+    driver: "Agent",
+    actor: { id: "agent-a" },
     state: "active",
     seq: 1,
     targets: [{ kind: "block", block_id: "b1" }, { kind: "mystery" }],
@@ -176,7 +209,7 @@ test("agent presence entries are validated one at a time", async () => {
 
 test("a caret and a progress lease from one agent session are one participant", async () => {
   const { agentParticipants } = await import("./activity.mjs");
-  const who = { principal: "user:kyle", displayName: "Kyle", driver: "Kilo" };
+  const who = { principal: "user:kyle", displayName: "Kyle", driver: "Agent", actor: "agent-a" };
   const caret = (id, extra) => [
     id,
     { ...who, agent_id: id, state: "active", until: 5000, ...extra },
@@ -187,46 +220,34 @@ test("a caret and a progress lease from one agent session are one participant", 
   ];
   const cases = [
     {
-      name: "labeled caret joins its labeled leases, newest update first",
-      presence: [caret("c1", { agent: "release agent" })],
-      progress: [
-        lease("old", { agent: "release agent", updated: 100 }),
-        lease("new", { agent: "release agent", updated: 200 }),
-      ],
-      expect: [["release agent", "c1", ["new", "old"]]],
+      name: "a caret joins its agent's leases, newest update first",
+      presence: [caret("c1")],
+      progress: [lease("old", { updated: 100 }), lease("new", { updated: 200 })],
+      expect: [["agent-a", "c1", ["new", "old"]]],
     },
     {
-      name: "unlabeled lease joins an unlabeled caret",
-      presence: [caret("c1", { agent: null })],
-      progress: [lease("p", { agent: null })],
-      expect: [[null, "c1", ["p"]]],
-    },
-    {
-      name: "a label mismatch keeps them apart",
-      presence: [caret("c1", { agent: "rich text" })],
-      progress: [lease("p", { agent: null })],
+      name: "a lease of another agent keeps apart",
+      presence: [caret("c1")],
+      progress: [lease("p", { actor: "agent-b" })],
       expect: [
-        ["rich text", "c1", []],
-        [null, null, ["p"]],
+        ["agent-a", "c1", []],
+        ["agent-b", null, ["p"]],
       ],
     },
     {
-      name: "two accounts with the same harness and label stay separate",
-      presence: [
-        caret("c1", { agent: "bot" }),
-        caret("c2", { agent: "bot", principal: "user:ana" }),
-      ],
-      progress: [lease("p", { agent: "bot", principal: "user:ana" })],
+      name: "two accounts running the same agent id stay separate",
+      presence: [caret("c1"), caret("c2", { principal: "user:ana" })],
+      progress: [lease("p", { principal: "user:ana" })],
       expect: [
-        ["bot", "c1", []],
-        ["bot", "c2", ["p"]],
+        ["agent-a", "c1", []],
+        ["agent-a", "c2", ["p"]],
       ],
     },
     {
       name: "expired leases drop out",
-      presence: [caret("c1", { agent: "bot" })],
-      progress: [lease("gone", { agent: "bot", until: 500 })],
-      expect: [["bot", "c1", []]],
+      presence: [caret("c1")],
+      progress: [lease("gone", { until: 500 })],
+      expect: [["agent-a", "c1", []]],
     },
   ];
   for (const item of cases) {
@@ -236,7 +257,7 @@ test("a caret and a progress lease from one agent session are one participant", 
     );
     assert.deepEqual(
       participants.map((p) => [
-        p.agent,
+        p.actor,
         p.presence?.agent_id ?? null,
         p.progress.map((x) => x.message),
       ]),
@@ -250,8 +271,8 @@ test("a caret and a progress lease from one agent session are one participant", 
     [3000, 2000],
   ]) {
     const session = {
-      agentPresence: new Map([caret("c1", { agent: "bot", until: caretUntil })]),
-      agentProgress: new Map([lease("p", { agent: "bot", until: leaseUntil })]),
+      agentPresence: new Map([caret("c1", { until: caretUntil })]),
+      agentProgress: new Map([lease("p", { until: leaseUntil })]),
     };
     assert.equal(agentParticipants(session, 1999).length, 1);
     assert.equal(agentParticipants(session, Math.min(caretUntil, leaseUntil)).length, 1);
@@ -287,18 +308,24 @@ test("the newest progress is the latest accepted update, even with equal expirie
   assert.equal(later.updated, 50_000 - 1000);
 });
 
-test("progress snapshots keep the session label", () => {
+test("progress snapshots keep the verified agent and read no client label", () => {
   const raw = message();
   raw.progress[0].agent = "release agent";
   const snapshot = activitySnapshot(raw, 1000);
-  assert.equal([...snapshot.progress.values()][0].agent, "release agent");
-  const unlabeled = activitySnapshot(message(), 1000);
-  assert.equal([...unlabeled.progress.values()][0].agent, null);
+  const [lease] = [...snapshot.progress.values()];
+  assert.equal(lease.actor, "agent-one");
+  assert.equal(Object.hasOwn(lease, "agent"), false, "a client label is not kept");
+  const person = message();
+  delete person.progress[0].actor;
+  assert.equal([...activitySnapshot(person, 1000).progress.values()][0].actor, null);
+  const malformed = message();
+  malformed.progress[0].actor = { id: 7 };
+  assert.equal([...activitySnapshot(malformed, 1000).progress.values()][0].actor, null);
 });
 
 test("a caret and a lease merge only within one MCP session", async () => {
   const { agentParticipants } = await import("./activity.mjs");
-  const who = { principal: "user:kyle", displayName: "Kyle", driver: "Kilo", agent: null };
+  const who = { principal: "user:kyle", displayName: "Kyle", driver: "Agent", actor: "agent-a" };
   const session = {
     agentPresence: new Map([
       ["c1", { ...who, session: "aaaaaaaaaaaaaaaa", agent_id: "c1", state: "active", until: 5000 }],
@@ -345,7 +372,8 @@ test("a caret fades and expires on the viewer's clock from the times the host pu
           agent_id: "a1",
           principal: "user:kyle",
           displayName: "Kyle",
-          driver: "Kilo",
+          driver: "Agent",
+          actor: { id: "agent-a" },
           state: "active",
           seq: 1,
           targets: [{ kind: "block", block_id: "b1" }],
@@ -357,8 +385,8 @@ test("a caret fades and expires on the viewer's clock from the times the host pu
           agent_id: "r1",
           principal: "user:kyle",
           displayName: "Kyle",
-          driver: "Kilo",
-          agent: "reader",
+          driver: "Agent",
+          actor: { id: "agent-r" },
           state: "reading",
           seq: 1,
           targets: [{ kind: "block", block_id: "b1" }],

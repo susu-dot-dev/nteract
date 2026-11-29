@@ -12,7 +12,6 @@ import {
   codexConfig,
   kiloApiKeyConfig,
   kiloConfig,
-  pagesAgentEnvrc,
   setupPrompt,
 } from "../agent-client-setup.mjs";
 const origin = "https://page10.runtimed.run";
@@ -74,7 +73,7 @@ test("setup is public, uses configured destinations, and never reflects credenti
     "https://anaconda.com/app/profile/api-keys",
   );
   assert.equal(dom.querySelectorAll("input, textarea, form").length, 0);
-  assert.equal(dom.querySelectorAll("[data-copy][hidden]").length, 14);
+  assert.equal(dom.querySelectorAll("[data-copy][hidden]").length, 13);
   assert.equal(dom.getElementById("oauth-endpoint").textContent, origin + "/mcp");
   assert.equal(dom.getElementById("kilo-config").textContent, kiloConfig(origin));
   assert.equal(dom.getElementById("kilo-api-key-config").textContent, kiloApiKeyConfig(origin));
@@ -85,7 +84,8 @@ test("setup is public, uses configured destinations, and never reflects credenti
     dom.getElementById("setup-prompt").textContent,
     setupPrompt(origin, identityProvider(env)),
   );
-  assert.equal(dom.getElementById("pages-agent-envrc").textContent, pagesAgentEnvrc);
+  // No identity labels to set up: the credential names who acts.
+  assert.equal(dom.getElementById("pages-agent-envrc"), null);
   // A client that reads headers and never parses HTML still finds the guide.
   assert.equal(response.headers.get("link"), '</llms.txt>; rel="describedby"; type="text/plain"');
   // Pages people write share this origin, so the page names where official
@@ -122,13 +122,10 @@ test("setup leads with API keys and keeps OAuth for interactive clients", async 
     "use an API key",
   ])
     assert.ok(oauthText.includes(fact), fact);
-  const labels = dom.getElementById("session-labels").textContent.replace(/\s+/g, " ");
-  for (const fact of ["X-Pages-Driver", "X-Pages-Agent", "at most 80 characters", "Mcp-Session-Id"])
-    assert.ok(labels.includes(fact), fact);
-  assert.ok(labels.includes('"X-Pages-Agent": "{env:PAGES_AGENT}"'));
-  const usage = dom.getElementById("client-model").textContent.replace(/\s+/g, " ");
-  for (const fact of ["X-Pages-Client", "X-Pages-Model", "never affect access", "120 characters"])
-    assert.ok(usage.includes(fact), fact);
+  // The connect page no longer teaches session, client or model labels.
+  for (const id of ["session-labels", "client-model"])
+    assert.equal(dom.getElementById(id), null, id);
+  assert.doesNotMatch(dom.body.textContent, /X-Pages-(Agent|Driver|Client|Model)|PAGES_AGENT/);
 });
 
 test("Claude Code has its own recipe, and the generic block no longer names it", async () => {
@@ -152,8 +149,8 @@ test("Claude Code has its own recipe, and the generic block no longer names it",
     headersHelper: "<ABSOLUTE_PATH_TO_PYTHON3> <ABSOLUTE_PATH_TO_CLAUDE_CODE_HEADERS_PY>",
   });
   const helper = dom.getElementById("claude-code-helper").textContent;
-  assert.ok(helper.includes('"X-Pages-Driver": "Claude Code"'));
-  assert.ok(helper.includes('os.environ.get("PAGES_AGENT"'));
+  assert.ok(!helper.includes("X-Pages-"), "the helper sends only Authorization");
+  assert.ok(!helper.includes("PAGES_AGENT"));
   assert.ok(helper.includes(".config/pages/anaconda-api-key"));
   const prose = recipe.textContent.replace(/\s+/g, " ");
   for (const fact of [

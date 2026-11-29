@@ -11,8 +11,6 @@ import {
   initials,
   isLongBody,
   messageRuns,
-  modelLabel,
-  modelNote,
   plainText,
   relativeTime,
   threadLocation,
@@ -72,10 +70,15 @@ test("people and agents read differently, with the full form kept for tooltips",
   assert.equal(person.label, "Ada Lovelace");
   assert.equal(person.initials, "AL");
   assert.match(person.color, /^#/);
-  const agent = attribution({ principal: "a:2", displayName: "Kyle Kelley", driver: "Kilo" });
+  const agent = attribution({
+    principal: "a:2",
+    displayName: "Kyle Kelley",
+    driver: "Agent",
+    actor: { id: "019e2a77-agent" },
+  });
   assert.deepEqual(
     [agent.agent, agent.name, agent.onBehalfOf, agent.label, agent.personInitials],
-    [true, "Kilo", "Kyle", "Kilo on behalf of Kyle Kelley", "KK"],
+    [true, "Agent 019e2a", "Kyle", "Agent 019e2a on behalf of Kyle Kelley", "KK"],
   );
   assert.equal(attribution(undefined).name, "Collaborator");
   assert.equal(initials("claude-code"), "CC");
@@ -94,7 +97,8 @@ test("relative times step from minutes to days to dates", () => {
 
 test("consecutive messages from one author within five minutes share a run", () => {
   const kyle = { principal: "k", displayName: "Kyle Kelley", driver: "Browser" };
-  const kilo = { principal: "k", displayName: "Kyle Kelley", driver: "Kilo" };
+  // The same person's agent is a different author; a driver label is not.
+  const kilo = { principal: "k", displayName: "Kyle Kelley", driver: "Agent", actor: { id: "a1" } };
   const runs = messageRuns([
     { id: 1, author: kyle, createdAt: "2026-11-05T05:41:00Z" },
     { id: 2, author: kyle, createdAt: "2026-11-05T05:44:00Z" },
@@ -249,64 +253,31 @@ test("replyAuthors lists distinct repliers, newest first", async () => {
   );
 });
 
-test("an agent's own name leads the byline, with the harness after via", () => {
-  const base = { principal: "a:2", displayName: "Kyle Kelley", driver: "Kilo" };
-  assert.equal(bylineText(base), "Kilo for Kyle");
-  assert.equal(
-    bylineText({ ...base, agent: { name: "release agent" } }),
-    "release agent via Kilo for Kyle",
-  );
-  const both = attribution({ ...base, agent: { name: "release agent", model: "gpt-5" } });
-  assert.equal(
-    bylineText({ ...base, agent: { name: "release agent", model: "gpt-5" } }),
-    "release agent via Kilo for Kyle",
-  );
-  assert.equal(both.label, "release agent via Kilo on behalf of Kyle Kelley");
-  assert.equal(modelNote(both), "Model reported by the client: gpt-5");
-  assert.equal(modelNote(attribution(base)), null);
-  // A model alone changes only the tooltip.
-  const modelOnly = { ...base, agent: { model: "gpt-5" } };
-  assert.equal(bylineText(modelOnly), "Kilo for Kyle");
-  assert.equal(modelNote(attribution(modelOnly)), "Model reported by the client: gpt-5");
-  // A person's byline ignores any agent field; labels stay plain strings.
-  const person = { principal: "a:1", displayName: "Ada Lovelace", driver: "Browser" };
-  assert.equal(bylineText({ ...person, agent: { name: "x" } }), "Ada Lovelace");
-  assert.equal(bylineText({ ...base, agent: { name: 7, model: {} } }), "Kilo for Kyle");
-  const markup = attribution({ ...base, agent: { name: "<img src=x onerror=1>" } });
-  assert.equal(markup.name, "<img src=x onerror=1>");
-  // Different agent names under one account and harness are different authors.
-  assert.notEqual(
-    attribution({ ...base, agent: { name: "A" } }).key,
-    attribution({ ...base, agent: { name: "B" } }).key,
-  );
-});
-
-test("an agent named for its own harness shows the name once", () => {
-  const base = { principal: "a:2", displayName: "Kyle Kelley", driver: "Kilo" };
-  for (const name of ["Kilo", "kilo", " KILO "]) {
-    const who = attribution({ ...base, agent: { name, model: "claude-opus-5.5" } });
-    assert.equal(who.via, null);
-    assert.equal(bylineText({ ...base, agent: { name } }), `${name.trim()} for Kyle`);
-    assert.equal(who.label, `${name.trim()} on behalf of Kyle Kelley`);
+test("the verified agent leads the byline; nothing a client asserted does", () => {
+  const person = { principal: "a:2", displayName: "Kyle Kelley", driver: "Kilo" };
+  const base = { ...person, actor: { id: "019e2a77-agent" } };
+  // Without a verified actor the author is the person, whatever the driver.
+  assert.equal(bylineText(person), "Kyle Kelley");
+  assert.equal(attribution(person).agent, false);
+  assert.equal(bylineText(base), "Agent 019e2a for Kyle");
+  assert.equal(attribution(base).label, "Agent 019e2a on behalf of Kyle Kelley");
+  // A client's agent name, model and harness are not read.
+  for (const agent of [
+    { name: "release agent" },
+    { name: "release agent", model: "gpt-5" },
+    { model: "gpt-5" },
+    { name: 7, model: {} },
+    { name: "<img src=x onerror=1>" },
+  ]) {
+    assert.equal(bylineText({ ...base, agent }), "Agent 019e2a for Kyle", JSON.stringify(agent));
+    assert.equal(bylineText({ ...person, agent }), "Kyle Kelley", JSON.stringify(agent));
+    assert.equal(attribution({ ...base, agent }).key, attribution(base).key);
   }
-  assert.equal(
-    bylineText({ ...base, agent: { name: "Kilo reviewer" } }),
-    "Kilo reviewer via Kilo for Kyle",
-  );
-});
-
-test("the model shows as a byline label only when the client asserted one", () => {
-  const base = { principal: "a:2", displayName: "Kyle Kelley", driver: "Kilo" };
-  assert.equal(
-    modelLabel(attribution({ ...base, agent: { name: "Rev", model: "gpt-5" } })),
-    "gpt-5",
-  );
-  assert.equal(modelLabel(attribution({ ...base, agent: { name: "Rev" } })), null);
-  assert.equal(modelLabel(attribution(base)), null);
-  // A person's message never shows an asserted model.
-  const person = { principal: "a:1", displayName: "Ada", driver: "Browser", agent: { model: "m" } };
-  assert.equal(modelLabel(attribution(person)), null);
-  // The long value stays whole in data; CSS truncates it.
-  const long = "m".repeat(120);
-  assert.equal(modelLabel(attribution({ ...base, agent: { model: long } })), long);
+  // A malformed actor is not an agent.
+  for (const actor of [{}, { id: "" }, { id: 7 }, "agent", null, { id: "x".repeat(300) }])
+    assert.equal(attribution({ ...person, actor }).agent, false, JSON.stringify(actor));
+  // Two agents of one person are two authors, and so are the person and an agent.
+  const other = { ...person, actor: { id: "other-agent" } };
+  assert.notEqual(attribution(base).key, attribution(other).key);
+  assert.notEqual(attribution(base).key, attribution(person).key);
 });

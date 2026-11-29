@@ -228,7 +228,7 @@ export async function world(
   const request = (who, path, body) =>
     new Request(`https://pages.invalid${path}`, {
       method: "POST",
-      headers: { authorization: `Bearer ${tokens[who]}`, "x-pages-driver": "Projects test" },
+      headers: { authorization: `Bearer ${tokens[who]}` },
       body: JSON.stringify(body),
     });
   /** The public HTTP tool route, through the gateway. A body that isn't
@@ -251,7 +251,7 @@ export async function world(
     const response = await worker.fetch(
       new Request(`https://pages.invalid${path}`, {
         method,
-        headers: { authorization: `Bearer ${tokens[who]}`, "x-pages-driver": "Projects test" },
+        headers: { authorization: `Bearer ${tokens[who]}` },
       }),
       env,
     );

@@ -14,17 +14,29 @@
  * `{"active": false}`. Revoking a grant, an agent or an account therefore ends
  * access at the next request, and Pages keeps no answer between requests.
  *
- * An active answer is `{ sub, agent_id, oid, scope, client_id, exp, iat,
- * aud, iss }`. `sub` is the user, who the request speaks for, and `agent_id`
- * is the agent that holds the grant and acts for them. The identity is the
- * user's, as for a browser session: the principal is the one a sign-in makes
+ * An active answer is `{ sub, act: { sub }, oid, scope, client_id, exp, iat,
+ * aud, iss }`. `sub` is the user, who the request speaks for, and `act` is the
+ * actor claim of RFC 8693 section 4.1: its `sub` is the agent that holds the
+ * grant and acts for them. Every grant has an agent, so an active answer
+ * without a usable `act.sub` is not trusted. The access check runs as the
+ * user, as for a browser session: the principal is the one a sign-in makes
  * (authsu-config.mjs), so a person and their agents share one principal and
- * the sharing Pages already holds for it. The agent narrows what the person
- * may do and never adds to it; only `mcp:write` decides whether it may write.
+ * the sharing Pages already holds for it. The agent is carried beside it as
+ * the actor, so what the request writes is attributed to both. A person who
+ * signs in as themselves in the browser (authsu-signin.mjs) never reaches this
+ * module: they have a session and no actor, and are not refused. It narrows
+ * what the person may do and never adds to it; only `mcp:write` decides
+ * whether it may write.
  *
  * Everything that isn't a clear, well-formed `active: true` fails closed: an
  * inactive answer is a 401 so the client reconnects, and an authsu outage is a
- * retryable 503 that never reads as a verdict on the token. */
+ * retryable 503 that never reads as a verdict on the token.
+ *
+ * The (user, agent) pair is a hard boundary for a token presented here. An
+ * active answer whose actor is missing or malformed is not an outage, and
+ * retrying cannot repair it: the credential names no agent, so it is refused as
+ * an authentication failure (`AuthsuActorInvalid`, a 401) and is not admitted
+ * as the person alone. */
 import { authsuPrincipalNamespace, authsuSignIn } from "./authsu-config.mjs";
 import { authsuOrganizationId } from "./authsu-directory.mjs";
 
@@ -49,6 +61,16 @@ export class AuthsuIntrospectionUnavailable extends Error {
     super("authsu is temporarily unavailable");
     this.name = "AuthsuIntrospectionUnavailable";
     this.reason = reason;
+  }
+}
+
+/** authsu said a token is active but did not name a usable agent as its actor
+ * (`act.sub`). The credential is refused: an agent token is always a
+ * (user, agent) pair, so one half of it is never enough to act. */
+export class AuthsuActorInvalid extends Error {
+  constructor() {
+    super("The credential does not name an agent");
+    this.name = "AuthsuActorInvalid";
   }
 }
 
@@ -110,6 +132,14 @@ async function readBounded(response) {
 const text = (value, max) =>
   typeof value === "string" && value.length > 0 && value.length <= max ? value : null;
 
+/** The agent id in an actor claim (`{ sub }`, RFC 8693 section 4.1), or null
+ * when the claim is absent or not that shape. Nested actors (`act.act`, the
+ * chain of earlier actors) are not part of authsu's contract and are ignored. */
+function actorSubject(act) {
+  if (!act || typeof act !== "object" || Array.isArray(act)) return null;
+  return text(act.sub, MAX_ID_LENGTH);
+}
+
 /** The scopes in an introspection answer, as a set limited to the ones this
  * resource defines. Anything else in the string is ignored: it is not Pages'
  * to grant. */
@@ -119,13 +149,14 @@ function mcpScopes(scope) {
 }
 
 /** What `token` means, as `{ active: false }` or `{ active: true, subject,
- * agentId, organizationId, clientId, scopes, expiresAt }` (`expiresAt` in
- * milliseconds). Throws `AuthsuIntrospectionUnavailable` when authsu can't be
+ * actorId, organizationId, clientId, scopes, expiresAt }` (`expiresAt` in
+ * milliseconds). `actorId` is `act.sub`, the agent that holds the grant. Throws `AuthsuIntrospectionUnavailable` when authsu can't be
  * asked or answers with something unusable.
  *
  * An answer that says `active: true` is checked against the question: its
  * audience and issuer must be the ones asked about, its subject a usable id,
- * and its expiry still ahead. One that fails any check is treated as authsu
+ * and its expiry still ahead. Then its actor (`act.sub`) must be a usable id,
+ * or `AuthsuActorInvalid` is thrown. One that fails any check is treated as authsu
  * failing, never as the token being good. The token is sent to
  * `introspectionEndpoint` and nowhere else, redirects are refused, and neither
  * it nor the answer is logged or put in an error. */
@@ -177,11 +208,14 @@ export async function introspectAccessToken(
     expiresAt <= now()
   )
     throw new AuthsuIntrospectionUnavailable("answer_mismatch");
+  // Checked after the answer is known to be authsu's for this question: the
+  // token is live and for this resource, and it names no agent.
+  const actorId = actorSubject(answer.act);
+  if (!actorId) throw new AuthsuActorInvalid();
   return {
     active: true,
     subject,
-    // Attribution only. A missing agent id doesn't make the token unusable.
-    agentId: text(answer.agent_id, MAX_ID_LENGTH),
+    actorId,
     organizationId: authsuOrganizationId(answer) ?? null,
     clientId: text(answer.client_id, 2048),
     scopes: mcpScopes(answer.scope),

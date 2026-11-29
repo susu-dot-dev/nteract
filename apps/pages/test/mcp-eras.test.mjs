@@ -108,13 +108,14 @@ test("2026-07-28 tools/list returns the same catalog with cache hints and server
   assert.deepEqual(body.result._meta, { "io.modelcontextprotocol/serverInfo": serverInfo });
 });
 
-test("2026-07-28 tools/call hands invoke() the declared client and agent assertions", async () => {
+test("2026-07-28 tools/call hands invoke() the declared client and never an agent from _meta", async () => {
   const { calls, invoke } = recording();
   const { status, body } = await exchange(
     modern("tools/call", {
       name: "list_pages",
       arguments: {},
-      _meta: { agent: { model: "model-1" } },
+      // A caller's own claim of who it is: never read.
+      _meta: { agent: { name: "Rel", model: "model-1", id: "agent-99" } },
     }),
     invoke,
   );
@@ -127,7 +128,7 @@ test("2026-07-28 tools/call hands invoke() the declared client and agent asserti
     {
       operation: "list_pages",
       args: {},
-      options: { agent: { model: "model-1" }, client: clientInfo },
+      options: { client: clientInfo },
     },
   ]);
 });

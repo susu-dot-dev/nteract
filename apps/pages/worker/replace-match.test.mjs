@@ -75,7 +75,7 @@ async function fixture() {
   };
 }
 
-test("visible-text replacement uses the revision, nonce, and account/driver guards", async () => {
+test("visible-text replacement uses the revision, nonce, and account/agent guards", async () => {
   const f = await fixture();
   const receipt = await documentMutation(f.context());
   const heads = A.getHeads(f.handle.doc());
@@ -95,12 +95,18 @@ test("visible-text replacement uses the revision, nonce, and account/driver guar
       return true;
     },
   );
-  // Another driver of the same account conflicts on the nonce. Another
-  // account's nonce is its own: that request is new, and stale here.
+  // The driver is the host's label for how the request arrived, not part of
+  // what the request is: the same person under another label replays. Another
+  // agent of the same person is a different request and conflicts on the nonce.
+  assert.deepEqual(
+    await documentMutation({ ...f.context(), identity: { ...f.identity, driver: "Codex" } }),
+    receipt,
+  );
   await assert.rejects(
-    documentMutation({ ...f.context(), identity: { ...f.identity, driver: "Codex" } }),
+    documentMutation({ ...f.context(), identity: { ...f.identity, actor: { id: "agent-7" } } }),
     { code: "nonce_conflict" },
   );
+  // Another account's nonce is its own: that request is new, and stale here.
   await assert.rejects(
     documentMutation({ ...f.context(), identity: { ...f.identity, principal: "user:other" } }),
     { code: "stale_revision" },

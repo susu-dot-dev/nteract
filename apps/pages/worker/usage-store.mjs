@@ -18,14 +18,16 @@ const actions = new Set([
   "sync.close",
 ]);
 const surfaces = new Set(["mcp", "http-tools", "http-rest", "browser-sync"]);
-// Every label the host assigns itself is here: "Browser" and "API"
-// (auth.mjs driverLabel), and what a grant gets when its client sends none
-// (oauth-clients.mjs oauthDriverName): a recognized client's product name, or
-// "MCP" for a client it can't name. A label a caller chose is kept only when
-// it is one of these names.
+// Every label the host assigns itself is here (auth.mjs): "Browser" for a
+// cookie session, "Agent" for an authsu agent token and "API" for any other
+// bearer credential. Older rows also hold the product names the host once took
+// from a grant's client or a caller's header ("Kilo", "Claude Code", ...); they
+// stay classified so history reads the same. A label outside this set is
+// stored as "other".
 const drivers = new Set([
   "Browser",
   "API",
+  "Agent",
   "MCP",
   "Kilo",
   "Codex",

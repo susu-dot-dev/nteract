@@ -229,7 +229,9 @@ test("Kilo OAuth recipe binds the supported public client without a static crede
     clientId: "pages-kilo",
     scope: "pages:read pages:write offline_access",
   });
-  assert.deepEqual(pages.headers, { "X-Pages-Driver": "Kilo" });
+  // The OAuth client adds Authorization itself, and nothing a client sends
+  // names it: no identity headers.
+  assert.equal(pages.headers, undefined);
 });
 
 test("Kilo API-key recipe uses static bearer auth and a file reference rather than an empty credential", () => {
@@ -237,9 +239,6 @@ test("Kilo API-key recipe uses static bearer auth and a file reference rather th
   assert.equal(pages.oauth, false);
   assert.deepEqual(pages.headers, {
     Authorization: "Bearer {file:~/.config/pages/anaconda-api-key}",
-    "X-Pages-Driver": "Kilo",
-    // One shared entry; each worktree names its session through PAGES_AGENT.
-    "X-Pages-Agent": "{env:PAGES_AGENT}",
   });
 });
 

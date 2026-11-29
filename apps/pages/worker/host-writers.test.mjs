@@ -20,6 +20,9 @@ const identity = {
   driver: "Kilo",
   credentialKind: "api-key",
 };
+// The same person acting through a verified agent.
+const acting = { ...identity, actor: { id: "agent-7" } };
+const actingOf = () => ({ actor: { id: "agent-7" } });
 
 class Storage {
   values = new Map();
@@ -35,33 +38,63 @@ class Storage {
 }
 
 test("a writer record is the authorOf shape, and its id follows its content, not its key order", async () => {
-  assert.deepEqual(hostWriter(identity, { name: "Rel", model: "m-1" }), {
+  assert.deepEqual(hostWriter(acting), {
     principal: identity.principal,
     displayName: "Writer",
     driver: "Kilo",
-    agent: { name: "Rel", model: "m-1" },
+    actor: { id: "agent-7" },
   });
   assert.deepEqual(hostWriter(identity), {
     principal: identity.principal,
     displayName: "Writer",
     driver: "Kilo",
   });
-  const id = await writerId(hostWriter(identity, { name: "Rel", model: "m-1" }));
+  const id = await writerId(hostWriter(acting));
   assert.match(id, /^[0-9a-f]{16}$/);
-  assert.equal(await writerId(hostWriter(identity, { model: "m-1", name: "Rel" })), id);
+  // Key order is not content.
+  const reordered = {
+    actor: { id: "agent-7" },
+    driver: "Kilo",
+    displayName: "Writer",
+    principal: identity.principal,
+  };
+  assert.equal(await writerId(reordered), id);
   const others = await Promise.all([
-    writerId(hostWriter(identity, { name: "Rel" })),
     writerId(hostWriter(identity)),
-    writerId(hostWriter({ ...identity, driver: "API" }, { name: "Rel", model: "m-1" })),
-    writerId(hostWriter({ ...identity, principal: "user:x" }, { name: "Rel", model: "m-1" })),
+    writerId(hostWriter({ ...acting, actor: { id: "agent-8" } })),
+    writerId(hostWriter({ ...acting, driver: "API" })),
+    writerId(hostWriter({ ...acting, principal: "user:x" })),
   ]);
   assert.equal(new Set([id, ...others]).size, 5);
+});
+
+test("a verified actor is stored with the person it acts for, and a malformed one is refused", async () => {
+  // The person alone, and two agents of the person, are three writers.
+  const ids = new Set([
+    await writerId(hostWriter(identity)),
+    await writerId(hostWriter(acting)),
+    await writerId(hostWriter({ ...identity, actor: { id: "agent-8" } })),
+  ]);
+  assert.equal(ids.size, 3);
+  // The (person, agent) pair never degrades: an actor that is present and not
+  // { id } is an authentication failure, not the person alone.
+  for (const actor of [{}, { id: "" }, { id: 7 }, { id: "x".repeat(257) }, "agent-7", null, []])
+    assert.throws(
+      () => hostWriter({ ...identity, actor }),
+      { status: 401, code: "actor_invalid" },
+      JSON.stringify(actor),
+    );
+  // Only `id` is kept, and a member beside it is not a usable actor.
+  assert.throws(() => hostWriter({ ...identity, actor: { id: "a", extra: 1 } }), {
+    status: 401,
+  });
+  assert.equal(hostWriter({ ...identity, actor: undefined }).actor, undefined);
 });
 
 test("an oversized display name is cut to WRITER_LIMITS before it is hashed or stored", async () => {
   // 199 units then a surrogate pair: the cut never keeps half of it.
   const long = { ...identity, displayName: "n".repeat(199) + "😀" + "x".repeat(5000) };
-  const writer = hostWriter(long, { name: "Rel" });
+  const writer = hostWriter({ ...long, ...actingOf(long) });
   assert.equal(writer.displayName, "n".repeat(199));
   const storage = new Storage();
   const first = await recordWriter(storage, writer);
@@ -69,11 +102,11 @@ test("an oversized display name is cut to WRITER_LIMITS before it is hashed or s
   const stored = cbor.decode(new Uint8Array(storage.values.get(WRITER_PREFIX + first.id)));
   assert.ok(stored.displayName.length <= WRITER_LIMITS.displayName);
   // The same caller, however long its name, maps to one id.
-  const again = await recordWriter(storage, hostWriter(long, { name: "Rel" }));
+  const again = await recordWriter(storage, hostWriter({ ...long, ...actingOf(long) }));
   assert.deepEqual(again, { id: first.id, writes: {} });
   assert.equal(
     await writerId(
-      hostWriter({ ...long, displayName: long.displayName + "more" }, { name: "Rel" }),
+      hostWriter({ ...long, ...actingOf(long), displayName: long.displayName + "more" }),
     ),
     first.id,
   );
@@ -81,7 +114,7 @@ test("an oversized display name is cut to WRITER_LIMITS before it is hashed or s
 
 test("a writer is recorded once; a different record under its id is refused", async () => {
   const storage = new Storage();
-  const writer = hostWriter(identity, { name: "Rel" });
+  const writer = hostWriter(acting);
   const first = await recordWriter(storage, writer);
   assert.deepEqual(Object.keys(first.writes), [WRITER_PREFIX + first.id]);
   await storage.put(first.writes);
@@ -96,7 +129,7 @@ test("a writer is recorded once; a different record under its id is refused", as
 
 test("resolveWriters believes an author only under the host prefix, and reads each writer once", async () => {
   const storage = new Storage();
-  const writer = hostWriter(identity, { name: "Rel", model: "m-1" });
+  const writer = hostWriter(acting);
   const { id, writes } = await recordWriter(storage, writer);
   await storage.put(writes);
   const hostActor = () =>
@@ -153,7 +186,7 @@ test("resolveWriters believes an author only under the host prefix, and reads ea
 // t.diagnostic and asserts the property the decision relies on.
 
 test("raw Automerge carries a change's message and time through save, load, clone, merge and sync bytes", (t) => {
-  const message = JSON.stringify(hostWriter(identity, { name: "Rel", model: "m-1" }));
+  const message = JSON.stringify(hostWriter(acting));
   const base = A.from({ title: "" }, { actor: "01".repeat(16) });
   const edited = A.change(
     A.clone(base, { actor: "02".repeat(24) }),
@@ -207,10 +240,8 @@ test("raw Automerge carries a change's message and time through save, load, clon
 test("what each design adds to history: a writer message per change, or 8 more actor bytes", (t) => {
   const edits = 1000;
   // Three agents take turns, as on a Page several people's agents edit.
-  const messages = ["Release agent", "Reviewer", "Planner"].map((name, n) =>
-    JSON.stringify(
-      hostWriter({ ...identity, principal: `user:p${n}` }, { name, model: "model-1" }),
-    ),
+  const messages = ["agent-release", "agent-reviewer", "agent-planner"].map((id, n) =>
+    JSON.stringify(hostWriter({ ...identity, principal: `user:p${n}`, actor: { id } })),
   );
   const history = ({ actorBytes, withMessage }) => {
     let doc = A.from({ title: "" }, { actor: "01".repeat(16) });
@@ -260,8 +291,10 @@ test("what each design adds to history: a writer message per change, or 8 more a
   // saved document compresses repeated messages.
   assert.ok(perEdit(actorNamesWriter).saved <= 12, JSON.stringify(perEdit(actorNamesWriter)));
   assert.ok(perEdit(actorNamesWriter).changes <= 20, JSON.stringify(perEdit(actorNamesWriter)));
+  // The writer record is small now (no client labels), so the message costs
+  // less than it did, but still several times what the 8 actor bytes do.
   assert.ok(
-    perEdit(messageNamesWriter).changes >= 100,
+    perEdit(messageNamesWriter).changes >= 4 * perEdit(actorNamesWriter).changes,
     JSON.stringify(perEdit(messageNamesWriter)),
   );
 });
@@ -345,7 +378,7 @@ test("a claim per host actor would grow Page startup and every connect with each
   // claim per agent edit and count both.
   for (const edits of [100, 1000, 5000]) {
     const bytes = new MemoryByteStore();
-    const claim = hostWriter(identity, { name: "Release agent", model: "model-1" });
+    const claim = hostWriter(acting);
     const entries = Array.from({ length: edits }, () => [
       `actor/${prefix}${"0".repeat(16)}${Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, "0")).join("")}`,
       cbor.encode({ ...claim, firstSeen: Date.now() }),

@@ -243,7 +243,7 @@ test("set_view creates a view, rewrites it, refuses a stale revision, and reads 
   assert.equal(one.status, 200);
   assert.deepEqual(one.body.view.spec, SPEC);
   assert.equal(one.body.view.producer.kind, "edit_page");
-  assert.equal(one.body.view.producer.by.driver, "ChatGPT");
+  assert.equal(one.body.view.producer.by.driver, "API");
   const doc = h.host.viewDoc("daily");
   assert.equal(typeof doc.spec, "string", "the spec is stored as text");
   assert.deepEqual(JSON.parse(doc.spec), SPEC);

@@ -7,6 +7,7 @@ import {
   activityIdentity,
   agentKey,
   agentStateAt,
+  editorLabel,
   newestProgressFirst,
   progressPassages,
 } from "./activity.mjs";
@@ -172,7 +173,7 @@ export function createWordgardCollaboration({
             to: Math.max(from, to),
             caret: peer.value.backward ? from : to,
             displayName: latest.displayName || "Collaborator",
-            color: presenceColor(latest.profile?.principal ?? session, latest.profile?.driver),
+            color: presenceColor(latest.profile?.principal ?? session),
           };
         } catch {
           return null;
@@ -224,13 +225,11 @@ export function createWordgardCollaboration({
       const state = agentStateAt(agent, at);
       const base = {
         session: `agent:${agent.agent_id}`,
-        // "Kyle's Kilo · release agent": account, harness, session label.
-        displayName: [`${identity.name}'s ${identity.driver}`, agent.agent]
-          .filter(Boolean)
-          .join(" · "),
+        // "Agent 019e2a · Kyle": the verified agent, then the person it acts for.
+        displayName: `${identity.agentName} · ${identity.name}`,
         tag: "agent",
-        title: agent.agent ? `${identity.label} (${agent.agent})` : identity.label,
-        color: presenceColor(agent.principal, agent.driver, agent.agent, agent.session),
+        title: identity.label,
+        color: presenceColor(agent.principal, agent.actor, agent.session),
         idle: state === "idle",
         message,
       };
@@ -433,15 +432,13 @@ export function createWordgardCollaboration({
             : null;
         const who = tool ?? person;
         const color = tool
-          ? presenceColor(tool.principal, tool.driver, tool.agent, tool.session)
-          : person && presenceColor(person.principal, person.driver);
+          ? presenceColor(tool.principal, tool.actor, tool.session)
+          : person && presenceColor(person.principal);
         const attributes = {
           class: "remote-edit",
           // An unattested range never borrows a name: the host's actor would
           // name whichever agent edited last.
-          title: who
-            ? `Edited by ${[who.displayName, who.driver, who.agent].filter(Boolean).join(" · ")}`
-            : "Edited by a collaborator",
+          title: who ? `Edited by ${editorLabel(who)}` : "Edited by a collaborator",
           ...(who?.principal && { style: `--peer-color: ${color.background}` }),
         };
         for (const [start, end] of unclaimed(from, to, claimed)) add(start, end, attributes);

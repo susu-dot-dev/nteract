@@ -220,7 +220,9 @@ test("the guide and the connect page for a provider with no API key describe OAu
     /Only an account whose email address Kilo has verified can accept an\s+invitation by email here/,
   );
   assert.match(guide, /\/api\/tools accepts no\s+OAuth token/);
-  assert.match(guide, /"X-Pages-Agent": "\{env:PAGES_AGENT\}" to the headers object/);
+  // Who acted is the credential's verified pair, not a header.
+  assert.match(guide, /### Who acted/);
+  assert.doesNotMatch(guide, /PAGES_AGENT|Name each session/);
   assert.ok(
     guide.replace(/\s+/g, " ").includes(`"Sign in now" and "Use Claude's published identity"`),
   );
@@ -281,8 +283,8 @@ test("setup, connection details and refusals for a provider with no API key name
   assert.doesNotMatch(prompt, /Anaconda|API key;/);
   const setup = agentConnectionSetup(kilo);
   assert.equal(setup.apiKeyUrl, null);
-  assert.doesNotMatch(setup.headers, /Authorization/);
-  assert.match(setup.headers, /X-Pages-Driver/);
+  // OAuth adds Authorization itself and no header names the caller.
+  assert.equal(setup.headers, "");
   const refusal = credentialRequired(kilo);
   assert.equal(refusal.status, 401);
   assert.equal(refusal.code, "auth_required");

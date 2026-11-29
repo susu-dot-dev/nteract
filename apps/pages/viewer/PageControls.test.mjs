@@ -64,8 +64,8 @@ function session({ agents = 1 } = {}) {
       progress_id: `progress-${index}`,
       principal: "account-a",
       displayName: "Ada",
-      driver: "Codex",
-      agent: `agent ${index}`,
+      driver: "Agent",
+      actor: `agent-${index}-verified`,
       session: null,
       message: AGENT_MESSAGE,
       targets: [],
@@ -267,7 +267,9 @@ test("choosing Activity shows the agents and their progress; Escape returns to â
   assert.ok(panel, "Activity opens the activity panel");
   assert.match(panel.textContent, /Page activity/);
   assert.match(panel.textContent, new RegExp(AGENT_MESSAGE));
-  assert.match(panel.textContent, /Codex Â· agent 0/);
+  // The agent is shown by its verified id, with the person it acts for.
+  assert.match(panel.textContent, /Agent agent-/);
+  assert.match(panel.textContent, /on behalf of Ada/);
   assert.equal(document.activeElement, panel);
   await f.key("Escape");
   assert.equal(f.container.querySelector('[role="dialog"]'), null);

@@ -21,7 +21,6 @@ import {
   codexConfig,
   kiloApiKeyConfig,
   kiloConfig,
-  pagesAgentEnvrc,
   saveKeyCommand,
 } from "../agent-client-setup.mjs";
 
@@ -137,21 +136,21 @@ test("GET llms.txt is readable without authentication and explains the supported
     "The grant expires 30 days after authorization",
     "Nothing needs to run in the background",
     "revokes the whole grant",
-    "X-Pages-Agent: a short session label",
-    "at most 80 characters",
-    '"X-Pages-Agent": "{env:PAGES_AGENT}"',
     "Mcp-Session-Id",
-    "self-declared",
-    "X-Pages-Client: <harness>/<version>",
-    "X-Pages-Model: the model id",
-    "they never affect access",
+    // Who acted is the credential's verified (person, agent) pair; what a
+    // client sends about itself is ignored.
+    "### Who acted",
+    "on behalf of person Y",
+    "are all ignored for attribution",
   ])
     assert.ok(prose.includes(fact), fact);
-  assert.ok(guide.includes(pagesAgentEnvrc));
+  // The label headers are gone as instructions: only the "do not send" line
+  // names them.
+  for (const dead of ["PAGES_AGENT", "Name each session", "Name your client and model"])
+    assert.ok(!guide.includes(dead), dead);
   assert.ok(guide.includes(saveKeyCommand));
   for (const value of [
     "Authorization: Bearer",
-    "X-Pages-Driver",
     "cloud:read",
     "cloud:write",
     "revision",
@@ -505,7 +504,7 @@ test("the guide for a deployment with no API keys lists every client error code 
   assert.deepEqual(sections(guide), sections(agentGuide(keyed)));
   // The OAuth sections keep their order.
   const order = [
-    "### Name each session",
+    "### Who acted",
     "### ChatGPT / cloud connection (OAuth)",
     "### Kilo Desktop / CLI (OAuth)",
   ].map((heading) => guide.indexOf(heading));

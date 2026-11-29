@@ -671,116 +671,104 @@ test("admission refuses a message holding a marker or mark value this build can'
   assert.equal(readable.ok, true, JSON.stringify(readable.reason));
 });
 
-const agentOf = (principal, agent) => ({ ...who(principal), agent });
 const stampAgent = (d) => {
   d.schema = { features: ["comment-agent"] };
 };
-const rawReplyWith =
+const withAuthor =
   (author, stamped = true) =>
   (d, ids) => {
     if (stamped) stampAgent(d);
-    d.threads[ids.thread].messages.agentreply = { ...richMessage("reply", BOB), author };
+    d.threads[ids.thread].messages.forged = { ...richMessage("reply", BOB), author };
   };
 
-test("a well-formed author.agent is admitted on a browser-synced reply and a new thread", () => {
+// Only the host, writing as the authenticated agent, sets `author.actor`. A
+// browser peer that put one on its own message would be claiming an agent the
+// identity provider never verified, so sync admission refuses it whatever the
+// stamp says, and refuses `author.agent` (what a client says about itself),
+// which nothing writes any more.
+test("a synced author cannot carry an actor or an agent label, stamped or not", () => {
   const { doc, ids } = seed();
-  for (const agent of [
-    { name: "release agent" },
-    { model: "gpt-5" },
-    { name: "Rev", model: "m" },
+  for (const extra of [
+    { actor: { id: "agent-7" } },
+    { actor: { id: "" } },
+    { actor: {} },
+    { actor: "agent-7" },
+    { agent: { name: "Rev" } },
+    { agent: { name: "Rev", model: "m" } },
   ]) {
-    const reply = admit(doc, BOB, "commenter", (d) =>
-      rawReplyWith(agentOf(BOB, agent))(d, { thread: ids.aliceThread }),
-    );
-    assert.equal(reply.ok, true, JSON.stringify(reply.reason));
-    const thread = admit(doc, BOB, "commenter", (d) => {
-      stampAgent(d);
-      d.threads.newthread = {
-        target: { kind: "block", blockId: "b1" },
-        author: agentOf(BOB, agent),
-        createdAt: now(),
-        status: { value: "open", at: now() },
-        messages: { m1: { ...richMessage("hello", BOB), author: agentOf(BOB, agent) } },
-      };
-    });
-    assert.equal(thread.ok, true, JSON.stringify(thread.reason));
+    for (const stamped of [true, false]) {
+      const reply = admit(doc, BOB, "commenter", (d) =>
+        withAuthor({ ...who(BOB), ...extra }, stamped)(d, { thread: ids.aliceThread }),
+      );
+      assert.equal(reply.ok, false, JSON.stringify(extra));
+      assert.equal(reply.reason.code, REJECTION.INVALID_VALUE, JSON.stringify(extra));
+      const thread = admit(doc, BOB, "commenter", (d) => {
+        stampAgent(d);
+        d.threads.newthread = {
+          target: { kind: "block", blockId: "b1" },
+          author: { ...who(BOB), ...extra },
+          createdAt: now(),
+          status: { value: "open", at: now() },
+          messages: { m1: richMessage("hello", BOB) },
+        };
+      });
+      assert.equal(thread.ok, false, JSON.stringify(extra));
+    }
   }
 });
 
-test("author.agent outside the normalizer's shape and bounds is refused", () => {
-  const { doc, ids } = seed();
-  const bad = [
-    {},
-    { id: "session-1" },
-    { name: "ok", extra: "x" },
-    { name: 7 },
-    { name: "x".repeat(81) },
-    { model: "m".repeat(121) },
-    { name: " padded " },
-    { name: "tab\there" },
-    { name: "bidi‮flip" },
-    { name: "" },
-    "agent",
-    ["name"],
-    null,
-  ];
-  for (const agent of bad) {
-    const result = admit(doc, BOB, "commenter", (d) =>
-      rawReplyWith(agentOf(BOB, agent))(d, { thread: ids.aliceThread }),
-    );
-    assert.equal(result.ok, false, JSON.stringify(agent));
-    assert.equal(result.reason.code, REJECTION.INVALID_VALUE, JSON.stringify(agent));
-  }
-});
-
-test("a message without author.agent is unchanged, and an existing author's agent is immutable", () => {
+test("a plain author is unchanged, and the host's actor on a stored message is immutable", () => {
   const { doc, ids } = seed();
   const plain = admit(doc, BOB, "commenter", (d) =>
-    rawReplyWith(who(BOB))(d, { thread: ids.aliceThread }),
+    withAuthor(who(BOB), false)(d, { thread: ids.aliceThread }),
   );
   assert.equal(plain.ok, true, JSON.stringify(plain.reason));
-  const withAgent = changesOf(doc, (d) =>
-    applyComment(d, { action: "reply", thread_id: ids.aliceThread, body: "x" }, who(BOB), null, {
-      page,
-      role: "commenter",
-      agent: { name: "Rev", model: "m" },
-    }),
+  // The host writes an agent's message (the trusted path), stamping the document.
+  const written = A.change(A.clone(doc, { actor: actor() }), (d) =>
+    applyComment(
+      d,
+      { action: "reply", thread_id: ids.aliceThread, body: "x" },
+      { ...who(BOB), actor: { id: "agent-7" } },
+      null,
+      { page, role: "commenter" },
+    ),
   );
-  const admitted = admitCommentChanges(doc, withAgent, BOB, { role: "commenter" });
-  assert.equal(admitted.ok, true, JSON.stringify(admitted.reason));
-  assert.deepEqual(documentAgent(admitted.next, ids.aliceThread), { name: "Rev", model: "m" });
-  const next = admitted.next;
-  const [threadId, messageId] = latestMessage(next, ids.aliceThread);
-  const rewrite = admit(next, BOB, "commenter", (d) => {
-    d.threads[threadId].messages[messageId].author.agent.name = "Someone else";
+  assert.deepEqual(written.schema?.features, ["comment-agent"]);
+  const [threadId, messageId] = latestMessage(written, ids.aliceThread);
+  assert.deepEqual(
+    { ...written.threads[threadId].messages[messageId].author.actor },
+    { id: "agent-7" },
+  );
+  // A peer can neither rewrite nor remove it afterwards.
+  const rewrite = admit(written, BOB, "commenter", (d) => {
+    d.threads[threadId].messages[messageId].author.actor.id = "someone-else";
   });
   assert.equal(rewrite.reason.code, REJECTION.IMMUTABLE_FIELD);
-  const drop = admit(next, BOB, "commenter", (d) => {
-    delete d.threads[threadId].messages[messageId].author.agent;
+  const drop = admit(written, BOB, "commenter", (d) => {
+    delete d.threads[threadId].messages[messageId].author.actor;
   });
   assert.equal(drop.reason.code, REJECTION.IMMUTABLE_FIELD);
-  A.free(next);
 });
 
-test("a tool write with an agent stamps comment-agent; one without does not", () => {
+test("a tool write by an agent stamps comment-agent; one by a person alone does not", () => {
   const { doc, ids } = seed();
-  const stamped = changesOf(doc, (d) =>
+  const agent = A.change(A.clone(doc, { actor: actor() }), (d) =>
+    applyComment(
+      d,
+      { action: "reply", thread_id: ids.aliceThread, body: "x" },
+      { ...who(BOB), actor: { id: "agent-7" } },
+      null,
+      { page, role: "commenter" },
+    ),
+  );
+  assert.deepEqual(agent.schema?.features, ["comment-agent"]);
+  const person = A.change(A.clone(doc, { actor: actor() }), (d) =>
     applyComment(d, { action: "reply", thread_id: ids.aliceThread, body: "x" }, who(BOB), null, {
       page,
       role: "commenter",
-      agent: { name: "Rev" },
     }),
   );
-  const result = admitCommentChanges(doc, stamped, BOB, { role: "commenter" });
-  assert.deepEqual(result.next.schema?.features, ["comment-agent"]);
-  A.free(result.next);
-  const fork = A.change(A.clone(doc, { actor: actor() }), (d) =>
-    applyComment(d, { action: "reply", thread_id: ids.aliceThread, body: "x" }, who(BOB), null, {
-      page,
-      role: "commenter",
-    }),
-  );
-  assert.equal(fork.schema, undefined);
+  assert.equal(person.schema, undefined);
 });
 
 function latestMessage(doc, threadId) {
@@ -788,37 +776,6 @@ function latestMessage(doc, threadId) {
   messages.sort((a, b) => String(a[1].createdAt).localeCompare(String(b[1].createdAt)));
   return [threadId, messages.at(-1)[0]];
 }
-function documentAgent(doc, threadId) {
-  const [, messageId] = latestMessage(doc, threadId);
-  const agent = doc.threads[threadId].messages[messageId].author.agent;
-  return agent && { ...agent };
-}
-
-test("an agent-bearing author is refused unless the comments document carries the stamp", () => {
-  const { doc, ids } = seed();
-  const agent = { name: "Rev" };
-  const reply = admit(doc, BOB, "commenter", (d) =>
-    rawReplyWith(agentOf(BOB, agent), false)(d, { thread: ids.aliceThread }),
-  );
-  assert.equal(reply.ok, false);
-  assert.equal(reply.reason.code, REJECTION.INVALID_VALUE);
-  const thread = admit(doc, BOB, "commenter", (d) => {
-    d.threads.newthread = {
-      target: { kind: "block", blockId: "b1" },
-      author: agentOf(BOB, agent),
-      createdAt: now(),
-      status: { value: "open", at: now() },
-      messages: { m1: { ...richMessage("hello", BOB), author: agentOf(BOB, agent) } },
-    };
-  });
-  assert.equal(thread.reason.code, REJECTION.INVALID_VALUE);
-  // A stamp already in the document is enough; the change need not carry it.
-  const stamped = A.change(A.clone(doc, { actor: actor() }), stampAgent);
-  const later = admit(stamped, BOB, "commenter", (d) =>
-    rawReplyWith(agentOf(BOB, agent), false)(d, { thread: ids.aliceThread }),
-  );
-  assert.equal(later.ok, true, JSON.stringify(later.reason));
-});
 
 // A feature stamp only grows. A build without a feature opens the comments
 // read-only because the stamp names it, so no change may take an id away.

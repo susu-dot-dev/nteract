@@ -16,7 +16,6 @@ const started = Date.now();
 const budget = { requests: 0, mainLimit: 60, totalLimit: 70, mainMs: 210000, totalMs: 240000 };
 const report = { origin, completed: [], errors: [], screenshots: [] };
 const secrets = new Set();
-const driver = "Passage changes QA agent";
 const browser = await chromium.launch({
   headless: true,
   args: [
@@ -70,7 +69,7 @@ async function rawMcp(name, args = {}) {
     (cleaning ? budget.totalMs : budget.mainMs) - (Date.now() - started),
   );
   const result = await page.evaluate(
-    async ({ name, args, driver, timeoutMs }) => {
+    async ({ name, args, timeoutMs }) => {
       // The authenticated local browser session supplies cookies. Neither cookies
       // nor bearer credentials are exposed to Node or written to the report.
       const response = await fetch("/mcp", {
@@ -80,7 +79,6 @@ async function rawMcp(name, args = {}) {
         headers: {
           "Content-Type": "application/json",
           Accept: "application/json, text/event-stream",
-          "X-Pages-Driver": driver,
         },
         body: JSON.stringify({
           jsonrpc: "2.0",
@@ -97,7 +95,7 @@ async function rawMcp(name, args = {}) {
       if (typeof text !== "string") throw Error(`${name}: missing MCP text result`);
       return { isError: result.isError === true, data: JSON.parse(text) };
     },
-    { name, args, driver, timeoutMs },
+    { name, args, timeoutMs },
   );
   return result;
 }
@@ -269,7 +267,7 @@ try {
     new Set(firstDelta.writers.map((writer) => writer.via)),
     new Set(["sync", "tool"]),
   );
-  assert.ok(firstDelta.writers.some((writer) => writer.driver === driver));
+  assert.ok(firstDelta.writers.some((writer) => writer.driver === "Browser"));
   assert.ok(!JSON.stringify(firstDelta).includes("Preserve this exact sentinel."));
   assert.equal(firstDelta.comments.length, 0);
   complete(stage);

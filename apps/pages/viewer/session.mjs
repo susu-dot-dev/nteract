@@ -55,7 +55,7 @@ import { isTransientFailure, isUnansweredFailure, request } from "./request.mjs"
 import { connectUrl, requestConnect } from "./early-session.mjs";
 import { SERVER_UNREACHABLE } from "./alerts.mjs";
 import { monotonicNow } from "./monotonic.mjs";
-import { activitySnapshot, presenceLabel } from "./activity.mjs";
+import { actorIdOf, activitySnapshot, editorLabel, presenceLabel } from "./activity.mjs";
 import { guardSocketSend } from "./socket-send.mjs";
 import { Store } from "./store.mjs";
 import { OutboundSync } from "./outbound-sync.mjs";
@@ -3166,9 +3166,9 @@ export class PageSession {
   resolveToolHints() {
     this.toolHints = this.toolHints.filter((message) => {
       let pending = false;
-      const display = [message.identity?.displayName, message.identity?.driver]
-        .filter(Boolean)
-        .join(" · ");
+      // "Agent 019e2a · Kyle" for an agent's edit, the person's name for a
+      // person's own: the verified actor decides, never the driver label.
+      const display = message.identity?.displayName ? editorLabel(message.identity) : "";
       for (const head of message.heads) {
         try {
           const meta = A.inspectChange(this.doc, head);
@@ -3178,7 +3178,7 @@ export class PageSession {
               principal: message.identity?.principal,
               displayName: message.identity?.displayName,
               driver: message.identity?.driver,
-              agent: typeof message.identity?.agent === "string" ? message.identity.agent : null,
+              actor: actorIdOf(message.identity),
               session:
                 typeof message.identity?.session === "string" &&
                 /^[0-9a-f]{16}$/.test(message.identity.session)

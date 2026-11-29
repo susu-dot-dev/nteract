@@ -233,7 +233,7 @@ export async function fixture(
   const request = (token, path, body, method = body === undefined ? "GET" : "POST", extra = {}) =>
     new Request(`https://pages.invalid${path}`, {
       method,
-      headers: { authorization: `Bearer ${token}`, "x-pages-driver": "ChatGPT", ...extra },
+      headers: { authorization: `Bearer ${token}`, ...extra },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
   const catalogCall = async (who, operation, args = {}) => {

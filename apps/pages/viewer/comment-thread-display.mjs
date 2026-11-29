@@ -4,6 +4,7 @@
 import * as A from "@automerge/automerge/slim";
 import { orderedBlockIds } from "../model/order.mjs";
 import { markerParents } from "../model/richtext-format.mjs";
+import { activityIdentity, actorIdOf } from "./agent-identity.mjs";
 import { presenceColor } from "./presence-color.mjs";
 
 export const TITLE_MAX = 100;
@@ -62,60 +63,45 @@ export function initials(name) {
   return (words[0][0] + words.at(-1)[0]).toUpperCase();
 }
 
-/** A label the client asserted, as text for display, or null. Stored labels
- * are untrusted: only a non-empty string survives, and callers render it as
- * text, never as HTML or a link. */
-const label = (value) => (typeof value === "string" && value.trim() ? value.trim() : null);
-
 /**
- * Who wrote a message. A person writes from the Browser; any other driver is
- * an agent acting for the principal it signed in as. The color matches that
- * participant's live caret.
+ * Who wrote a message. A message is an agent's when its author carries a
+ * verified `actor` (`{ id }`): the host set it from the identity provider's
+ * (person, agent) pair, so it is the one signal here that is not a label a
+ * client chose. `driver` and `displayName` are labels and never decide it.
  *
- * When the agent said its own name (`author.agent.name`), that name leads and
- * the driver follows as `via`, unless the two are the same name: "Kilo via
- * Kilo" says nothing twice. The model is shown as reported by the client.
+ * Until agent names are resolved from the identity provider, an agent is
+ * shown as "Agent" with the start of its id (viewer/activity.mjs
+ * agentDisplayName), and the person it acts for is named beside it.
  */
 export function attribution(author) {
   const person = author?.displayName?.trim() || "Collaborator";
-  const driver = author?.driver?.trim() || "";
-  const agent = Boolean(driver) && driver.toLowerCase() !== "browser";
-  const agentName = agent ? label(author?.agent?.name) : null;
-  const model = agent ? label(author?.agent?.model) : null;
-  const name = agentName ?? (agent ? driver : person);
-  const via = agentName && agentName.toLowerCase() !== driver.toLowerCase() ? driver : null;
-  const { background, foreground } = presenceColor(author?.principal, driver);
+  // On the wire an actor is `{ id }`; anything else is not an agent. Parse it
+  // here, so a bare string never reads as a verified id.
+  const { actor, agentName, delegated } = activityIdentity({
+    displayName: person,
+    actor: actorIdOf(author),
+  });
+  const name = delegated ? agentName : person;
+  const { background, foreground } = presenceColor(author?.principal, actor);
   return {
-    agent,
+    agent: delegated,
     name,
     person,
-    onBehalfOf: agent ? firstName(person) : null,
-    via,
-    model,
-    label: agent ? `${via ? `${name} via ${via}` : name} on behalf of ${person}` : person,
+    onBehalfOf: delegated ? firstName(person) : null,
+    label: delegated ? `${name} on behalf of ${person}` : person,
     initials: initials(name),
     personInitials: initials(person),
     color: background,
     foreground,
-    key: `${author?.principal ?? ""}/${driver.toLowerCase()}/${agent ? "" : person}${agentName ? `/${agentName}` : ""}`,
+    key: `${author?.principal ?? ""}/${actor ?? ""}`,
   };
 }
 
-/** The byline as text: "Ada", "Kilo for Kyle", or "Reviewer via Kilo for
- * Kyle" when the agent gave a name. */
+/** The byline as text: "Ada", or "Agent 019e2a for Kyle". */
 export function bylineText(author) {
   const who = attribution(author);
-  return [who.name, who.via && `via ${who.via}`, who.agent && `for ${who.onBehalfOf}`]
-    .filter(Boolean)
-    .join(" ");
+  return [who.name, who.agent && `for ${who.onBehalfOf}`].filter(Boolean).join(" ");
 }
-
-/** The model as the byline's muted label, or null. Drawn as text; CSS
- * truncates a long one. */
-export const modelLabel = (who) => who.model ?? null;
-
-/** The model line for a tooltip, worded as the client's own report. */
-export const modelNote = (who) => (who.model ? `Model reported by the client: ${who.model}` : null);
 
 /** "now", "12m", "3h", "4d", then a short date. */
 export function relativeTime(iso, now = Date.now()) {

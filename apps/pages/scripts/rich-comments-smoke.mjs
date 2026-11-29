@@ -28,7 +28,6 @@ async function call(operation, args = {}) {
         headers: {
           "Content-Type": "application/json",
           Accept: "application/json, text/event-stream",
-          "X-Pages-Driver": "Rich comments QA",
         },
         body: JSON.stringify({
           jsonrpc: "2.0",

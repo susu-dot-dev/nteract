@@ -190,6 +190,21 @@ test("a sign-in that starts and ends in one browser makes a session for the pers
   assert.equal(stored.includes("susu_rt_"), false);
 });
 
+test("a person who signs in as themselves is admitted with no actor", async (t) => {
+  const f = await fixture(t);
+  const started = await begin(f);
+  const response = await callback(f, await throughAuthsu(started.authorize), started.cookie);
+  const cookie = setCookie(response, SERVER_SESSION_COOKIE);
+  // The (person, agent) rule is for an MCP client's token. A person in the
+  // browser is the person alone: they are admitted, and nothing names an agent.
+  const identity = await authenticate(f.request("/", { cookie }), f.env);
+  assert.equal(identity.principal, `user:authsu:${encodeURIComponent(person.id)}`);
+  assert.equal(identity.driver, "Browser");
+  assert.equal(identity.credentialKind, "oidc");
+  assert.equal(identity.canWrite, true);
+  assert.equal(identity.actor, undefined);
+});
+
 test("an address authsu reports is never treated as verified", async (t) => {
   const f = await fixture(t);
   f.authsu.claims((claims) => ({ ...claims, email_verified: true }));

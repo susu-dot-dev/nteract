@@ -36,7 +36,7 @@ function checkpoint(name) {
   report.completed.push(name);
   console.log("PASS " + name);
 }
-// Keep the exact nonce and payload for a fixture retry, including its driver.
+// Keep the exact nonce and payload for a fixture retry.
 // No nonce is silently regenerated after an uncertain mutation.
 const requestsByPage = new WeakMap();
 async function call(page, operation, args = {}) {
@@ -62,7 +62,6 @@ async function rawCall(page, operation, args) {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "X-Pages-Driver": "Wordgard browser fixture",
         },
         body: JSON.stringify({ operation, arguments: args }),
       });

@@ -63,14 +63,6 @@ export function cleanLabel(value, limit = LABEL_LIMIT) {
   return cleaned.length > limit ? cleaned.slice(0, limit) : cleaned;
 }
 
-/** The optional X-Pages-Client (`<harness>/<version>`) and X-Pages-Model
- * (`<model id>`) headers. */
-export function declaredLabels(request) {
-  const client = cleanLabel(request.headers.get("x-pages-client"));
-  const model = cleanLabel(request.headers.get("x-pages-model"));
-  return { ...(client && { client }), ...(model && { model }) };
-}
-
 /** `name/version` from MCP initialize clientInfo, or undefined. */
 export function mcpClientLabel(clientInfo) {
   if (!clientInfo || typeof clientInfo !== "object") return undefined;
@@ -168,16 +160,13 @@ export function mcpSessionClient(sessionId) {
   }
 }
 
-/** Client attribution for a request: the declared header wins, then MCP
- * clientInfo from the session id. */
+/** The MCP client a request's session names, for usage telemetry only: the
+ * clientInfo from `initialize`, carried in the Mcp-Session-Id. It is the
+ * client's own label. It is never stored on a writer or used to decide who
+ * acted or what they may do. */
 export function requestClient(request) {
-  const declared = declaredLabels(request);
   const mcpClient = mcpSessionClient(request.headers.get("mcp-session-id"));
-  return {
-    ...declared,
-    ...(!declared.client && mcpClient && { client: mcpClient }),
-    ...(mcpClient && { mcp_client: mcpClient }),
-  };
+  return mcpClient ? { mcp_client: mcpClient } : {};
 }
 
 /** Whether `response` replays a stored creation receipt, and the response
@@ -215,7 +204,7 @@ const outcomeOf = (value) =>
 const operationOf = (value) =>
   value === undefined ? undefined : /^[a-z_]{1,64}$/.test(value) ? value : "unknown";
 
-/** Account-supplied text (driver, agent, display name) with control and
+/** Account-supplied text (driver, display name) with control and
  * format characters (\p{Cc}, \p{Cf}, including bidi overrides) removed,
  * trimmed, and capped at `limit` code points. Undefined when nothing is left. */
 export function cleanText(value, limit) {
@@ -291,11 +280,9 @@ export function usageEvent({
     namespace: identity?.namespace,
     credential: identity?.credentialKind,
     driver: cleanText(identity?.driver, 80),
-    agent: cleanText(identity?.agent, 80),
+    actor: cleanText(identity?.actor?.id, 256),
     session: identity?.session,
-    client: labels.client,
     mcp_client: labels.mcp_client,
-    model: labels.model,
     operation: operationOf(operation),
     kind: USAGE_KINDS.includes(kind) ? kind : undefined,
     admitted: typeof admitted === "boolean" ? admitted : undefined,

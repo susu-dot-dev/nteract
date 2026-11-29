@@ -5,6 +5,7 @@ import { startLocalAuthsu } from "../scripts/fixtures/local-authsu.mjs";
 import { authenticate } from "./auth.mjs";
 import { handleOAuth, oauthProtectedResourceMetadata } from "./oauth.mjs";
 import {
+  AuthsuActorInvalid,
   AuthsuIntrospectionUnavailable,
   authsuResource,
   introspectAccessToken,
@@ -273,7 +274,7 @@ test("an active answer that doesn't match the question is not trusted", async (t
   const base = {
     active: true,
     sub: ada.id,
-    agent_id: "a",
+    act: { sub: "a" },
     scope: "mcp:read",
     aud: resource,
     iss: f.authsu.origin,
@@ -297,13 +298,82 @@ test("an active answer that doesn't match the question is not trusted", async (t
   }
 });
 
-test("a missing agent id or organization doesn't make a live token unusable", async (t) => {
+const liveAnswer = (f, extra) => ({
+  active: true,
+  sub: ada.id,
+  scope: "mcp:read mcp:write",
+  aud: resource,
+  iss: f.authsu.origin,
+  exp: Math.floor(Date.now() / 1000) + 300,
+  ...extra,
+});
+
+test("a live token that names no usable agent is refused as an auth failure, not an outage", async (t) => {
+  const f = await fixture(t);
+  const { token } = f.authsu.mcpToken(ada, { resource });
+  // The (user, agent) pair is a hard boundary: one half is never enough. Every
+  // grant has an agent, so an answer without a usable `act.sub` is not the
+  // person alone, and a retry cannot repair it.
+  for (const act of [
+    undefined,
+    {},
+    { sub: "" },
+    { sub: 7 },
+    { sub: null },
+    "agent-1",
+    ["agent-1"],
+    { sub: "x".repeat(257) },
+    // The old extension member is not an actor.
+    { agent_id: "agent-1" },
+  ]) {
+    const body = liveAnswer(f, { act, agent_id: "agent-1" });
+    // The override answers one question, so it is set again before each.
+    const answerWith = () =>
+      f.authsu.respondIntrospection((_req, res) =>
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body)),
+      );
+    answerWith();
+    await assert.rejects(
+      introspectAccessToken(f.config, "susu_at_" + "a".repeat(43)),
+      (error) => {
+        assert.ok(error instanceof AuthsuActorInvalid, JSON.stringify(act));
+        assert.ok(!(error instanceof AuthsuIntrospectionUnavailable));
+        return true;
+      },
+      JSON.stringify(act),
+    );
+    answerWith();
+    await assert.rejects(
+      authenticate(mcp(token), f.env),
+      { status: 401, code: "oauth_invalid_token", reason: "credential_invalid" },
+      JSON.stringify(act),
+    );
+    answerWith();
+    const response = await worker.fetch(mcp(token), f.env);
+    assert.equal(response.status, 401, JSON.stringify(act));
+    assert.match(response.headers.get("www-authenticate"), /^Bearer resource_metadata="/);
+  }
+  // An answer for another audience is checked first: it is authsu failing the
+  // question, whatever its actor says.
+  const wrong = liveAnswer(f, { aud: origin, act: undefined });
+  f.authsu.respondIntrospection((_req, res) =>
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(wrong)),
+  );
+  await assert.rejects(introspectAccessToken(f.config, "susu_at_" + "a".repeat(43)), {
+    name: "AuthsuIntrospectionUnavailable",
+  });
+});
+
+test("a missing organization doesn't make a live token unusable, and the actor is act.sub", async (t) => {
   const f = await fixture(t);
   f.authsu.respondIntrospection((_req, res) =>
     res.writeHead(200, { "content-type": "application/json" }).end(
       JSON.stringify({
         active: true,
         sub: ada.id,
+        act: { sub: "agent-7", act: { sub: "earlier-actor" } },
+        // The old extension member is not read.
+        agent_id: "agent-old",
         scope: "mcp:read mcp:write openid",
         aud: resource,
         iss: f.authsu.origin,
@@ -313,10 +383,48 @@ test("a missing agent id or organization doesn't make a live token unusable", as
   );
   const answer = await introspectAccessToken(f.config, "susu_at_" + "a".repeat(43));
   assert.equal(answer.active, true);
-  assert.equal(answer.agentId, null);
+  assert.equal(answer.actorId, "agent-7");
+  assert.equal("agentId" in answer, false);
   assert.equal(answer.organizationId, null);
   // Only the scopes this resource defines are kept.
   assert.deepEqual([...answer.scopes].sort(), ["mcp:read", "mcp:write"]);
+});
+
+test("the agent authsu names is the identity's actor, and the person stays the principal", async (t) => {
+  const f = await fixture(t);
+  const { token } = f.authsu.mcpToken(ada, { resource, agentId: "agent-7" });
+  const identity = await authenticate(mcp(token), f.env);
+  assert.deepEqual(identity.actor, { id: "agent-7" });
+  assert.equal(
+    identity.principal,
+    authsuIdentity({ namespace: "user:authsu" }, { sub: ada.id }).principal,
+  );
+  // Two agents of one person are two actors under one principal.
+  const other = f.authsu.mcpToken(ada, { resource, agentId: "agent-8" });
+  const second = await authenticate(mcp(other.token), f.env);
+  assert.deepEqual(second.actor, { id: "agent-8" });
+  assert.equal(second.principal, identity.principal);
+});
+
+test("what the client says about itself never sets or changes the actor", async (t) => {
+  const f = await fixture(t);
+  const { token } = f.authsu.mcpToken(ada, { resource, agentId: "agent-7" });
+  const spoofed = await authenticate(
+    mcp(token, {
+      headers: {
+        "x-pages-agent": "agent-99",
+        "x-pages-actor": "agent-99",
+        "x-pages-driver": "Browser",
+      },
+    }),
+    f.env,
+  );
+  assert.deepEqual(spoofed.actor, { id: "agent-7" });
+  // The header is the client's word: it is not read, not kept, and the driver
+  // is the host's label for an agent token.
+  assert.equal(spoofed.agent, undefined);
+  assert.equal(spoofed.driver, "Agent");
+  assert.equal(spoofed.clientProvenance, undefined);
 });
 
 test("the gateway answers an invalid token with the reconnect challenge", async (t) => {

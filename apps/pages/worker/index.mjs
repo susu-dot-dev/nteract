@@ -37,7 +37,7 @@ import {
 import { unsupportedMarkdown, unsupportedMarkdownError } from "../model/markdown-scan.mjs";
 import { applyComment, commentsMigrated } from "../model/comments.mjs";
 import { guardCommentIntent, passageComment } from "../model/comment-guard.mjs";
-import { authorOf } from "../model/author.mjs";
+import { authorOf, requireActor } from "../model/author.mjs";
 import {
   checkInlineBatchSize,
   checkSources,
@@ -79,14 +79,7 @@ import { MAX_PAGE_TITLE } from "../shared/page-title.mjs";
 import { RECORD_STORAGE_MODES } from "../shared/record-storage.mjs";
 import { handleMcp } from "../mcp.mjs";
 import {
-  agentFromProvenance,
-  forwardClientProvenance,
-  withMcpAgent,
-} from "./client-provenance.mjs";
-import { normalizeAgentAssertions } from "../shared/client-provenance.mjs";
-import {
   REPLAYED_RECEIPT_HEADER,
-  declaredLabels,
   logUsage,
   mcpClientLabel,
   requestClient,
@@ -147,8 +140,6 @@ import { pageCard } from "../model/page-card.mjs";
 import {
   authenticate,
   accountIdentity,
-  agentLabel,
-  driverLabel,
   extractOidcSessionCheck,
   requireSameOrigin,
   requireWrite,
@@ -873,7 +864,14 @@ function commentHeadsCheck(commentsDoc, heads) {
   if (!Array.isArray(heads) || heads.some((head) => typeof head !== "string")) return "invalid";
   return sameHeads(commentsDoc ? A.getHeads(commentsDoc) : [], heads) ? "match" : "mismatch";
 }
-const publicIdentity = ({ principal, displayName, driver }) => ({ principal, displayName, driver });
+const publicIdentity = ({ principal, displayName, driver, actor }) => ({
+  principal,
+  displayName,
+  driver,
+  // A present actor that isn't `{ id }` is refused (401), never dropped: the
+  // (person, agent) pair must not degrade to the person.
+  ...(requireActor({ actor }) && { actor: requireActor({ actor }) }),
+});
 /** A new Page's first block, as create_page reports it: the block's id and
  * its nodes' ids (model/addresses.mjs). */
 const firstBlockAddresses = (doc) => {
@@ -967,16 +965,6 @@ function validateMoveInput(args) {
   return { pageId, parentId, spaceId, position };
 }
 
-/** The `_meta.agent` assertions of an /api/tools body, in the bounds an MCP
- * request's are. Other `_meta` keys are ignored. */
-function bodyAgent(body) {
-  const meta = body?._meta;
-  if (meta === undefined) return undefined;
-  if (!meta || typeof meta !== "object" || Array.isArray(meta))
-    throw new HttpError(400, "Invalid _meta", "invalid_arguments");
-  return normalizeAgentAssertions(meta.agent);
-}
-
 /** A gateway or Catalog request to a host route. It carries only the
  * caller's headers named below, plus headers this code sets: a client can't
  * add an internal header (such as catalog-lanes.mjs CARDS_LANE_HEADER) to a
@@ -986,18 +974,13 @@ function forwarded(request, path, body) {
   url.pathname = path;
   url.search = "";
   const headers = new Headers();
-  for (const name of ["authorization", "cookie", "origin", "sec-fetch-site", "x-pages-driver"]) {
+  for (const name of ["authorization", "cookie", "origin", "sec-fetch-site"]) {
     const value = request.headers.get(name);
     if (value) headers.set(name, value);
   }
   // The MCP session travels only from /mcp; internal routes trust their forwards.
   if (new URL(request.url).pathname === "/mcp" && request.headers.has("mcp-session-id"))
     headers.set("mcp-session-id", request.headers.get("mcp-session-id"));
-  if (request.headers.has("x-pages-driver") || new URL(request.url).searchParams.has("driver"))
-    headers.set("x-pages-driver", driverLabel(request));
-  const agent = agentLabel(request);
-  if (agent) headers.set("x-pages-agent", agent);
-  forwardClientProvenance(request, headers);
   headers.set("content-type", "application/json");
   return new Request(url, { method: "POST", headers, body: JSON.stringify(body) });
 }
@@ -1834,13 +1817,13 @@ const gateway = {
         const identity = await authenticate(request, env);
         return await handleMcp(
           request,
-          async (operation, args, { kind = "tool", agent, client } = {}) => {
+          async (operation, args, { kind = "tool", client } = {}) => {
             // A 2026-07-28 request (client present, possibly null) names its
             // client per request, never by a session it was issued.
             const mcpRequest =
               client === undefined ? request : await withModernMcpClient(request, client);
             const timing = serverTimingEnabled(env) ? createTiming() : NO_TIMING;
-            const invocationRequest = attachTiming(withMcpAgent(mcpRequest, agent), timing);
+            const invocationRequest = attachTiming(mcpRequest, timing);
             const usage = toolUsage(mcpRequest, "mcp", operation, args, kind, env, timing);
             // A refusal before invoke() authenticates still names the caller,
             // with the session the invocation request carries: for a
@@ -1869,18 +1852,13 @@ const gateway = {
           env,
           {
             onInitialize: (params) => {
-              const declared = declaredLabels(request);
               const mcpClient = mcpClientLabel(params.clientInfo);
               logUsage(
                 {
                   action: "mcp.initialize",
                   surface: "mcp",
                   identity,
-                  labels: {
-                    ...declared,
-                    ...(!declared.client && mcpClient && { client: mcpClient }),
-                    ...(mcpClient && { mcp_client: mcpClient }),
-                  },
+                  labels: mcpClient ? { mcp_client: mcpClient } : {},
                   protocolVersion: params.protocolVersion,
                 },
                 env,
@@ -1949,7 +1927,7 @@ const gateway = {
             env,
             timing,
           );
-          const invocationRequest = attachTiming(withMcpAgent(request, bodyAgent(body)), timing);
+          const invocationRequest = attachTiming(request, timing);
           response = await invokeProjectApi(
             (internal, internalArgs) =>
               invoke(invocationRequest, env, internal, internalArgs, usage.seen, {
@@ -8159,10 +8137,6 @@ export class Page {
           operation: body.operation,
           args: body.arguments,
           identity,
-          // The edit's writer keeps what the client said about itself. The
-          // labels stay out of the fingerprint: a retry under the same nonce
-          // replays the first attempt and keeps its writer.
-          writerAgent: agentFromProvenance(identity.clientProvenance),
           prepare: inserts.length
             ? async () => {
                 if (inserts.length > 100)
@@ -8280,7 +8254,6 @@ export class Page {
           kind: "tool-edit",
           identity: {
             ...publicIdentity(identity),
-            ...(identity.agent && { agent: identity.agent }),
             ...(identity.session && { session: identity.session }),
           },
           heads: applied,
@@ -8491,11 +8464,6 @@ export class Page {
     const role = this.policy.account(identity).role;
     const operation = body.operation;
     const args = body.arguments ?? {};
-    // A new message keeps what the client said about itself; an edit, resolve
-    // or delete stores none, so a changed label never conflicts with one.
-    const creates =
-      operation === "reply_page_comment" || ["add", "reply"].includes(args.action ?? "add");
-    const agent = creates ? agentFromProvenance(identity.clientProvenance) : undefined;
     // The Page snapshot a new comment anchors in. The guard captures it and
     // the edit uses it, with no await between them.
     let page;
@@ -8509,7 +8477,6 @@ export class Page {
       operation,
       args,
       identity,
-      agent,
       baseRevision: (input) => (passageComment(operation, input) ? input.revision : undefined),
       // Receipts carry no image prerequisites; this only re-checks access
       // after the journal inspection awaited storage.
@@ -8536,7 +8503,7 @@ export class Page {
               : effectiveArgs,
             publicIdentity(identity),
             undefined,
-            { page, role, agent },
+            { page, role },
           );
         } catch (error) {
           throw Object.assign(
@@ -8555,7 +8522,6 @@ export class Page {
       kind: "tool-edit",
       identity: {
         ...publicIdentity(identity),
-        ...(identity.agent && { agent: identity.agent }),
         ...(identity.session && { session: identity.session }),
       },
       heads: applied,
@@ -8601,9 +8567,6 @@ export class Page {
 
     const mediaTypes = new Map();
     let importWarnings = [];
-    // Stored on the source as its writer's agent, so the retry fingerprint
-    // covers it, as a comment's does.
-    const agent = agentFromProvenance(identity.clientProvenance);
     await this.sourcesDocumentId();
     if (this.sourcesView() && this.pageEditable())
       await recoverDocumentMutations(
@@ -8633,7 +8596,6 @@ export class Page {
         operation: body.operation,
         args,
         identity,
-        agent,
         // The Page's stamp gates every document of the Page, as SyncHost's
         // gate does, so it is checked before the intent is journaled. A
         // recorded receipt still replays.
@@ -8699,7 +8661,7 @@ export class Page {
             return {
               edits: setSources(draft, effectiveArgs.operations, {
                 mediaTypes,
-                by: authorOf(publicIdentity(identity), agent),
+                by: authorOf(publicIdentity(identity)),
               }).map((edit, index) =>
                 importWarnings[index]?.length ? { ...edit, warnings: importWarnings[index] } : edit,
               ),
@@ -8843,9 +8805,6 @@ export class Page {
     const doc = keyedDoc(VIEW_MODULE, viewId);
     const unsupported = await this.viewFormatRefusal(viewId);
     if (unsupported) throw unsupported;
-    // Stored as the view's producer, so the retry fingerprint covers it, as
-    // a source's does.
-    const agent = agentFromProvenance(identity.clientProvenance);
     const uuid = this.views?.get(viewId)?.uuid ?? (await viewDocUuid(this.metadata.pageId, viewId));
     if (this.viewDoc(viewId) && this.pageEditable())
       await recoverDocumentMutations(
@@ -8873,7 +8832,6 @@ export class Page {
         operation: body.operation,
         args,
         identity,
-        agent,
         // The Page's stamp gates every document of the Page, as SyncHost's
         // gate does, so it is checked before the intent is journaled. A
         // recorded receipt still replays.
@@ -8896,7 +8854,7 @@ export class Page {
             const edit = setView(draft, effectiveArgs.operations[0], {
               catalogRevision: LIBRARY_CATALOG_REVISION,
               sourcesDoc: this.sourcesView(),
-              by: authorOf(publicIdentity(identity), agent),
+              by: authorOf(publicIdentity(identity)),
             });
             viewRevision = edit.view_revision;
             // The import check's findings, journaled with the receipt.

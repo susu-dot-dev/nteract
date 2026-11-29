@@ -33,7 +33,6 @@ async function mcp(name, operation, args = {}) {
       Authorization: `Bearer ${keys[name]}`,
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
-      "X-Pages-Driver": "Projects E2E agent",
     },
     body: JSON.stringify({
       jsonrpc: "2.0",

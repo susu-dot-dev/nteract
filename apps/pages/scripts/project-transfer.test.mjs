@@ -439,7 +439,6 @@ function fakePages(origin, { outlinePage = 100, token = KEY, insertNode = true }
     return Response.json({ error: "no route" }, { status: 404 });
   }
   async function fetch(url, init) {
-    assert.equal(init.headers["X-Pages-Driver"], "Pages project transfer");
     if (url.startsWith(`${origin}/api/pages/`)) return assetRoute(url, init);
     assert.equal(url, `${origin}/mcp`);
     if (init.headers.Authorization !== `Bearer ${token}`)

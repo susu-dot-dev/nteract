@@ -41,7 +41,7 @@ async function call(page, operation, args) {
     async ({ operation, args }) => {
       const response = await fetch("/api/tools", {
         method: "POST",
-        headers: { "Content-Type": "application/json", "X-Pages-Driver": "Editable table fixture" },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ operation, arguments: args }),
       });
       const body = await response.json();

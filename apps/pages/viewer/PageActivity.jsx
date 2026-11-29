@@ -3,13 +3,10 @@ import { UsersRound } from "lucide-react";
 import { activityIdentity, pageActivity, progressPassages } from "./activity.mjs";
 
 function Identity({ identity }) {
-  const { name, driver, delegated } = activityIdentity(identity);
+  const { name, agentName, delegated } = activityIdentity(identity);
   return (
     <div className="activity-identity">
-      <strong>
-        {delegated ? driver : name}
-        {identity.agent ? ` · ${identity.agent}` : ""}
-      </strong>
+      <strong>{delegated ? agentName : name}</strong>
       {delegated && <span className="muted">on behalf of {name}</span>}
     </div>
   );

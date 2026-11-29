@@ -61,7 +61,7 @@ async function call(page, operation, args = {}) {
 }
 async function rawCall(page, operation, args = {}) {
   const response = await page.request.post(origin + "/api/tools", {
-    headers: { Origin: origin, "X-Pages-Driver": "Wordgard latency fixture" },
+    headers: { Origin: origin },
     data: { operation, arguments: args },
     timeout: 15000,
   });
@@ -185,7 +185,7 @@ function observe(label, page) {
 async function login(context) {
   const page = await context.newPage();
   await page.goto(origin + "/api/auth/login");
-  // Keep the fixture's API driver out of the editor while growing its history.
+  // Keep the fixture's API requests out of the editor while growing its history.
   await page.goto(origin + "/api/auth/session");
   const auth = await page.evaluate(() => fetch("/api/auth/session").then((r) => r.json()));
   assert.ok(auth.identity, "generated local OIDC login succeeded");
