@@ -6,6 +6,8 @@
  * client id is the URL of a client metadata document Pages serves itself
  * (`AUTHSU_CLIENT_PATH`), which authsu fetches to learn the callback. */
 
+import { identityProvider } from "../identity-provider.mjs";
+
 /** The principal namespace authsu accounts sign in under on this deployment. */
 export const authsuPrincipalNamespace = (env) =>
   env?.PAGES_AUTHSU_PRINCIPAL_NAMESPACE?.trim() || "user:authsu";
@@ -31,7 +33,7 @@ const LOOPBACK = ["localhost", "127.0.0.1", "[::1]"];
  * another sign-in. */
 export function authsuSignIn(env, request) {
   const configured = env?.PAGES_AUTHSU_URL;
-  if (!configured) return null;
+  if (!configured || identityProvider(env).id !== "authsu") return null;
   let issuer;
   try {
     issuer = new URL(String(configured));
@@ -48,6 +50,10 @@ export function authsuSignIn(env, request) {
     throw new Error("authsu sign-in is misconfigured");
   const origin = new URL(env.NOTEBOOK_CLOUD_PUBLIC_ORIGIN || request.url).origin;
   const resource = env.PAGES_AUTHSU_RESOURCE?.trim() || origin;
+  // A resource indicator is an absolute URI without a fragment. Preserve its
+  // spelling because the issuer compares the entire identifier.
+  if (!URL.canParse(resource) || /[\s#]/u.test(resource))
+    throw new Error("PAGES_AUTHSU_RESOURCE must be an absolute URI without a fragment");
   return {
     issuer: issuer.origin,
     origin,
@@ -77,7 +83,7 @@ export function authsuIdentity(config, claims) {
       transport: "host-session-cookie",
       principalNamespace: config.namespace,
       ...(name ? { displayName: name } : {}),
-      ...(email ? { email, emailVerified: claims.email_verified === true } : {}),
+      ...(email ? { email, emailVerified: false } : {}),
     },
   };
 }

@@ -462,7 +462,7 @@ async function authenticateRequest(request, env) {
       return authenticateAuthsuToken(request, env, authsu, token, driver, agent, requestAssertions);
     // Tested after the prefixes Pages issues, which no JWT carries. A Kilo
     // deployment has no API keys, so no bearer below is shadowed.
-    const kilo = kiloToken(env, request, token);
+    const kilo = identityProvider(env).id === "kilo" && kiloToken(env, request, token);
     if (kilo) {
       // The tool routes only, checked before Kilo is asked: no sync socket,
       // browser route or raw asset read.

@@ -9,6 +9,10 @@
  * it; none of them names a provider itself (test/identity-provider.test.mjs
  * holds them to that).
  *
+ * `emailInvitationsClaimable` means at least some accounts can supply verified
+ * addresses for accepting invitations. `verifiedEmail` means every account
+ * does. `accountLabel` overrides the provider name in user-facing account copy.
+ *
  * Four providers exist. A deployment with `PAGES_AUTHSU_URL` set signs in
  * with authsu accounts, one with `PAGES_TAILSCALE_LOGINS` set signs in with
  * Tailscale logins, one with `PAGES_KILO_APP_URL` set signs in with Kilo
@@ -115,6 +119,7 @@ const KILO = Object.freeze({
   id: "kilo",
   /** What people call the provider, in running text. */
   label: "Kilo",
+  emailInvitationsClaimable: true,
   /** Email domains an owner may open a Page to. Kilo has none. */
   companyDomains: reviewedDomains([]),
   /** Whether the provider reports the organizations an account belongs to.
@@ -133,7 +138,9 @@ const KILO = Object.freeze({
 const AUTHSU = Object.freeze({
   id: "authsu",
   /** What people call the provider, in running text. */
+  // authsu is the software; people know it as Susu, so user-facing copy says so.
   label: "Susu",
+  emailInvitationsClaimable: false,
   /** Email domains an owner may open a Page to. authsu has none. */
   companyDomains: reviewedDomains([]),
   /** authsu names an account's one organization in its ID token
@@ -150,6 +157,7 @@ const TAILSCALE = Object.freeze({
   id: "tailscale",
   /** What people call the provider, in running text. */
   label: "Tailscale",
+  emailInvitationsClaimable: true,
   /** Email domains an owner may open a Page to. Tailscale has none. */
   companyDomains: reviewedDomains([]),
   /** Tailscale doesn't report organizations to Pages. */
@@ -163,7 +171,11 @@ const TAILSCALE = Object.freeze({
 
 /** The description of the provider this deployment signs in with. */
 export function identityProvider(env) {
-  if (env?.PAGES_AUTHSU_URL) return AUTHSU;
+  if (env?.PAGES_AUTHSU_URL) {
+    if (env.PAGES_KILO_APP_URL || env.PAGES_TAILSCALE_LOGINS)
+      throw new Error("Choose one Pages sign-in provider when setting PAGES_AUTHSU_URL");
+    return AUTHSU;
+  }
   if (env?.PAGES_TAILSCALE_LOGINS) return TAILSCALE;
   if (env?.PAGES_KILO_APP_URL) return KILO;
   return anacondaProvider(env ?? {});
@@ -179,6 +191,7 @@ function anacondaProvider(env) {
     id: "anaconda",
     /** What people call the provider, in running text. */
     label: "Anaconda",
+    emailInvitationsClaimable: true,
     /** Email domains an owner may open a Page to. A deployment turns each on
      * with PAGES_COMPANY_VIEW_DOMAINS; it cannot add others. */
     companyDomains: ANACONDA_COMPANY_DOMAINS,

@@ -37,7 +37,8 @@ const MAX_ORGANIZATION_ID_LENGTH = 128;
 /** The organization id in `claims` (an ID token's verified claims, or a stored
  * copy), or undefined when it holds none usable. */
 export function authsuOrganizationId(claims) {
-  const value = claims?.[AUTHSU_ORGANIZATION_CLAIM];
+  const value =
+    claims?.extensionClaims?.[AUTHSU_ORGANIZATION_CLAIM] ?? claims?.[AUTHSU_ORGANIZATION_CLAIM];
   if (typeof value !== "string") return undefined;
   const id = value.trim();
   return id && id.length <= MAX_ORGANIZATION_ID_LENGTH ? id : undefined;

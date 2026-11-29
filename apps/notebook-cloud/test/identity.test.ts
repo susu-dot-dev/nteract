@@ -62,12 +62,11 @@ describe("OIDC ID token verification", () => {
     const named = await verifyOidcIdToken(fixture.env, fixture.token, {
       nonce,
       nowSeconds: now,
-      extensionClaims: ["oid", "absent", "iss"],
+      extensionClaims: ["oid", "absent"],
     });
-    assert.equal((named as unknown as Record<string, unknown>).oid, " org-1 ");
+    assert.deepEqual(named.extensionClaims, { oid: " org-1 " });
     assert.equal("custom" in named, false);
     assert.equal("absent" in named, false);
-    // A standard claim keeps the verified value even when named.
     assert.equal(named.iss, fixture.env.NOTEBOOK_CLOUD_OIDC_ISSUER);
     const typed = await oidcTokenFixture({ subject, extraPayload: { ...claims, oid: { a: 1 } } });
     const rejected = await verifyOidcIdToken(typed.env, typed.token, {
@@ -75,7 +74,7 @@ describe("OIDC ID token verification", () => {
       nowSeconds: now,
       extensionClaims: ["oid"],
     });
-    assert.equal("oid" in rejected, false);
+    assert.deepEqual(rejected.extensionClaims, {});
   });
 
   it("requires the client audience independently of accepted resource audiences", async () => {

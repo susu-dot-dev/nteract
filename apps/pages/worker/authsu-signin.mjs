@@ -26,10 +26,7 @@
 import {
   createServerSession,
   ServerSessionGrantRejected,
-  ServerOidcIdentityRejected,
-} from "@cloud/server-oidc.ts";
-import { verifyOidcIdToken } from "@cloud/identity.ts";
-import {
+  verifyOidcIdTokenClaims,
   cookieValue,
   openServerSecret,
   randomSecret,
@@ -109,6 +106,20 @@ const noStore = (response) => {
   response.headers.set("Cache-Control", "no-store");
   return response;
 };
+
+// The public client, resource, and principal namespace together determine which
+// Pages account a grant may renew. Store them inside the sealed record.
+function clientBinding(config) {
+  return { clientId: config.clientId, resource: config.resource, namespace: config.namespace };
+}
+
+function sameClient(binding, config) {
+  return (
+    binding?.clientId === config.clientId &&
+    binding.resource === config.resource &&
+    binding.namespace === config.namespace
+  );
+}
 
 /** A same-origin path to land on after sign-in, or `/`. */
 function safeReturnTo(value, origin) {
@@ -218,18 +229,6 @@ export async function authsuEndpoints(config, fetcher = fetch) {
   };
 }
 
-/** The environment `verifyOidcIdToken` reads, naming authsu as the issuer and
- * this deployment's client as the audience. */
-function idTokenEnvironment(env, config) {
-  return {
-    ...env,
-    NOTEBOOK_CLOUD_OIDC_ISSUER: config.issuer,
-    NOTEBOOK_CLOUD_OIDC_CLIENT_ID: config.clientId,
-    NOTEBOOK_CLOUD_OIDC_AUDIENCE: config.clientId,
-    NOTEBOOK_CLOUD_OIDC_JWKS_JSON: undefined,
-  };
-}
-
 /** Posts a grant to authsu's token endpoint and returns its answer, or throws
  * what the failure means: `AuthsuGrantRefused` for `invalid_grant` (the code
  * or refresh token is over), `AuthsuUnavailable` for a failure signing in
@@ -259,10 +258,15 @@ async function exchange(fetcher, endpoint, params) {
     String(value.token_type).toLowerCase() !== "bearer" ||
     !Number.isFinite(value.expires_in) ||
     value.expires_in <= 0 ||
-    (value.refresh_token !== undefined && typeof value.refresh_token !== "string") ||
-    (value.id_token !== undefined && typeof value.id_token !== "string")
+    (value.id_token !== undefined && (typeof value.id_token !== "string" || !value.id_token.trim()))
   )
     throw new AuthsuProtocolError();
+  // authsu rotates on every successful exchange. After a refresh the old
+  // credential is spent, even if a malformed success omits its replacement.
+  if (typeof value.refresh_token !== "string" || !value.refresh_token.trim()) {
+    if (params.get("grant_type") === "refresh_token") throw new AuthsuGrantRefused();
+    throw new AuthsuProtocolError();
+  }
   return value;
 }
 
@@ -285,6 +289,8 @@ async function beginLogin(request, env, config, fetcher) {
   const state = randomSecret();
   const binding = bindingOf(request) ?? randomSecret();
   const transaction = {
+    issuer: config.issuer,
+    client: clientBinding(config),
     verifier: randomSecret(),
     nonce: randomSecret(),
     returnTo: safeReturnTo(new URL(request.url).searchParams.get("return_to"), config.origin),
@@ -362,16 +368,15 @@ function profileOf(claims) {
     ...(keep(claims.name) && { name: keep(claims.name) }),
     ...(keep(claims.email) && {
       email: keep(claims.email),
-      email_verified: claims.email_verified === true,
     }),
   };
 }
 
 /** What a verified ID token and a token answer prove: the identity, and the
  * grant to seal for renewal. */
-async function grantFrom(env, config, tokens, { nonce, subject, expiresInCap }) {
+async function grantFrom(config, tokens, { nonce, subject, expiresInCap }) {
   if (!tokens.id_token) throw new AuthsuProtocolError("missing ID token");
-  const claims = await verifyOidcIdToken(idTokenEnvironment(env, config), tokens.id_token, {
+  const claims = await verifyOidcIdTokenClaims(config, tokens.id_token, {
     extensionClaims: [AUTHSU_ORGANIZATION_CLAIM],
     // A refresh may omit the nonce, but a nonce it returns must match.
     nonce,
@@ -457,6 +462,8 @@ async function completeLogin(request, env, config, fetcher) {
   } catch {
     return signInFailed(400, "transaction_unreadable");
   }
+  if (transaction.issuer !== config.issuer || !sameClient(transaction.client, config))
+    return signInFailed(400, "deployment_changed");
   const returnTo = safeReturnTo(transaction.returnTo, config.origin);
   let grant;
   let tokens;
@@ -473,7 +480,7 @@ async function completeLogin(request, env, config, fetcher) {
         code_verifier: transaction.verifier,
       }),
     );
-    grant = await grantFrom(env, config, tokens, {
+    grant = await grantFrom(config, tokens, {
       nonce: transaction.nonce,
       expiresInCap: PROOF_CAP_SECONDS,
     });
@@ -505,7 +512,9 @@ async function completeLogin(request, env, config, fetcher) {
       bundle: {
         kind: "authsu",
         issuer: config.issuer,
+        client: clientBinding(config),
         subject: grant.subject,
+        nonce: transaction.nonce,
         refreshToken: tokens.refresh_token,
         // authsu issues an ID token only at the code exchange, so a renewal has
         // no name or address of its own: it reuses these.
@@ -540,10 +549,16 @@ export function authsuSessionProvider(env, request, fetcher = fetch) {
       if (
         bundle?.kind !== "authsu" ||
         bundle.issuer !== config.issuer ||
+        // Sessions from the original adapter carried only the issuer. Their
+        // refresh is still bound to client_id at authsu and the principal in
+        // the Pages session row. Save the current settings on first renewal.
+        (bundle.client !== undefined && !sameClient(bundle.client, config)) ||
         typeof bundle.refreshToken !== "string" ||
+        !bundle.refreshToken.trim() ||
         typeof bundle.subject !== "string"
       )
         throw new ServerSessionGrantRejected();
+      const sentAt = Date.now();
       let tokens;
       try {
         const endpoints = await authsuEndpoints(config, fetcher);
@@ -564,34 +579,39 @@ export function authsuSessionProvider(env, request, fetcher = fetch) {
       // names the person by the one the session already holds. A new refresh
       // token replaces the old: authsu rotates it once only.
       const claims = tokens.id_token
-        ? await verifyOidcIdToken(idTokenEnvironment(env, config), tokens.id_token, {
+        ? await verifyOidcIdTokenClaims(config, tokens.id_token, {
             extensionClaims: [AUTHSU_ORGANIZATION_CLAIM],
             subject: bundle.subject,
+            nonce: bundle.nonce,
             allowMissingNonce: true,
           }).catch((error) => {
             // Only a token that fails a check names someone else. A key set
             // that couldn't be fetched (a 5xx AuthError, a timeout) is an
             // outage: the renewal is retried, and the session isn't ended.
             if (error?.name === "AuthError" && error.status < 500)
-              throw new ServerOidcIdentityRejected();
+              throw new ServerSessionGrantRejected();
             throw new AuthsuUnavailable();
           })
         : { ...profileOf(bundle.profile ?? {}), sub: bundle.subject };
       const identity = authsuIdentity(config, claims);
-      // authsu's refresh answer carries no ID token, so the organization is the
-      // one kept at sign-in. Recording it renews the evidence for as long as
-      // the session lives. A failed write is an outage: the renewal is retried.
+      // A failed evidence write leaves the previous lease and its expiry in
+      // place. When the organization is unchanged, save the rotated token so
+      // the next renewal can write fresh evidence. If a new ID token changed
+      // or removed the organization, the old lease cannot authorize this session.
+      const organizationId = authsuOrganizationId(claims);
       try {
-        await recordOrganization(env, identity, authsuOrganizationId(claims), Date.now());
+        await recordOrganization(env, identity, organizationId, sentAt);
       } catch {
-        throw new AuthsuUnavailable();
+        if (organizationId !== authsuOrganizationId(bundle.profile))
+          throw new ServerSessionGrantRejected();
       }
       return {
         identity,
         expiresAt: Math.floor(Date.now() / 1000) + Math.min(tokens.expires_in, PROOF_CAP_SECONDS),
         bundle: {
           ...bundle,
-          refreshToken: tokens.refresh_token ?? bundle.refreshToken,
+          client: clientBinding(config),
+          refreshToken: tokens.refresh_token,
           // A renewal that does carry an ID token updates what is kept.
           ...(tokens.id_token && { profile: profileOf(claims) }),
         },

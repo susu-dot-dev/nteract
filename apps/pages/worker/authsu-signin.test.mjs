@@ -3,7 +3,8 @@ import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { openServerSecret, readServerAppSession, SERVER_SESSION_COOKIE } from "@nteract/session";
-import { serverOidcSessionStatus } from "@cloud/server-oidc.ts";
+import worker from "./index.mjs";
+import { ServerSessionGrantRejected } from "@nteract/session";
 import { startLocalAuthsu } from "../scripts/fixtures/local-authsu.mjs";
 import { identityProvider } from "../identity-provider.mjs";
 import {
@@ -187,6 +188,7 @@ test("a sign-in that starts and ends in one browser makes a session for the pers
 
 test("an address authsu reports is never treated as verified", async (t) => {
   const f = await fixture(t);
+  f.authsu.claims((claims) => ({ ...claims, email_verified: true }));
   const started = await begin(f);
   const response = await callback(f, await throughAuthsu(started.authorize), started.cookie);
   const session = await sessionOf(f, response);
@@ -197,8 +199,8 @@ test("an address authsu reports is never treated as verified", async (t) => {
       email: "a@b.test",
       email_verified: true,
     }).metadata.emailVerified,
-    true,
-    "the claim is passed through as authsu states it, and authsu states false",
+    false,
+    "the issuer accepts unverified addresses",
   );
   const identity = authsuIdentity(authsuSignIn(f.env, f.request("/")), {
     sub: "u",
@@ -335,7 +337,12 @@ test("an authsu that refuses, fails or answers badly ends the sign-in without a 
     [json(400, { error: "invalid_client" }), 502, "authsu_protocol_error"],
     [json(200, { ...ok, token_type: "mac" }), 502, "authsu_protocol_error"],
     [json(200, { ...ok, expires_in: 0 }), 502, "authsu_protocol_error"],
-    [json(200, ok), 502, "authsu_protocol_error"],
+    [json(200, { ...ok, refresh_token: "refresh" }), 502, "authsu_protocol_error"],
+    ...[undefined, "", "  "].map((refresh_token) => [
+      json(200, { ...ok, id_token: "unused", refresh_token }),
+      502,
+      "authsu_protocol_error",
+    ]),
     [(req, res) => res.writeHead(200).end("not json"), 502, "authsu_protocol_error"],
     [
       (req, res) => res.writeHead(302, { location: "https://evil.example/" }).end(),
@@ -385,6 +392,7 @@ test("an ID token that fails any check signs nobody in", async (t) => {
         access_token: "a",
         token_type: "Bearer",
         expires_in: 900,
+        refresh_token: "refresh",
         id_token: forged,
       }),
     );
@@ -397,22 +405,14 @@ test("the session renews with the refresh token, which rotates once only", async
   const started = await begin(f);
   const done = await callback(f, await throughAuthsu(started.authorize), started.cookie);
   const cookie = setCookie(done, SERVER_SESSION_COOKIE);
-  const provider = authsuSessionProvider(f.env, f.request("/"));
   // Make the proof due, then check the session as the gateway does.
   f.env.DB.sqlite
     .prepare("UPDATE oidc_server_sessions SET access_expires_at = ?")
     .run(Math.floor(Date.now() / 1000) + 5);
-  const status = await serverOidcSessionStatus(
-    f.request("/api/auth/session", { cookie }),
-    f.env,
-    async () => {},
-    {
-      provider,
-    },
-  );
+  const status = await worker.fetch(f.request("/api/auth/session", { cookie }), f.env);
   assert.equal(status.status, 200);
   const body = await status.json();
-  assert.ok(body.session);
+  assert.ok(body.identity);
   const refreshes = f.authsu.exchanges().filter((e) => e.grant_type === "refresh_token");
   assert.equal(refreshes.length, 1);
   assert.equal(refreshes[0].client_id, `${f.origin}${AUTHSU_CLIENT_PATH}`);
@@ -426,20 +426,14 @@ test("each renewal spends the token the last one returned", async (t) => {
   const started = await begin(f);
   const done = await callback(f, await throughAuthsu(started.authorize), started.cookie);
   const cookie = setCookie(done, SERVER_SESSION_COOKIE);
-  const provider = authsuSessionProvider(f.env, f.request("/"));
   const due = () =>
     f.env.DB.sqlite
       .prepare("UPDATE oidc_server_sessions SET access_expires_at = ?, retry_after = 0")
       .run(Math.floor(Date.now() / 1000) + 5);
   const renew = async () => {
     due();
-    const status = await serverOidcSessionStatus(
-      f.request("/api/auth/session", { cookie }),
-      f.env,
-      async () => {},
-      { provider },
-    );
-    return (await status.json()).session;
+    const status = await worker.fetch(f.request("/api/auth/session", { cookie }), f.env);
+    return (await status.json()).identity;
   };
   assert.ok(await renew());
   assert.ok(await renew(), "the second renewal presents the token the first one returned");
@@ -458,15 +452,8 @@ test("a session ends at its next renewal once authsu ends the grant", async (t) 
   f.env.DB.sqlite
     .prepare("UPDATE oidc_server_sessions SET access_expires_at = ?")
     .run(Math.floor(Date.now() / 1000) + 5);
-  const status = await serverOidcSessionStatus(
-    f.request("/api/auth/session", { cookie }),
-    f.env,
-    async () => {},
-    {
-      provider: authsuSessionProvider(f.env, f.request("/")),
-    },
-  );
-  assert.equal((await status.json()).session, null);
+  const status = await worker.fetch(f.request("/api/auth/session", { cookie }), f.env);
+  assert.equal((await status.json()).identity, null);
   assert.equal(f.env.DB.sqlite.prepare("SELECT * FROM oidc_server_sessions").all().length, 0);
 });
 
@@ -492,14 +479,9 @@ test("a renewal keeps the name authsu gave at sign-in, since it sends no ID toke
   f.env.DB.sqlite
     .prepare("UPDATE oidc_server_sessions SET access_expires_at = ?, retry_after = 0")
     .run(Math.floor(Date.now() / 1000) + 5);
-  const status = await serverOidcSessionStatus(
-    f.request("/api/auth/session", { cookie }),
-    f.env,
-    async () => {},
-    { provider: authsuSessionProvider(f.env, f.request("/")) },
-  );
+  const status = await worker.fetch(f.request("/api/auth/session", { cookie }), f.env);
   const body = await status.json();
-  assert.equal(body.session.display_name, "Ada");
+  assert.equal(body.identity.displayName, "Ada");
   assert.equal(f.authsu.exchanges().filter((e) => e.grant_type === "refresh_token").length, 1);
   // The renewed session still names the person, not their principal.
   const renewed = await sessionOf(f, {
@@ -536,9 +518,23 @@ test("a renewal whose ID token names another person ends the session", async (t)
   const grant = await provider.refresh(bundle);
   assert.equal(grant.bundle.refreshToken, "susu_rt_next");
   assert.equal(grant.identity.principal, `user:authsu:${encodeURIComponent(person.id)}`);
+  // Older sessions have no stored nonce. New sessions may accept the original
+  // nonce or its omission, and all sessions reject a nonce they cannot match.
+  const nonce = "n".repeat(43);
+  for (const [held, returned, accepts] of [
+    [nonce, nonce, true],
+    [nonce, undefined, true],
+    [nonce, "other", false],
+    [undefined, nonce, false],
+  ]) {
+    f.authsu.respond(answer(token({ sub: person.id, nonce: returned })));
+    const result = provider.refresh({ ...bundle, nonce: held });
+    if (accepts) assert.equal((await result).bundle.nonce, held);
+    else await assert.rejects(result, ServerSessionGrantRejected);
+  }
   // Another person's token is refused as an identity, not retried as an outage.
   f.authsu.respond(answer(token({ sub: "someone-else" })));
-  await assert.rejects(provider.refresh(bundle), { name: "AuthError", status: 403 });
+  await assert.rejects(provider.refresh(bundle), ServerSessionGrantRejected);
   // A refresh with no ID token names the person the session already holds.
   f.authsu.respond(answer(undefined));
   assert.equal((await provider.refresh(bundle)).identity.principal, grant.identity.principal);
@@ -582,13 +578,75 @@ test("a deployment's authsu address must be a bare https origin", async (t) => {
     authsuSignIn(
       {
         ...f.env,
-        PAGES_AUTHSU_URL: "https://auth.susu.dev",
-        NOTEBOOK_CLOUD_PUBLIC_ORIGIN: "https://app.susu.dev",
+        PAGES_AUTHSU_URL: "https://auth.example.test",
+        NOTEBOOK_CLOUD_PUBLIC_ORIGIN: "https://pages.example.test",
       },
       f.request("/"),
     ).clientId,
-    "https://app.susu.dev/oauth/client.json",
+    "https://pages.example.test/oauth/client.json",
   );
+});
+
+test("an authsu deployment uses one provider for browser sign-in and account capabilities", () => {
+  for (const other of [
+    { PAGES_KILO_APP_URL: "https://kilo.example" },
+    { PAGES_TAILSCALE_LOGINS: "member@example.test" },
+  ]) {
+    const env = { PAGES_AUTHSU_URL: "https://auth.example.test", ...other };
+    assert.throws(() => identityProvider(env), /Choose one Pages sign-in provider/);
+    assert.throws(
+      () => browserSessionProvider(env, new Request("https://pages.example.test")),
+      /Choose one Pages sign-in provider/,
+    );
+    assert.throws(() => organizationDirectory(env), /Choose one Pages sign-in provider/);
+  }
+});
+
+test("the callback spends its verifier only for the issuer and client that started sign-in", async (t) => {
+  for (const change of [
+    { PAGES_AUTHSU_URL: "https://other.example.test" },
+    { PAGES_AUTHSU_RESOURCE: "https://different.example.test/" },
+    { PAGES_AUTHSU_PRINCIPAL_NAMESPACE: "user:different" },
+  ]) {
+    const f = await fixture(t);
+    const started = await begin(f);
+    const address = new URL(await throughAuthsu(started.authorize));
+    address.searchParams.delete("iss");
+    Object.assign(f.env, change);
+    assert.equal((await callback(f, address.href, started.cookie)).status, 400);
+    assert.equal(f.authsu.exchanges().length, 0);
+  }
+});
+
+test("a sealed authsu refresh bundle belongs to its client, resource and namespace", async (t) => {
+  const f = await fixture(t, { PAGES_AUTHSU_PRINCIPAL_NAMESPACE: "user:custom" });
+  const config = authsuSignIn(f.env, f.request("/"));
+  const provider = authsuSessionProvider(f.env, f.request("/"));
+  const client = {
+    clientId: config.clientId,
+    resource: config.resource,
+    namespace: config.namespace,
+  };
+  for (const changed of [
+    { clientId: "https://other.example/client.json" },
+    { resource: "https://other.example" },
+    { namespace: "user:other" },
+  ]) {
+    await assert.rejects(
+      provider.refresh({
+        kind: "authsu",
+        issuer: config.issuer,
+        subject: person.id,
+        refreshToken: "r",
+        client: { ...client, ...changed },
+      }),
+      ServerSessionGrantRejected,
+    );
+  }
+  assert.equal(f.authsu.exchanges().length, 0);
+  const started = await begin(f);
+  const completed = await callback(f, await throughAuthsu(started.authorize), started.cookie);
+  assert.equal((await sessionOf(f, completed)).principal, "user:custom:" + person.id);
 });
 
 test("the client document names one public client and the one callback", async (t) => {
@@ -625,15 +683,16 @@ test("only GET reaches the sign-in routes", async (t) => {
 });
 
 test("the Pages provider description for authsu holds what the guide and connect page read", () => {
-  const provider = identityProvider({ PAGES_AUTHSU_URL: "https://auth.susu.dev" });
+  const provider = identityProvider({ PAGES_AUTHSU_URL: "https://auth.example.test" });
   assert.equal(provider.id, "authsu");
+  assert.equal(provider.label, "Susu");
   assert.equal(provider.apiKey, null);
   assert.deepEqual(provider.companyDomains, []);
   assert.equal(provider.organizations, true);
   assert.equal(provider.verifiedEmail, false);
 });
 
-test("an authsu deployment renews a session through authsu, and serves no OAuth authorize route", async (t) => {
+test("an expired authsu session renews through authsu, not generic OIDC", async (t) => {
   const f = await fixture(t);
   const started = await begin(f);
   const done = await callback(f, await throughAuthsu(started.authorize), started.cookie);
@@ -641,61 +700,45 @@ test("an authsu deployment renews a session through authsu, and serves no OAuth 
   f.env.DB.sqlite
     .prepare("UPDATE oidc_server_sessions SET access_expires_at = ?, retry_after = 0")
     .run(Math.floor(Date.now() / 1000) + 5);
-  // Tokens for /mcp come from authsu itself (authsu-resource.mjs), so Pages
-  // answers no authorization request and never reaches the session check.
-  const authorize = await handleOAuth(
-    f.request(
-      "/oauth/authorize?" +
-        new URLSearchParams({
-          response_type: "code",
-          client_id: "pages-kilo",
-          redirect_uri: "http://127.0.0.1:19876/mcp/oauth/callback",
-          resource: `${f.origin}/mcp`,
-          code_challenge: "a".repeat(43),
-          code_challenge_method: "S256",
-          state: "s",
-        }),
-      { cookie },
-    ),
-    f.env,
-    { waitUntil() {} },
-    () => browserSessionProvider(f.env, f.request("/")),
-  );
-  assert.equal(authorize.status, 404);
-  assert.equal(f.authsu.exchanges().filter((e) => e.grant_type === "refresh_token").length, 0);
-  // The browser session still renews through authsu, with the provider the
-  // gateway selects, never through a generic OIDC issuer this deployment lacks.
-  const renewed = await serverOidcSessionStatus(
-    f.request("/api/auth/session", { cookie }),
-    f.env,
-    async () => {},
-    { provider: browserSessionProvider(f.env, f.request("/")) },
-  );
-  assert.equal(renewed.ok, true);
+  // Without the authsu provider the session check reaches for an OIDC issuer
+  // this deployment doesn't have and answers 503.
+  const response = await worker.fetch(f.request("/api/auth/session", { cookie }), f.env);
+  const text = await response.clone().text();
+  assert.doesNotMatch(text, /renewal is temporarily unavailable/);
+  assert.notEqual(response.status, 503, text);
   assert.equal(f.authsu.exchanges().filter((e) => e.grant_type === "refresh_token").length, 1);
 });
 
-test("a key set that can't be fetched during a renewal doesn't end the session", async (t) => {
+test("Pages serves no authorization server under authsu: authsu issues the MCP tokens", async (t) => {
+  const f = await fixture(t);
+  for (const path of [
+    "/oauth/authorize",
+    "/oauth/token",
+    "/oauth/register",
+    "/oauth/revoke",
+    "/.well-known/oauth-authorization-server",
+  ]) {
+    const response = await handleOAuth(
+      f.request(path),
+      f.env,
+      { waitUntil() {} },
+      () => browserSessionProvider(f.env, f.request("/")),
+    );
+    assert.equal(response.status, 404, path);
+  }
+});
+
+test("an unavailable token endpoint during a renewal doesn't end the session", async (t) => {
   const f = await fixture(t);
   const started = await begin(f);
   const done = await callback(f, await throughAuthsu(started.authorize), started.cookie);
   const cookie = setCookie(done, SERVER_SESSION_COOKIE);
   f.env.DB.sqlite
     .prepare("UPDATE oidc_server_sessions SET access_expires_at = ?, retry_after = 0")
-    .run(Math.floor(Date.now() / 1000) + 5);
-  // An ID token signed by a key authsu doesn't publish is a failed check;
-  // simulate an outage instead by pointing renewal at a closed port.
-  const provider = authsuSessionProvider(f.env, f.request("/"), async (url, init) => {
-    if (String(url).endsWith("/oauth/token")) throw new TypeError("network down");
-    return fetch(url, init);
-  });
-  await assert
-    .rejects(() =>
-      serverOidcSessionStatus(f.request("/api/auth/session", { cookie }), f.env, async () => {}, {
-        provider,
-      }),
-    )
-    .catch(() => {});
+    .run(Math.floor(Date.now() / 1000) - 1);
+  f.authsu.respond((_req, res) => res.writeHead(503).end());
+  const status = await worker.fetch(f.request("/api/auth/session", { cookie }), f.env);
+  assert.equal(status.status, 503);
   assert.equal(
     f.env.DB.sqlite.prepare("SELECT count(*) AS n FROM oidc_server_sessions").get().n,
     1,
@@ -743,12 +786,7 @@ const dueForRenewal = (f) =>
     .run(Math.floor(Date.now() / 1000) + 5);
 async function renew(f, cookie) {
   dueForRenewal(f);
-  const status = await serverOidcSessionStatus(
-    f.request("/api/auth/session", { cookie }),
-    f.env,
-    async () => {},
-    { provider: authsuSessionProvider(f.env, f.request("/")) },
-  );
+  const status = await worker.fetch(f.request("/api/auth/session", { cookie }), f.env);
   return status.json();
 }
 
@@ -800,6 +838,7 @@ test("the organization id is kept in the sealed session bundle and never in the 
   assert.doesNotMatch(JSON.stringify(row.session_json), new RegExp(orgId));
   const bundle = await openServerSecret(f.env, row.sealed, `session:${row.id}:${row.context}`);
   assert.equal(bundle.profile.oid, orgId);
+  assert.equal(bundle.nonce, f.authsu.authorizations()[0].nonce);
   // No name is kept either: authsu's token carries only the id.
   assert.equal("orgName" in bundle.profile, false);
   assert.equal("accessToken" in bundle, false, "the access token is never stored");
@@ -819,7 +858,7 @@ test("a renewal, which brings no ID token, keeps the organization and renews its
     .get();
   clock += 20 * 60 * 1000;
   resetMembershipCache();
-  assert.ok((await renew(f, cookie)).session);
+  assert.ok((await renew(f, cookie)).identity);
   const after = f.env.DB.sqlite
     .prepare("SELECT verified_at_ms FROM pages_organization_memberships")
     .get();
@@ -827,6 +866,87 @@ test("a renewal, which brings no ID token, keeps the organization and renews its
   const identity = await authenticate(f.request("/", { cookie }), f.env);
   assert.deepEqual(leaseNames(identity), [{ id: orgId, name: AUTHSU_ORGANIZATION_NAME }]);
   assert.equal(f.authsu.exchanges().filter((e) => e.grant_type === "refresh_token").length, 1);
+});
+
+test("a membership write outage preserves the rotated grant and the previous evidence expiry", async (t) => {
+  const f = await fixture(t);
+  const cookie = await signInWithOrg(f);
+  const sql = f.env.DB.sqlite;
+  const evidence = () =>
+    sql.prepare("SELECT verified_at_ms FROM pages_organization_memberships").get().verified_at_ms;
+  const expired = Date.now() - (organizationDirectory(f.env).evidenceSeconds + 5) * 1000;
+  sql.prepare("UPDATE pages_organization_memberships SET verified_at_ms = ?").run(expired);
+  sql.exec(`CREATE TRIGGER unavailable BEFORE INSERT ON pages_organization_memberships
+    BEGIN SELECT RAISE(FAIL, 'membership write unavailable'); END`);
+  assert.equal((await renew(f, cookie)).identity.principal, principalFor(person));
+  assert.equal(evidence(), expired);
+  assert.deepEqual(leaseNames(await authenticate(f.request("/", { cookie }), f.env)), []);
+
+  sql.exec("DROP TRIGGER unavailable");
+  assert.equal((await renew(f, cookie)).identity.principal, principalFor(person));
+  assert.ok(evidence() > expired);
+  assert.deepEqual(leaseNames(await authenticate(f.request("/", { cookie }), f.env)), [
+    { id: orgId, name: AUTHSU_ORGANIZATION_NAME },
+  ]);
+  const spent = f.authsu.exchanges().filter((exchange) => exchange.grant_type === "refresh_token");
+  assert.equal(spent.length, 2);
+  assert.notEqual(spent[0].refresh_token, spent[1].refresh_token);
+});
+
+test("a changed or removed membership that cannot be stored ends the renewing session", async (t) => {
+  const f = await fixture(t);
+  for (const next of ["different", undefined]) {
+    const cookie = await signInWithOrg(f);
+    const now = Math.floor(Date.now() / 1000);
+    f.authsu.respond((_req, res) =>
+      res.writeHead(200, { "content-type": "application/json" }).end(
+        JSON.stringify({
+          token_type: "Bearer",
+          access_token: "a",
+          refresh_token: "rotated",
+          expires_in: 900,
+          id_token: f.authsu.sign({
+            iss: f.authsu.origin,
+            aud: f.origin + AUTHSU_CLIENT_PATH,
+            sub: person.id,
+            iat: now,
+            exp: now + 300,
+            oid: next,
+          }),
+        }),
+      ),
+    );
+    f.env.DB.sqlite.exec(`CREATE TRIGGER unavailable BEFORE INSERT ON pages_organization_memberships
+      BEGIN SELECT RAISE(FAIL, 'membership write unavailable'); END`);
+    assert.equal((await renew(f, cookie)).identity, null);
+    assert.equal(
+      f.env.DB.sqlite.prepare("SELECT count(*) AS n FROM oidc_server_sessions").get().n,
+      0,
+    );
+    f.env.DB.sqlite.exec("DROP TRIGGER unavailable");
+  }
+});
+
+test("a successful rotation with no usable replacement ends the spent grant", async (t) => {
+  const f = await fixture(t);
+  for (const refresh_token of [undefined, "", "  "]) {
+    const cookie = await signInWithOrg(f);
+    f.authsu.respond((_req, res) =>
+      res.writeHead(200, { "content-type": "application/json" }).end(
+        JSON.stringify({
+          token_type: "Bearer",
+          access_token: "a",
+          expires_in: 900,
+          refresh_token,
+        }),
+      ),
+    );
+    assert.equal((await renew(f, cookie)).identity, null);
+    assert.equal(
+      f.env.DB.sqlite.prepare("SELECT count(*) AS n FROM oidc_server_sessions").get().n,
+      0,
+    );
+  }
 });
 
 test("a Pages OAuth agent holds its person's organization from the evidence, with no field in its grant", async (t) => {
@@ -913,4 +1033,25 @@ test("a person's evidence ends with the evidence window, and a lease never outli
   const stale = { ...identity, expiresAt: clock + 60_000 };
   assert.deepEqual(await organizationLeases(f.env, stale, clock), []);
   assert.deepEqual(await organizationProof(f.env, stale, [orgId], clock), { [orgId]: "expired" });
+});
+
+test("private home starts sign-in for guests and opens Pages for a returning session", async (t) => {
+  const f = await fixture(t);
+  const env = { ...f.env, PAGES_SIGNED_OUT_HOME: "sign-in" };
+  const visit = (cookie) =>
+    worker.fetch(
+      new Request(f.origin + "/", {
+        headers: { accept: "text/html", ...(cookie ? { cookie } : {}) },
+      }),
+      env,
+    );
+  const guest = await visit();
+  assert.equal(guest.status, 302);
+  assert.equal(guest.headers.get("location"), "/api/auth/login?return_to=%2Fpages");
+  assert.match(guest.headers.get("cache-control"), /no-store/);
+  const started = await begin(f);
+  const completed = await callback(f, await throughAuthsu(started.authorize), started.cookie);
+  const returning = await visit(setCookie(completed, SERVER_SESSION_COOKIE));
+  assert.equal(returning.status, 302);
+  assert.equal(returning.headers.get("location"), "/pages");
 });

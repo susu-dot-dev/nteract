@@ -129,7 +129,7 @@ import {
   verifyAssetUpload,
 } from "./asset-uploads.mjs";
 import { sessionStoreReady } from "./isolate-setup.mjs";
-import { startingPage } from "./starting-page.mjs";
+import { isBrowserNavigation, startingPage } from "./starting-page.mjs";
 import {
   browserSessionProvider,
   handleProviderDocument,
@@ -1713,12 +1713,30 @@ const gateway = {
         return agentGuideResponse(request, env);
       if (url.pathname === "/health")
         return json({ ok: true, prototype: "pages-celld-native", ...buildAdvertisement() });
+      // Only a browser opening the bare home URL should enter the sign-in flow.
+      const signInHome =
+        env.PAGES_SIGNED_OUT_HOME === "sign-in" &&
+        request.method === "GET" &&
+        url.pathname === "/" &&
+        !url.search &&
+        isBrowserNavigation(request);
       try {
-        await sessionStoreReady(request, env);
+        await sessionStoreReady(request, env, signInHome);
       } catch (error) {
         if (!ADMISSION_ROUTES.includes(url.pathname)) throw error;
         if ((error.status ?? 500) >= 500) logFailure(error, "gateway");
         return admissionErrorResponse(error, { stage: "gateway" });
+      }
+      if (signInHome) {
+        const session = await loadServerSession(env, request, Math.floor(Date.now() / 1000));
+        return new Response(null, {
+          status: 302,
+          headers: {
+            Location: session ? "/pages" : "/api/auth/login?return_to=%2Fpages",
+            "Cache-Control": "private, no-store",
+            Vary: "Accept, Cookie, Authorization, Sec-Fetch-Mode",
+          },
+        });
       }
       const providerDocument = handleProviderDocument(request, env);
       if (providerDocument) return providerDocument;
