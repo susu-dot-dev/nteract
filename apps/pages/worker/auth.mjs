@@ -11,6 +11,16 @@ import { clientProvenance } from "./client-provenance.mjs";
 import { REVISION_PATTERN } from "./revisions.mjs";
 import { kiloIdentity } from "./kilo-config.mjs";
 import { kiloToken, kiloTokenAccount } from "./kilo-token.mjs";
+import { authsuIdentity } from "./authsu-config.mjs";
+import {
+  AUTHSU_READ_SCOPE,
+  AUTHSU_WRITE_SCOPE,
+  AuthsuIntrospectionUnavailable,
+  authsuResource,
+  introspectAccessToken,
+  isAuthsuAccessToken,
+} from "./authsu-resource.mjs";
+import { recordOrganization } from "./authsu-signin.mjs";
 import { tailscalePrincipalAllowed } from "./tailscale-config.mjs";
 import {
   organizationDirectory,
@@ -261,6 +271,94 @@ export async function withDomainAccess(identity, env) {
   });
 }
 
+/** The identity of a request carrying an authsu access token, or a refusal.
+ * Limited to the MCP routes, like a Pages OAuth token: no sync socket, no
+ * browser route and no raw asset read. */
+async function authenticateAuthsuToken(request, env, authsu, token, driver, agent, assertions) {
+  const timing = timingFor(request);
+  if (!onAgentRoute(request))
+    throw withAdmissionReason(
+      new HttpError(403, "This credential is limited to Pages MCP"),
+      "credential_scope",
+    );
+  let answer;
+  try {
+    answer = await timing.measure("auth_session", () => introspectAccessToken(authsu, token));
+  } catch (error) {
+    if (!(error instanceof AuthsuIntrospectionUnavailable)) throw error;
+    void logAuthEvent({
+      action: "oauth.token_refused",
+      credential: "oauth",
+      reason: "authsu_unavailable",
+    });
+    throw withAdmissionReason(
+      Object.assign(new Error("Susu sign-in is unavailable. Retry the request."), {
+        status: 503,
+        code: "sign_in_unavailable",
+        retryable: true,
+      }),
+      "credential_unverified",
+    );
+  }
+  if (!answer.active) {
+    void logAuthEvent({
+      action: "oauth.token_refused",
+      credential: "oauth",
+      reason: "invalid_token",
+    });
+    throw withAdmissionReason(
+      new HttpError(401, "Reconnect your Pages client", "oauth_invalid_token"),
+      "credential_invalid",
+    );
+  }
+  if (!answer.scopes.has(AUTHSU_READ_SCOPE) && !answer.scopes.has(AUTHSU_WRITE_SCOPE))
+    throw withAdmissionReason(
+      new HttpError(403, "Pages read permission is required", "oauth_insufficient_scope"),
+      "credential_scope",
+    );
+  // Sharing is the person's, never an agent's: authsu defines no sharing scope,
+  // so a token from it never carries `canShare`.
+  const identity = authsuIdentity({ namespace: authsu.namespace }, { sub: answer.subject });
+  // Organization evidence follows the person, whichever credential they
+  // arrived with (organization-memberships.mjs). A failed write is an outage:
+  // the request is retried and nothing is admitted without it.
+  try {
+    await recordOrganization(env, identity, answer.organizationId, Date.now());
+  } catch {
+    throw withAdmissionReason(
+      Object.assign(new Error("Susu sign-in is unavailable. Retry the request."), {
+        status: 503,
+        code: "sign_in_unavailable",
+        retryable: true,
+      }),
+      "credential_unverified",
+    );
+  }
+  return accountAccess(
+    request,
+    {
+      principal: identity.principal,
+      // authsu's introspection names no person, so the principal stands in.
+      displayName: identity.principal,
+      accountDisplayName: null,
+      driver:
+        request.headers.has("x-pages-driver") || new URL(request.url).searchParams.has("driver")
+          ? bearerDriver(driver)
+          : oauthDriverName(answer.clientId ?? ""),
+      ...(agent && { agent }),
+      ...assertions,
+      ...(await mcpSession(request, identity.principal)),
+      canWrite: answer.scopes.has(AUTHSU_WRITE_SCOPE),
+      canShare: false,
+      credentialKind: "oauth",
+      namespace: authsu.namespace,
+      // authsu doesn't verify addresses, so there is no email proof to carry.
+      expiresAt: answer.expiresAt,
+    },
+    env,
+  );
+}
+
 /** The caller's identity from its credential. On a request the gateway
  * times (server-timing.mjs) this is `auth`: checking the credential is
  * `auth_session` and reading its audience leases is `auth_account`. */
@@ -356,6 +454,12 @@ async function authenticateRequest(request, env) {
         env,
       );
     }
+    // A token authsu issued for `/mcp`. Pages can't read it, so it asks authsu
+    // on every request (authsu-resource.mjs); revoking the grant ends access at
+    // once. Only the shape is checked here: authsu decides the rest.
+    const authsu = isAuthsuAccessToken(token) ? authsuResource(env, request) : null;
+    if (authsu)
+      return authenticateAuthsuToken(request, env, authsu, token, driver, agent, requestAssertions);
     // Tested after the prefixes Pages issues, which no JWT carries. A Kilo
     // deployment has no API keys, so no bearer below is shadowed.
     const kilo = kiloToken(env, request, token);

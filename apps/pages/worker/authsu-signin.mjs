@@ -392,7 +392,7 @@ async function grantFrom(env, config, tokens, { nonce, subject, expiresInCap }) 
  * lease for it (organization-memberships.mjs). An account authsu named no
  * organization for records none. A failed write is the caller's to handle:
  * a session over a missing record would read an older listing. */
-async function recordOrganization(env, identity, organizationId, sentAt) {
+export async function recordOrganization(env, identity, organizationId, sentAt) {
   const directory = organizationDirectory(env);
   if (!directory) return;
   const { organizations, credential, capabilities } = directory.memberships({ organizationId });

@@ -1,6 +1,7 @@
 import { pagePath, readPageRoute } from "./shared/routes.mjs";
 import { hasNonce } from "./model/nonce.mjs";
 import { pagesPublicOrigin } from "./agent-guide.mjs";
+import { AUTHSU_READ_SCOPE, AUTHSU_WRITE_SCOPE } from "./worker/authsu-resource.mjs";
 import { PRODUCT_NAME } from "./shared/product.mjs";
 import { HIGHLIGHT_COLORS, MARK_NAMES, formatAddSchema } from "./model/marks.mjs";
 import { SETTABLE_ATTRS, retypeTargets } from "./model/node-registry.mjs";
@@ -1103,6 +1104,12 @@ const securityHeaders = (response) => {
  * Everything else, `initialize` first, is served under the negotiated legacy
  * revision with JSON responses.
  */
+/** The scopes authsu defines for the Pages MCP resource that satisfy a tool
+ * whose Pages scopes are `scopes`: read for a read-only tool, write for any
+ * other. authsu has no sharing scope, so none is named for one. */
+const authsuScopesFor = (scopes) =>
+  scopes.includes("pages:write") ? [AUTHSU_READ_SCOPE, AUTHSU_WRITE_SCOPE] : [AUTHSU_READ_SCOPE];
+
 export async function handleMcp(request, invoke, env, { onInitialize } = {}) {
   if (request.method !== "POST")
     return new Response(null, { status: 405, headers: { Allow: "POST" } });
@@ -1244,8 +1251,10 @@ export async function handleMcp(request, invoke, env, { onInitialize } = {}) {
           : refusal(result.status, received);
         // Only our credential errors can request account reauthorization. A Page
         // ACL denial cannot be repaired by granting broader OAuth scopes.
+        const bearer = request.headers.get("authorization") ?? "";
+        const authsuToken = /^Bearer susu_at_\S+$/i.test(bearer);
         const oauthError =
-          /^Bearer pages_\S+$/i.test(request.headers.get("authorization") ?? "") &&
+          (authsuToken || /^Bearer pages_\S+$/i.test(bearer)) &&
           (result.status === 401 && body.code === "oauth_invalid_token"
             ? "invalid_token"
             : result.status === 403 && body.code === "oauth_insufficient_scope"
@@ -1254,7 +1263,7 @@ export async function handleMcp(request, invoke, env, { onInitialize } = {}) {
         const authMeta = oauthError
           ? {
               "mcp/www_authenticate": [
-                `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp", error="${oauthError}", error_description="${oauthError === "invalid_token" ? "Reconnect your Pages account to continue" : "Allow the requested Pages permissions to continue"}", scope="${descriptor.securitySchemes[0].scopes.join(" ")}"`,
+                `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp", error="${oauthError}", error_description="${oauthError === "invalid_token" ? "Reconnect your Pages account to continue" : "Allow the requested Pages permissions to continue"}", scope="${(authsuToken ? authsuScopesFor(descriptor.securitySchemes[0].scopes) : descriptor.securitySchemes[0].scopes).join(" ")}"`,
               ],
             }
           : undefined;

@@ -15,6 +15,7 @@ import {
   OAuthStoreError,
 } from "./oauth-store.mjs";
 import { browserSessionOptions } from "./browser-account.mjs";
+import { authsuResource, AUTHSU_MCP_SCOPES } from "./authsu-resource.mjs";
 import { logAuthEvent } from "./auth-events.mjs";
 import { holdUntilSettled } from "./request-hold.mjs";
 import { forgetServerAppSession } from "./session-memo.mjs";
@@ -45,6 +46,10 @@ export const OAUTH_ROUTES = new Set([
   "/oauth/authorize",
   "/oauth/token",
   "/oauth/revoke",
+]);
+const PROTECTED_RESOURCE_ROUTES = new Set([
+  "/.well-known/oauth-protected-resource",
+  "/.well-known/oauth-protected-resource/mcp",
 ]);
 const escape = (value) =>
   String(value).replace(
@@ -102,8 +107,22 @@ function methodResponse(allow) {
   return response(null, { status: 405, headers: { Allow: allow } });
 }
 
+/** RFC 9728 metadata for `/mcp`. On a deployment that signs in with authsu
+ * the authorization server is authsu: clients take their token from it for
+ * this resource, and Pages only checks it (authsu-resource.mjs). Elsewhere
+ * Pages is its own authorization server. */
 export function oauthProtectedResourceMetadata(env) {
   const origin = pagesPublicOrigin(env);
+  const authsu = authsuResource(env, { url: origin + "/" });
+  if (authsu)
+    return {
+      resource: authsu.resource,
+      authorization_servers: [authsu.issuer],
+      scopes_supported: [...AUTHSU_MCP_SCOPES],
+      bearer_methods_supported: ["header"],
+      resource_name: "Pages",
+      resource_documentation: origin + "/connect",
+    };
   return {
     resource: origin + "/mcp",
     authorization_servers: [origin],
@@ -500,6 +519,10 @@ export async function handleOAuth(request, env, ctx, sessionProvider) {
       ? json({ error: "not_found" }, 404)
       : null;
   }
+  // authsu issues and revokes the tokens for `/mcp`, so Pages serves none of
+  // an authorization server's endpoints and its metadata names none.
+  if (!PROTECTED_RESOURCE_ROUTES.has(url.pathname) && authsuResource(env, request))
+    return json({ error: "not_found" }, 404);
   const context = {};
   try {
     if (request.url.length > MAX_INPUT_BYTES)

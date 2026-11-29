@@ -1,5 +1,6 @@
 // Node-only loopback fake of the authsu routes Pages signs in through: OpenID
-// discovery, the key set, the authorize endpoint and the token endpoint.
+// discovery, the key set, the authorize endpoint and the token endpoint. It
+// also answers introspection, which Pages calls for an MCP access token.
 //
 // It follows authsu's contract (docs/oauth_design.md in that repository), not
 // a looser one: the client is a metadata document it fetches and whose
@@ -38,7 +39,11 @@ export async function startLocalAuthsu({ port = 0, now = Date.now, accessSeconds
   let origin = "";
   let rewriteClaims = null;
   let override = null;
+  let introspectOverride = null;
   const revoked = new Set();
+  // Access tokens `mcpToken` minted, by token: what introspection answers.
+  const accessTokens = new Map();
+  const introspections = [];
 
   const issue = (grant, { withIdToken }) => {
     const at = Math.floor(now() / 1000);
@@ -75,6 +80,7 @@ export async function startLocalAuthsu({ port = 0, now = Date.now, accessSeconds
         issuer: origin,
         authorization_endpoint: `${origin}/oauth/authorize`,
         token_endpoint: `${origin}/oauth/token`,
+        introspection_endpoint: `${origin}/oauth/introspect`,
         jwks_uri: `${origin}/.well-known/jwks.json`,
         response_types_supported: ["code"],
         grant_types_supported: ["authorization_code", "refresh_token"],
@@ -158,6 +164,44 @@ export async function startLocalAuthsu({ port = 0, now = Date.now, accessSeconds
       }
       return send(res, 400, { error: "unsupported_grant_type" });
     }
+    // RFC 7662 as authsu serves it: no caller authentication, a form body with
+    // `token` and `resource`, and one `{"active":false}` for every token that
+    // is not a live access token issued for exactly that resource.
+    if (req.method === "POST" && url.pathname === "/oauth/introspect") {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const form = new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
+      introspections.push({ ...Object.fromEntries(form), headers: { ...req.headers } });
+      if (!form.get("token") || !form.get("resource"))
+        return send(res, 400, { error: "invalid_request" });
+      if (introspectOverride) {
+        const fn = introspectOverride;
+        introspectOverride = null;
+        return fn(req, res);
+      }
+      const live = accessTokens.get(form.get("token"));
+      if (
+        !live ||
+        live.resource !== form.get("resource") ||
+        live.revoked ||
+        revoked.has(live.account.id) ||
+        live.expiresAt <= Math.floor(now() / 1000)
+      )
+        return send(res, 200, { active: false });
+      return send(res, 200, {
+        active: true,
+        scope: live.scope,
+        client_id: live.clientId,
+        token_type: "Bearer",
+        exp: live.expiresAt,
+        iat: live.issuedAt,
+        sub: live.account.id,
+        agent_id: live.agentId,
+        aud: live.resource,
+        iss: origin,
+        ...(live.account.orgId ? { oid: live.account.orgId } : {}),
+      });
+    }
     return send(res, 404, { error: "not_found" });
   });
   await new Promise((resolve) => server.listen(port, "127.0.0.1", resolve));
@@ -180,6 +224,44 @@ export async function startLocalAuthsu({ port = 0, now = Date.now, accessSeconds
     respond(fn) {
       override = fn;
     },
+    /** Issues an access token for `resource`, as authsu's token endpoint
+     * would after a client's own authorization. Returns the token; `revoke`
+     * on the result ends just this one. */
+    mcpToken(
+      who,
+      {
+        resource,
+        scope = "mcp:read mcp:write",
+        clientId = "https://client.example/oauth/client.json",
+        agentId = "agent-1",
+        seconds = accessSeconds,
+      } = {},
+    ) {
+      const issuedAt = Math.floor(now() / 1000);
+      const token = `susu_at_${randomBytes(32).toString("base64url")}`;
+      const live = {
+        account: who,
+        resource,
+        scope,
+        clientId,
+        agentId,
+        issuedAt,
+        expiresAt: issuedAt + seconds,
+        revoked: false,
+      };
+      accessTokens.set(token, live);
+      return {
+        token,
+        revoke() {
+          live.revoked = true;
+        },
+      };
+    },
+    /** Replaces the next introspection answer with `fn(req, res)`. */
+    respondIntrospection(fn) {
+      introspectOverride = fn;
+    },
+    introspections: () => introspections.slice(),
     exchanges: () => exchanges.slice(),
     authorizations: () => authorizations.slice(),
     jwk,
