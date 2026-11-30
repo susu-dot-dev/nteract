@@ -44,11 +44,12 @@ const strings = (value, keys) =>
   Object.fromEntries(
     keys.filter((key) => typeof value?.[key] === "string").map((key) => [key, value[key]]),
   );
-/** What the writing client said about itself, when the author holds it:
- * `{ name?, model? }`. Never verified identity. */
-function agentLabels(agent) {
-  const labels = strings(agent, ["name", "model"]);
-  return Object.keys(labels).length ? { agent: labels } : {};
+/** The agent the identity provider says wrote the message for its person, as
+ * `{ actor: { id } }`, or nothing. The host set it from the verified
+ * credential. A legacy `author.agent` (what a client once said about itself)
+ * is not read. */
+function actorLabel(actor) {
+  return typeof actor?.id === "string" && actor.id ? { actor: { id: actor.id } } : {};
 }
 function blockId(thread) {
   const target = thread.target;
@@ -80,7 +81,7 @@ function message(id, value) {
     // Author labels are mutable document content, not verified audit identity.
     author: {
       ...strings(value.author, ["principal", "displayName", "driver"]),
-      ...agentLabels(value.author?.agent),
+      ...actorLabel(value.author?.actor),
     },
   };
 }

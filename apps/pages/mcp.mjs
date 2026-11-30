@@ -23,7 +23,6 @@ import {
   withBrowserLinks,
 } from "./worker/project-api.mjs";
 import { mcpSessionId, usageDropped } from "./worker/usage.mjs";
-import { normalizeAgentAssertions } from "./shared/client-provenance.mjs";
 import { PROJECT_CONTENT_OPERATIONS } from "./worker/project-content.mjs";
 import {
   ASSET_UPLOAD_MAX_BYTES,
@@ -682,14 +681,14 @@ export const tools = [
   ),
   tool(
     "read_page",
-    "Read a Page's title, Markdown blocks, comments and revision. Use comments:none for body work, include_content:false for an outline, or section/search inside a large block. Partial slices are for replace_match, format_match and set_node, not replace_block_markdown. Every block, node and image has a node_id, stable across edits; outline entries carry it with type, attrs and summary, and a block's first node its block id; see llms.txt. Comment author.agent {name, model} is what the client said about itself, not verified identity.",
+    "Read a Page's title, Markdown blocks, comments and revision. Use comments:none for body work, include_content:false for an outline, or section/search inside a large block. Partial slices are for replace_match, format_match and set_node, not replace_block_markdown. Every block, node and image has a node_id, stable across edits; outline entries carry it with type, attrs and summary, and a block's first node its block id; see llms.txt. A comment author is {principal, displayName, driver, actor?}: actor.id is the agent that wrote it for that person, as the identity provider verified it.",
     { page_id: page, ...readSelectors },
     ["page_id"],
     READ,
   ),
   tool(
     "read_page_changes",
-    "Net content and comment changes since an earlier revision: changed nodes (Markdown, typed fields), deleted addresses, revision, comment_revision. Without since_comment_revision, comments is a snapshot (comments_snapshot:true). written_by/title_written_by index writers of that block: {principal, displayName, driver, agent?, via}, or {recorded:false} for old host edits and unclaimed actors; none past 10000 edits (too_many_changes). Not an audit log. Unknown revision: resync_required.",
+    "Net content and comment changes since an earlier revision: changed nodes (Markdown, typed fields), deleted addresses, revision, comment_revision. Without since_comment_revision, comments is a snapshot (comments_snapshot:true). written_by/title_written_by index writers of that block: {principal, displayName, driver, actor?, via}, or {recorded:false} for old host edits and unclaimed actors; none past 10000 edits (too_many_changes). Not an audit log. Unknown revision: resync_required.",
     {
       page_id: page,
       since_revision: { ...revision, description: "revision from your last read or receipt." },
@@ -714,7 +713,7 @@ export const tools = [
   ),
   tool(
     "list_page_comments",
-    "Read comment threads without the body. Defaults to open threads. Returns revision and comment_revision. Author labels, including author.agent {name, model} when the client asserted them, are what the client said about itself under the authenticated account: not verified identity, and they grant nothing.",
+    "Read comment threads without the body. Defaults to open threads. Returns revision and comment_revision. An author is {principal, displayName, driver, actor?}: actor.id is the agent that wrote the message for that person, as the identity provider verified it; displayName and driver are labels and grant nothing.",
     {
       page_id: page,
       state: { ...choice("open", "resolved", "all") },
@@ -856,7 +855,7 @@ export const tools = [
   ),
   tool(
     "manage_page_comment",
-    "Add, reply to, resolve, reopen, edit or delete a comment message. Comments never change the Page's revision. add takes a block's node_id; for a passage comment also selected_text and revision, and a node's id finds selected_text in that node. resolve and reopen take thread_id or thread_ids (up to 100); an unknown ID rejects the batch with not_found_thread_ids. Only a message's author can edit or delete it. body_format markdown allows rich text. A new message records the agent name and model you assert (_meta.agent on the tool call, or the X-Pages-Agent and X-Pages-Model headers); readers see them as client claims.",
+    "Add, reply to, resolve, reopen, edit or delete a comment message. Comments never change the Page's revision. add takes a block's node_id; for a passage comment also selected_text and revision, and a node's id finds selected_text in that node. resolve and reopen take thread_id or thread_ids (up to 100); an unknown ID rejects the batch with not_found_thread_ids. Only a message's author can edit or delete it. body_format markdown allows rich text. A new message records its author: the person, and the agent acting for them when the credential names one.",
     {
       ...guard,
       revision: {
@@ -1092,9 +1091,10 @@ const securityHeaders = (response) => {
 
 /** Caller verifies credentials before constructing this request-local server.
  * Every invocation goes through the same authorization and model as HTTP tools.
- * `invoke(operation, args, { kind, agent, client })` gets kind "resource" for a
- * resource list or read. Tool calls carry optional client assertions from
- * params._meta. `client` is present only on a 2026-07-28 request: the
+ * `invoke(operation, args, { kind, client })` gets kind "resource" for a
+ * resource list or read. Who is calling is never read from the request body or
+ * `_meta`: the agent is the verified `actor` of the credential. `client` is
+ * present only on a 2026-07-28 request: the
  * clientInfo it declares in `_meta`, or null. A legacy request names its client
  * in the Mcp-Session-Id that initialize issued instead.
  *
@@ -1233,17 +1233,11 @@ export async function handleMcp(request, invoke, env, { onInitialize } = {}) {
         return failed({ error: error.message, code: error.code });
       }
       if (!descriptor) return failed({ error: "Unknown tool", code: "unknown_tool" });
-      let agent;
-      try {
-        agent = normalizeAgentAssertions(params._meta?.agent);
-      } catch (error) {
-        return failed({ error: error.message, code: error.code });
-      }
       try {
         const result = await invoke(
           params.name,
           params.arguments ?? {},
-          withClient(agent ? { agent } : undefined, ctx),
+          withClient(undefined, ctx),
         );
         const received = await result.json();
         const body = result.ok

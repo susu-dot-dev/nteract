@@ -123,7 +123,6 @@ async function call(page, operation, args = {}) {
         headers: {
           "Content-Type": "application/json",
           Accept: "application/json, text/event-stream",
-          "X-Pages-Driver": "Hidden tab QA",
         },
         body: JSON.stringify({
           jsonrpc: "2.0",

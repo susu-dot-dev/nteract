@@ -46,7 +46,7 @@ export function compactIdentity(identity) {
     namespace: identity.namespace,
     credentialKind: identity.credentialKind,
     driver: identity.driver,
-    ...(identity.agent && { agent: identity.agent }),
+    ...(identity.actor?.id && { actor: { id: identity.actor.id } }),
     ...(identity.session && { session: identity.session }),
     canWrite: identity.canWrite === true,
     expiresAt: identity.expiresAt,

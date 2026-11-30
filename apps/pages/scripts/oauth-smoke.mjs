@@ -269,7 +269,6 @@ export async function runOAuthSmoke({ origin, output, restart, ownerKey } = {}) 
     const transport = new StreamableHTTPClientTransport(new URL(endpoint), {
       authProvider: provider,
       fetch: localFetch,
-      requestInit: { headers: { "X-Pages-Driver": "OAuth E2E" } },
     });
     await client.connect(transport, { timeout: 20000 });
     return client;

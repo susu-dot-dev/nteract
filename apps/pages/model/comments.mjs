@@ -213,17 +213,12 @@ function applyThreadStatuses(threads, action, ids, now) {
  * (comment-content.mjs setCommentContent). Agent Markdown refuses math and
  * HTML with `unsupported_markdown`.
  *
- * `agent` is `{ name?, model? }`, what the writing client said about itself
- * (shared/client-provenance.mjs). A new message keeps it on its author, under
- * the `comment-agent` stamp; later edits never touch it.
+ * When the identity carries an `actor` (the agent authsu issued the
+ * credential to), a new message keeps it on its author as `author.actor`,
+ * under the `comment-agent` stamp; later edits never touch it. The client's
+ * own account of itself is not stored.
  */
-export function applyComment(
-  commentsDoc,
-  input,
-  identity,
-  nativeSpans,
-  { page, role, agent } = {},
-) {
+export function applyComment(commentsDoc, input, identity, nativeSpans, { page, role } = {}) {
   const action = input.action ?? "add",
     now = new Date().toISOString();
   if (!page) throw Error("A comment needs its Page");
@@ -235,8 +230,8 @@ export function applyComment(
     requireCommentDecision(commentDecision({ action, role, principal }));
     return applyThreadStatuses(threads, action, batch, now);
   }
-  const author = authorOf(identity, agent);
-  if (author.agent && ["add", "reply"].includes(action))
+  const author = authorOf(identity);
+  if (author.actor && ["add", "reply"].includes(action))
     stampFeatures(commentsDoc, [COMMENT_AGENT_FEATURE]);
   const threadId = action === "add" ? crypto.randomUUID() : input.thread_id;
   const messageId = ["add", "reply"].includes(action) ? crypto.randomUUID() : input.message_id;

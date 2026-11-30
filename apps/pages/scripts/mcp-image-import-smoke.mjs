@@ -214,7 +214,6 @@ async function grant(page, scope) {
     new StreamableHTTPClientTransport(new URL(endpoint), {
       authProvider: provider,
       fetch: localFetch,
-      requestInit: { headers: { "X-Pages-Driver": "Image import qualification" } },
     }),
     { timeout: 30000 },
   );

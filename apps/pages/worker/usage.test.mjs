@@ -7,7 +7,6 @@ import {
   LABEL_LIMIT,
   USAGE_EVENT,
   cleanLabel,
-  declaredLabels,
   logUsage,
   mcpClientLabel,
   mcpSessionClient,
@@ -25,8 +24,8 @@ const identity = {
   displayName: "Kyle",
   namespace: "anaconda",
   credentialKind: "api-key",
-  driver: "Kilo",
-  agent: "release agent",
+  driver: "Agent",
+  actor: { id: "agent-7" },
   session: "0123456789abcdef",
   canWrite: true,
   verifiedEmail: "kyle@example.com",
@@ -38,7 +37,7 @@ test("usage event has a fixed shape and omits secrets and absent fields", () => 
     action: "tool.call",
     surface: "mcp",
     identity,
-    labels: { client: "kilo-cli/1.2.3", mcp_client: "kilo/1.2.3", model: "claude-opus-5.5" },
+    labels: { mcp_client: "kilo/1.2.3", client: "ignored", model: "ignored" },
     operation: "edit_page",
     pageId: "44444444-4444-4444-8444-444444444444",
     status: 200,
@@ -56,12 +55,10 @@ test("usage event has a fixed shape and omits secrets and absent fields", () => 
     display_name: "Kyle",
     namespace: "anaconda",
     credential: "api-key",
-    driver: "Kilo",
-    agent: "release agent",
+    driver: "Agent",
+    actor: "agent-7",
     session: "0123456789abcdef",
-    client: "kilo-cli/1.2.3",
     mcp_client: "kilo/1.2.3",
-    model: "claude-opus-5.5",
     operation: "edit_page",
     page_id: "44444444-4444-4444-8444-444444444444",
     outcome: "ok",
@@ -115,19 +112,19 @@ test("only known operations and real Page and Project ids reach the record", () 
   assert.equal(usageEvent({ action: "sync.open" }).operation, undefined);
 });
 
-test("driver, agent and display name lose control and format characters and are capped", () => {
+test("driver, actor and display name lose control and format characters and are capped", () => {
   const record = usageEvent({
     action: "tool.call",
     identity: {
       ...identity,
       driver: "Ki\u202elo\u0000\u200b",
-      agent: "rel\u2066ease\u00ad agent " + "a".repeat(200),
+      actor: { id: "agent\u2066-7\u00ad " + "a".repeat(400) },
       displayName: "Ky\u200dle\u0007 Kélley " + "名".repeat(400),
     },
   });
   assert.equal(record.driver, "Kilo");
-  assert.equal([...record.agent].length, 80);
-  assert.match(record.agent, /^release agent a+$/);
+  assert.equal([...record.actor].length, 256);
+  assert.match(record.actor, /^agent-7 a+$/);
   assert.equal([...record.display_name].length, 256);
   assert.match(record.display_name, /^Kyle Kélley 名+$/);
   assert.equal(cleanText("\u200e\u0001 ", 80), undefined);
@@ -168,20 +165,24 @@ test("a lost usage record is counted on the next one and never throws", (t) => {
   assert.doesNotThrow(() => logUsage({ action: "sync.open" }));
 });
 
-test("client and model headers are cleaned, truncated, and never rejected", () => {
+test("labels are cleaned and truncated, and the client and model headers are not read", () => {
   assert.equal(cleanLabel("  claude-code/2.1.0  "), "claude-code/2.1.0");
   assert.equal(cleanLabel("a\u0000b\nc\u202ed"), "abcd");
   assert.equal(cleanLabel("   "), undefined);
   assert.equal(cleanLabel("\u0007"), undefined);
   assert.equal(cleanLabel(42), undefined);
   assert.equal(cleanLabel("x".repeat(500)).length, LABEL_LIMIT);
-  const labels = declaredLabels(
-    new Request("https://pages.invalid/mcp", {
-      headers: { "x-pages-client": "Kilo Desktop/7.0", "x-pages-model": "m".repeat(400) },
-    }),
+  // A caller's X-Pages-Client and X-Pages-Model are not telemetry labels: only
+  // the MCP session's own clientInfo is, as `mcp_client`.
+  const claimed = new Request("https://pages.invalid/mcp", {
+    headers: { "x-pages-client": "Kilo Desktop/7.0", "x-pages-model": "m".repeat(400) },
+  });
+  assert.deepEqual(requestClient(claimed), {});
+  const id = mcpSessionId({ name: "claude-code", version: "2.1.0" });
+  assert.deepEqual(
+    requestClient(new Request("https://pages.invalid/mcp", { headers: { "mcp-session-id": id } })),
+    { mcp_client: "claude-code/2.1.0" },
   );
-  assert.deepEqual(labels, { client: "Kilo Desktop/7.0", model: "m".repeat(LABEL_LIMIT) });
-  assert.deepEqual(declaredLabels(new Request("https://pages.invalid/mcp")), {});
 });
 
 test("MCP clientInfo round-trips through the session id within the session id shape", () => {
@@ -200,14 +201,11 @@ test("MCP clientInfo round-trips through the session id within the session id sh
   );
   assert.equal(mcpSessionClient(crypto.randomUUID()), undefined);
   assert.equal(mcpSessionClient("garbage.***"), undefined);
-  // A declared header wins over clientInfo; clientInfo stays as mcp_client.
+  // clientInfo is the only client label, and a header can't replace it.
   const request = new Request("https://pages.invalid/mcp", {
     headers: { "mcp-session-id": id, "x-pages-client": "kilo-cli/1.0" },
   });
-  assert.deepEqual(requestClient(request), {
-    client: "kilo-cli/1.0",
-    mcp_client: "claude-code/2.1.0",
-  });
+  assert.deepEqual(requestClient(request), { mcp_client: "claude-code/2.1.0" });
 });
 
 test("MCP clientInfo from initialize is carried onto tool-call usage events", async (t) => {
@@ -234,6 +232,7 @@ test("MCP clientInfo from initialize is carried onto tool-call usage events", as
           authorization: `Bearer ${token}`,
           "x-pages-driver": "Claude Code",
           "x-pages-model": "claude-opus-5.5",
+          "x-pages-client": "ignored/1",
           accept: "application/json, text/event-stream",
           "content-type": "application/json",
           ...(session && { "mcp-session-id": session }),
@@ -263,16 +262,17 @@ test("MCP clientInfo from initialize is carried onto tool-call usage events", as
   assert.equal(call.status, 200);
   const usage = lines.filter((line) => line.event === USAGE_EVENT);
   const initialized = usage.find((line) => line.action === "mcp.initialize");
-  assert.equal(initialized.client, "claude-code/2.1.0");
+  assert.equal(initialized.mcp_client, "claude-code/2.1.0");
   assert.equal(initialized.protocol_version, "2025-06-18");
-  assert.equal(initialized.model, "claude-opus-5.5");
+  assert.equal(initialized.model, undefined, "no header names a model");
+  assert.equal(initialized.client, undefined, "no header names a client");
   const tool = usage.find((line) => line.action === "tool.call");
   assert.equal(tool.surface, "mcp");
   assert.equal(tool.operation, "read_page_presence");
-  assert.equal(tool.client, "claude-code/2.1.0");
+  assert.equal(tool.client, undefined);
   assert.equal(tool.mcp_client, "claude-code/2.1.0");
-  assert.equal(tool.model, "claude-opus-5.5");
-  assert.equal(tool.driver, "Claude Code");
+  assert.equal(tool.model, undefined);
+  assert.equal(tool.driver, "API", "the host's label, whatever the header says");
   assert.equal(tool.page_id, pageId);
   assert.equal(tool.outcome, "ok");
   assert.ok(tool.principal);
@@ -309,7 +309,7 @@ test("MCP clientInfo from initialize is carried onto tool-call usage events", as
   const forgedCall = toolCalls().at(-1);
   assert.equal(forgedCall.mcp_client, 'admin{"principal":"x"}');
   assert.equal(forgedCall.principal, tool.principal);
-  assert.equal(forgedCall.driver, "Claude Code");
+  assert.equal(forgedCall.driver, "API");
   assert.equal(forgedCall.credential, "api-key");
 
   // A refusal before invoke() authenticates still names the caller.

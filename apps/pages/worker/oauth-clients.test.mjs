@@ -15,7 +15,6 @@ import {
   metadataFetchTimeouts,
   namedClient,
   oauthClientName,
-  oauthDriverName,
   redirectAllowed,
 } from "./oauth-clients.mjs";
 
@@ -221,16 +220,9 @@ test("Pages names its own clients; any other is called by the host of its id", (
   for (const id of ["unregistered", "http://app.example/c", "https://10.0.0.8/c", undefined])
     assert.equal(oauthClientName(id), "Unknown client");
 
-  assert.equal(oauthDriverName("pages-chatgpt"), "ChatGPT");
-  assert.equal(oauthDriverName("pages-kilo"), "Kilo");
-  assert.equal(oauthDriverName(CLAUDE_CODE), "Claude Code");
-  assert.equal(oauthDriverName("https://app.example/client.json"), "app.example");
-  assert.equal(oauthDriverName("pages-local-e2e"), "MCP");
-  assert.equal(oauthDriverName("unregistered"), "MCP");
-  // A host too long for a driver label falls back to the generic one.
+  // A host too long for a label is still a valid metadata-document id.
   const long = `https://${"a".repeat(60)}.${"b".repeat(60)}.example/c`;
   assert.equal(metadataClientUrl(long)?.href, long);
-  assert.equal(oauthDriverName(long), "MCP");
 
   assert.equal(loggedClientId(undefined), undefined);
   assert.equal(loggedClientId("pages-kilo"), "pages-kilo");

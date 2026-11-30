@@ -1,15 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createAuthFixture } from "../auth-fixtures.mjs";
-import {
-  agentLabel,
-  authenticate,
-  bearerDriver,
-  requireSameOrigin,
-  readJson,
-  errorResponse,
-  logFailure,
-} from "./auth.mjs";
+import { authenticate, requireSameOrigin, readJson, errorResponse, logFailure } from "./auth.mjs";
 import worker from "./index.mjs";
 
 test("whoami returns only verified self-account data and credential capability", async (t) => {
@@ -110,7 +102,7 @@ test("API keys use production scope checks and ignore claimed account/operator h
   const identity = await authenticate(request(fixture.apiKey()), fixture.env);
   assert.equal(identity.principal, `user:anaconda-fixture:${fixture.subject}`);
   assert.equal(identity.displayName, "Fixture Person");
-  assert.equal(identity.driver, "ChatGPT");
+  assert.equal(identity.driver, "API");
   assert.equal(identity.canWrite, true);
   const reader = await authenticate(
     request(fixture.apiKey({ scopes: ["cloud:read"] })),
@@ -123,7 +115,7 @@ test("API keys use production scope checks and ignore claimed account/operator h
   );
 });
 
-test("an API key can't present itself as a person in the browser", async (t) => {
+test("no header or query parameter names the driver or an agent: an API key is the person alone, labelled API", async (t) => {
   const fixture = await createAuthFixture();
   t.mock.method(globalThis, "fetch", fixture.fetch);
   const token = fixture.apiKey();
@@ -134,18 +126,25 @@ test("an API key can't present itself as a person in the browser", async (t) => 
       }),
       fixture.env,
     );
-  for (const label of ["Browser", " browser ", "BROWSER"])
+  // The host labels how a request arrived. A caller can't present as a person
+  // in the browser, or as any other client, or as an agent.
+  for (const label of ["Browser", " browser ", "BROWSER", "Kilo", "Browser extension"])
     assert.equal((await as({ "x-pages-driver": label })).driver, "API", label);
   assert.equal((await as({}, "&driver=Browser")).driver, "API");
+  assert.equal((await as({}, "&agent=release")).agent, undefined);
   assert.equal((await as({})).driver, "API");
-  assert.equal((await as({ "x-pages-driver": "Kilo" })).driver, "Kilo");
-  assert.equal((await as({ "x-pages-driver": "Browser extension" })).driver, "Browser extension");
-  // The agent label is a separate field and doesn't change the driver.
-  const agent = await as({ "x-pages-driver": "Browser", "x-pages-agent": "release agent" });
-  assert.equal(agent.driver, "API");
-  assert.equal(agent.agent, "release agent");
-  assert.equal(bearerDriver("Browser"), "API");
-  assert.equal(bearerDriver("Mobile"), "Mobile");
+  const claimed = await as({
+    "x-pages-driver": "Browser",
+    "x-pages-agent": "release agent",
+    "x-pages-model": "m-1",
+    "x-pages-client": "kilo/1",
+    "x-pages-actor": "agent-7",
+    "x-pages-internal-request-agent": encodeURIComponent(JSON.stringify({ name: "Rel", id: "a" })),
+  });
+  assert.equal(claimed.driver, "API");
+  assert.equal(claimed.agent, undefined);
+  assert.equal(claimed.actor, undefined, "an API key names no agent");
+  assert.equal(claimed.clientProvenance, undefined);
 });
 
 test("API-key invitation identity comes from provider whoami and configured namespace, never caller claims", async (t) => {
@@ -214,7 +213,7 @@ test("API-key invitation identity comes from provider whoami and configured name
   assert.deepEqual(projection.identity, {
     principal: identity.principal,
     displayName: identity.displayName,
-    driver: "ChatGPT",
+    driver: "API",
   });
   for (const privateField of [
     "verifiedEmail",
@@ -261,25 +260,6 @@ test("an MCP session id becomes an account-scoped presence tag, never the raw id
     const ignored = await authenticate(request("not valid!", path), fixture.env);
     assert.equal(ignored.session, undefined, path);
   }
-});
-
-test("a blank agent label means no label, so an unset {env:...} template still connects", () => {
-  const request = (value) =>
-    new Request("https://pages.test/mcp", {
-      headers: value === undefined ? {} : { "x-pages-agent": value },
-    });
-  assert.equal(agentLabel(request()), undefined);
-  assert.equal(agentLabel(request("")), undefined);
-  assert.equal(agentLabel(request("   ")), undefined);
-  assert.equal(agentLabel(request(" release agent ")), "release agent");
-  assert.equal(agentLabel(request("x".repeat(80))), "x".repeat(80));
-  assert.throws(() => agentLabel(request("x".repeat(81))), {
-    status: 400,
-    code: "invalid_agent_label",
-    message:
-      "The X-Pages-Agent label is at most 80 characters, with no control characters; this one has 81",
-  });
-  assert.throws(() => agentLabel(request("a\tb")), { code: "invalid_agent_label" });
 });
 
 test("cookie writes and WebSocket upgrades require same-origin, API keys never permit foreign Origin", () => {

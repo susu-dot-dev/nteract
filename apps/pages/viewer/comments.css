@@ -166,14 +166,6 @@ button.anchor-chip:hover {
   font-size: 0.7rem;
   line-height: 1.5;
 }
-.comment-model {
-  min-width: 0;
-  max-width: 12em;
-  overflow: hidden;
-  font-size: 0.72rem;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 .comment-time {
   font-size: 0.72rem;
 }
@@ -1441,24 +1433,6 @@ button.anchor-chip:hover {
 }
 .comments .thread-passage-jump:hover {
   color: var(--foreground);
-}
-/* Agents show their mark on a quiet tile; Codex and Kilo draw their own. */
-.comment-avatar-mark {
-  background: var(--card);
-  color: var(--foreground);
-  box-shadow: inset 0 0 0 1px var(--border);
-}
-.comment-avatar-own-tile {
-  background: transparent;
-  box-shadow: none;
-  overflow: visible;
-}
-.comment-avatar-own-tile .agent-mark-kilo {
-  border-radius: 22%;
-  background: var(--card);
-}
-.comment-avatar-mark .agent-mark {
-  display: block;
 }
 /* The passage card's paragraph as the Page renders it, clipped. */
 .passage-snippet {

@@ -110,7 +110,7 @@ test("gateway progress and presence requests are authenticated, ephemeral and re
   const receipt = await started.json();
   assert.ok(receipt.lease_token);
   assert.equal(f.broadcasts.at(-1).kind, "page-activity");
-  assert.equal(f.broadcasts.at(-1).progress[0].driver, "ChatGPT");
+  assert.equal(f.broadcasts.at(-1).progress[0].driver, "API");
   const readToken = f.apiKey({ scopes: ["cloud:read"] });
   const read = await f.call("read_page_presence", {}, readToken);
   assert.equal(read.status, 200);

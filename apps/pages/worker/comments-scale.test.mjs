@@ -233,9 +233,10 @@ test(
       [],
       "a Page edit leaves no timer pending",
     );
-    const [agent] = f.page.activity.snapshot().agents;
-    assert.equal(agent.state, "active");
-    assert.ok(agent.idle_at && agent.expires_at);
+    // The fixture's owner is a person on an API key: no agent, so no caret.
+    // (An agent's caret and its fade travel the same way; see
+    // worker/agent-presence-integration.test.mjs.)
+    assert.deepEqual(f.page.activity.snapshot().agents, []);
 
     // A comment write on the same Page, likewise.
     const comment = await f.tool("owner", "manage_page_comment", {

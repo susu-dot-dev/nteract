@@ -3,6 +3,8 @@ import { EventEmitter } from "node:events";
 import { test } from "node:test";
 import * as A from "@automerge/automerge";
 import { createAuthFixture } from "../auth-fixtures.mjs";
+import { startLocalAuthsu } from "../scripts/fixtures/local-authsu.mjs";
+import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import { createPageData, initializePage, orderedBlockIds } from "../model/page.mjs";
 import { resolvePeerSelection } from "../model/presence.mjs";
 import { blockAddress } from "../model/addresses.mjs";
@@ -43,10 +45,36 @@ class Storage {
   async sync() {}
 }
 
-async function fixture(t, driver = "Kilo", agent) {
+/** A Page host reached through the real gateway. `agent` is the authsu agent
+ * the caller is: an authsu token for the Page's owner and that agent, the only
+ * credential that names one. With `agent: null` the owner uses their API key
+ * and acts alone, which publishes no agent caret. */
+async function fixture(t, { agent = "agent-1" } = {}) {
   const auth = await createAuthFixture();
-  t.mock.method(globalThis, "fetch", auth.fetch);
-  const token = auth.apiKey();
+  // The fixture's fetch answers only its API-key lookup; authsu is a loopback
+  // server, so its calls pass through.
+  const realFetch = globalThis.fetch;
+  const loopback = new Set();
+  t.mock.method(globalThis, "fetch", (url, options) =>
+    loopback.has(new URL(String(url)).origin) ? realFetch(url, options) : auth.fetch(url, options),
+  );
+  const authsu = await startLocalAuthsu();
+  t.after(() => authsu.close());
+  loopback.add(authsu.origin);
+  // authsu's people are the fixture's people, under the same namespace.
+  auth.env.DB = sqliteD1(t).open();
+  auth.env.NOTEBOOK_CLOUD_LOCAL_OIDC = "true";
+  auth.env.PAGES_AUTHSU_PRINCIPAL_NAMESPACE = "user:anaconda-fixture";
+  const apiKey = auth.apiKey();
+  const token = agent
+    ? (() => {
+        auth.env.PAGES_AUTHSU_URL = authsu.origin;
+        return authsu.mcpToken(
+          { id: auth.subject, name: "Fixture Person" },
+          { resource: "https://pages.invalid/mcp", agentId: agent },
+        ).token;
+      })()
+    : apiKey;
   let doc = A.change(A.from(createPageData({ pageId })), (draft) =>
     initializePage(draft, "## Rollout\n\nShip on Monday to five users.\n\nAnother fade here."),
   );
@@ -79,14 +107,18 @@ async function fixture(t, driver = "Kilo", agent) {
   page.policy = new DocumentPolicy({ metadata: () => page.metadata });
   // The MCP endpoint builds absolute URLs from the configured public origin.
   auth.env.NOTEBOOK_CLOUD_PUBLIC_ORIGIN ??= "https://pages.invalid";
+  // An authsu agent token is limited to /mcp, so an agent calls the tools
+  // there. A person's API key calls /api/tools.
   const call = async (operation, args = {}, session) => {
+    if (agent) return mcp(operation, args, session);
+    return plain(operation, args, session);
+  };
+  const plain = async (operation, args = {}, session) => {
     const response = await worker.fetch(
       new Request("https://pages.invalid/api/tools", {
         method: "POST",
         headers: {
           authorization: `Bearer ${token}`,
-          "x-pages-driver": driver,
-          ...(agent && { "x-pages-agent": agent }),
           ...(session && { "mcp-session-id": session }),
         },
         body: JSON.stringify({ operation, arguments: { page_id: pageId, ...args } }),
@@ -104,7 +136,6 @@ async function fixture(t, driver = "Kilo", agent) {
         method: "POST",
         headers: {
           authorization: `Bearer ${token}`,
-          "x-pages-driver": driver,
           accept: "application/json, text/event-stream",
           "content-type": "application/json",
           ...(session && { "mcp-session-id": session }),
@@ -125,9 +156,9 @@ async function fixture(t, driver = "Kilo", agent) {
   };
   // The fixture's caller owns the Page.
   const identity = await authenticate(
-    new Request("https://pages.invalid/api/tools", {
+    new Request(agent ? "https://pages.invalid/mcp" : "https://pages.invalid/api/tools", {
       method: "POST",
-      headers: { authorization: `Bearer ${token}`, "x-pages-driver": driver },
+      headers: { authorization: `Bearer ${token}` },
     }),
     auth.env,
   );
@@ -168,7 +199,8 @@ test("a committed edit_page publishes the agent's caret over its new text", asyn
   assert.equal(receipt.result.edits[0].matched, 1);
   assert.deepEqual(Object.keys(receipt.result.edits[0]).sort(), ["matched", "node_id", "op"]);
   const [agent] = f.agents();
-  assert.equal(agent.driver, "Kilo");
+  assert.equal(agent.driver, "Agent");
+  assert.deepEqual(agent.actor, { id: "agent-1" });
   assert.equal(agent.state, "active");
   const [target] = agent.targets;
   assert.equal(target.kind, "text");
@@ -235,12 +267,24 @@ test("block operations target the block; targeted reads show reading markers", a
   assert.equal(presence.agents[0].targets[0].quote, "fade");
 });
 
-test("a session label travels from the header to the caret", async (t) => {
-  const f = await fixture(t, "Kilo", "release agent");
+test("the caret names the verified agent, whatever the client sends", async (t) => {
+  const f = await fixture(t, { agent: "agent-7" });
   await f.call("read_page", { search: ["fade"] });
   const [agent] = f.agents();
-  assert.equal(agent.driver, "Kilo");
-  assert.equal(agent.agent, "release agent");
+  assert.equal(agent.driver, "Agent");
+  assert.deepEqual(agent.actor, { id: "agent-7" });
+  assert.equal(Object.hasOwn(agent, "agent"), false, "no client label is published");
+});
+
+test("a person's own API key acts alone and publishes no agent caret", async (t) => {
+  const f = await fixture(t, { agent: null });
+  await f.call("read_page", { search: ["fade"] });
+  assert.deepEqual(f.agents(), []);
+  const receipt = await f.patch([
+    { op: "replace_match", node_id: f.block(), match_text: "Monday", replacement: "Tuesday" },
+  ]);
+  assert.equal(receipt.result.edits[0].matched, 1);
+  assert.deepEqual(f.agents(), []);
 });
 
 test("reading markers name what the agent read, even if text lands during the read", async (t) => {
@@ -271,16 +315,24 @@ test("reading markers name what the agent read, even if text lands during the re
   assert.ok(range.start_utf16 > "A fade first. ".length, "the original hit, carried forward");
 });
 
-test("/api/tools ignores an MCP session header, even a malformed one", async (t) => {
+test("an agent's caret carries an MCP session only on /mcp", async (t) => {
   const f = await fixture(t);
-  await f.call("read_page", { search: ["fade"] }, "11111111-2222-4333-8444-555555555555");
-  await f.call("read_page", { search: ["fade"] }, "not a valid id!");
+  await f.mcp("read_page", { search: ["fade"] }, "11111111-2222-4333-8444-555555555555");
+  await f.mcp("read_page", { search: ["fade"] }, "not a valid id!").catch(() => {});
   const agents = f.agents();
-  assert.equal(agents.length, 1, "no session minted outside /mcp");
-  assert.equal(agents[0].session, null);
+  assert.equal(agents.length, 1, "one agent, one session");
+  assert.match(agents[0].session, /^[0-9a-f]{16}$/);
 });
 
-test("two MCP sessions on one key show as two agents through /mcp", async (t) => {
+test("/api/tools ignores an MCP session header, even a malformed one", async (t) => {
+  const f = await fixture(t, { agent: null });
+  await f.call("read_page", { search: ["fade"] }, "11111111-2222-4333-8444-555555555555");
+  await f.call("read_page", { search: ["fade"] }, "not a valid id!");
+  // A person alone publishes no caret, and no session is minted for one.
+  assert.deepEqual(f.agents(), []);
+});
+
+test("two MCP sessions of one agent show as two carets through /mcp", async (t) => {
   const f = await fixture(t);
   await f.mcp("read_page", { search: ["fade"] }, "11111111-2222-4333-8444-555555555555");
   await f.mcp("read_page", { search: ["fade"] }, "66666666-7777-4888-9999-000000000000");

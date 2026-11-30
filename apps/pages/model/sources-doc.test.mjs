@@ -39,8 +39,8 @@ const op = (fields = {}) => ({
   ...fields,
 });
 const AT = "2026-11-12T10:00:00.000Z";
-const writer = (principal, agent) =>
-  authorOf({ principal, displayName: "Owner", driver: "MCP" }, agent);
+const writer = (principal, actor) =>
+  authorOf({ principal, displayName: "Owner", driver: "MCP", ...(actor && { actor }) });
 const OWNER = writer("user:test:owner");
 const write = (doc, operations, by = OWNER, at = AT) =>
   A.change(doc, (draft) => {
@@ -64,7 +64,7 @@ test("retired IDs are bounded without preventing an existing source's update or 
 });
 
 test("a delete records the batch's time and writer in the tombstone", () => {
-  const deleter = writer("user:test:editor", { name: "Claude", model: "opus" });
+  const deleter = writer("user:test:editor", { id: "agent-7" });
   const later = "2026-11-12T12:00:00.000Z";
   const doc = write(
     initial(),
@@ -76,10 +76,13 @@ test("a delete records the batch's time and writer in the tombstone", () => {
     principal: "user:test:editor",
     displayName: "Owner",
     driver: "MCP",
-    agent: { name: "Claude", model: "opus" },
+    actor: { id: "agent-7" },
   };
   assert.deepEqual(
-    { ...doc.sources.usage, by: { ...doc.sources.usage.by } },
+    {
+      ...doc.sources.usage,
+      by: { ...doc.sources.usage.by, actor: { ...doc.sources.usage.by.actor } },
+    },
     {
       deleted: true,
       at: later,
@@ -94,6 +97,41 @@ test("a delete records the batch's time and writer in the tombstone", () => {
     { code: "source_not_found" },
     "a retired id is not reused",
   );
+});
+
+test("a source write by an agent records it with the person; a malformed actor names no agent", () => {
+  const acting = authorOf({
+    principal: "user:test:editor",
+    displayName: "Owner",
+    driver: "MCP",
+    actor: { id: "agent-7" },
+  });
+  const doc = write(A.clone(sourcesGenesis(uuid)), [op()], acting);
+  const by = doc.sources.usage.producer.by;
+  assert.deepEqual({ ...by.actor }, { id: "agent-7" });
+  assert.equal(by.principal, "user:test:editor");
+  assert.equal(Object.hasOwn(by, "agent"), false, "a client's own label is not stored");
+  // authorOf refuses (401) a present actor that is not { id }, so a writer with
+  // one is never built; a hand-built one is not a host write either.
+  for (const actor of [{}, { id: "" }, { id: "a", extra: 1 }, { id: 7 }]) {
+    assert.throws(() => authorOf({ ...OWNER, actor }), { status: 401, code: "actor_invalid" });
+    assert.throws(
+      () => write(initial(), [op({ source_id: "other" })], { ...OWNER, actor }),
+      /needs its writer and time/,
+      JSON.stringify(actor),
+    );
+  }
+});
+
+test("a source stored with a legacy agent label still reads, and the label is not returned", () => {
+  const doc = write(A.clone(sourcesGenesis(uuid)), [op()]);
+  const legacy = A.change(A.clone(doc), (draft) => {
+    draft.sources.usage.producer.by.agent = { name: "Old", model: "m" };
+    for (const state of draft.sources.usage.history) state.by.agent = { name: "Old", model: "m" };
+  });
+  const read = readSource(legacy, "usage");
+  assert.equal(Object.hasOwn(read.producer.by, "agent"), false);
+  assert.equal(Object.hasOwn(read.history[0].by, "agent"), false);
 });
 
 test("deletedSource reads both tombstone forms and nothing else", () => {
@@ -167,7 +205,7 @@ test("create, rename and refresh mint one revision per write and survive save an
   doc = write(
     doc,
     [op({ name: "Renamed", asset_id: second, source_revision: "2" })],
-    writer("user:b", { name: "Release bot", model: "m-1" }),
+    writer("user:b", { id: "agent-8" }),
     later,
   );
   const loaded = A.load(A.save(doc));
@@ -175,7 +213,7 @@ test("create, rename and refresh mint one revision per write and survive save an
     principal: "user:b",
     displayName: "Owner",
     driver: "MCP",
-    agent: { name: "Release bot", model: "m-1" },
+    actor: { id: "agent-8" },
   };
   const { history, ...present } = readSource(loaded, "usage");
   assert.deepEqual(present, {
@@ -230,7 +268,7 @@ test("a write records the media type it is given, not one the caller names", () 
     );
 });
 
-test("a writer's display name is cut to its bound; over-long driver and agent labels are refused", () => {
+test("a writer's display name is cut to its bound; an over-long driver label is refused", () => {
   const long = authorOf({ principal: "user:long", displayName: "x".repeat(6000), driver: "MCP" });
   let doc = write(A.clone(sourcesGenesis(uuid)), [op()], long);
   const stored = readSource(doc, "usage");
@@ -242,17 +280,23 @@ test("a writer's display name is cut to its bound; over-long driver and agent la
   assert.equal(readSource(doc, "usage").producer.by.displayName, "x".repeat(199));
   for (const by of [
     authorOf({ principal: "p", displayName: "d", driver: "D".repeat(WRITER_LIMITS.driver + 1) }),
-    writer("p", { name: "N".repeat(WRITER_LIMITS.agentName + 1) }),
-    writer("p", { model: "M".repeat(WRITER_LIMITS.agentModel + 1) }),
   ])
     assert.throws(() => write(A.clone(doc), [op({ source_revision: "2" })], by), /writer and time/);
   // At their bounds they are stored.
-  const widest = authorOf(
-    { principal: "p", displayName: "d", driver: "D".repeat(WRITER_LIMITS.driver) },
-    { name: "N".repeat(WRITER_LIMITS.agentName), model: "M".repeat(WRITER_LIMITS.agentModel) },
-  );
+  const widest = authorOf({
+    principal: "p",
+    displayName: "d",
+    driver: "D".repeat(WRITER_LIMITS.driver),
+    actor: { id: "a".repeat(256) },
+  });
   doc = write(doc, [op({ source_revision: "2" })], widest);
-  assert.deepEqual(readSource(doc, "usage").producer.by, widest);
+  assert.deepEqual(
+    {
+      ...readSource(doc, "usage").producer.by,
+      actor: { ...readSource(doc, "usage").producer.by.actor },
+    },
+    widest,
+  );
   // A stored label over its bound is not one a host write stores.
   const overLong = A.change(A.clone(doc), (draft) => {
     draft.sources.usage.producer.by.displayName = "x".repeat(WRITER_LIMITS.displayName + 1);
@@ -694,7 +738,7 @@ test("a malformed history list reads as invalid_source", () => {
 const times = ["T10:00:00.000Z", "T11:00:00.000Z", "T12:00:00.000Z", "T13:00:00.000Z"].map(
   (time) => `2026-11-12${time}`,
 );
-const ALICE = writer("user:alice", { name: "Loader", model: "m-1" });
+const ALICE = writer("user:alice", { id: "agent-loader" });
 const BOB = authorOf({ principal: "user:bob", displayName: "Bob", driver: "Browser" });
 
 /** Create, rename, refresh, rename again: one source's four writes. */

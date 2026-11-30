@@ -67,7 +67,7 @@ const sentinelShown = (page, timeout) =>
   expect(page.locator("wg-content", { hasText: SENTINEL })).toHaveCount(1, { timeout });
 async function call(page, operation, args = {}) {
   const response = await page.request.post(origin + "/api/tools", {
-    headers: { Origin: origin, "X-Pages-Driver": "Cold-open fixture" },
+    headers: { Origin: origin },
     data: { operation, arguments: args },
   });
   const body = await response.json();

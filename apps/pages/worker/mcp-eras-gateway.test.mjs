@@ -129,7 +129,7 @@ test("a 2026-07-28 client's declared clientInfo names it in usage and presence",
   assert.equal(call.surface, "mcp");
   assert.equal(call.operation, "read_page_presence");
   assert.equal(call.mcp_client, "connector/2.0");
-  assert.equal(call.client, "connector/2.0");
+  assert.equal(call.client, undefined, "the client label is only mcp_client");
   assert.match(call.session, /^[0-9a-f]{16}$/);
 
   // The same client keeps its presence tag across stateless requests; another

@@ -4,6 +4,8 @@ import * as A from "@automerge/automerge";
 import { deflateRawSync } from "node:zlib";
 import { Repo, generateAutomergeUrl, interpretAsDocumentId } from "@automerge/automerge-repo";
 import { createAuthFixture } from "../auth-fixtures.mjs";
+import { startLocalAuthsu } from "../scripts/fixtures/local-authsu.mjs";
+import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import { blockAddress } from "../model/addresses.mjs";
 import { createPageData, initializePage } from "../model/page.mjs";
 import { BUILD_FEATURES } from "../model/schema-features.mjs";
@@ -51,15 +53,44 @@ const pageId = "55555555-5555-4555-8555-555555555555";
 const owner = "user:anaconda-fixture:fixture-user";
 const member = "user:anaconda-fixture:member-user";
 
+/** A Page host and its two people. */
 async function fixture(t) {
   const auth = await createAuthFixture();
-  t.mock.method(globalThis, "fetch", auth.fetch);
+  // The fixture's fetch answers only its API-key lookup. A loopback authsu
+  // (an edit by an authsu agent) is a real local server, so those calls go
+  // through to the real fetch.
+  const realFetch = globalThis.fetch;
+  const loopback = new Set();
+  t.mock.method(globalThis, "fetch", (url, options) =>
+    loopback.has(new URL(String(url)).origin) ? realFetch(url, options) : auth.fetch(url, options),
+  );
   const storage = new Storage();
   const env = {
     ...auth.env,
     CATALOGS: { getByName: () => ({ fetch: async () => Response.json({ ok: true }) }) },
   };
   const tokens = { owner: auth.apiKey(), member: auth.apiKey({ userId: "member-user" }) };
+  // authsu issues the agent tokens, for the same two people the API keys name,
+  // under the same principal namespace so one owner is reached either way.
+  const authsu = await startLocalAuthsu();
+  t.after(() => authsu.close());
+  loopback.add(authsu.origin);
+  const people = { owner: "fixture-user", member: "member-user" };
+  const agentToken = (agentId, who = "owner") =>
+    authsu.mcpToken(
+      { id: people[who], name: who },
+      { resource: "https://pages.invalid/mcp", agentId },
+    ).token;
+  const useAuthsu = () => {
+    env.DB = sqliteD1(t).open();
+    env.PAGES_AUTHSU_URL = authsu.origin;
+    env.NOTEBOOK_CLOUD_LOCAL_OIDC = "true";
+    env.NOTEBOOK_CLOUD_PUBLIC_ORIGIN = "https://pages.invalid";
+    env.PAGES_AUTHSU_PRINCIPAL_NAMESPACE = "user:anaconda-fixture";
+  };
+  const useApiKeys = () => {
+    delete env.PAGES_AUTHSU_URL;
+  };
   const pages = [];
   t.after(async () => {
     for (const p of pages) await p.plain?.close();
@@ -95,22 +126,37 @@ async function fixture(t) {
   );
   assert.ok(registered.ok, await registered.clone().text());
   await host.flush();
-  return { auth, storage, env, tokens, page, host, documentId };
+  return {
+    auth,
+    storage,
+    env,
+    tokens,
+    page,
+    host,
+    documentId,
+    loopback,
+    authsu,
+    agentToken,
+    useAuthsu,
+    useApiKeys,
+  };
 }
 
-/** One /internal/tool call. `agent` is what the gateway forwards as the
- * client's `{ name?, model? }`. */
-async function tool(f, operation, args, { who = "owner", agent, host = f.host } = {}) {
+/** One /internal/tool call. `agent` is an authsu agent id: the call then
+ * carries that agent's token for `who`'s person (an agent token for the Page's
+ * owner, see `withAuthsu`), and the host records agent X on behalf of the
+ * person. Without one it is the person's API key, acting alone. */
+async function tool(f, operation, args, { who = "owner", agent, host = f.host, token } = {}) {
+  // authsu has no API keys and the fixture's provider has no agent tokens, so
+  // a deployment is one or the other for a call: an agent call signs in with
+  // authsu, a person-alone call with the person's API key.
+  if (agent || token) f.useAuthsu();
+  else f.useApiKeys();
+  const bearer = token ?? (agent ? f.agentToken(agent, who) : f.tokens[who]);
   const response = await host.fetch(
     new Request("https://pages.invalid/internal/tool", {
       method: "POST",
-      headers: {
-        authorization: `Bearer ${f.tokens[who]}`,
-        "x-pages-driver": "Kilo",
-        ...(agent && {
-          "x-pages-internal-request-agent": encodeURIComponent(JSON.stringify(agent)),
-        }),
-      },
+      headers: { authorization: `Bearer ${bearer}` },
       body: JSON.stringify({ operation, arguments: { page_id: pageId, ...args } }),
     }),
   );
@@ -204,7 +250,7 @@ const setRole = (f, principal, role) => {
   f.host.plain.refresh();
 };
 
-test("an agent edit reads back with its writer: name and model, name only, or no assertion", async (t) => {
+test("an agent edit reads back as that agent for the person; a person's own edit names no agent", async (t) => {
   const f = await fixture(t);
   const r0 = await revision(f);
   const edit = async (agent, operations, nonce) => {
@@ -217,21 +263,18 @@ test("an agent edit reads back with its writer: name and model, name only, or no
     assert.equal(response.status, 200, JSON.stringify(response.body));
     return response.body.revision;
   };
-  const r1 = await edit(
-    { name: "Rel", model: "m-1" },
-    [replace(f.host, "Original", "First")],
-    "edit-1",
-  );
+  const r1 = await edit("agent-7", [replace(f.host, "Original", "First")], "edit-1");
   let read = await changesSince(f, r0);
   assert.equal(read.attribution, "block");
-  const writer = (agent) => ({
+  // An agent token carries no profile name, so its writer shows the principal;
+  // the person's API key shows their name.
+  const writer = (agent, driver) => ({
     principal: owner,
-    displayName: read.writers[0].displayName,
-    driver: "Kilo",
-    ...(agent && { agent }),
+    displayName: agent ? owner : "Fixture Person",
+    driver,
+    ...(agent && { actor: { id: agent } }),
     via: "tool",
   });
-  assert.equal(typeof read.writers[0].displayName, "string");
   // The stored change has main's actor shape and the writer id as its author.
   const stored = A.getChangesSince(
     f.host.handle.doc(),
@@ -241,34 +284,73 @@ test("an agent edit reads back with its writer: name and model, name only, or no
   assert.ok(stored[0].actor.startsWith(f.host.plain.hostActorPrefix));
   assert.equal(stored[0].actor.length, 32);
   assert.ok(await f.storage.get(WRITER_PREFIX + stored[0].author));
-  assert.deepEqual(read.writers, [writer({ name: "Rel", model: "m-1" })]);
+  assert.deepEqual(read.writers, [writer("agent-7", "Agent")]);
   assert.ok(read.changes.length > 0);
   for (const change of read.changes) assert.deepEqual(change.written_by, [0]);
 
-  const r2 = await edit({ name: "Rel" }, [{ op: "set_title", title: "Renamed" }], "edit-2");
+  const r2 = await edit("agent-8", [{ op: "set_title", title: "Renamed" }], "edit-2");
   read = await changesSince(f, r1);
   assert.equal(read.title_changed, true);
-  assert.deepEqual(writersOf(read, read.title_written_by), [writer({ name: "Rel" })]);
+  assert.deepEqual(writersOf(read, read.title_written_by), [writer("agent-8", "Agent")]);
   assert.deepEqual(read.changes, []);
 
+  // The person's own API key acts alone: no actor.
   await edit(undefined, [replace(f.host, "First", "Third")], "edit-3");
   read = await changesSince(f, r2);
-  assert.deepEqual(read.writers, [writer()]);
-  assert.ok(!("agent" in read.writers[0]));
+  assert.deepEqual(read.writers, [writer(undefined, "API")]);
+  assert.ok(!("actor" in read.writers[0]));
   for (const change of read.changes) assert.deepEqual(change.written_by, [0]);
 
   // Over the three edits a block names both of its writers, the title its own.
   read = await changesSince(f, r0);
-  t.diagnostic(JSON.stringify(read));
   assert.equal(read.writers.length, 3);
   for (const change of read.changes)
     assert.deepEqual(writersOf(read, change.written_by), [
-      writer({ name: "Rel", model: "m-1" }),
-      writer(),
+      writer("agent-7", "Agent"),
+      writer(undefined, "API"),
     ]);
-  assert.deepEqual(writersOf(read, read.title_written_by), [writer({ name: "Rel" })]);
+  assert.deepEqual(writersOf(read, read.title_written_by), [writer("agent-8", "Agent")]);
   // One record per distinct writer, under plain/ so a purge removes them.
   assert.equal((await f.storage.list({ prefix: WRITER_PREFIX })).size, 3);
+});
+
+test("an edit by an authsu agent reads back as that agent on behalf of the person, whatever the client says", async (t) => {
+  const f = await fixture(t);
+  const r0 = await revision(f);
+  f.useAuthsu();
+  const response = await f.host.fetch(
+    new Request("https://pages.invalid/internal/tool", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${f.agentToken("agent-7")}`,
+        // Everything the client says about itself, all ignored.
+        "x-pages-driver": "Kilo",
+        "x-pages-agent": "agent-99",
+        "x-pages-actor": "agent-99",
+        "x-pages-client": "kilo/9",
+        "x-pages-model": "m-1",
+        "x-pages-internal-request-agent": encodeURIComponent(
+          JSON.stringify({ name: "Rel", id: "agent-99" }),
+        ),
+      },
+      body: JSON.stringify({
+        operation: "edit_page",
+        arguments: {
+          page_id: pageId,
+          revision: r0,
+          nonce: "authsu-edit-1",
+          operations: [replace(f.host, "Original", "By an agent")],
+        },
+      }),
+    }),
+  );
+  assert.equal(response.status, 200, await response.clone().text());
+  const read = await changesSince(f, r0);
+  assert.equal(read.writers.length, 1);
+  assert.equal(read.writers[0].principal, owner);
+  assert.deepEqual(read.writers[0].actor, { id: "agent-7" });
+  assert.equal(read.writers[0].driver, "Agent");
+  assert.equal(Object.hasOwn(read.writers[0], "agent"), false, "no client label is stored");
 });
 
 test("a browser edit reads back with the principal its actor claim names", async (t) => {
@@ -304,11 +386,11 @@ test("a change from before writers were recorded reads as unrecorded, never gues
       nonce: "after-old",
       operations: [{ op: "set_title", title: "New agent edit" }],
     },
-    { agent: { name: "Rel" } },
+    { agent: "agent-7" },
   );
   const read = await changesSince(f, r0);
   assert.deepEqual(read.writers[0], { recorded: false });
-  assert.equal(read.writers[1].agent.name, "Rel");
+  assert.equal(read.writers[1].actor.id, "agent-7");
   assert.deepEqual(read.title_written_by, [0, 1]);
 });
 
@@ -319,7 +401,7 @@ test("nothing a browser sends sets or overrides a host edit's writer", async (t)
     f,
     "edit_page",
     { revision: r0, nonce: "victim", operations: [{ op: "set_title", title: "By the agent" }] },
-    { agent: { name: "Rel", model: "m-1" } },
+    { agent: "agent-7" },
   );
   assert.equal(agentEdit.status, 200);
   const victim = A.decodeChange(
@@ -335,7 +417,7 @@ test("nothing a browser sends sets or overrides a host edit's writer", async (t)
   const forgedActor = f.host.plain.hostActorPrefix + "ab".repeat(8);
   const forged = A.change(
     authoredClone(f.host.handle.doc(), forgedActor, writer),
-    { message: JSON.stringify({ principal: owner, agent: { name: "Rel" } }) },
+    { message: JSON.stringify({ principal: owner, actor: { id: "agent-7" } }) },
     (d) => A.updateText(d, ["title"], "Forged"),
   );
   const link = socketFor(f.host, browserIdentity(owner, "Forger"), "b-forger");
@@ -365,7 +447,7 @@ test("nothing a browser sends sets or overrides a host edit's writer", async (t)
   const second = socketFor(f.host, browserIdentity(member, "Member"), "b-lookalike");
   const own = A.change(
     authoredClone(f.host.handle.doc(), lookalike, writer),
-    { message: JSON.stringify({ principal: owner, agent: { name: "Rel" } }) },
+    { message: JSON.stringify({ principal: owner, actor: { id: "agent-7" } }) },
     (d) => A.updateText(d, ["title"], "Lookalike"),
   );
   const r1 = await revision(f);
@@ -388,37 +470,46 @@ test("nothing a browser sends sets or overrides a host edit's writer", async (t)
   // And the agent's edit keeps its writer.
   const all = await changesSince(f, r0);
   assert.deepEqual(
-    writersOf(all, all.title_written_by).map((w) => w.agent?.name ?? w.principal),
-    ["Rel", member],
+    writersOf(all, all.title_written_by).map((w) => w.actor?.id ?? w.principal),
+    ["agent-7", member],
   );
 });
 
-test("a retry under the same nonce replays its first attempt and writer, whatever labels it carries", async (t) => {
+test("a retry under the same nonce replays its first attempt and writer; another agent's is a different request", async (t) => {
   const f = await fixture(t);
   const r0 = await revision(f);
   const args = { revision: r0, nonce: "retry-1", operations: [{ op: "set_title", title: "Once" }] };
-  const first = await tool(f, "edit_page", args, { agent: { name: "Rel", model: "m-1" } });
+  const first = await tool(f, "edit_page", args, { agent: "agent-7" });
   assert.equal(first.status, 200);
   const heads = A.getHeads(f.host.handle.doc());
-  // Agent labels are recorded on the writer, not fingerprinted: every retry
-  // replays the first receipt and writes nothing.
-  for (const agent of [{ name: "Rel", model: "m-1" }, { name: "Other", model: "m-2" }, undefined]) {
-    const replay = await tool(f, "edit_page", args, { agent });
-    assert.equal(replay.status, 200, JSON.stringify(agent));
+  // The same agent retrying replays the first receipt and writes nothing.
+  for (let n = 0; n < 3; n++) {
+    const replay = await tool(f, "edit_page", args, { agent: "agent-7" });
+    assert.equal(replay.status, 200);
     assert.deepEqual(replay.body, first.body);
   }
   assert.deepEqual(A.getHeads(f.host.handle.doc()), heads, "nothing new was written");
   const read = await changesSince(f, r0);
   assert.deepEqual(
-    read.writers.map((w) => w.agent),
-    [{ name: "Rel", model: "m-1" }],
+    read.writers.map((w) => w.actor),
+    [{ id: "agent-7" }],
   );
   assert.equal((await f.storage.list({ prefix: WRITER_PREFIX })).size, 1);
+  // The (person, agent) pair is part of the request: another agent of the same
+  // person, or the person alone, reusing the nonce conflicts rather than
+  // replaying an edit it never made.
+  for (const other of [{ agent: "agent-8" }, {}]) {
+    const stolen = await tool(f, "edit_page", args, other);
+    assert.equal(stolen.status, 409, JSON.stringify(other));
+    assert.equal(stolen.body.code, "nonce_conflict");
+  }
   // Another request under the nonce still conflicts.
-  const changed = await tool(f, "edit_page", {
-    ...args,
-    operations: [{ op: "set_title", title: "Twice" }],
-  });
+  const changed = await tool(
+    f,
+    "edit_page",
+    { ...args, operations: [{ op: "set_title", title: "Twice" }] },
+    { agent: "agent-7" },
+  );
   assert.equal(changed.status, 409);
   assert.equal(changed.body.code, "nonce_conflict");
 });
@@ -430,21 +521,21 @@ test("an edit's journal fingerprint is the one main computes for the same reques
     nonce: "same-digest",
     operations: [{ op: "set_title", title: "Digest" }],
   };
-  assert.equal(
-    (await tool(f, "edit_page", args, { agent: { name: "Rel", model: "m-1" } })).status,
-    200,
-  );
+  assert.equal((await tool(f, "edit_page", args)).status, 200);
   const entry = await f.storage.get(
     await operationKey({ nonce: "same-digest" }, { principal: owner }, "page"),
   );
-  // main: fingerprint(operation, arguments, identity), no agent.
+  // main: fingerprint(operation, arguments, identity). For a person acting
+  // alone the digest is the one main computes, whatever label the request had.
   assert.equal(
     entry.fingerprint,
-    await fingerprint(
-      "edit_page",
-      { page_id: pageId, ...args },
-      { principal: owner, driver: "Kilo" },
-    ),
+    await fingerprint("edit_page", { page_id: pageId, ...args }, { principal: owner }),
+  );
+  // An agent's request adds the agent to it.
+  const acting = { principal: owner, actor: { id: "agent-7" } };
+  assert.notEqual(
+    await fingerprint("edit_page", { page_id: pageId, ...args }, acting),
+    entry.fingerprint,
   );
   assert.match(entry.writer, /^[0-9a-f]{16}$/);
 });
@@ -461,7 +552,7 @@ test("an edit that changes nothing stores no writer record", async (t) => {
         nonce: `no-op-${n}`,
         operations: [{ op: "set_title", title }],
       },
-      { agent: { name: `Agent ${n}` } },
+      { agent: `agent-${n}` },
     );
     assert.equal(response.status, 200, JSON.stringify(response.body));
     const entry = await f.storage.get(
@@ -512,7 +603,7 @@ test("an edit whose history append failed keeps its writer when its retry replay
     }
     return put(key, value);
   });
-  const first = await tool(f, "edit_page", args, { agent: { name: "Rel", model: "m-1" } });
+  const first = await tool(f, "edit_page", args, { agent: "agent-7" });
   assert.equal(first.status, 500);
   const entry = await f.storage.get(
     await operationKey({ nonce: "pending" }, { principal: owner }, "page"),
@@ -530,7 +621,7 @@ test("an edit whose history append failed keeps its writer when its retry replay
     entry.changes.map((bytes) => A.decodeChange(bytes).author),
     [entry.writer],
   );
-  const retry = await tool(f, "edit_page", args, { agent: { name: "Rel", model: "m-1" } });
+  const retry = await tool(f, "edit_page", args, { agent: "agent-7" });
   assert.equal(retry.status, 200, JSON.stringify(retry.body));
   // A restarted host reads the same writer.
   await f.host.plain.close();
@@ -538,7 +629,7 @@ test("an edit whose history append failed keeps its writer when its retry replay
   await f.host.ready;
   await f.host.documentReady();
   const read = await changesSince(f, r0);
-  assert.deepEqual(writersOf(read, read.title_written_by)[0].agent, { name: "Rel", model: "m-1" });
+  assert.deepEqual(writersOf(read, read.title_written_by)[0].actor, { id: "agent-7" });
 });
 
 test("startup recovery of a pending edit applies its journaled bytes with their author", async (t) => {
@@ -561,7 +652,7 @@ test("startup recovery of a pending edit applies its journaled bytes with their 
     f,
     "edit_page",
     { revision: r0, nonce: "recovered", operations: [{ op: "set_title", title: "Recovered" }] },
-    { agent: { name: "Rel" } },
+    { agent: "agent-7" },
   );
   assert.equal(first.status, 500);
   const entry = await f.storage.get(
@@ -579,7 +670,7 @@ test("startup recovery of a pending edit applies its journaled bytes with their 
     .find((change) => change.hash === A.decodeChange(entry.changes[0]).hash);
   assert.equal(applied.author, entry.writer);
   const read = await changesSince(f, r0);
-  assert.deepEqual(writersOf(read, read.title_written_by)[0].agent, { name: "Rel" });
+  assert.deepEqual(writersOf(read, read.title_written_by)[0].actor, { id: "agent-7" });
 });
 
 /** `change` (one change chunk) as a compressed change chunk: the same magic
@@ -615,7 +706,7 @@ test("a forged host change is refused however a browser packs it", async (t) => 
         f,
         "edit_page",
         { revision: r0, nonce: "victim-packed", operations: [{ op: "set_title", title: "Agent" }] },
-        { agent: { name: "Rel" } },
+        { agent: "agent-7" },
       )
     ).status,
     200,
@@ -665,7 +756,7 @@ test("authors survive the host's own compaction and a restart from the compacted
   const store = f.host.plain.host.store;
   // More edits than COMPACT_MAX_CHUNKS (256) chunks: SyncHost compacts on
   // its own after an append, as it does in production.
-  const agents = [{ name: "Rel", model: "m-1" }, { name: "Other" }];
+  const agents = ["agent-7", "agent-8"];
   for (let n = 0; n < 260; n++) {
     const response = await tool(
       f,
@@ -706,7 +797,7 @@ test("authors survive the host's own compaction and a restart from the compacted
   const read = await changesSince(f, r0);
   assert.equal(read.attribution, "block");
   assert.deepEqual(
-    writersOf(read, read.title_written_by).map((writer) => writer.agent),
+    writersOf(read, read.title_written_by).map((writer) => writer.actor.id),
     agents,
   );
 });
@@ -719,7 +810,12 @@ test("concurrent mutations by one writer from the same heads get distinct actors
   let release;
   const gate = new Promise((resolve) => (release = resolve));
   const built = [];
-  const identity = { principal: owner, displayName: "Fixture", driver: "API" };
+  const identity = {
+    principal: owner,
+    displayName: "Fixture",
+    driver: "Agent",
+    actor: { id: "agent-7" },
+  };
   const mutate = (field) =>
     documentMutation({
       storage: f.storage,
@@ -728,7 +824,6 @@ test("concurrent mutations by one writer from the same heads get distinct actors
       operation: "edit_page",
       args: { revision: base, nonce: `concurrent-${field}` },
       identity,
-      agent: { name: "Rel" },
       apply: (doc) => {
         built.push(field);
         doc[field] = true;
@@ -764,7 +859,7 @@ test("a removed member's past edits stay attributed to them", async (t) => {
     f,
     "edit_page",
     { revision: r0, nonce: "member-edit", operations: [replace(f.host, "Original", "Member")] },
-    { who: "member", agent: { name: "Helper" } },
+    { who: "member", agent: "agent-helper" },
   );
   assert.equal(edit.status, 200, JSON.stringify(edit.body));
   const replica = await browser(t, f, browserIdentity(member, "Member"), "b-removed");
@@ -777,7 +872,7 @@ test("a removed member's past edits stay attributed to them", async (t) => {
     read.changes.flatMap((change) => writersOf(read, change.written_by)).map((w) => w.principal),
     read.changes.map(() => member),
   );
-  assert.equal(writersOf(read, read.changes[0].written_by)[0].agent.name, "Helper");
+  assert.equal(writersOf(read, read.changes[0].written_by)[0].actor.id, "agent-helper");
   assert.deepEqual(writersOf(read, read.title_written_by), [
     { principal: member, displayName: "Member", driver: "Browser", via: "sync" },
   ]);
@@ -795,7 +890,7 @@ test("the writers table counts toward max_bytes, and a delta that doesn't fit is
         nonce: `many-${n}`,
         operations: [{ op: "set_title", title: `T${n}` }],
       },
-      { agent: { name: `Agent ${n}`, model: "m".repeat(120) } },
+      { agent: `agent-${n}-${"m".repeat(120)}` },
     );
     assert.equal(response.status, 200);
   }

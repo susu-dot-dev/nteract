@@ -225,21 +225,24 @@ test("tools/list and ping answer without a credential; other methods still chall
   assert.notEqual(withCookie.status, 200, "a cookie takes the authenticated path");
 });
 
-test("a grant's client names the driver unless the request sends its own label", async (t) => {
-  for (const [client, driver] of [
-    ["pages-kilo", "Kilo"],
-    ["https://claude.ai/oauth/mcp-oauth-client-metadata", "Claude"],
-    ["https://claude.ai/oauth/claude-code-client-metadata", "Claude Code"],
-    ["https://app.example/client.json", "app.example"],
-    ["pages-local-e2e", "MCP"],
+test("the driver is the host's label for a bearer credential: neither the grant's client nor a header names it", async (t) => {
+  for (const client of [
+    "pages-kilo",
+    "https://claude.ai/oauth/mcp-oauth-client-metadata",
+    "https://app.example/client.json",
+    "pages-local-e2e",
   ]) {
     const f = await fixture(t, undefined, { client });
-    assert.equal(
-      (await authenticate(request("/mcp", f.tokens.access_token), f.env)).driver,
-      driver,
-    );
-    const labelled = request("/mcp", f.tokens.access_token, { "x-pages-driver": "Release agent" });
-    assert.equal((await authenticate(labelled, f.env)).driver, "Release agent");
+    const plain = await authenticate(request("/mcp", f.tokens.access_token), f.env);
+    assert.equal(plain.driver, "API", client);
+    const labelled = request("/mcp", f.tokens.access_token, {
+      "x-pages-driver": "Release agent",
+      "x-pages-agent": "Release agent",
+    });
+    const identity = await authenticate(labelled, f.env);
+    assert.equal(identity.driver, "API", "a header cannot name the driver");
+    assert.equal(identity.actor, undefined, "a legacy token names no agent");
+    assert.equal(identity.agent, undefined);
   }
 });
 
@@ -257,7 +260,7 @@ test("Pages-issued tokens authenticate MCP and each host-only forwarding hop loc
     const identity = await authenticate(request(path, f.tokens.access_token), f.env);
     assert.equal(identity.principal, person.principal);
     assert.equal(identity.namespace, person.namespace);
-    assert.equal(identity.driver, "ChatGPT");
+    assert.equal(identity.driver, "API");
     assert.equal(identity.credentialKind, "oauth");
     assert.equal(identity.canWrite, true);
     assert.ok(identity.expiresAt > Date.now());
@@ -300,7 +303,7 @@ test("Pages-issued tokens authenticate MCP and each host-only forwarding hop loc
   );
   assert.ok(
     identities.every(
-      ({ identity, driverHeader }) => identity.driver === "ChatGPT" && driverHeader === null,
+      ({ identity, driverHeader }) => identity.driver === "API" && driverHeader === null,
     ),
   );
   await call(
@@ -309,7 +312,8 @@ test("Pages-issued tokens authenticate MCP and each host-only forwarding hop loc
     { page_id: pageId },
     { "X-Pages-Driver": "Dot demo", "x-principal": "user:admin", "x-scope": "admin" },
   );
-  assert.equal(identities.at(-1).identity.driver, "Dot demo");
+  // No header names the driver or the caller; the host's label stands.
+  assert.equal(identities.at(-1).identity.driver, "API");
   assert.equal(identities.at(-1).identity.principal, person.principal);
   // An MCP session can't present itself as a person in the browser, on /mcp
   // or on the internal hop it forwards to.

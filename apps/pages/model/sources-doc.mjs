@@ -1,5 +1,5 @@
 import * as A from "@automerge/automerge/slim";
-import { WRITER_LIMITS, boundedWriter } from "./author.mjs";
+import { ACTOR_ID_LIMIT, WRITER_LIMITS, boundedWriter } from "./author.mjs";
 import { validAssetId } from "../shared/image-assets.mjs";
 import {
   validSourceName,
@@ -29,7 +29,7 @@ export { MAX_SOURCE_NAME, MAX_SOURCES, MAX_SOURCE_IDS };
  *       producer: {
  *         kind: "upload",
  *         at: string,              // ISO 8601, the host's clock when it wrote
- *         by: { principal, displayName, driver, agent?: { name?, model? } },
+ *         by: { principal, displayName, driver, actor?: { id } },
  *       },
  *       history: [                 // oldest first, at most SOURCE_HISTORY_LIMIT
  *         { revision, name, media_type, asset_id, at, by },
@@ -37,7 +37,7 @@ export { MAX_SOURCE_NAME, MAX_SOURCES, MAX_SOURCE_IDS };
  *     } | {
  *       deleted: true,             // a tombstone: the source was deleted
  *       at?: string,               // ISO 8601, the host's clock when it deleted
- *       by?: { principal, displayName, driver, agent?: { name?, model? } },
+ *       by?: { principal, displayName, driver, actor?: { id } },
  *     }
  *   }
  * }
@@ -46,7 +46,7 @@ export { MAX_SOURCE_NAME, MAX_SOURCES, MAX_SOURCE_IDS };
  * A source is a stable id, an editable name and the immutable Page asset it
  * currently names. `producer` is the write that set the entry: `by` is the
  * writer in a comment author's shape (author.mjs), the account the host
- * authenticated and the labels and agent its client asserted. `current` and
+ * authenticated and, when the credential names one, the agent acting for it. `current` and
  * `producer` are each replaced as one map value, so a reader never pairs one
  * write's asset with another's media type, or one write's time with
  * another's writer. Every write is the host's, serialized in the Page's
@@ -110,8 +110,10 @@ export function sourcesGenesis(uuid) {
 /** The source map of a sources document, or an empty object. */
 const sourceMap = (doc) => (isMap(doc?.sources) ? doc.sources : {});
 
-const AUTHOR_FIELDS = ["principal", "displayName", "driver", "agent"];
-const AGENT_FIELDS = ["name", "model"];
+// `agent` is a member earlier builds stored: what a client said about itself.
+// It stays readable so a document written then still reads, and is dropped from
+// every copy: nothing writes it now, and no reader shows it.
+const AUTHOR_FIELDS = ["principal", "displayName", "driver", "actor", "agent"];
 const validTime = (value) =>
   typeof value === "string" && value.length <= 64 && !Number.isNaN(Date.parse(value));
 // A writer's labels are stored within WRITER_LIMITS (model/author.mjs). Each
@@ -126,18 +128,20 @@ const validWriter = (by) =>
   typeof by.principal === "string" &&
   within(by.displayName, WRITER_LIMITS.displayName) &&
   within(by.driver, WRITER_LIMITS.driver) &&
-  (by.agent === undefined ||
-    (isMap(by.agent) &&
-      Object.keys(by.agent).every((key) => AGENT_FIELDS.includes(key)) &&
-      (by.agent.name === undefined || within(by.agent.name, WRITER_LIMITS.agentName)) &&
-      (by.agent.model === undefined || within(by.agent.model, WRITER_LIMITS.agentModel))));
+  (by.actor === undefined ||
+    (isMap(by.actor) &&
+      Object.keys(by.actor).length === 1 &&
+      typeof by.actor.id === "string" &&
+      by.actor.id.length > 0 &&
+      by.actor.id.length <= ACTOR_ID_LIMIT)) &&
+  (by.agent === undefined || isMap(by.agent));
 
-/** A plain copy of a stored writer. */
+/** A plain copy of a stored writer. The legacy `agent` member is not copied. */
 const writerCopy = (by) => ({
   principal: by.principal,
   displayName: by.displayName,
   driver: by.driver,
-  ...(by.agent && { agent: { ...by.agent } }),
+  ...(by.actor && { actor: { id: by.actor.id } }),
 });
 
 /** How many states a source's `history` list holds: the newest. */

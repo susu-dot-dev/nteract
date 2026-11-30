@@ -7,6 +7,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import * as A from "@automerge/automerge";
 import { createAuthFixture } from "../auth-fixtures.mjs";
+import { startLocalAuthsu } from "../scripts/fixtures/local-authsu.mjs";
+import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import { MEMBER_FORMATS } from "../model/document-types.mjs";
 import { Storage, pageId } from "./trash-fixture.mjs";
 import { derivedDocUuid, derivedDocumentId } from "./comments-store.mjs";
@@ -61,7 +63,6 @@ const parquetHead = (assetId, owner = pageId) => ({
  * `assets.put(key)` runs before each put, to fail or observe it. */
 async function sourcesHost(t, { profile, store = false } = {}) {
   const auth = await createAuthFixture();
-  t.mock.method(globalThis, "fetch", auth.fetch);
   t.mock.method(console, "error", () => {});
   const storage = new PlainStorage();
   const assets = {
@@ -99,6 +100,33 @@ async function sourcesHost(t, { profile, store = false } = {}) {
   };
   // `profile` is the account's provider profile, which names it.
   const token = auth.apiKey(profile && { profile });
+  // An agent call signs in with authsu (no API key names an agent): authsu
+  // issues a token for the fixture person and the agent id, under the same
+  // principal namespace, and the person is the Page's owner either way. The
+  // fixture's fetch answers only its own key lookup, so authsu's loopback
+  // server passes through.
+  const realFetch = globalThis.fetch;
+  const loopback = new Set();
+  t.mock.method(globalThis, "fetch", (url, options) =>
+    loopback.has(new URL(String(url)).origin) ? realFetch(url, options) : auth.fetch(url, options),
+  );
+  let authsu;
+  const agentToken = async (agentId) => {
+    if (!authsu) {
+      authsu = await startLocalAuthsu();
+      t.after(() => authsu.close());
+      loopback.add(authsu.origin);
+      env.DB = sqliteD1(t).open();
+      env.NOTEBOOK_CLOUD_LOCAL_OIDC = "true";
+      env.NOTEBOOK_CLOUD_PUBLIC_ORIGIN = "https://pages.invalid";
+      env.PAGES_AUTHSU_PRINCIPAL_NAMESPACE = "user:anaconda-fixture";
+    }
+    env.PAGES_AUTHSU_URL = authsu.origin;
+    return authsu.mcpToken(
+      { id: auth.subject, name: "Fixture Person" },
+      { resource: "https://pages.invalid/mcp", agentId },
+    ).token;
+  };
   const hosts = [];
   t.after(async () => {
     for (const host of hosts) await host.plain?.close();
@@ -111,22 +139,24 @@ async function sourcesHost(t, { profile, store = false } = {}) {
     hosts.push(host);
     return host;
   };
-  // `headers` adds to or replaces the default ones: an agent assertion
-  // (`agentHeader`) or another `x-pages-driver`.
-  const call = async (host, path, body, headers = {}) => {
+  // `agent` is an authsu agent id: the call is then that agent acting for the
+  // fixture person. Without one the person's API key acts alone.
+  const call = async (host, path, body, { agent } = {}) => {
+    if (!agent) delete env.PAGES_AUTHSU_URL;
+    const bearer = agent ? await agentToken(agent) : token;
     const response = await host.fetch(
       new Request(`https://pages.invalid${path}`, {
         method: body === undefined ? "GET" : "POST",
-        headers: { authorization: `Bearer ${token}`, "x-pages-driver": "ChatGPT", ...headers },
+        headers: { authorization: `Bearer ${bearer}` },
         ...(body !== undefined && { body: JSON.stringify(body) }),
       }),
     );
     return { status: response.status, body: await response.json() };
   };
-  const tool = (host, operation, args = {}, headers) =>
-    call(host, "/internal/tool", { operation, arguments: { page_id: pageId, ...args } }, headers);
+  const tool = (host, operation, args = {}, who) =>
+    call(host, "/internal/tool", { operation, arguments: { page_id: pageId, ...args } }, who);
   let nonces = 0;
-  const setSource = async (host, operations, extra = {}, headers) => {
+  const setSource = async (host, operations, extra = {}, who) => {
     const read = await tool(host, "read_page", { include_content: false });
     return tool(
       host,
@@ -137,7 +167,7 @@ async function sourcesHost(t, { profile, store = false } = {}) {
         operations: operations.map((operation) => ({ op: "set_source", ...operation })),
         ...extra,
       },
-      headers,
+      who,
     );
   };
   const host = page();
@@ -169,11 +199,6 @@ async function sourcesHost(t, { profile, store = false } = {}) {
     sourcesStored,
   };
 }
-
-/** The internal header a gateway forwards an agent's `{ name?, model? }` in. */
-const agentHeader = (agent) => ({
-  "x-pages-internal-request-agent": encodeURIComponent(JSON.stringify(agent)),
-});
 
 const usage = (fields = {}) => ({
   source_id: "usage",
@@ -239,8 +264,9 @@ test("a Page has no sources document until its first source write", async (t) =>
   assert.equal(one.body.source.producer.kind, "upload");
   assert.ok(Math.abs(Date.parse(at) - Date.now()) < 60_000, "the host's time of the write");
   assert.equal(by.principal, `user:anaconda-fixture:${h.auth.subject}`);
-  assert.equal(by.driver, "ChatGPT");
-  assert.equal(by.agent, undefined, "no agent asserted, none stored");
+  assert.equal(by.driver, "API");
+  assert.equal(by.actor, undefined, "a person alone names no agent");
+  assert.equal(by.agent, undefined);
   assert.deepEqual(one.body.source.history, [
     {
       revision: "1",
@@ -344,7 +370,7 @@ test("a missing dataset with an asset_from hint asks the gateway to copy, before
     const response = await h.host.fetch(
       new Request("https://pages.invalid/internal/tool", {
         method: "POST",
-        headers: { authorization: `Bearer ${h.auth.apiKey()}`, "x-pages-driver": "ChatGPT" },
+        headers: { authorization: `Bearer ${h.auth.apiKey()}` },
         body: JSON.stringify({
           operation: "edit_page",
           arguments: {
@@ -449,27 +475,20 @@ test("a retried set_source replays its receipt without a second revision or asse
 test("each source write stores its writer and time, and the read returns them as history", async (t) => {
   const h = await sourcesHost(t);
   const principal = `user:anaconda-fixture:${h.auth.subject}`;
-  // The fixture account's display name.
-  const displayName = "Fixture Person";
-  const loader = { name: "Loader", model: "m-1" };
-  const create = await h.setSource(h.host, [usage()], {}, agentHeader(loader));
+  // The fixture account's display name; an agent token carries no profile, so
+  // an agent's write shows the principal.
+  const person = "Fixture Person";
+  const create = await h.setSource(h.host, [usage()], {}, { agent: "agent-loader" });
   assert.equal(create.status, 200, JSON.stringify(create.body));
-  // No agent asserted, and another driver.
-  const rename = await h.setSource(
-    h.host,
-    [usage({ name: "Daily", source_revision: "1" })],
-    {},
-    {
-      "x-pages-driver": "Claude Code",
-    },
-  );
+  // The person alone.
+  const rename = await h.setSource(h.host, [usage({ name: "Daily", source_revision: "1" })]);
   assert.equal(rename.status, 200, JSON.stringify(rename.body));
-  // A name alone, without a model.
+  // Another agent of the same person.
   const refresh = await h.setSource(
     h.host,
     [usage({ name: "Daily", asset_id: second, source_revision: "2" })],
     {},
-    agentHeader({ name: "Refresher" }),
+    { agent: "agent-refresher" },
   );
   assert.equal(refresh.status, 200, JSON.stringify(refresh.body));
 
@@ -477,13 +496,18 @@ test("each source write stores its writer and time, and the read returns them as
   assert.deepEqual(
     source.history.map(({ revision, name, asset_id, by }) => [revision, name, asset_id, by]),
     [
-      ["1", "Usage", first, { principal, displayName, driver: "ChatGPT", agent: loader }],
-      ["2", "Daily", first, { principal, displayName, driver: "Claude Code" }],
+      [
+        "1",
+        "Usage",
+        first,
+        { principal, displayName: principal, driver: "Agent", actor: { id: "agent-loader" } },
+      ],
+      ["2", "Daily", first, { principal, displayName: person, driver: "API" }],
       [
         "3",
         "Daily",
         second,
-        { principal, displayName, driver: "ChatGPT", agent: { name: "Refresher" } },
+        { principal, displayName: principal, driver: "Agent", actor: { id: "agent-refresher" } },
       ],
     ],
   );
@@ -499,28 +523,25 @@ test("each source write stores its writer and time, and the read returns them as
   });
   assert.equal(source.history_truncated, false);
 
-  // A retry under the same nonce must assert the same agent: a changed
-  // assertion conflicts instead of replaying, as a comment's does.
+  // A retry under the same nonce must come from the same (person, agent): a
+  // different agent, or the person alone, conflicts instead of replaying.
   const read = await h.tool(h.host, "read_page", { include_content: false });
   const args = {
     revision: read.body.revision,
     nonce: "attributed-source",
     operations: [{ op: "set_source", ...usage({ source_id: "other" }) }],
   };
-  const written = await h.tool(h.host, "edit_page", args, agentHeader(loader));
+  const written = await h.tool(h.host, "edit_page", args, { agent: "agent-loader" });
   assert.equal(written.status, 200, JSON.stringify(written.body));
-  assert.deepEqual(await h.tool(h.host, "edit_page", args, agentHeader(loader)), written);
-  for (const changed of [{ name: "Loader", model: "m-2" }, { name: "Other" }]) {
-    const conflict = await h.tool(h.host, "edit_page", args, agentHeader(changed));
+  assert.deepEqual(await h.tool(h.host, "edit_page", args, { agent: "agent-loader" }), written);
+  for (const changed of [{ agent: "agent-other" }, undefined]) {
+    const conflict = await h.tool(h.host, "edit_page", args, changed);
     assert.equal(conflict.status, 409, JSON.stringify(changed));
     assert.equal(conflict.body.code, "nonce_conflict");
   }
-  const unasserted = await h.tool(h.host, "edit_page", args);
-  assert.equal(unasserted.status, 409);
-  assert.equal(unasserted.body.code, "nonce_conflict");
   const other = (await h.tool(h.host, "read_page", { source_id: "other" })).body.source;
   assert.equal(other.history.length, 1);
-  assert.deepEqual(other.producer.by.agent, loader);
+  assert.deepEqual(other.producer.by.actor, { id: "agent-loader" });
 });
 
 test("a full history at the longest attribution reads inside the default read budget", async (t) => {
@@ -529,19 +550,14 @@ test("a full history at the longest attribution reads inside the default read bu
   const h = await sourcesHost(t, {
     profile: { first_name: "\u0001".repeat(3000), last_name: "\u0001".repeat(3000) },
   });
-  const headers = {
-    "x-pages-driver": "D".repeat(80),
-    ...agentHeader({ name: "N".repeat(80), model: "M".repeat(120) }),
-  };
+  // The person alone: only the person's profile carries the long name. The
+  // longest actor id a writer keeps is checked in model/sources-doc.test.mjs.
   // A 200-character name of three-byte characters.
   const name = "数".repeat(200);
   for (let revision = 0; revision < SOURCE_HISTORY_LIMIT; revision++) {
-    const written = await h.setSource(
-      h.host,
-      [usage({ name, source_revision: revision ? String(revision) : null })],
-      {},
-      headers,
-    );
+    const written = await h.setSource(h.host, [
+      usage({ name, source_revision: revision ? String(revision) : null }),
+    ]);
     assert.equal(written.status, 200, JSON.stringify(written.body));
   }
   const read = await h.tool(h.host, "read_page", { source_id: "usage" });
@@ -895,7 +911,7 @@ test("stored usage tables follow or pin in place; deletion is fenced, durable an
   assert.deepEqual(tombstone.by, {
     principal: `user:anaconda-fixture:${h.auth.subject}`,
     displayName: "Fixture Person",
-    driver: "ChatGPT",
+    driver: "API",
   });
   assert.ok(Date.parse(tombstone.at) >= before && Date.parse(tombstone.at) <= Date.now());
   assert.equal((await table(h.host)).node_id, node_id);

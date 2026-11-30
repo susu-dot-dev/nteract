@@ -480,6 +480,7 @@ export function holdsOrganizationGrant(metadata, identity, now) {
   return !!id && membershipUntil(principalOf(identity), { type: "organization", id }, now) !== null;
 }
 
-/** No verified delegation exists in this build. Driver labels (`x-operator`,
- * `x-pages-driver`) are attribution only and never enter the chain. */
+/** Delegation does not yet enter the access check. The verified agent
+ * (`identity.actor`) is attribution only, and caller-supplied labels such as
+ * `x-operator` never enter the chain. */
 export const NO_ACTOR_CHAIN = Object.freeze([]);

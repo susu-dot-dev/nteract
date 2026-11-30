@@ -62,7 +62,6 @@ export function themeBodyTransition(state, event) {
   }
   throw new TransferError("Invalid persisted theme-body transition");
 }
-export const DRIVER = "Pages project transfer";
 /** edit_page accepts at most this many operations per request. */
 export const EDIT_BATCH = 100;
 const READ_BUDGET = 262144;
@@ -156,7 +155,6 @@ export function pagesClient({
           Authorization: `Bearer ${token.trim()}`,
           "Content-Type": "application/json",
           Accept: "application/json, text/event-stream",
-          "X-Pages-Driver": DRIVER,
         },
         body: JSON.stringify({
           jsonrpc: "2.0",
@@ -230,7 +228,6 @@ export function pagesClient({
         redirect: "error",
         headers: {
           Authorization: `Bearer ${token.trim()}`,
-          "X-Pages-Driver": DRIVER,
           ...init.headers,
         },
         signal: AbortSignal.timeout(timeoutMs),
@@ -315,7 +312,6 @@ export function pagesClient({
           Authorization: `Bearer ${token.trim()}`,
           "Content-Type": "application/json",
           Accept: "application/json, text/event-stream",
-          "X-Pages-Driver": DRIVER,
         },
         body: JSON.stringify({ jsonrpc: "2.0", id: ++sequence, method: "tools/list" }),
         signal: AbortSignal.timeout(timeoutMs),

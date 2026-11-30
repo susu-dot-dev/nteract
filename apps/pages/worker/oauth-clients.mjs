@@ -38,8 +38,6 @@ export const metadataFetchTimeouts = { fetch: 5000, wait: 10_000, poll: 5 };
 // How long past its timeout a fetch still holds its client id. A fetch that
 // never settles, because its request was dropped, frees the id after this.
 const FETCH_HOLD_SLACK_MS = 1000;
-// A driver label longer than this is refused elsewhere (auth.mjs driverLabel).
-const MAX_DRIVER_LENGTH = 80;
 // The IPv6 loopback literal is left out: a Content-Security-Policy source
 // cannot name it, so the consent form could not be sent back to it.
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost"]);
@@ -137,13 +135,6 @@ export function metadataEgressConfigured(env) {
  * gives itself. */
 export function oauthClientName(clientId) {
   return CLIENT_NAMES.get(clientId) ?? metadataClientUrl(clientId)?.hostname ?? "Unknown client";
-}
-
-/** The driver label for requests made with a grant, when the client sends
- * none of its own. */
-export function oauthDriverName(clientId) {
-  const name = clientId === LOCAL_TEST_CLIENT ? null : oauthClientName(clientId);
-  return name && name !== "Unknown client" && name.length <= MAX_DRIVER_LENGTH ? name : "MCP";
 }
 
 /** The client id an auth event records: a recognized id in full, the host of

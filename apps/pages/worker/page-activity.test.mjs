@@ -241,8 +241,10 @@ test("reverse selections trust live native peers and expire on server time or di
 });
 
 const blockTarget = (f) => [{ kind: "block", block_id: f.blockId }];
-// An API-key agent session.
-const agentIdentity = (extra = {}) => identity({ credentialKind: "api-key", ...extra });
+// An agent session: an authsu agent token, so the identity carries the agent
+// authsu verified for the person.
+const agentIdentity = (extra = {}) =>
+  identity({ credentialKind: "oauth", driver: "Agent", actor: { id: "agent-1" }, ...extra });
 
 test("agent presence publishes its fade and expiry and follows them without a host timer", (t) => {
   const f = fixture(t);
@@ -250,7 +252,8 @@ test("agent presence publishes its fade and expiry and follows them without a ho
   assert.equal(f.activity.agentEvent(agentIdentity(), "write", blockTarget(f)), true);
   let [agent] = f.broadcasts.at(-1).agents;
   assert.equal(agent.state, "active");
-  assert.equal(agent.driver, "ChatGPT");
+  assert.equal(agent.driver, "Agent");
+  assert.deepEqual(agent.actor, { id: "agent-1" });
   // The caret fades 15 s after the write and leaves 60 s after the last call.
   assert.equal(agent.idle_at, new Date(1000 + 15_000).toISOString());
   assert.equal(agent.expires_at, new Date(1000 + 60_000).toISOString());
@@ -280,13 +283,25 @@ test("agent presence publishes its fade and expiry and follows them without a ho
   assert.equal(timers.mock.callCount(), 0);
 });
 
-test("agent presence needs an agent driver, current read access and a live credential", (t) => {
+test("agent presence needs a verified agent, current read access and a live credential", (t) => {
   const f = fixture(t);
   const count = () => f.broadcasts.length;
-  assert.equal(
-    f.activity.agentEvent(identity({ driver: "Browser" }), "write", blockTarget(f)),
-    false,
-  );
+  // A person alone, whatever their credential or driver label, has no agent
+  // caret: the label is not what makes an agent.
+  for (const person of [
+    identity({ driver: "Browser" }),
+    identity({ driver: "Kilo", credentialKind: "api-key" }),
+    identity({ driver: "Agent", credentialKind: "oauth" }),
+  ])
+    assert.equal(f.activity.agentEvent(person, "write", blockTarget(f)), false);
+  // An actor that is present but not { id } is refused as an auth failure, not
+  // treated as the person alone.
+  for (const actor of [{}, { id: "" }, { id: 7 }, "agent-1", null, { id: "x".repeat(257) }])
+    assert.throws(
+      () => f.activity.agentEvent(agentIdentity({ actor }), "write", blockTarget(f)),
+      { status: 401, code: "actor_invalid" },
+      JSON.stringify(actor),
+    );
   assert.equal(
     f.activity.agentEvent(identity({ principal: "user:stranger" }), "write", blockTarget(f)),
     false,
@@ -307,46 +322,27 @@ test("agent presence needs an agent driver, current read access and a live crede
   assert.deepEqual(f.broadcasts.at(-1).agents, []);
 });
 
-test("records key by account, harness and session label; the roster keeps eight", (t) => {
+test("records key by person, verified agent and session; the roster keeps eight", (t) => {
   const f = fixture(t);
-  f.activity.agentEvent(
-    agentIdentity({ driver: "Kilo", agent: "release agent" }),
-    "write",
-    blockTarget(f),
-  );
-  f.activity.agentEvent(
-    agentIdentity({ driver: "Kilo", agent: "rich text" }),
-    "write",
-    blockTarget(f),
-  );
-  f.activity.agentEvent(agentIdentity({ driver: "Codex" }), "write", blockTarget(f));
+  const as = (id, extra) => agentIdentity({ actor: { id }, ...extra });
+  f.activity.agentEvent(as("agent-a"), "write", blockTarget(f));
+  f.activity.agentEvent(as("agent-b"), "write", blockTarget(f));
+  f.activity.agentEvent(as("agent-c"), "write", blockTarget(f));
   assert.deepEqual(
-    f.broadcasts.at(-1).agents.map((a) => [a.driver, a.agent]),
-    [
-      ["Kilo", "release agent"],
-      ["Kilo", "rich text"],
-      ["Codex", null],
-    ],
+    f.broadcasts.at(-1).agents.map((a) => a.actor.id),
+    ["agent-a", "agent-b", "agent-c"],
   );
-  // The same session writing again updates its own record.
-  f.activity.agentEvent(
-    agentIdentity({ driver: "Kilo", agent: "rich text" }),
-    "read",
-    blockTarget(f),
-  );
+  // The same agent writing again updates its own record.
+  f.activity.agentEvent(as("agent-b"), "read", blockTarget(f));
   assert.equal(f.broadcasts.at(-1).agents.length, 3);
   for (let i = 0; i < 9; i++) {
     t.mock.timers.tick(10);
-    f.activity.agentEvent(
-      agentIdentity({ driver: "Kilo", agent: `session ${i}` }),
-      "write",
-      blockTarget(f),
-    );
+    f.activity.agentEvent(as(`agent-s${i}`), "write", blockTarget(f));
   }
-  const agents = f.broadcasts.at(-1).agents.map((a) => a.agent);
+  const agents = f.broadcasts.at(-1).agents.map((a) => a.actor.id);
   assert.equal(agents.length, 8);
-  assert.ok(!agents.includes("release agent"));
-  assert.ok(agents.includes("session 8"));
+  assert.ok(!agents.includes("agent-a"));
+  assert.ok(agents.includes("agent-s8"));
 });
 
 test("an oversized presence update is dropped without failing the call", (t) => {
@@ -356,20 +352,17 @@ test("an oversized presence update is dropped without failing the call", (t) => 
   assert.equal(f.broadcasts.length, 0);
 });
 
-test("progress carries the agent's session label so it merges with its caret", (t) => {
+test("progress carries the verified agent so it merges with its caret", (t) => {
   const f = fixture(t);
-  f.activity.report(f.doc, agentIdentity({ driver: "Kilo", agent: "release agent" }), {
+  f.activity.report(f.doc, agentIdentity({ actor: { id: "agent-a" } }), {
     page_id: pageId,
     message: "Reviewing",
   });
-  f.activity.report(f.doc, agentIdentity({ driver: "Kilo" }), {
-    page_id: pageId,
-    message: "Plain",
-  });
+  f.activity.report(f.doc, identity(), { page_id: pageId, message: "Plain" });
   assert.deepEqual(
-    f.broadcasts.at(-1).progress.map((p) => [p.message, p.agent]),
+    f.broadcasts.at(-1).progress.map((p) => [p.message, p.actor ?? null]),
     [
-      ["Reviewing", "release agent"],
+      ["Reviewing", { id: "agent-a" }],
       ["Plain", null],
     ],
   );
@@ -377,16 +370,8 @@ test("progress carries the agent's session label so it merges with its caret", (
 
 test("two MCP sessions on one credential keep separate records", (t) => {
   const f = fixture(t);
-  f.activity.agentEvent(
-    agentIdentity({ driver: "Kilo", session: "aaaaaaaaaaaaaaaa" }),
-    "write",
-    blockTarget(f),
-  );
-  f.activity.agentEvent(
-    agentIdentity({ driver: "Kilo", session: "bbbbbbbbbbbbbbbb" }),
-    "write",
-    blockTarget(f),
-  );
+  f.activity.agentEvent(agentIdentity({ session: "aaaaaaaaaaaaaaaa" }), "write", blockTarget(f));
+  f.activity.agentEvent(agentIdentity({ session: "bbbbbbbbbbbbbbbb" }), "write", blockTarget(f));
   const agents = f.broadcasts.at(-1).agents;
   assert.deepEqual(
     agents.map((a) => a.session),
@@ -394,11 +379,7 @@ test("two MCP sessions on one credential keep separate records", (t) => {
   );
   // A malformed session tag is refused, not silently merged.
   assert.equal(
-    f.activity.agentEvent(
-      agentIdentity({ driver: "Kilo", session: "NOT-HEX" }),
-      "write",
-      blockTarget(f),
-    ),
+    f.activity.agentEvent(agentIdentity({ session: "NOT-HEX" }), "write", blockTarget(f)),
     false,
   );
 });
@@ -408,20 +389,20 @@ test("one account varying its MCP session id can't flood presence", (t) => {
   // Another account's agent is already here.
   f.metadata.acl.members["user:other"] = { role: "editor", generation: 1 };
   f.activity.agentEvent(
-    agentIdentity({ principal: "user:other", driver: "Codex" }),
+    agentIdentity({ principal: "user:other", actor: { id: "agent-other" } }),
     "write",
     blockTarget(f),
   );
   for (let i = 0; i < 12; i++) {
     t.mock.timers.tick(10);
     f.activity.agentEvent(
-      agentIdentity({ driver: "Kilo", session: i.toString(16).padStart(16, "0") }),
+      agentIdentity({ session: i.toString(16).padStart(16, "0") }),
       "write",
       blockTarget(f),
     );
   }
   const agents = f.broadcasts.at(-1).agents;
-  const mine = agents.filter((a) => a.driver === "Kilo");
+  const mine = agents.filter((a) => a.actor.id === "agent-1");
   // 8 agents per Page in total: the flooding account keeps its 7 newest.
   assert.equal(agents.length, 8);
   assert.deepEqual(
@@ -430,18 +411,14 @@ test("one account varying its MCP session id can't flood presence", (t) => {
     "the least recent sessions were evicted",
   );
   assert.ok(
-    agents.some((a) => a.driver === "Codex"),
+    agents.some((a) => a.actor.id === "agent-other"),
     "other accounts keep their agents",
   );
 });
 
 test("an idle session drops out on the normal timeout", (t) => {
   const f = fixture(t);
-  f.activity.agentEvent(
-    agentIdentity({ driver: "Kilo", session: "aaaaaaaaaaaaaaaa" }),
-    "write",
-    blockTarget(f),
-  );
+  f.activity.agentEvent(agentIdentity({ session: "aaaaaaaaaaaaaaaa" }), "write", blockTarget(f));
   t.mock.timers.tick(60_000);
   assert.deepEqual(f.activity.snapshot().agents, []);
   assert.deepEqual(f.broadcasts.at(-1).agents, []);
@@ -452,7 +429,7 @@ test("with room on the Page, one account keeps at most eight sessions", (t) => {
   for (let i = 0; i < 12; i++) {
     t.mock.timers.tick(10);
     f.activity.agentEvent(
-      agentIdentity({ driver: "Kilo", session: i.toString(16).padStart(16, "0") }),
+      agentIdentity({ session: i.toString(16).padStart(16, "0") }),
       "write",
       blockTarget(f),
     );

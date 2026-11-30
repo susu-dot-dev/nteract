@@ -1,4 +1,3 @@
-import * as A from "@automerge/automerge";
 import {
   createProgressTargets,
   resolveProgressTargets,
@@ -8,6 +7,7 @@ import {
 import { HttpError } from "./auth.mjs";
 import { blockAddress } from "../model/addresses.mjs";
 import { AGENT_PRESENCE, expiry, idleAt, transition } from "../model/agent-presence.mjs";
+import { requireActor } from "../model/author.mjs";
 
 export const ACTIVITY_LIMITS = Object.freeze({
   ttl: 60_000,
@@ -29,10 +29,13 @@ const agentView = (doc, { block_id, ...rest }) => ({
 const agentTargets = (doc, targets) =>
   resolveProgressTargets(doc, targets).map((target) => agentView(doc, target));
 const identityView = ({ principal, displayName, driver }) => ({ principal, displayName, driver });
+/** The agent authsu says is acting for the person, as `{ actor: { id } }`, or
+ * nothing. It is host-set from the verified credential. */
+const actorView = (identity) => (identity.actor?.id ? { actor: { id: identity.actor.id } } : {});
 const publicProgress = ({ progress_id, identity, message, targets, updatedAt, expiresAt }) => ({
   progress_id,
   ...identityView(identity),
-  agent: identity.agent ?? null,
+  ...actorView(identity),
   session: identity.session ?? null,
   message,
   targets,
@@ -51,7 +54,7 @@ const publicAgent = ({ agent_id, identity, record }) => {
     principal: identity.principal,
     displayName: identity.displayName,
     driver: identity.driver,
-    agent: identity.agent ?? null,
+    ...actorView(identity),
     session: identity.session ?? null,
     state: record.state,
     seq: record.seq,
@@ -151,28 +154,22 @@ export class PageActivity {
     }
   }
 
-  /** Record a targeted read or a committed write from an API agent. Presence
-   * never fails the call it describes: an invalid identity or an oversized
-   * snapshot leaves the roster unchanged. */
+  /** Record a targeted read or a committed write from an agent: a credential
+   * that names a verified (person, agent) pair. A person's browser session
+   * already shows their caret, and a credential with no agent is the person
+   * alone, so neither gets agent presence. Presence never fails the call it
+   * describes: an oversized snapshot or a person without an agent leaves the
+   * roster unchanged. An actor that is present but malformed is not skipped:
+   * it is refused (requireActor), because the pair never degrades. */
   agentEvent(identity, type, targets) {
-    // Only API credentials get agent presence: a person's browser session
-    // already shows their caret. Labels sit under the authenticated account.
-    if (
-      !["oauth", "api-key", "kilo-token"].includes(identity?.credentialKind) ||
-      !Array.isArray(targets)
-    )
-      return false;
+    if (!identity || identity.actor === undefined || !Array.isArray(targets)) return false;
+    requireActor(identity);
     for (const [value, max] of [
       [identity.principal, 512],
       [identity.displayName, 256],
       [identity.driver, 128],
     ])
       if (typeof value !== "string" || !value || value.length > max) return false;
-    if (
-      identity.agent !== undefined &&
-      (typeof identity.agent !== "string" || !identity.agent || identity.agent.length > 128)
-    )
-      return false;
     if (identity.session !== undefined && !/^[0-9a-f]{16}$/.test(identity.session)) return false;
     let generation;
     try {
@@ -190,7 +187,7 @@ export class PageActivity {
     const key = [
       identity.principal,
       identity.driver,
-      identity.agent ?? "",
+      identity.actor?.id ?? "",
       identity.session ?? "",
     ].join("\u0000");
     const previous = this.agents.get(key);

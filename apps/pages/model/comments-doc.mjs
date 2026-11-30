@@ -16,7 +16,7 @@ import * as A from "@automerge/automerge/slim";
  *         [messageId]: {
  *           richText: rich text,   // the editor's spans, as a Page body holds
  *           bodyFormat?: "plain",  // written as literal text; reads return it
- *           author: { principal, displayName, driver, agent? },
+ *           author: { principal, displayName, driver, actor? },
  *           createdAt: ISO string,
  *           deletedAt: null | ISO string,   // soft delete
  *         },
@@ -40,11 +40,14 @@ import * as A from "@automerge/automerge/slim";
  * textObjectId, relativePositionBase64 }`. Anchors resolve against the Page
  * document; the comments document never names a host or an origin.
  *
- * `author.principal` is the authenticated account. `displayName` and `driver`
- * are labels the writer supplies; they never authorize anything. `agent` is
- * `{ name?, model? }`, what a tool client said about itself when it created
- * the message (shared/client-provenance.mjs bounds). It is set once, only
- * under the `comment-agent` stamp, and is never verified identity.
+ * `author.principal` is the authenticated person. `displayName` and `driver`
+ * are labels that never authorize anything. `author.actor` is `{ id }`, the
+ * agent the identity provider says acted for `author.principal`. Only the
+ * host sets it, from the verified credential and under the `comment-agent`
+ * stamp, so "agent `id` on behalf of the person" is what the message records;
+ * a synced change that carries one is refused (comment-authority.mjs). Earlier
+ * builds stored `author.agent`, what a client said about itself. It is read as
+ * nothing and never written.
  * comment-authority.mjs holds the per-author rules every incoming change from
  * a peer must pass.
  *
@@ -68,7 +71,7 @@ export const THREAD_STATUSES = Object.freeze(["open", "resolved"]);
  * Page read-only and the host refuses its writes. */
 export const COMMENTS_FEATURE = "comments-doc";
 /** The schema feature the comments document carries once a message author
- * holds `agent`. */
+ * holds `actor`. */
 export const COMMENT_AGENT_FEATURE = "comment-agent";
 
 /** Hex of 16 bytes: the genesis actor for a comments document. */

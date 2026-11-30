@@ -52,16 +52,16 @@ export function requireNonce(args) {
       "invalid_nonce",
     );
 }
-/** `agent` is the client's resolved `{ name?, model? }` assertion, for a write
- * that stores it. Without one the digest covers the request alone. */
-export async function fingerprint(operation, args, identity, agent) {
+/** What a request is, for retries: the operation and its arguments, and the
+ * (person, agent) pair that sent it. A retry under the same nonce by another
+ * agent of the same person is a different request. */
+export async function fingerprint(operation, args, identity) {
   const bytes = new TextEncoder().encode(
     JSON.stringify({
       operation,
       args,
       principal: identity.principal,
-      driver: identity.driver,
-      ...(agent && { agent }),
+      ...(identity.actor?.id && { actor: identity.actor.id }),
     }),
   );
   return [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))]
@@ -136,10 +136,8 @@ const requiredRevision = (args) => {
  * names; it defaults to `handle`'s heads when `handle` holds the Page.
  *
  * A caller's mutation records its writer (worker/host-writers.mjs): the
- * account and its client's agent labels, `writerAgent` when given and
- * `agent` otherwise. `agent` joins the fingerprint (comments and sources
- * store it); `writerAgent` doesn't, so a Page edit's fingerprint is the
- * request alone. The change's `author` names the writer's record, and a new
+ * person and, when the credential names one, the agent acting for them. Both
+ * join the fingerprint. The change's `author` names the writer's record, and a new
  * record goes in the same put as the pending entry that holds the change
  * bytes. A retry replays those bytes, so it keeps its first attempt's
  * writer. An edit that changes nothing, and an `internal` mutation, record
@@ -166,8 +164,6 @@ export async function documentMutation({
   receiptFields,
   onHeads,
   pageHeads = () => (doc === PAGE_DOC ? A.getHeads(handle.doc()) : undefined),
-  agent,
-  writerAgent = agent,
   // The document whose schema stamp gates writes to `doc`, for a document
   // the Page's stamp gates (plain-sync.mjs #gate). A pending intent replays
   // only while this build supports that stamp.
@@ -177,7 +173,7 @@ export async function documentMutation({
   const key = internal
     ? `${INTERNAL_PREFIX}${args.nonce}`
     : await operationKey(args, identity, lane);
-  const digest = await fingerprint(operation, args, identity, agent);
+  const digest = await fingerprint(operation, args, identity);
   const inspected = await inspectOperation(storage, { key, digest });
   const module = documentModule(doc);
   if (!module) throw new TypeError(`Unknown journal document ${doc}`);
@@ -191,7 +187,7 @@ export async function documentMutation({
     requireSupportedSchema(handle.doc());
     const writer =
       hostActorPrefix && !internal && identity?.principal
-        ? await recordWriter(storage, hostWriter(identity, writerAgent))
+        ? await recordWriter(storage, hostWriter(identity))
         : undefined;
     // Check external prerequisites only for new intents. A retry must replay
     // its original bytes/receipt even if an external service is unavailable.

@@ -1024,7 +1024,7 @@ test("API edits on plain Pages name their principal independently of the host ac
     const edit = messages.find((event) => event.message?.kind === "tool-edit");
     assert.equal(edit.senderId, HOST_SENDER_ID);
     assert.equal(edit.message.identity.principal, principal);
-    assert.equal(edit.message.identity.driver, "ChatGPT");
+    assert.equal(edit.message.identity.driver, "API");
     assert.deepEqual(edit.message.heads, receiptHeads);
     await until(() => A.hasHeads(handle.doc(), receiptHeads));
     assert.equal(handle.doc().title, "Named API edit");

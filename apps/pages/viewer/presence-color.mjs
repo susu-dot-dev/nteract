@@ -1,13 +1,13 @@
 // One stable color per participant, from nteract's cursor palette. The key is
-// principal plus driver, so two agents on one account get different colors.
+// the person plus, for an agent, the verified agent id, so two agents of one
+// person get different colors. Nothing a client chose is part of the key.
 import { peerColor, readableForegroundForColor } from "@nteract/identity";
 
-// The session label and MCP session tag join the key when present, so two
-// sessions of one account and harness get different colors; keys without them
-// are unchanged.
-export function presenceColor(principal, driver, agent, session) {
-  const base = `${principal ?? ""}/${(driver ?? "").toLowerCase()}`;
-  const key = [base, agent, session && `#${session}`].filter(Boolean).join("/");
+// The MCP session tag joins the key when present, so two sessions of one agent
+// get different colors; keys without it are unchanged.
+export function presenceColor(principal, actor, session) {
+  const base = `${principal ?? ""}/${actor ?? ""}`;
+  const key = [base, session && `#${session}`].filter(Boolean).join("/");
   const background = peerColor(key);
   return { background, foreground: readableForegroundForColor(background) };
 }

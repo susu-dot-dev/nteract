@@ -734,7 +734,7 @@ test("a replayed create_page on http-tools records the call but not a second pag
   assert.equal(creates.length, 1);
   assert.equal(creates[0].surface, "http-tools");
   assert.equal(creates[0].page_id, created.page_id);
-  assert.equal(creates[0].driver, "Codex");
+  assert.equal(creates[0].driver, "API");
   assert.doesNotMatch(JSON.stringify(lines), /Agent Page|Body text/);
 });
 

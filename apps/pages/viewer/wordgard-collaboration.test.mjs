@@ -434,7 +434,8 @@ test("agent progress decorates anchored Wordgard text without publishing a caret
   const progress = {
     progress_id: "agent",
     displayName: "Kyle",
-    driver: "ChatGPT",
+    driver: "Agent",
+    actor: "019e2a77-agent",
     message: "Reviewing this passage",
     targets,
     until: 2000,
@@ -448,7 +449,7 @@ test("agent progress decorates anchored Wordgard text without publishing a caret
       Decoration.Range.wrapper("span", {
         attributes: {
           class: "agent-progress-passage",
-          title: "ChatGPT on behalf of Kyle: Reviewing this passage",
+          title: "Agent 019e2a on behalf of Kyle: Reviewing this passage",
           "data-progress-id": "agent",
           "data-progress-target": "0",
         },
@@ -473,7 +474,8 @@ const agent = (doc, targets, extra = {}) => ({
   agent_id: "agent-1",
   principal: "user:kyle",
   displayName: "Kyle Kelley",
-  driver: "Kilo",
+  driver: "Agent",
+  actor: "019e2a77-agent",
   state: "active",
   seq: 1,
   targets,
@@ -493,9 +495,9 @@ test("an agent write fills the changed text, then collapses to a labeled caret",
   const map = current(doc).map;
   let [caret] = h.collaboration.carets();
   assert.equal(caret.type, "caret");
-  assert.equal(caret.displayName, "Kyle Kelley's Kilo");
+  assert.equal(caret.displayName, "Agent 019e2a · Kyle Kelley");
   assert.equal(caret.tag, "agent");
-  assert.equal(caret.title, "Kilo on behalf of Kyle Kelley");
+  assert.equal(caret.title, "Agent 019e2a on behalf of Kyle Kelley");
   assert.equal(caret.position, map.amToWg[at + "Tuesday morning".length]);
   let fills = entries(h.collaboration.ranges()).filter((e) =>
     (e.value.elt.attrs[e.value.elt.attrs.indexOf("class") + 1] ?? "").includes("agent-selection"),
@@ -606,7 +608,7 @@ test("reading shows a margin bar per passage, fills search hits, and labels once
   assert.deepEqual(
     bars.map((bar) => [bar.type, bar.label]),
     [
-      ["bar", "Kyle Kelley's Kilo is reading"],
+      ["bar", "Agent 019e2a · Kyle Kelley is reading"],
       ["bar", ""],
     ],
   );
@@ -631,31 +633,30 @@ test("block targets become a corner dot; other blocks and expired agents show no
   );
 });
 
-test("a session label follows the account and harness", () => {
+test("a caret follows the verified agent; a client's label is not shown", () => {
   const doc = fixture();
   const h = harness(doc);
   h.replica.agentPresence = new Map([
     ["a", agent(doc, [{ kind: "block", block_id: "first" }], { agent: "release agent" })],
   ]);
   const [dot] = h.collaboration.carets();
-  assert.equal(dot.displayName, "Kyle Kelley's Kilo · release agent");
-  assert.equal(dot.title, "Kilo on behalf of Kyle Kelley (release agent)");
+  assert.equal(dot.displayName, "Agent 019e2a · Kyle Kelley");
+  assert.equal(dot.title, "Agent 019e2a on behalf of Kyle Kelley");
+  assert.doesNotMatch(JSON.stringify(dot), /release agent/);
 });
 
 test("an agent's newest progress message rides on its caret", () => {
   const doc = fixture();
   const h = harness(doc);
-  h.replica.agentPresence = new Map([
-    ["a", agent(doc, [{ kind: "block", block_id: "first" }], { agent: "release agent" })],
-  ]);
+  h.replica.agentPresence = new Map([["a", agent(doc, [{ kind: "block", block_id: "first" }])]]);
   const progress = (id, message, until, extra = {}) => [
     id,
     {
       progress_id: id,
       principal: "user:kyle",
       displayName: "Kyle Kelley",
-      driver: "Kilo",
-      agent: "release agent",
+      driver: "Agent",
+      actor: "019e2a77-agent",
       message,
       until,
       targets: [],
@@ -666,11 +667,11 @@ test("an agent's newest progress message rides on its caret", () => {
     // Equal expiries: the later accepted update wins.
     progress("p1", "Reading the rollout", 9000, { updated: 100 }),
     progress("p2", "Fixing the table", 9000, { updated: 200 }),
-    progress("p3", "Another session", 9999, { agent: "rich text", updated: 300 }),
+    progress("p3", "Another agent", 9999, { actor: "other-agent", updated: 300 }),
   ]);
   const [dot] = h.collaboration.carets();
   assert.equal(dot.message, "Fixing the table");
-  assert.equal(dot.title, "Kilo on behalf of Kyle Kelley (release agent): Fixing the table");
+  assert.equal(dot.title, "Agent 019e2a on behalf of Kyle Kelley: Fixing the table");
   h.replica.agentProgress = new Map();
   assert.equal(h.collaboration.carets()[0].message, "");
 });
@@ -719,15 +720,15 @@ test("the edit underline takes the editor's caret color only from a host-atteste
   h.changeIdentities.set(hash, {
     principal: "user:kyle",
     displayName: "Kyle Kelley",
-    driver: "Kilo",
-    agent: "rich text",
+    driver: "Agent",
+    actor: "019e2a77-agent",
   });
   const [mark] = marks(h);
   assert.equal(
     mark.style,
-    `--peer-color: ${presenceColor("user:kyle", "Kilo", "rich text").background}`,
+    `--peer-color: ${presenceColor("user:kyle", "019e2a77-agent").background}`,
   );
-  assert.equal(mark.title, "Edited by Kyle Kelley · Kilo · rich text");
+  assert.equal(mark.title, "Edited by Agent 019e2a · Kyle Kelley");
 });
 
 test("a person's edit is named only for a change hash the host attested to its actor", async () => {
@@ -745,11 +746,11 @@ test("a person's edit is named only for a change hash the host attested to its a
   h.attestedChanges.set(hash, "d2".repeat(16));
   assert.deepEqual(seen(), neutral, "a hash attested to another actor: neutral");
   h.attestedChanges.set(hash, actor);
-  // The same key as the caret: presenceColor(principal, driver).
+  // The same key as the caret: presenceColor(principal).
   assert.deepEqual(seen(), [
     {
-      style: `--peer-color: ${presenceColor("user:ana", "Browser").background}`,
-      title: "Edited by Ana · Browser",
+      style: `--peer-color: ${presenceColor("user:ana").background}`,
+      title: "Edited by Ana",
     },
   ]);
   // A retraction removes the profile and the actor's hashes.
@@ -784,8 +785,8 @@ test("typing into text that just arrived takes those characters out of the earli
     [
       {
         ...insertion,
-        style: `--peer-color: ${presenceColor("user:ana", "Browser").background}`,
-        title: "Edited by Ana · Browser",
+        style: `--peer-color: ${presenceColor("user:ana").background}`,
+        title: "Edited by Ana",
       },
     ],
   );
@@ -815,7 +816,12 @@ test("a tool edit's change identity wins over an actor profile; the host actor s
     displayName: "Mallory",
     driver: "Browser",
   });
-  h.changeIdentities.set(agentEdit, { principal: "user:kyle", driver: "Kilo", agent: "rich text" });
+  h.changeIdentities.set(agentEdit, {
+    principal: "user:kyle",
+    displayName: "Kyle",
+    driver: "Agent",
+    actor: "019e2a77-agent",
+  });
   h.attestedChanges.set(agentEdit, host);
   h.actorProfiles.set(person, { principal: "user:ana", displayName: "Ana", driver: "Browser" });
   h.attestedChanges.set(personEdit, person);
@@ -823,9 +829,9 @@ test("a tool edit's change identity wins over an actor profile; the host actor s
   assert.equal(found.length, 3);
   assert.equal(
     found[0].style,
-    `--peer-color: ${presenceColor("user:kyle", "Kilo", "rich text").background}`,
+    `--peer-color: ${presenceColor("user:kyle", "019e2a77-agent").background}`,
   );
-  assert.equal(found[2].style, `--peer-color: ${presenceColor("user:ana", "Browser").background}`);
+  assert.equal(found[2].style, `--peer-color: ${presenceColor("user:ana").background}`);
   // The host never attests its own actor's changes: even with a profile, the
   // unhinted host change is neutral.
   assert.equal(found[1].style, null);
@@ -837,10 +843,19 @@ test("a tool edit's change identity wins over an actor profile; the host actor s
 
 test("adjacent and interleaved inserts from two agents in one batch keep their own colors", async () => {
   const { presenceColor } = await import("./presence-color.mjs");
-  const ALPHA = { principal: "user:kyle", driver: "Kilo", agent: "release agent" };
-  const OMEGA = { principal: "user:kyle", driver: "Kilo", agent: "rich text" };
-  const color = (who) =>
-    `--peer-color: ${presenceColor(who.principal, who.driver, who.agent).background}`;
+  const ALPHA = {
+    principal: "user:kyle",
+    displayName: "Kyle",
+    driver: "Agent",
+    actor: "agent-alpha",
+  };
+  const OMEGA = {
+    principal: "user:kyle",
+    displayName: "Kyle",
+    driver: "Agent",
+    actor: "agent-omega",
+  };
+  const color = (who) => `--peer-color: ${presenceColor(who.principal, who.actor).background}`;
   // Adjacent: B types right after A's text, so the projection merges them.
   {
     const h = harness(fixture("one two"));
@@ -897,8 +912,9 @@ test("many changes from one actor in one batch each find their own author", asyn
   const host = "c5".repeat(16);
   const agents = Array.from({ length: 24 }, (_, i) => ({
     principal: "user:kyle",
-    driver: "Kilo",
-    agent: `session ${i}`,
+    displayName: "Kyle",
+    driver: "Agent",
+    actor: `agent-${i}`,
   }));
   // One actor writes 24 changes, each appending its own word at the end.
   const hashes = batch(
@@ -913,22 +929,27 @@ test("many changes from one actor in one batch each find their own author", asyn
   const styles = marks(h).map((m) => m.style);
   assert.deepEqual(
     styles,
-    agents.map(
-      (who) => `--peer-color: ${presenceColor(who.principal, who.driver, who.agent).background}`,
-    ),
+    agents.map((who) => `--peer-color: ${presenceColor(who.principal, who.actor).background}`),
   );
 });
 
-test("two unlabeled MCP sessions get different colors", async () => {
+test("two MCP sessions of one agent get different colors, and two agents of one person do too", async () => {
   const { presenceColor } = await import("./presence-color.mjs");
-  const a = presenceColor("user:kyle", "Kilo", null, "aaaaaaaaaaaaaaaa").background;
-  const b = presenceColor("user:kyle", "Kilo", null, "bbbbbbbbbbbbbbbb").background;
+  const a = presenceColor("user:kyle", "agent-1", "0000000000000001").background;
+  const b = presenceColor("user:kyle", "agent-1", "0000000000000002").background;
   assert.notEqual(a, b);
-  // Without a session the key is unchanged from before.
+  // Without a session the key is unchanged.
   assert.equal(
-    presenceColor("user:kyle", "Kilo").background,
-    presenceColor("user:kyle", "Kilo", null, null).background,
+    presenceColor("user:kyle", "agent-1").background,
+    presenceColor("user:kyle", "agent-1", null).background,
   );
+  // The person and each of their agents are separate colors: no label decides it.
+  const colors = new Set(
+    [undefined, "agent-1", "agent-2", "agent-3"].map(
+      (actor) => presenceColor("user:kyle", actor).background,
+    ),
+  );
+  assert.ok(colors.size >= 3, [...colors].join());
 });
 
 test("comment anchors resolve once per projection map, and only for their own block", () => {

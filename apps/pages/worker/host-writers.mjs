@@ -6,8 +6,8 @@ import { authorOf, boundedWriter } from "../model/author.mjs";
 // Page host's persisted prefix and 8 random bytes, and sets the change's own
 // Automerge `author` to its writer id. The id names one record under
 // `plain/writer/<id>`: the authorOf shape (model/author.mjs) of the
-// authenticated account and the agent labels its client sent, bounded by
-// WRITER_LIMITS. The id is the first 8 bytes of the SHA-256 of that record,
+// authenticated account and, when the credential names one, the agent acting
+// for it, bounded by WRITER_LIMITS. The id is the first 8 bytes of the SHA-256 of that record,
 // so a writer is stored once however many edits it makes, and a retry
 // derives the same id.
 //
@@ -35,10 +35,10 @@ const canonical = (value) =>
       : item,
   );
 
-/** The writer record of a host edit by `identity`, with its client's
- * `agent` labels: the authorOf shape comments and sources store, its display
- * name cut to WRITER_LIMITS (boundedWriter) before it is hashed or stored. */
-export const hostWriter = (identity, agent) => boundedWriter(authorOf(identity, agent));
+/** The writer record of a host edit by `identity`: the authorOf shape comments
+ * and sources store, its display name cut to WRITER_LIMITS (boundedWriter)
+ * before it is hashed or stored. */
+export const hostWriter = (identity) => boundedWriter(authorOf(identity));
 
 /** A writer record's 16-hex id, the `author` its edits carry. */
 export async function writerId(writer) {

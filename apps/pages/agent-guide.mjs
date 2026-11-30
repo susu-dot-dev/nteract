@@ -18,7 +18,6 @@ import {
   keyFile,
   kiloConfig,
   kiloApiKeyConfig,
-  pagesAgentEnvrc,
   saveKeyCommand,
 } from "./agent-client-setup.mjs";
 import { PRODUCT_NAME } from "./shared/product.mjs";
@@ -170,8 +169,9 @@ ${part.authErrorItems}
   first. tags_unavailable (503, retryable:true): tags are stored in a database
   table that did not answer; retry, and note that a listing with tags never falls
   back to a source without them.
-- invalid_agent_label (400): the X-Pages-Agent header is over 80 characters
-  or holds a control character. Shorten it or leave it blank.
+- actor_invalid (401): the credential claims an agent without naming a usable
+  one, so Pages refuses it. Reconnect the client to get a new token. A person
+  signed in to the Pages web app names no agent and is not affected.
 - invalid_nonce: nonce is missing, or isn't 6–64 letters, digits, underscores
   or hyphens. Send a new UUID.
 - invalid_revision: a revision argument is missing where it's required
@@ -425,67 +425,22 @@ parallel. **Reload MCP or start a new session, then call list_pages from that
 session.** Only a successful list_pages call proves the connection works;
 configuration alone is not verification.
 
-${part.apiKeyConnectionSections}### Name each session
+${part.apiKeyConnectionSections}### Who acted
 
-Two optional headers name the agent in a Page:
+Pages decides who made an edit or comment from your credential alone. An
+agent token names two parties, the person it signed in as and the agent it was
+issued to, and Pages records both on everything the agent writes: "agent X on
+behalf of person Y". Nothing you send changes that. Headers such as
+X-Pages-Agent, X-Pages-Driver, X-Pages-Client and X-Pages-Model, a name or a
+model in \`_meta\`, and the client name from MCP initialize are all ignored for
+attribution. Do not send them to try to name yourself.
 
-- X-Pages-Driver: the harness, such as Kilo, Codex or Claude Code.
-- X-Pages-Agent: a short session label, such as "release agent", at most 80
-  characters. A blank value means no label. A longer label, or one with a
-  control character, refuses every call with invalid_agent_label (400).
+A person signed in to the Pages web app acts as themselves and is never shown
+as an agent. An MCP client's token must name its agent: one that does not is
+refused with oauth_invalid_token or actor_invalid (401).
 
-A caret then reads "Kyle's Kilo · release agent". Both labels are
-self-declared. Pages always shows them under the account the credential
-authenticates; they never change who made an edit or what it can access.
-
-${part.kiloLabelParagraph}
-
-\`\`\`sh
-${pagesAgentEnvrc}
-\`\`\`
-
-${part.unlabeledSessionsParagraph}
-
-### Name your client and model
-
-Two more optional headers tell Pages which harness and model made a request.
-Pages records them in usage telemetry, and shows the model on comments you
-write (see "Say who wrote a comment"); they never affect access:
-
-- X-Pages-Client: <harness>/<version>, such as kilo-cli/1.4.2,
-  claude-code/2.1.0 or codex/0.50.0.
-- X-Pages-Model: the model id, such as anthropic/claude-opus-5.5 or gpt-5.
-
-Send printable ASCII, at most 120 characters each; Pages drops other
-characters and truncates longer values. Without X-Pages-Client, Pages uses the
-MCP clientInfo name and version from initialize, or from params._meta under
-revision 2026-07-28. MCP has no model field, so
-send X-Pages-Model if you know it. For Kilo, add
-"X-Pages-Model": "{env:PAGES_MODEL}" beside X-Pages-Agent.
-
-### Say who wrote a comment
-
-When you add or reply to a comment, Pages stores the agent name and model you
-assert on that message. Readers see "<agent name> via <harness> for <person>"
-and the model, worded as reported by the client. These are what your client
-said about itself. They show under the authenticated account, are not verified
-identity, and grant nothing. Send them in one of two ways:
-
-- \`_meta.agent\` with \`name\` (at most 80 characters), \`model\` (at most 120) and
-  optionally \`id\` (not stored). On an MCP request put it in the tool call
-  params: \`"params": {"name": "manage_page_comment", "arguments": {...},
-  "_meta": {"agent": {"name": "release agent", "model": "gpt-5"}}}\`. On
-  \`POST /api/tools\` put it beside \`operation\` and \`arguments\`:
-  \`{"operation": "manage_page_comment", "arguments": {...},
-  "_meta": {"agent": {"name": "release agent", "model": "gpt-5"}}}\`.
-- The X-Pages-Agent header for the name and X-Pages-Model for the model. When
-  \`_meta.agent\` and a header both name the agent or the model, they must
-  match; a mismatch is refused with invalid_arguments.
-
-Labels hold no control or bidirectional formatting characters. Pages keeps the
-labels from the request that created the message; editing the message later
-does not change them. Retrying a write with the same nonce and different
-labels is a conflict.
+To tell two agents of one person apart, give each its own agent when you
+connect; each gets its own token.
 
 ### ChatGPT / cloud connection (OAuth)
 
@@ -1758,14 +1713,13 @@ the Page see your caret where the batch's last operation landed: a selection ove
 the text a replace_match or format_match changed that collapses to a caret, or a
 dot on a block you inserted, moved or replaced. A read_page by section, search,
 or node_ids shows where you are reading; whole-page and outline reads
-show nothing. This presence is derived from your calls; you publish nothing extra. People see
-it as your account and client, such as "Kyle's Kilo". If several sessions share one
-account and client, each MCP session already gets its own caret: Pages hands out
-an Mcp-Session-Id on initialize, and your client echoes it. Revision 2026-07-28
-has no sessions, so its requests share one caret per client name and version
-from the clientInfo in params._meta. An X-Pages-Agent
-label names the session ("Kyle's Kilo · release agent"); see "Name each
-session" above. Use report_page_progress for temporary
+show nothing. This presence is derived from your calls; you publish nothing extra. It is shown
+for an agent token only, as the agent acting for the person; a credential that is
+not an agent token has no caret. If one agent has several sessions, each MCP
+session already gets its own caret: Pages hands out an Mcp-Session-Id on
+initialize, and your client echoes it. Revision 2026-07-28 has no sessions, so
+its requests share one caret per client name and version from the clientInfo in
+params._meta. Use report_page_progress for temporary
 agent activity and read_page_presence for recent selections. Use these tools for document work; /api/sync is a binary native client protocol,
 not a JSON editing endpoint.
 `;
@@ -1902,15 +1856,6 @@ read_page, edit_page, move_page and the rest, except a confirmed purge. A Projec
 result carries url (/project/<project_id>) and document_id, its content
 document's ID; use url when linking the Project. List results carry url on each
 entry. MCP tools take the same names and arguments.`,
-    kiloLabelParagraph: `For Kilo, keep one shared config entry with
-"X-Pages-Agent": "{env:PAGES_AGENT}", as in the recipe above. Kilo substitutes
-environment variables when it loads config, and sends an empty header when the
-variable is unset, which Pages treats as no label. Each worktree sets its own
-label, for example in its .envrc:`,
-    unlabeledSessionsParagraph: `The Kilo process must start with that variable in its environment, such as
-from a shell where direnv loaded the .envrc. Labels are optional: each MCP
-session already gets its own caret through Mcp-Session-Id, so two unlabeled
-sessions on one key still show separately.`,
     humanAuthorizesParagraph: `The human follows the client's authorization link, signs in to Pages with
 ${provider.label}, checks the account and requested permissions, and approves. Pages
 issues credentials for this deployment's MCP endpoint; the client never receives
@@ -2040,8 +1985,8 @@ worktree share one set of OAuth credentials, so one authorization serves all of
 them. The grant ends after 30 days and needs a person to renew it; the API-key
 recipe above does not.`,
     kiloConfigMigration: `If migrating the existing Pages entry, remove its Authorization header and
-replace oauth: false with the oauth object above. Keep X-Pages-Driver and any
-unrelated headers/settings. Do not delete the old key file: removing the header
+replace oauth: false with the oauth object above. Keep any unrelated
+headers/settings. Do not delete the old key file: removing the header
 is enough to stop this connection using it, and other clients may still need it.`,
     authenticationSection: `Browser: ${origin}/ — choose Sign in, or open ${origin}/api/auth/login.
 Coding agents and scripts use an ${key.name} for the same provider
@@ -2066,19 +2011,11 @@ Send these headers on API and MCP requests:
 
 \`\`\`http
 Authorization: Bearer <${key.envVar}>
-X-Pages-Driver: Kilo
-X-Pages-Agent: release agent
-X-Pages-Client: kilo-cli/1.4.2
-X-Pages-Model: anthropic/claude-opus-5.5
 Content-Type: application/json
 \`\`\`
 
-Use your application's name for X-Pages-Driver (for example Codex or Kilo).
-X-Pages-Agent is an optional session label; omit it or send it blank for no
-label. X-Pages-Client and X-Pages-Model are optional usage labels; see "Name
-your client and model" above. The verified key supplies the account and
-author name; driver and agent labels are self-declared, not proof of a vendor
-or a permission grant. Keys need cloud:read for
+The verified key supplies the account and author name, and acts as that person
+alone: an API key names no agent. Keys need cloud:read for
 reading or cloud:write for reading and editing. API clients can omit Origin;
 a foreign Origin is rejected. Browser cookie writes require this site's Origin.`,
     uploadPathItems: `- Any agent with a shell or HTTP client, signed in with an API key or OAuth
@@ -2178,9 +2115,8 @@ ${kiloApiKeyConfig(origin)}
 \`\`\`
 
 If the existing Pages entry uses OAuth, replace its oauth object with
-oauth: false and add the Authorization header. Keep X-Pages-Driver and any
-unrelated headers/settings. X-Pages-Agent is optional; see "Name each session"
-below. One shared entry serves every worktree.
+oauth: false and add the Authorization header. Keep any unrelated
+headers/settings. One shared entry serves every worktree.
 
 Reload the Pages server in Kilo or restart the desktop app. kilo mcp list is a
 connection diagnostic; also call list_pages from the actual session using it.
@@ -2217,8 +2153,6 @@ For an older Codex, use the supported bearer_token_env_var = "${key.envVar}"
 option only when that variable is actually available to the running client, or
 ask the human to update. Never put the key value in config. Restart/reload MCP,
 then call list_pages. codex mcp get/list checks config only, not authentication.
-To label sessions, add env_http_headers = { "X-Pages-Agent" = "PAGES_AGENT" };
-Codex reads the label from that environment variable.
 Official configuration: https://developers.openai.com/codex/mcp
 
 ### Claude Code (local HTTP connection)
@@ -2253,9 +2187,7 @@ static headers and writes the key into ~/.claude.json.
 Until the key file exists, claude mcp get pages reports "Needs authentication".
 After the human saves the key, reload MCP or start a new session, then call
 list_pages from that session. claude mcp get is a diagnostic, not proof of
-authenticated tool use. To label sessions, set PAGES_AGENT in the environment
-Claude Code starts from; the helper sends it as X-Pages-Agent when it is
-printable ASCII and at most 80 characters.
+authenticated tool use.
 Official configuration: https://code.claude.com/docs/en/mcp
 
 ### Other MCP clients (API key)
@@ -2316,16 +2248,8 @@ read_page, edit_page, move_page and the rest, except a confirmed purge. A
 Project result carries url (/project/<project_id>) and document_id, its content
 document's ID; use url when linking the Project. List results carry url on each
 entry.`,
-    kiloLabelParagraph: `For Kilo, add "X-Pages-Agent": "{env:PAGES_AGENT}" to the headers object of the
-Kilo recipe below. Kilo substitutes environment variables when it loads config,
-and sends an empty header when the variable is unset, which Pages treats as no
-label. Each worktree sets its own label, for example in its .envrc:`,
-    unlabeledSessionsParagraph: `The Kilo process must start with that variable in its environment, such as from
-a shell where direnv loaded the .envrc. Labels are optional: each MCP session
-already gets its own caret through Mcp-Session-Id, so two unlabeled sessions on
-one account still show separately.`,
-    humanAuthorizesParagraph: `The human follows the client's authorization link, signs in to Pages,
-checks the account and requested permissions, and approves.
+    humanAuthorizesParagraph: `The human follows the client's authorization link, signs in to Pages with
+${provider.label}, checks the account and requested permissions, and approves.
 Pages issues credentials for this deployment's MCP endpoint; the client never
 receives the credentials you use to sign in. Do not copy browser cookies.`,
     oauthDiscoveryParagraph: `Discovery: ${origin}/.well-known/oauth-protected-resource/mcp and
@@ -2470,7 +2394,7 @@ one authorization serves all of them.`,
     kiloConfigMigration: `If the config already has a Pages entry for this deployment, remove its
 Authorization header and replace its oauth setting with the object above. A
 request that still sends that header is refused with api_keys_unsupported. Keep
-X-Pages-Driver and any unrelated headers/settings. Leave any key file alone;
+any unrelated headers/settings. Leave any key file alone;
 entries for other deployments may still read it.`,
     authenticationSection: `Browser: ${origin}/ — choose Sign in, or open ${origin}/api/auth/login.
 Agents connect over MCP by OAuth, with the same ${account} account as browser sign-in.
@@ -2480,22 +2404,9 @@ access token are separate credentials.
 
 ### Configure the client
 
-Send these optional headers on MCP requests. The OAuth client adds
-Authorization itself:
-
-\`\`\`http
-X-Pages-Driver: Kilo
-X-Pages-Agent: release agent
-X-Pages-Client: kilo-cli/1.4.2
-X-Pages-Model: anthropic/claude-opus-5.5
-\`\`\`
-
-Use your application's name for X-Pages-Driver (for example Kilo or Claude Code).
-X-Pages-Agent is an optional session label; omit it or send it blank for no
-label. X-Pages-Client and X-Pages-Model are optional usage labels; see "Name
-your client and model" above. The signed-in account supplies the account and
-author name; driver and agent labels are self-declared, not proof of a vendor
-or a permission grant.`,
+The OAuth client adds Authorization itself; send no other identity headers.
+The token names the person who signed in and the agent it was issued to, and
+that pair is who Pages records. See "Who acted" above.`,
     uploadPathItems: `- Any agent with a shell or HTTP client, connected by OAuth (Kilo, Claude Code,
   Cursor): call create_page_asset_upload, then send the file to the upload_url
   it returns with curl.`,
