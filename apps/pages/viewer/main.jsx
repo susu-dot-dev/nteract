@@ -27,6 +27,7 @@ import {
   UserRound,
   Unplug,
 } from "lucide-react";
+import { ProfilePicture, ViewerProfile } from "./ProfilePicture.jsx";
 import { observeSignedOut, request, tool } from "./request.mjs";
 import {
   failureMessage,
@@ -47,6 +48,7 @@ import {
   libraryPath,
   copyLinkPath,
   readPageRoute,
+  savedScroll,
   shownThread,
   writePageRoute,
   writeRoute,
@@ -110,15 +112,16 @@ import { reloadGate } from "./build-freshness.mjs";
 import { EditorLoader } from "./editor-loader.mjs";
 import { editorBoot, preloadWasm } from "./wasm-preload.mjs";
 import { SessionHost } from "./session-host.mjs";
-import { useStore } from "./store.mjs";
-import { SourcesLine } from "./SourcesLine.jsx";
-import { CommentComposer, draftRecord, hasDraftText } from "./comment-composer.mjs";
+import { Store, useStore } from "./store.mjs";
 import { focusReturnTarget } from "./focus-return.mjs";
 import { timer } from "rxjs";
 import { MOBILE_EDITOR_QUERY, trackVisualViewport } from "./visual-viewport.mjs";
 import { glideSettings, gridRequested, marginRequested } from "./feature-flags.mjs";
-import { MarginThreads } from "./MarginThreads.jsx";
 import { writeDisplayMode } from "./display-mode.mjs";
+
+const IDLE_COMPOSER_STORE = new Store(
+  Object.freeze({ state: Object.freeze({ name: "idle" }), composer: null, body: "" }),
+);
 
 // Opening a Page rewrites the address to its canonical path, and the library
 // rewrites its own, both dropping the query, so read the opening settings
@@ -209,6 +212,11 @@ const inboxCount = new InboxCount({
 // chunk that fails to load reaches the shell's ScreenBoundary, which offers
 // Reload.
 const Inbox = lazy(() => import("./Inbox.jsx").then((module) => ({ default: module.Inbox })));
+// So is the Comments panel's Next waiting thread control, loaded when the
+// panel shows a thread while threads wait or the count is unknown. Its chunk
+// failing to load draws no control: the Page beside it stays up, where a
+// rejected import would reach ScreenBoundary and replace it.
+const NextWaiting = lazy(() => import("./NextWaiting.jsx").catch(() => ({ default: () => null })));
 const inboxMarks = new InboxMarks({
   call: tool,
   onUnread: (waiting) => inboxCount.observe(waiting),
@@ -341,6 +349,9 @@ function App() {
   }
   const bootPreviewState = useStore(bootPreview.store);
   const editorUnavailable = useStore(editor.store, editorFailed);
+  // The Inbox count, for the Comments panel's Next waiting thread control:
+  // loaded while threads wait or the count is unknown.
+  const inbox = useStore(inboxCount.store);
   // The account's Projects, once list_projects answered for this account.
   const projectState = useStore(projectList.store);
   const projectsReady =
@@ -358,7 +369,9 @@ function App() {
     WordgardEditor,
     SelectionCommentButton,
     CommentsPanel,
+    MarginThreads,
     SourcesPanel,
+    SourcesLine,
     CommentPopover,
     SaveStatus,
     PageControls,
@@ -388,41 +401,43 @@ function App() {
     commentsButton = useRef(null),
     readingCommentButton = useRef(null),
     pressedPassage = useRef(null),
-    readingComment = useRef(false);
+    readingComment = useRef(false),
+    composerRef = useRef(null);
   screen.current = { index, projectOpen, trashOpen, opening, placement, unopened, noAccess };
-  // The inline comment composer. It outlives Pages; resetDocumentUI resets it,
-  // and a send that settles after the reset is ignored by its key.
-  const [composer] = useState(
-    () =>
-      new CommentComposer({
-        send: (current, body) => {
-          const session = host.current;
-          if (!session) throw Error("Page closed");
-          return editor.module.sendCommentDraft(session, current.draft, body);
-        },
-        focusComposer: () =>
-          requestAnimationFrame(() =>
-            document
-              .querySelector('#comment-popover [role="textbox"]')
-              ?.focus({ preventScroll: true }),
-          ),
-        // Keyboard closes only; pointer dismissals leave focus where the
-        // pointer put it. The draft's block may be gone by now.
-        returnFocus: (current) =>
-          requestAnimationFrame(() =>
-            (readingComment.current && readingCommentButton.current
-              ? readingCommentButton.current
-              : focusReturnTarget(article.current, {
-                  blockIds: [current?.draft.blockId, activeBlock.current],
-                  title: titleInput.current,
-                })
-            )?.focus({ preventScroll: true }),
-          ),
-        flash: (threadId) =>
-          setTarget({ id: threadId, state: "open", request: performance.now(), source: "created" }),
-      }),
-  );
-  const composerState = useStore(composer.store);
+  // The inline comment composer. Instantiated once the editor chunk loads and
+  // outlives Pages; resetDocumentUI resets it, and a send that settles after
+  // the reset is ignored by its key.
+  if (!composerRef.current && editor.module?.CommentComposer) {
+    composerRef.current = new editor.module.CommentComposer({
+      send: (current, body) => {
+        const session = host.current;
+        if (!session) throw Error("Page closed");
+        return editor.module.sendCommentDraft(session, current.draft, body);
+      },
+      focusComposer: () =>
+        requestAnimationFrame(() =>
+          document
+            .querySelector('#comment-popover [role="textbox"]')
+            ?.focus({ preventScroll: true }),
+        ),
+      // Keyboard closes only; pointer dismissals leave focus where the
+      // pointer put it. The draft's block may be gone by now.
+      returnFocus: (current) =>
+        requestAnimationFrame(() =>
+          (readingComment.current && readingCommentButton.current
+            ? readingCommentButton.current
+            : focusReturnTarget(article.current, {
+                blockIds: [current?.draft.blockId, activeBlock.current],
+                title: titleInput.current,
+              })
+          )?.focus({ preventScroll: true }),
+        ),
+      flash: (threadId) =>
+        setTarget({ id: threadId, state: "open", request: performance.now(), source: "created" }),
+    });
+  }
+  const composer = composerRef.current;
+  const composerState = useStore(composer ? composer.store : IDLE_COMPOSER_STORE);
   // The block whose editor holds the Page's selection, read by returnFocus.
   activeBlock.current = active;
   // True while `revision` is the latest navigation and `principal` still the
@@ -503,7 +518,7 @@ function App() {
     readingComment.current = false;
     setActive(null);
     setToolbarOpen(false);
-    composer.reset();
+    composerRef.current?.reset();
     setTarget(null);
     setSidePanel(null);
     setSourceSelection(null);
@@ -606,13 +621,13 @@ function App() {
     // The inline composer's draft lives only here. A refusal reads it into
     // the recovery archive before the UI resets.
     next.watchCommentDrafts(() => {
-      if (host.current !== next) return [];
-      const { composer: current, body } = composer.snapshot();
-      if (!current || !hasDraftText(body)) return [];
+      if (host.current !== next || !composerRef.current || !editor.module) return [];
+      const { composer: current, body } = composerRef.current.snapshot();
+      if (!current || !editor.module.hasDraftText(body)) return [];
       return [
         {
           kind: "comment",
-          ...draftRecord(body),
+          ...editor.module.draftRecord(body),
           quote: current.quote,
           anchor: current.draft,
         },
@@ -712,10 +727,14 @@ function App() {
     // a direct load. The address names it too, so a reload, a copied
     // address or Back shows it again. Every new visit sets or clears it, so
     // one that never reached its comments can't open a thread on a later
-    // visit; a reopen in place (historyMode "none") keeps it.
-    if (historyMode !== "none")
-      setLinkedThread(thread && id ? { pageId: id, id: thread } : { id: null });
-    else if (thread && id) setLinkedThread({ pageId: id, id: thread });
+    // visit; a reopen in place (historyMode "none") keeps it. The thread's
+    // passage is brought into view unless this history entry has a scroll
+    // position of its own to restore (Back, Forward): a pushed entry has none.
+    const linked =
+      thread && id
+        ? { pageId: id, id: thread, reveal: historyMode === "push" || savedScroll() === null }
+        : { id: null };
+    if (historyMode !== "none" || linked.id) setLinkedThread(linked);
     if (historyMode !== "none")
       writePageRoute(projectId ?? id, {
         replace: historyMode === "replace",
@@ -1154,17 +1173,25 @@ function App() {
   const [linkedThread, setLinkedThread] = useState(() => ({
     pageId: readPageRoute(location.href).pageId,
     id: new URL(location.href).searchParams.get("thread"),
+    reveal: savedScroll() === null,
   }));
+  // The linked thread opens once its Page's comments are in. With `reveal`,
+  // its passage comes into view once: the block editor holding it scrolls to
+  // it when it draws (WordgardEditor), and a block thread or a detached one
+  // scrolls to its block here.
   useEffect(() => {
     if (!linkedThread.id || linkedThread.pageId !== session?.pageId) return;
     const thread = threads.find((item) => item.id === linkedThread.id);
     if (!thread) return;
+    const { reveal } = linkedThread;
     setTarget({
       id: thread.id,
       state: thread.state,
       request: performance.now(),
       source: "passage",
+      reveal,
     });
+    if (reveal) revealBlock(thread);
     setCommentsOpen(true);
     setLinkedThread({ id: null });
   }, [linkedThread, session?.pageId, threads]);
@@ -1593,15 +1620,19 @@ function App() {
   // Comment on a selection opens the inline composer beside it. Readers
   // without comment access get the thread list instead.
   function openReadingDraft(passage) {
+    const activeComposer = composerRef.current;
+    if (!activeComposer) return;
     let opened = false;
     // Mount the rich textbox and focus it during the tap that chose the
     // passage. Safari can decline to open the keyboard from a later frame.
     flushSync(() => {
-      opened = passage ? composer.start(passage.draft, passage.quote) : composer.reopen();
+      opened = passage
+        ? activeComposer.start(passage.draft, passage.quote)
+        : activeComposer.reopen();
       if (!opened) return;
       readingComment.current = true;
       setPickingParagraph(false);
-      const blockId = composer.snapshot().composer?.draft?.blockId;
+      const blockId = activeComposer.snapshot().composer?.draft?.blockId;
       if (blockId) activateBlock(blockId);
       setTarget(null);
     });
@@ -1612,7 +1643,7 @@ function App() {
     if (!session?.canComment) return;
     pressedPassage.current = null;
     setSidePanel(null);
-    if (composer.snapshot().state.name === "dismissed") openReadingDraft(null);
+    if (composerRef.current?.snapshot().state.name === "dismissed") openReadingDraft(null);
     else if (passage) openReadingDraft(passage);
     else {
       document.activeElement?.blur?.();
@@ -1626,14 +1657,16 @@ function App() {
       setCommentsOpen(true);
       return;
     }
+    const activeComposer = composerRef.current;
+    if (!activeComposer) return;
     try {
       const draft = editor.module.captureCommentDraft(session.doc, id, selected);
       const quote = selected.label ?? selected.text.replaceAll("\ufffc", "\n");
       if (reading) return openReadingDraft({ draft, quote });
       setPickingParagraph(false);
       readingComment.current = false;
-      if (composer.start(draft, quote)) {
-        activateBlock(composer.snapshot().composer.draft.blockId);
+      if (activeComposer.start(draft, quote)) {
+        activateBlock(activeComposer.snapshot().composer.draft.blockId);
         setTarget(null);
       }
     } catch (error) {
@@ -1747,6 +1780,11 @@ function App() {
   }
   function revealComment(thread) {
     setTarget({ id: thread.id, state: thread.state, request: performance.now(), source: "quote" });
+    revealBlock(thread);
+  }
+  /** Scroll to the block of a block thread or a detached one. An attached
+   * passage is scrolled to by its block's editor. */
+  function revealBlock(thread) {
     const id =
       thread.target.kind === "selection" ? thread.target.anchor.blockId : thread.target.blockId;
     if (thread.target.kind === "block" || thread.selectionContext?.status === "detached")
@@ -2003,7 +2041,10 @@ function App() {
           {menuAccount && (
             <details className="account-actions" ref={accountDisclosure}>
               <summary className="icon-button" aria-label="Account" title="Account">
-                <UserRound size={19} aria-hidden="true" />
+                <ProfilePicture
+                  imageUrl={menuAccount.picture}
+                  fallback={<UserRound size={19} aria-hidden="true" />}
+                />
               </summary>
               <div className="menu-popover">
                 <p
@@ -2339,12 +2380,14 @@ function App() {
                         ?.focus();
                   }}
                 />
-                <SourcesLine
-                  key={session.pageId}
-                  session={session}
-                  onOpen={openSources}
-                  open={sourcesOpen}
-                />
+                {SourcesLine && (
+                  <SourcesLine
+                    key={session.pageId}
+                    session={session}
+                    onOpen={openSources}
+                    open={sourcesOpen}
+                  />
+                )}
                 <PageBlocks
                   blocks={page.blocks}
                   renderBlock={(block) => (
@@ -2396,7 +2439,7 @@ function App() {
                   />
                 )}
               </article>
-              {marginRequested() && !sidePanel && (
+              {MarginThreads && marginRequested() && !sidePanel && (
                 <MarginThreads
                   key={`margin-${session.pageId}`}
                   article={article}
@@ -2489,13 +2532,31 @@ function App() {
                         })
                     : undefined
                 }
+                next={
+                  inbox.principal && inbox.waiting !== 0 && inbox.name !== "unavailable"
+                    ? (thread) => (
+                        <Suspense fallback={null}>
+                          <NextWaiting
+                            call={tool}
+                            onOtherAccount={() => accountHooks.otherAccount()}
+                            open={open}
+                            count={inboxCount}
+                            pageId={session.pageId}
+                            threadId={thread.id}
+                          />
+                        </Suspense>
+                      )
+                    : null
+                }
               />
-              <CommentPopover
-                key={`popover-${session.pageId}`}
-                composer={composer}
-                session={session}
-                containerRef={article}
-              />
+              {composer && CommentPopover && (
+                <CommentPopover
+                  key={`popover-${session.pageId}`}
+                  composer={composer}
+                  session={session}
+                  containerRef={article}
+                />
+              )}
             </main>
           ) : session?.hidden ? (
             <RetiredPage
@@ -2665,7 +2726,9 @@ function App() {
   // Page blocks and comments read what's open, whose own links get no glyph.
   return (
     <CurrentPage.Provider value={session?.pageId ?? null}>
-      <CurrentProject.Provider value={currentProjectId}>{body}</CurrentProject.Provider>
+      <CurrentProject.Provider value={currentProjectId}>
+        <ViewerProfile.Provider value={menuAccount}>{body}</ViewerProfile.Provider>
+      </CurrentProject.Provider>
     </CurrentPage.Provider>
   );
 }

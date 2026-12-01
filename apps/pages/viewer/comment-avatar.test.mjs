@@ -6,7 +6,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const require = createRequire(import.meta.url);
 const bundled = await build({
-  entryPoints: [fileURLToPath(new URL("./CommentThreadParts.jsx", import.meta.url))],
+  stdin: {
+    contents:
+      'export { Avatar, MessageAuthor } from "./CommentThreadParts.jsx"; export { ViewerProfile } from "./ProfilePicture.jsx";',
+    resolveDir: fileURLToPath(new URL(".", import.meta.url)),
+  },
   bundle: true,
   write: false,
   platform: "node",
@@ -25,7 +29,7 @@ const bundled = await build({
     },
   ],
 });
-const { Avatar, MessageAuthor } = await import(
+const { Avatar, MessageAuthor, ViewerProfile } = await import(
   `data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].contents).toString("base64")}`
 );
 const { createElement } = await import("react");
@@ -79,4 +83,24 @@ test("the byline names the verified agent once, and keeps 'for Kyle'", () => {
   assert.doesNotMatch(html, /via Kilo|claude-opus/);
   assert.match(html, /<strong>Agent 019e2a<\/strong>/);
   assert.match(html, />for Kyle</);
+});
+
+test("only the signed-in person's own browser comments use their profile picture", () => {
+  const viewer = { ...kyle, picture: "https://issuer.example/pictures/portrait" };
+  const renderWithViewer = (author) =>
+    renderToStaticMarkup(
+      createElement(ViewerProfile.Provider, { value: viewer }, createElement(Avatar, { author })),
+    );
+  assert.match(
+    renderWithViewer({ ...kyle, driver: "Browser" }),
+    /src="https:\/\/issuer.example\/pictures\/portrait"/,
+  );
+  assert.doesNotMatch(
+    renderWithViewer({ ...kyle, principal: "another", driver: "Browser" }),
+    /<img/,
+  );
+  // An agent acting for the person is not the person's own comment, however
+  // the request arrived.
+  assert.doesNotMatch(renderWithViewer(acting()), /pictures\/portrait/);
+  assert.match(render({ ...kyle, driver: "Browser" }), />KK</);
 });

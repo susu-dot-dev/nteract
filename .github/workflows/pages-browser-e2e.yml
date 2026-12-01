@@ -7,30 +7,28 @@ on:
   pull_request:
     paths:
       - apps/pages/**
-      - apps/notebook-cloud/src/**
       - packages/local-oidc/src/**
       - packages/output-frame/**
       - packages/identity/**
       - packages/session/**
+      - packages/mermaid-renderer/**
+      - packages/sharing-panel/**
       - pnpm-workspace.yaml
       - pnpm-lock.yaml
-      - src/components/markdown/mermaid-renderer.ts
-      - src/components/sharing/**
       - src/styles/notebook-tokens.css
       - .github/workflows/pages-browser-e2e.yml
   push:
     branches: [main]
     paths:
       - apps/pages/**
-      - apps/notebook-cloud/src/**
       - packages/local-oidc/src/**
       - packages/output-frame/**
       - packages/identity/**
       - packages/session/**
+      - packages/mermaid-renderer/**
+      - packages/sharing-panel/**
       - pnpm-workspace.yaml
       - pnpm-lock.yaml
-      - src/components/markdown/mermaid-renderer.ts
-      - src/components/sharing/**
       - src/styles/notebook-tokens.css
       - .github/workflows/pages-browser-e2e.yml
   workflow_dispatch:

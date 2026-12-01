@@ -2,14 +2,14 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as A from "@automerge/automerge";
 import { deflateRawSync } from "node:zlib";
-import { Repo, generateAutomergeUrl, interpretAsDocumentId } from "@automerge/automerge-repo";
+import { generateAutomergeUrl, interpretAsDocumentId } from "../shared/automerge-url.mjs";
 import { createAuthFixture } from "../auth-fixtures.mjs";
 import { startLocalAuthsu } from "../scripts/fixtures/local-authsu.mjs";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import { blockAddress } from "../model/addresses.mjs";
 import { createPageData, initializePage } from "../model/page.mjs";
 import { BUILD_FEATURES } from "../model/schema-features.mjs";
-import { AutomergeSyncBackend } from "../sync/backend.mjs";
+import { SyncClient } from "../sync/client.mjs";
 import { DocStore, MemoryByteStore } from "../sync/doc-store.mjs";
 import { decodeFrame, encodeFrame, framePipe } from "../sync/wire.mjs";
 import { proposeAccessUpdate } from "./access.mjs";
@@ -226,8 +226,8 @@ const socketFor = (page, identity, senderId) => {
 /** A browser replica syncing `f.host` as `identity`. */
 async function browser(t, f, identity, senderId) {
   const link = socketFor(f.host, identity, senderId);
-  const backend = await AutomergeSyncBackend.load({ store: new DocStore(new MemoryByteStore()) });
-  const repo = new Repo({ backend });
+  const backend = await SyncClient.load({ store: new DocStore(new MemoryByteStore()) });
+  const repo = backend;
   t.after(() => repo.shutdown());
   backend.addConnection(link.client, { hostId: HOST_SENDER_ID });
   return { link, handle: await repo.find(f.documentId) };

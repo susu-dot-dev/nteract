@@ -6,9 +6,6 @@
     "jsx": "react-jsx",
     "allowJs": true,
     "paths": {
-      "@cloud/*": [
-        "../notebook-cloud/src/*"
-      ],
       "@nteract/identity": [
         "../../packages/identity/src/index.ts"
       ],
@@ -17,6 +14,12 @@
       ],
       "@nteract/session": [
         "../../packages/session/src/index.ts"
+      ],
+      "@nteract/sharing-panel": [
+        "../../packages/sharing-panel/src/index.ts"
+      ],
+      "@nteract/mermaid-renderer": [
+        "../../packages/mermaid-renderer/src/index.ts"
       ],
       "dompurify": [
         "./node_modules/dompurify/dist/purify.es.mjs"

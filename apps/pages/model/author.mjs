@@ -1,3 +1,20 @@
+// @ts-check
+/**
+ * @typedef {import("../types/pages.d.ts").PagesActor} PagesActor
+ * @typedef {{
+ *   principal: string;
+ *   displayName: string;
+ *   driver: string;
+ *   actor?: PagesActor;
+ * }} StoredAuthor
+ * @typedef {{
+ *   principal?: string;
+ *   displayName?: string;
+ *   driver?: string;
+ *   actor?: unknown;
+ * } | null | undefined} AuthorIdentity
+ */
+
 /**
  * The writer a stored record names: `{ principal, displayName, driver,
  * actor? }`. `principal` is the person. `actor` is `{ id }`, the agent the
@@ -10,6 +27,8 @@
  * `displayName` is the person's. A comment message's `author`, a source's
  * `producer.by` and a host edit's writer record (worker/host-writers.mjs) are
  * this value, so they never describe a writer differently.
+ * @param {AuthorIdentity} identity
+ * @returns {StoredAuthor}
  */
 export function authorOf(identity) {
   const actor = requireActor(identity);
@@ -27,16 +46,19 @@ export function authorOf(identity) {
 export const ACTOR_ID_LIMIT = 256;
 
 /** `{ id }` for a usable actor, or undefined: the shape a stored writer holds.
- * Anything else, including an actor with other members, is not usable. */
+ * Anything else, including an actor with other members, is not usable.
+ * @param {unknown} actor
+ * @returns {PagesActor | undefined}
+ */
 export function actorOf(actor) {
-  return actor &&
-    typeof actor === "object" &&
-    !Array.isArray(actor) &&
-    Object.keys(actor).length === 1 &&
-    typeof actor.id === "string" &&
-    actor.id.length > 0 &&
-    actor.id.length <= ACTOR_ID_LIMIT
-    ? { id: actor.id }
+  if (!actor || typeof actor !== "object" || Array.isArray(actor)) return undefined;
+  const record = /** @type {Record<string, unknown>} */ (actor);
+  const id = record.id;
+  return Object.keys(record).length === 1 &&
+    typeof id === "string" &&
+    id.length > 0 &&
+    id.length <= ACTOR_ID_LIMIT
+    ? { id }
     : undefined;
 }
 
@@ -44,7 +66,10 @@ export function actorOf(actor) {
  * actor that is present but not `{ id }`. The (person, agent) pair is a hard
  * boundary: a credential that claims an agent and does not name a usable one
  * never degrades to the person, so the write is refused as an authentication
- * failure and nothing is stored. */
+ * failure and nothing is stored.
+ * @param {AuthorIdentity} identity
+ * @returns {PagesActor | undefined}
+ */
 export function requireActor(identity) {
   if (!identity || identity.actor === undefined) return undefined;
   const actor = actorOf(identity.actor);
@@ -74,11 +99,15 @@ export const WRITER_LIMITS = Object.freeze({
  * cut as the Kilo exchange cuts one, never refused: refusing would lock the
  * account out of writing. Cutting never leaves half a surrogate pair. The
  * driver label is the host's own, within its bound.
+ * @template T
+ * @param {T} by
+ * @returns {T}
  */
 export function boundedWriter(by) {
-  if (!by || typeof by !== "object" || Array.isArray(by) || typeof by.displayName !== "string")
-    return by;
-  let displayName = by.displayName.slice(0, WRITER_LIMITS.displayName);
+  if (!by || typeof by !== "object" || Array.isArray(by)) return by;
+  const record = /** @type {Record<string, unknown>} */ (by);
+  if (typeof record.displayName !== "string") return by;
+  let displayName = record.displayName.slice(0, WRITER_LIMITS.displayName);
   if (/[\ud800-\udbff]$/.test(displayName)) displayName = displayName.slice(0, -1);
-  return { ...by, displayName };
+  return /** @type {T} */ ({ ...record, displayName });
 }

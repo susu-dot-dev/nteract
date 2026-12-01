@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * Who wrote a comment message, read from its `author`
  * (model/comments-doc.mjs).
@@ -13,10 +14,24 @@
  */
 import { actorOf } from "./author.mjs";
 
-/** The author's verified agent id, or null for the person alone. */
+/**
+ * @typedef {{
+ *   principal?: unknown;
+ *   driver?: unknown;
+ *   actor?: unknown;
+ * } | null | undefined} CommentAuthorLike
+ */
+
+/** The author's verified agent id, or null for the person alone.
+ * @param {CommentAuthorLike} author
+ * @returns {string | null}
+ */
 export const actorIdOf = (author) => actorOf(author?.actor)?.id ?? null;
 
-/** Whether an agent, not the account's person, wrote under `author`. */
+/** Whether an agent, not the account's person, wrote under `author`.
+ * @param {CommentAuthorLike} author
+ * @returns {boolean}
+ */
 export function isAgentAuthor(author) {
   return actorIdOf(author) !== null;
 }
@@ -24,6 +39,8 @@ export function isAgentAuthor(author) {
 /**
  * A key that is equal for two authors exactly when they are the same actor:
  * the same account, and either both its person or both the same agent id.
+ * @param {CommentAuthorLike} author
+ * @returns {string}
  */
 export function actorKey(author) {
   const principal = typeof author?.principal === "string" ? author.principal : "";
