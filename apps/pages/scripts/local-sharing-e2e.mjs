@@ -12,6 +12,7 @@ import { build } from "esbuild";
 import { celldCborPlugin } from "./celld-cbor.mjs";
 import { CELLD_RELEASE, parseRuntimeVersion } from "./deployment/profiles.mjs";
 import { fixtureWhoamiUrl, generateFixtureKeys } from "./fixtures/local-api-keys.mjs";
+import { startLocalOutputFrame } from "./local-output-frame.mjs";
 import { digestHash, publicShellAssetDefine, viewerAsset } from "./viewer-chunks.mjs";
 import { WORKER_MODULES, workerWasmPlugin } from "./worker-modules.mjs";
 
@@ -37,6 +38,7 @@ const revocation = process.argv.includes("--revocation");
 const coldOpen = process.argv.includes("--cold-open");
 const commenter = process.argv.includes("--commenter");
 const contentActivity = process.argv.includes("--content-activity");
+const search = process.argv.includes("--search");
 const cards = process.argv.includes("--cards");
 const cardImages = process.argv.includes("--card-images");
 const listingBench = process.argv.includes("--listing-bench");
@@ -62,6 +64,7 @@ if (
     coldOpen,
     commenter,
     contentActivity,
+    search,
     cards,
     cardImages,
     listingBench,
@@ -70,7 +73,7 @@ if (
   ].filter(Boolean).length > 1
 )
   throw new Error(
-    "Choose one qualification: --sources-panel, --domain-view, --images, --datasets, --views, --views-layout, --views-stored, --mcp-images, --task-lists, --admission, --build-update, --trash, --unopened, --projects, --revocation, --cold-open, --commenter, --content-activity, --cards, --card-images, --listing-bench, --home-boot or --library-lcp",
+    "Choose one qualification: --sources-panel, --domain-view, --images, --datasets, --views, --views-layout, --views-stored, --mcp-images, --task-lists, --admission, --build-update, --trash, --unopened, --projects, --revocation, --cold-open, --commenter, --content-activity, --search, --cards, --card-images, --listing-bench, --home-boot or --library-lcp",
   );
 const children = new Set();
 let canceled = false;
@@ -151,11 +154,12 @@ async function portFree(port) {
 }
 await mkdir(output, { recursive: true });
 const scratch = await mkdtemp(path.join(tmpdir(), "pages-sharing-e2e-"));
-let host, log;
+let host, log, outputFrame;
 try {
   if (!process.argv.includes("--skip-build")) await run(process.execPath, ["scripts/build.mjs"]);
   const port = await freePort(),
     origin = `http://localhost:${port}`;
+  outputFrame = await startLocalOutputFrame(origin);
   // The MCP image smoke serves synthetic downloads from this loopback port. The
   // fixture Worker forwards them there with this run's fixture identity.
   const imageSource = mcpImages
@@ -237,6 +241,7 @@ try {
         NOTEBOOK_CLOUD_OIDC_PRINCIPAL_NAMESPACE: "pages-e2e",
         NOTEBOOK_CLOUD_ANACONDA_API_KEY_PRINCIPAL_NAMESPACE: "pages-e2e",
         NOTEBOOK_CLOUD_ANACONDA_API_KEY_USERINFO_URL: fixtureWhoamiUrl,
+        PAGES_OUTPUT_FRAME_URL: outputFrame.url,
         ...vars,
       })
         .map(([key, value]) => `${key}=${value}`)
@@ -352,7 +357,7 @@ try {
     });
     buildId = next;
   }
-  // The admission, unopened-page and listing smokes ask the harness to stop
+  // The admission, unopened-page, listing and search smokes ask the harness to stop
   // and restart the same runtime directory, so persisted Pages, sessions, and
   // bindings survive the restart.
   const restartOnRequest = async (message, child) => {
@@ -385,45 +390,47 @@ try {
             ? "scripts/card-images-smoke.mjs"
             : contentActivity
               ? "scripts/content-activity-smoke.mjs"
-              : revocation
-                ? "scripts/revocation-smoke.mjs"
-                : coldOpen
-                  ? "scripts/cold-open-benchmark.mjs"
-                  : commenter
-                    ? "scripts/commenter-smoke.mjs"
-                    : projects
-                      ? "scripts/projects-smoke.mjs"
-                      : trash
-                        ? "scripts/trash-smoke.mjs"
-                        : unopened
-                          ? "scripts/unopened-page-smoke.mjs"
-                          : admission
-                            ? "scripts/admission-smoke.mjs"
-                            : taskLists
-                              ? "scripts/task-lists-smoke.mjs"
-                              : mcpImages
-                                ? "scripts/mcp-image-import-smoke.mjs"
-                                : images
-                                  ? "scripts/images-smoke.mjs"
-                                  : datasets
-                                    ? "scripts/datasets-smoke.mjs"
-                                    : views
-                                      ? "scripts/views-smoke.mjs"
-                                      : viewsLayout
-                                        ? "scripts/views-layout-smoke.mjs"
-                                        : viewsStored
-                                          ? "scripts/views-stored-smoke.mjs"
-                                          : domainView
-                                            ? "scripts/domain-sharing-smoke.mjs"
-                                            : buildUpdate
-                                              ? "scripts/build-update-smoke.mjs"
-                                              : listingBench
-                                                ? "scripts/listing-benchmark.mjs"
-                                                : homeBoot
-                                                  ? "scripts/home-boot-smoke.mjs"
-                                                  : libraryLcp
-                                                    ? "scripts/library-lcp-benchmark.mjs"
-                                                    : "scripts/sharing-smoke.mjs",
+              : search
+                ? "scripts/search-smoke.mjs"
+                : revocation
+                  ? "scripts/revocation-smoke.mjs"
+                  : coldOpen
+                    ? "scripts/cold-open-benchmark.mjs"
+                    : commenter
+                      ? "scripts/commenter-smoke.mjs"
+                      : projects
+                        ? "scripts/projects-smoke.mjs"
+                        : trash
+                          ? "scripts/trash-smoke.mjs"
+                          : unopened
+                            ? "scripts/unopened-page-smoke.mjs"
+                            : admission
+                              ? "scripts/admission-smoke.mjs"
+                              : taskLists
+                                ? "scripts/task-lists-smoke.mjs"
+                                : mcpImages
+                                  ? "scripts/mcp-image-import-smoke.mjs"
+                                  : images
+                                    ? "scripts/images-smoke.mjs"
+                                    : datasets
+                                      ? "scripts/datasets-smoke.mjs"
+                                      : views
+                                        ? "scripts/views-smoke.mjs"
+                                        : viewsLayout
+                                          ? "scripts/views-layout-smoke.mjs"
+                                          : viewsStored
+                                            ? "scripts/views-stored-smoke.mjs"
+                                            : domainView
+                                              ? "scripts/domain-sharing-smoke.mjs"
+                                              : buildUpdate
+                                                ? "scripts/build-update-smoke.mjs"
+                                                : listingBench
+                                                  ? "scripts/listing-benchmark.mjs"
+                                                  : homeBoot
+                                                    ? "scripts/home-boot-smoke.mjs"
+                                                    : libraryLcp
+                                                      ? "scripts/library-lcp-benchmark.mjs"
+                                                      : "scripts/sharing-smoke.mjs",
     ],
     {
       env: {
@@ -437,11 +444,11 @@ try {
           PAGES_E2E_FIXTURE_ID: imageSource.identity,
         }),
       },
-      ...((admission || buildUpdate || listingBench || unopened) && {
+      ...((admission || buildUpdate || listingBench || unopened || search) && {
         stdio: ["inherit", "inherit", "inherit", "ipc"],
       }),
     },
-    admission || buildUpdate || listingBench || unopened ? restartOnRequest : undefined,
+    admission || buildUpdate || listingBench || unopened || search ? restartOnRequest : undefined,
   );
   const result = JSON.parse(await readFile(path.join(output, "report.json"), "utf8"));
   if (!result.cleaned || result.failure)
@@ -451,6 +458,7 @@ try {
   );
 } finally {
   await Promise.all([...children].map(stop));
+  await outputFrame?.close();
   if (log) await new Promise((resolve) => log.end(resolve));
   await rm(scratch, { recursive: true, force: true });
   process.removeListener("SIGINT", abort);

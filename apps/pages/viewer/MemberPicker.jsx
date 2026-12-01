@@ -16,8 +16,8 @@ export function initials(name) {
  * load. The image is requested without a referrer, so the avatar's host
  * doesn't learn which Page is open. */
 function Avatar({ name, imageUrl }) {
-  const [broken, setBroken] = useState(false);
-  return imageUrl && !broken ? (
+  const [brokenUrl, setBrokenUrl] = useState(null);
+  return imageUrl && brokenUrl !== imageUrl ? (
     <img
       className="member-picker-avatar"
       src={imageUrl}
@@ -25,7 +25,7 @@ function Avatar({ name, imageUrl }) {
       referrerPolicy="no-referrer"
       loading="lazy"
       decoding="async"
-      onError={() => setBroken(true)}
+      onError={() => setBrokenUrl(imageUrl)}
     />
   ) : (
     <span className="member-picker-avatar member-picker-initials" aria-hidden="true">
@@ -40,12 +40,12 @@ export function memberSearchStatus(state, organizationName) {
   if (state.name === "results")
     return state.members.length
       ? `${state.members.length} ${state.members.length === 1 ? "person" : "people"} found.`
-      : `No one in ${organizationName} matches.`;
+      : "No matching members. Check the name they registered with and whether they’ve joined this organization.";
   if (state.name === "failed")
     return state.rateLimited
       ? "Too many searches. Wait a moment, then keep typing."
       : state.unavailable
-        ? `Searching ${organizationName} isn't available right now. Keep typing to try again, or invite by email.`
+        ? `Searching ${organizationName} isn't available right now. Keep typing to try again.`
         : "Search failed. Keep typing to try again.";
   if (state.name === "limited")
     return `Too many searches. Searching again in ${Math.ceil(state.retryAfterMs / 1000)} seconds.`;
@@ -70,7 +70,10 @@ export function memberSearchStatus(state, organizationName) {
 export function MemberPicker({ organizations, preferred, busy, onGrant, search }) {
   const id = useId();
   const picker = useMemo(() => createMemberSearch(search ? { search } : {}), [search]);
-  useEffect(() => () => picker.dispose(), [picker]);
+  useEffect(() => {
+    picker.activate();
+    return () => picker.dispose();
+  }, [picker]);
   const state = useSyncExternalStore((listener) => {
     const subscription = picker.state$.subscribe(listener);
     return () => subscription.unsubscribe();
@@ -172,11 +175,16 @@ export function MemberPicker({ organizations, preferred, busy, onGrant, search }
             <button
               type="button"
               disabled={!!busy || !!granting}
-              aria-label={`Add ${member.name}, ${ROLE_LABELS[role]}`}
+              aria-label={`Add ${member.name}${member.accountId ? `, account ${member.accountId}` : ""}, ${ROLE_LABELS[role]}`}
               onClick={() => void grant(member)}
             >
               <Avatar name={member.name} imageUrl={member.imageUrl} />
-              <span className="member-picker-name">{member.name}</span>
+              <span className="member-picker-name">
+                {member.name}
+                {member.accountId && (
+                  <small className="member-picker-account">Account {member.accountId}</small>
+                )}
+              </span>
               <span className="member-picker-add" aria-hidden="true">
                 {granting === member.id ? "Adding…" : "Add"}
               </span>

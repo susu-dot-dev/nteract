@@ -1,13 +1,13 @@
 use super::*;
 use crate::async_outcome::{recv_oneshot_with_timeout, TimedOneShot};
 use kernel_launch::CommandOutputExt;
-use runtime_doc::{KernelActivity, KernelErrorReason, RuntimeLifecycle, TrustRuntimeState};
+use runtime_doc::{KernelErrorReason, RuntimeLifecycle, TrustRuntimeState};
 
 pub struct TrustState {
-    pub status: runt_trust::TrustStatus,
+    pub status: crate::trust::TrustStatus,
     pub pep723_dependencies: Vec<String>,
     #[allow(dead_code)]
-    pub info: runt_trust::TrustInfo,
+    pub info: crate::trust::TrustInfo,
     /// If true, kernel launch is pending user trust approval
     #[allow(dead_code)]
     pub pending_launch: bool,
@@ -22,18 +22,18 @@ fn enrich_trust_info(room: &NotebookRoom, trust: &mut TrustState) {
     }
 }
 
-fn trust_status_str(status: &runt_trust::TrustStatus) -> &'static str {
+fn trust_status_str(status: &crate::trust::TrustStatus) -> &'static str {
     match status {
-        runt_trust::TrustStatus::Trusted => "trusted",
-        runt_trust::TrustStatus::Untrusted => "untrusted",
-        runt_trust::TrustStatus::NoDependencies => "no_dependencies",
+        crate::trust::TrustStatus::Trusted => "trusted",
+        crate::trust::TrustStatus::Untrusted => "untrusted",
+        crate::trust::TrustStatus::NoDependencies => "no_dependencies",
     }
 }
 
-fn trust_needs_approval(status: &runt_trust::TrustStatus) -> bool {
+fn trust_needs_approval(status: &crate::trust::TrustStatus) -> bool {
     !matches!(
         status,
-        runt_trust::TrustStatus::Trusted | runt_trust::TrustStatus::NoDependencies
+        crate::trust::TrustStatus::Trusted | crate::trust::TrustStatus::NoDependencies
     )
 }
 
@@ -66,9 +66,9 @@ pub(crate) async fn seed_trust_from_doc_metadata(room: &NotebookRoom, source: &s
     if let Ok(runt_value) = serde_json::to_value(&snapshot.runt) {
         metadata.insert("runt".to_string(), runt_value);
     }
-    let info = runt_trust::extract_trust_info(&metadata);
+    let info = crate::trust::extract_trust_info(&metadata);
 
-    if matches!(info.status, runt_trust::TrustStatus::NoDependencies) {
+    if matches!(info.status, crate::trust::TrustStatus::NoDependencies) {
         return;
     }
 
@@ -914,19 +914,12 @@ pub(crate) async fn process_markdown_assets(room: &NotebookRoom) {
 /// Check if the current metadata differs from kernel's launched config and broadcast sync state.
 /// Called after metadata sync to notify all clients about dependency drift.
 ///
-/// Handles two cases:
-/// 1. Kernel launched with inline deps - track drift (additions/removals)
-/// 2. Kernel launched with prewarmed - detect when user adds inline deps (needs restart)
+/// Tracked environments compare against their launch baseline. A prewarmed
+/// kernel without a baseline reports inline additions until they are cleared.
 pub(crate) async fn check_and_broadcast_sync_state(room: &NotebookRoom) {
-    // Get current metadata from doc
-    let current_metadata = {
-        let doc = room.doc.read().await;
-        doc.get_metadata_snapshot()
-    };
+    use notebook_protocol::connection::{EnvSource, PackageManager};
 
-    let Some(current_metadata) = current_metadata else {
-        return;
-    };
+    let current_metadata = room.doc.read().await.get_metadata_snapshot();
 
     // Read launched_config from room (set when runtime agent launched/restarted).
     // Clone the config and drop the guard before any `.await` to avoid holding
@@ -939,16 +932,22 @@ pub(crate) async fn check_and_broadcast_sync_state(room: &NotebookRoom) {
         }
     };
 
-    // Check kernel is actually running via RuntimeStateDoc
-    {
-        let lifecycle = room
-            .state
-            .read(|sd| sd.read_state().kernel.lifecycle)
-            .unwrap_or(RuntimeLifecycle::NotStarted);
-        if !matches!(lifecycle, RuntimeLifecycle::Running(_)) {
-            return;
-        }
+    let Ok(kernel) = room.state.read(|sd| sd.read_state().kernel) else {
+        return;
+    };
+    if !matches!(kernel.lifecycle, RuntimeLifecycle::Running(_)) {
+        return;
     }
+    let prewarmed = matches!(
+        EnvSource::parse(&kernel.env_source),
+        EnvSource::Prewarmed(_)
+    );
+    let current_metadata = match current_metadata {
+        Some(metadata) => metadata,
+        // Clearing the last dependency section can remove the entire snapshot.
+        None if prewarmed => NotebookMetadataSnapshot::default(),
+        None => return,
+    };
 
     if launched.local_environment.is_some() {
         if let Err(error) = room
@@ -970,7 +969,6 @@ pub(crate) async fn check_and_broadcast_sync_state(room: &NotebookRoom) {
     if is_tracking {
         // Kernel launched with inline deps - compute drift
         let diff = compute_env_sync_diff(&launched, &current_metadata);
-        let _in_sync = diff.is_none();
 
         // Write to RuntimeStateDoc
         if let Err(e) = room.state.with_doc(|sd| match &diff {
@@ -986,29 +984,24 @@ pub(crate) async fn check_and_broadcast_sync_state(room: &NotebookRoom) {
             warn!("[runtime-state] {}", e);
         }
     } else {
-        // Kernel launched with prewarmed - check if metadata now has inline deps
-        let current_inline = check_inline_deps(&current_metadata);
-
-        if let Some(ref inline_source) = current_inline {
-            use notebook_protocol::connection::{EnvSource, PackageManager};
-            let added = match inline_source {
-                EnvSource::Inline(PackageManager::Uv) => {
-                    get_inline_uv_deps(&current_metadata).unwrap_or_default()
-                }
-                EnvSource::Inline(PackageManager::Conda) => {
-                    get_inline_conda_deps(&current_metadata).unwrap_or_default()
-                }
-                _ => vec![],
-            };
-
-            if !added.is_empty() {
-                if let Err(e) = room
-                    .state
-                    .with_doc(|sd| sd.set_env_sync(false, &added, &[], false, false))
-                {
-                    warn!("[runtime-state] {}", e);
-                }
+        // Without a tracked baseline, report the selected inline package list.
+        let added = match check_inline_deps(&current_metadata) {
+            Some(EnvSource::Inline(PackageManager::Uv)) => current_metadata.uv_dependencies(),
+            Some(EnvSource::Inline(PackageManager::Conda)) => current_metadata.conda_dependencies(),
+            Some(EnvSource::Inline(PackageManager::Pixi)) if prewarmed => {
+                current_metadata.pixi_dependencies()
             }
+            _ => &[],
+        };
+
+        if added.is_empty() && !prewarmed {
+            return;
+        }
+        if let Err(e) = room
+            .state
+            .with_doc(|sd| sd.set_env_sync(added.is_empty(), added, &[], false, false))
+        {
+            warn!("[runtime-state] {}", e);
         }
     }
 }
@@ -1181,9 +1174,9 @@ pub(crate) fn missing_conda_env_yml_decision(
 
 pub(crate) fn environment_yml_trust_info(
     config: &crate::project_file::EnvironmentYmlConfig,
-) -> runt_trust::TrustInfo {
-    runt_trust::TrustInfo {
-        status: runt_trust::TrustStatus::Untrusted,
+) -> crate::trust::TrustInfo {
+    crate::trust::TrustInfo {
+        status: crate::trust::TrustStatus::Untrusted,
         uv_dependencies: vec![],
         approved_uv_dependencies: vec![],
         conda_dependencies: config.dependencies.clone(),
@@ -1205,7 +1198,7 @@ pub(crate) fn environment_yml_trust_info(
 #[cfg(test)]
 pub(crate) fn project_file_deps_match_trust_info(
     notebook_path: &Path,
-    info: &runt_trust::TrustInfo,
+    info: &crate::trust::TrustInfo,
 ) -> bool {
     let Some(parent) = notebook_path.parent() else {
         return false;
@@ -1225,8 +1218,8 @@ pub(crate) fn project_file_deps_match_trust_info(
 /// ecosystems, PEP 723 cell dependencies merged into `uv_dependencies`).
 pub(crate) fn project_file_covered_trust_info(
     detected: &crate::project_file::DetectedProjectFile,
-    info: &runt_trust::TrustInfo,
-) -> Option<runt_trust::TrustInfo> {
+    info: &crate::trust::TrustInfo,
+) -> Option<crate::trust::TrustInfo> {
     // Order-insensitive compare: `extract_pyproject_deps` already sorts,
     // but a hand-edited .ipynb may hold deps in any order. Sort both
     // sides so the match is stable regardless of source ordering.
@@ -1248,7 +1241,7 @@ pub(crate) fn project_file_covered_trust_info(
         }
         crate::project_file::ProjectFileKind::EnvironmentYml => {
             let env_config = crate::project_file::parse_environment_yml(&detected.path).ok()?;
-            // Channels are part of the signed trust payload (runt_trust
+            // Channels are part of the signed trust payload (`crate::trust`
             // extracts them into TrustInfo) and conda channel priority
             // affects package resolution, so channel order matters.
             // Compare exact, preserving order. A notebook with matching
@@ -1276,7 +1269,7 @@ pub(crate) fn project_file_covered_trust_info(
 }
 
 /// `info` with every dependency and channel list cleared.
-fn empty_trust_info(info: &runt_trust::TrustInfo) -> runt_trust::TrustInfo {
+fn empty_trust_info(info: &crate::trust::TrustInfo) -> crate::trust::TrustInfo {
     let mut empty = info.clone();
     empty.uv_dependencies.clear();
     empty.approved_uv_dependencies.clear();
@@ -1346,19 +1339,19 @@ pub(crate) fn verify_trust_from_file(
         Err(_) => (std::collections::HashMap::new(), Vec::new()),
     };
 
-    let mut info = runt_trust::extract_trust_info(&metadata);
+    let mut info = crate::trust::extract_trust_info(&metadata);
     include_pep723_dependencies(&mut info, pep723_dependencies.clone());
     trust_state_from_info(info, pep723_dependencies, store)
 }
 
 /// Extract every dependency covered by notebook approval from canonical doc state.
-pub(crate) fn trust_info_from_doc(doc: &NotebookDoc) -> runt_trust::TrustInfo {
+pub(crate) fn trust_info_from_doc(doc: &NotebookDoc) -> crate::trust::TrustInfo {
     let snapshot = doc.get_metadata_snapshot().unwrap_or_default();
     let mut metadata = std::collections::HashMap::new();
     if let Ok(runt_value) = serde_json::to_value(&snapshot.runt) {
         metadata.insert("runt".to_string(), runt_value);
     }
-    let mut info = runt_trust::extract_trust_info(&metadata);
+    let mut info = crate::trust::extract_trust_info(&metadata);
     let pep723_dependencies = pep723_dependencies_from_cells(&doc.get_cells()).unwrap_or_default();
     include_pep723_dependencies(&mut info, pep723_dependencies);
     info
@@ -1380,7 +1373,7 @@ pub(crate) fn pep723_dependencies_from_cells(
         .unwrap_or_default())
 }
 
-fn include_pep723_dependencies(info: &mut runt_trust::TrustInfo, dependencies: Vec<String>) {
+fn include_pep723_dependencies(info: &mut crate::trust::TrustInfo, dependencies: Vec<String>) {
     for dependency in dependencies {
         // PEP 723 uses one Python-package identity regardless of the UV or Pixi installer.
         if !info.uv_dependencies.contains(&dependency) {
@@ -1388,9 +1381,9 @@ fn include_pep723_dependencies(info: &mut runt_trust::TrustInfo, dependencies: V
         }
     }
     if !info.uv_dependencies.is_empty()
-        && matches!(info.status, runt_trust::TrustStatus::NoDependencies)
+        && matches!(info.status, crate::trust::TrustStatus::NoDependencies)
     {
-        info.status = runt_trust::TrustStatus::Untrusted;
+        info.status = crate::trust::TrustStatus::Untrusted;
     }
 }
 
@@ -1418,11 +1411,15 @@ fn trust_state_from_metadata(
     metadata: &std::collections::HashMap<String, serde_json::Value>,
     store: &crate::trusted_packages::TrustedPackageStore,
 ) -> TrustState {
-    trust_state_from_info(runt_trust::extract_trust_info(metadata), Vec::new(), store)
+    trust_state_from_info(
+        crate::trust::extract_trust_info(metadata),
+        Vec::new(),
+        store,
+    )
 }
 
 fn trust_state_from_info(
-    mut info: runt_trust::TrustInfo,
+    mut info: crate::trust::TrustInfo,
     pep723_dependencies: Vec<String>,
     store: &crate::trusted_packages::TrustedPackageStore,
 ) -> TrustState {
@@ -1449,21 +1446,21 @@ fn trust_state_from_info(
 /// Allowlist enrichment - populating `info.approved_*_dependencies` - is the
 /// caller's responsibility; this helper only consults membership.
 pub(crate) fn finalize_trust_status(
-    info: &runt_trust::TrustInfo,
+    info: &crate::trust::TrustInfo,
     store: &crate::trusted_packages::TrustedPackageStore,
-) -> runt_trust::TrustStatus {
-    if matches!(info.status, runt_trust::TrustStatus::NoDependencies) {
-        return runt_trust::TrustStatus::NoDependencies;
+) -> crate::trust::TrustStatus {
+    if matches!(info.status, crate::trust::TrustStatus::NoDependencies) {
+        return crate::trust::TrustStatus::NoDependencies;
     }
     match store.all_dependencies_approved(info) {
-        Ok(true) => runt_trust::TrustStatus::Trusted,
-        Ok(false) => runt_trust::TrustStatus::Untrusted,
+        Ok(true) => crate::trust::TrustStatus::Trusted,
+        Ok(false) => crate::trust::TrustStatus::Untrusted,
         Err(error) => {
             warn!(
                 "[trust] allowlist query failed, treating notebook as untrusted: {}",
                 error
             );
-            runt_trust::TrustStatus::Untrusted
+            crate::trust::TrustStatus::Untrusted
         }
     }
 }
@@ -2722,7 +2719,7 @@ pub(crate) async fn trust_allows_auto_launch_error_publish(room: &NotebookRoom) 
     let trust = room.trust_state.read().await;
     matches!(
         trust.status,
-        runt_trust::TrustStatus::Trusted | runt_trust::TrustStatus::NoDependencies
+        crate::trust::TrustStatus::Trusted | crate::trust::TrustStatus::NoDependencies
     )
 }
 
@@ -3996,13 +3993,17 @@ async fn auto_launch_kernel_attempt(
                         env_source: es,
                     }) => {
                         // env path already registered for GC protection above (before spawn)
-                        finish_auto_launch_success(
-                            room,
-                            kernel_type,
-                            es.as_str(),
-                            &runtime_agent_id,
-                            launched_config.clone(),
-                            attempt,
+                        crate::kernel_launch_pipeline::complete_kernel_launch(
+                            crate::kernel_launch_pipeline::CompleteLaunchContext {
+                                trigger: crate::kernel_launch_pipeline::LaunchTrigger::Auto,
+                                room,
+                                attempt,
+                                runtime_agent_id: &runtime_agent_id,
+                                kernel_type,
+                                env_source: &es,
+                                launched_config: &launched_config,
+                                apply: None,
+                            },
                         )
                         .await;
                     }
@@ -4061,82 +4062,10 @@ async fn auto_launch_kernel_attempt(
     }
 
     // Terminal: either the kernel launched (token consumed by
-    // `finish_auto_launch_success`) or a launch/agent error path above
-    // published its lifecycle and the token drops here as a failure,
+    // `kernel_launch_pipeline::complete_kernel_launch`) or a launch/agent error
+    // path above published its lifecycle and the token drops here as a failure,
     // arming the cooldown.
     None
-}
-
-/// Terminal bookkeeping for a kernel that launched: record the launched
-/// config for env-sync drift detection, publish Idle presence, write
-/// Running(Idle) + kernel info to RuntimeStateDoc, and mark the
-/// single-flight attempt successful.
-///
-/// The token disposition lives here so the success exit of the launch flow
-/// cannot drop the token as a failure, which would arm the failure cooldown
-/// after every successful launch and block the next legitimate auto-launch
-/// for the cooldown window. The gate reopens with no cooldown; the running
-/// kernel is what keeps later connects from auto-launching again.
-pub(crate) async fn finish_auto_launch_success(
-    room: &NotebookRoom,
-    kernel_type: &str,
-    env_source_label: &str,
-    runtime_agent_id: &str,
-    launched_config: LaunchedEnvConfig,
-    attempt: super::room::KernelLaunchAttempt,
-) {
-    let env_source = notebook_protocol::connection::EnvSource::parse(env_source_label);
-    let commit_result = {
-        let (mut config, mut presence_state) = tokio::join!(
-            room.runtime_agent_launched_config.write(),
-            room.broadcasts.presence.write()
-        );
-        attempt.succeed_with_agent(runtime_agent_id, || {
-            *config = Some(launched_config.clone());
-            update_kernel_presence_locked(
-                &mut presence_state,
-                &room.broadcasts.presence_tx,
-                presence::KernelStatus::Idle,
-                env_source_label,
-            );
-            if let Err(e) = room.state.with_doc(|sd| {
-                sd.set_lifecycle(&RuntimeLifecycle::Running(KernelActivity::Idle))?;
-                sd.set_kernel_info(kernel_type, kernel_type, env_source_label)?;
-                sd.set_local_environment_identity("", "", None)?;
-                sd.set_runtime_agent_id(runtime_agent_id)?;
-                sd.set_env_sync(true, &[], &[], false, false)?;
-                Ok(())
-            }) {
-                warn!("[runtime-state] {}", e);
-            }
-            room.set_active_kernel_launch(
-                runtime_agent_id.to_string(),
-                kernel_type.to_string(),
-                env_source.clone(),
-            );
-        })
-    };
-
-    match commit_result {
-        Ok(()) => info!(
-            "[notebook-sync] Auto-launch via runtime agent succeeded: {} kernel with {} environment",
-            kernel_type, env_source_label
-        ),
-        Err((cancelled_attempt, KernelLaunchCommitRejection::Cancelled)) => {
-            // Shutdown won before success was linearized. Hold the token
-            // until the just-started kernel is stopped so a successor cannot
-            // race cleanup.
-            let _ = crate::requests::shutdown_kernel::handle(room).await;
-            cancelled_attempt.finish_cancelled();
-        }
-        Err((superseded_attempt, KernelLaunchCommitRejection::AgentUnavailable)) => {
-            warn!(
-                "[notebook-sync] Auto-launch succeeded for superseded runtime agent {}; discarding completion",
-                runtime_agent_id
-            );
-            superseded_attempt.release_without_cooldown();
-        }
-    }
 }
 
 pub(crate) fn update_kernel_presence_locked(

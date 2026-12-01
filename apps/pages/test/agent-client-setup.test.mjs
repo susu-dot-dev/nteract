@@ -223,7 +223,11 @@ finally:
 });
 
 test("Kilo OAuth recipe binds the supported public client without a static credential", () => {
-  const { pages } = JSON.parse(kiloConfig("https://page10.runtimed.run")).mcp;
+  const origin = "https://page10.runtimed.run";
+  assert.deepEqual(JSON.parse(kiloConfig(origin, true)).mcp.pages.oauth, {
+    scope: "pages:read pages:write offline_access",
+  });
+  const { pages } = JSON.parse(kiloConfig(origin, false)).mcp;
   assert.equal(pages.url, "https://page10.runtimed.run/mcp");
   assert.deepEqual(pages.oauth, {
     clientId: "pages-kilo",
@@ -272,4 +276,41 @@ test("copy actions copy only public recipes and report the matching next step", 
   await new Promise(setImmediate);
   assert.match(dom.window.document.querySelector("[role=status]").textContent, /Couldn't copy/);
   dom.window.close();
+});
+
+test("/connect omits automatic client metadata discovery claims when metadata egress is disabled", async () => {
+  for (const extra of [{}, { PAGES_KILO_APP_URL: "https://kilo.example" }]) {
+    const disabled = await (
+      await connectAgentResponse(new Request("https://pages.example/connect"), {
+        NOTEBOOK_CLOUD_PUBLIC_ORIGIN: "https://pages.example",
+        ...extra,
+      })
+    ).text();
+    assert.match(disabled, /Client metadata discovery is disabled on this server/);
+    assert.match(disabled, /pages-chatgpt/);
+    assert.doesNotMatch(disabled, /Client metadata and permissions are discovered automatically/);
+    assert.doesNotMatch(disabled, /client ID metadata document can connect/);
+    if (extra.PAGES_KILO_APP_URL) {
+      assert.doesNotMatch(disabled, /id="claude"/);
+      assert.doesNotMatch(disabled, /id="claude-code"/);
+      assert.doesNotMatch(disabled, /Use Claude's published identity/);
+      assert.doesNotMatch(disabled, /claude mcp add --transport http/);
+      assert.match(disabled, /Claude and Claude Code require client metadata discovery/);
+    }
+
+    const enabled = await (
+      await connectAgentResponse(new Request("https://pages.example/connect"), {
+        NOTEBOOK_CLOUD_PUBLIC_ORIGIN: "https://pages.example",
+        PAGES_OAUTH_METADATA_EGRESS: "public-https",
+        ...extra,
+      })
+    ).text();
+    assert.doesNotMatch(enabled, /Client metadata discovery is disabled on this server/);
+    assert.match(enabled, /Client metadata and permissions are discovered automatically/);
+    if (extra.PAGES_KILO_APP_URL) {
+      assert.match(enabled, /id="claude"/);
+      assert.match(enabled, /id="claude-code"/);
+      assert.match(enabled, /claude mcp add --transport http/);
+    }
+  }
 });

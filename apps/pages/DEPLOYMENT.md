@@ -43,6 +43,10 @@ state, find out which kind it is.
 | Normative, in a Durable Object | Page host, per-account Catalog, Project (`Space`) objects | The Page's host record, access list, lifecycle, receipts and its documents; each account's `page/<id>`, `shared/<id>`, `trash/<id>` and `space/<id>` entries | Restore point only ([Restore points](#restore-points)) |
 | Projection, in D1 | `pages_catalog_pages`, `pages_catalog_access`, `pages_catalog_spaces`, `pages_catalog_accounts` | A copy of the Durable Object state above, written from it for listing and search | Rebuild: reconciliation regenerates the rows from the Durable Objects. Never edit by hand |
 | Normative, in D1 only | `page_tags` | Every Page's tags | Restore point only. Nothing can rebuild it |
+| Projection, in a Catalog object's SQLite | `search_sections`, `search_fts`, `search_backfill`, `search_epoch` | Each account's full-text index of the Pages it reads, the backfill's backoff, and the search label the index was last brought current under. Written while search is on, the default; nothing writes them with `PAGES_SEARCH_INDEX=false` | Rebuild: clear the text and the Page hosts push it again. Clearing `search_epoch` asks every host again |
+| Normative, in a Durable Object | `search_pages` rows in a Catalog object's SQLite; `host/search-push` in a Page host | The revisions and tombstones each index fences on, and each Page host's push revision and record of who holds its text. Written while search is on, the default | Restore point only. A Page host re-sends a removal only while its record names the reader, and an index refuses a lower revision |
+| Projection, in a Catalog object's SQLite | `comment_inbox_threads` | Each account's comment inbox rows, one per thread, built from each Page's comments document. Written while the inbox is on, the default | Rebuild: a Page host pushes its rows again on its next comment change. Arrival order follows the rebuild |
+| Normative, in a Durable Object | `comment_inbox_pages`, `comment_inbox_reads` and `comment_inbox_state` in a Catalog object's SQLite; `host/comment-inbox-push` in a Page host | The revisions and tombstones each inbox fences on, the read marks, the arrival counter, and each Page host's push revision and record of whose inbox holds its threads. Written while the inbox is on, the default | Restore point only. Read marks have no other copy, and an inbox refuses a lower revision |
 | Normative, in D1 only | `pages_quota_rules`, `pages_organization_memberships`, `pages_project_invitations`, and the session and `pages_oauth_*` tables | Quota overrides, organization evidence, invitations, sign-in sessions and OAuth grants | Restore point. Sessions, grants and memberships also renew when the person signs in again; deleting session or grant rows signs people out or revokes agents |
 
 For the first two rows the Durable Object is the source of truth and D1 is kept
@@ -76,6 +80,94 @@ searchable reads, so D1 is their source of truth.
 Where `page_tags` is read together with the projection, the projection only
 supplies candidates (Pages the caller can see) and `page_tags` decides whether
 a candidate matches. See [Page tags](REFERENCE.md#page-tags).
+
+The search index is the first SQL in a Durable Object. Search is on by
+default ([Body-text search](REFERENCE.md#body-text-search)). No profile sets
+`PAGES_SEARCH_INDEX`, so every profile runs it under the label `1`.
+
+| `PAGES_SEARCH_INDEX` | Search |
+| --- | --- |
+| Unset, or empty after trimming | On, under the label `1` |
+| `false`, `0`, `off` or `no`, in any letter case | Off |
+| Any other epoch label: 1 to 32 letters, digits, `.`, `_` or `-` | On, under that label |
+| Anything else | Off. A mistyped value never runs under the default label |
+
+- **Search on.** Each Page host pushes its Page to its readers' Catalogs when
+  it next loads, and each Catalog creates its search tables on the first push
+  or search it receives.
+- **What the first deploy starts writing.** A deploy of a build with search
+  starts from nothing. Each Page host writes a `host/search-push` record as it
+  loads and pushes to the Catalog of each direct reader. Each of those
+  Catalogs creates its index tables in its SQLite storage. An account's first
+  search starts its backfill and arms one Catalog alarm for it. Each pass
+  loads up to 20 of that account's Page hosts, four at a time, a second
+  apart, until every Page the account owns or has shared with it is indexed.
+  Each load opens the Page's document, and each Page then calls the Catalog
+  of every direct reader. On a deployment with existing Pages, expect one
+  such wave per person who searches. Watch Durable Object request and
+  duration counts for the Page class, `search-push` and `search-backfill`
+  failures in the Worker log, and each Catalog object's storage size: an
+  index measured about three times the size of the text it holds. After the
+  wave, each content flush sends one small push to each direct reader, and a
+  search that follows a change to the account's entries lists them once to
+  compare them with the index.
+- **Deleting a Page waits for its readers.** With search on, a permanent
+  deletion repeats its last step until every Catalog that may hold the Page's
+  text has removed it, or refused the removal's form with a 400. A Catalog
+  that stays unreachable, or answers any other refusal, holds that Page's
+  deletion open. A deployment whose Catalogs cannot run the search SQL (a
+  Catalog class without SQLite storage) cannot finish a purge: purges stay
+  open until `PAGES_SEARCH_INDEX` is set to `false`.
+- **Turning search off.** Set `PAGES_SEARCH_INDEX=false` and deploy. No Page
+  host reads or writes `host/search-push`, no Catalog runs SQL or arms an
+  alarm, the search routes answer 404, and `search_pages` answers 404
+  `search_unavailable`. The MCP tool list drops `search_pages`, and
+  `/llms.txt` drops its search section. The tables and `host/search-push`
+  records stay where they are and are not read. Edits, revocations and
+  deletions in that time reach no index, and a Page deleted while search is
+  off keeps its record, which names the people it was shared with.
+- **Turning search back on: use a new label.** Set a label the deployment has
+  not used before, such as `2`, not the unset default. Each Catalog stores
+  the label its index was last brought current under. On its first search or
+  push under a different label, a Catalog marks every row it holds
+  incomplete and clears its backfill bookkeeping, and its backfill asks
+  every Page's host again: the host pushes current text, or answers that the
+  account no longer reads the Page. The backfill also sweeps every row whose
+  Page the account's entries no longer list. A Page deleted while search was
+  off loses its rows, and its host sends the removals its record still
+  names, then deletes the record. Under the same label nothing is marked:
+  the sweep still runs, but a row whose Page the entries still list keeps
+  whatever the off period left behind until its host next pushes. The new
+  label costs one more wave per person who searches.
+- **An index is a set of candidates.** A search shows a row only after the
+  access check a listing makes, so a row that outlives its access shows
+  nothing. A shared Page shows no text unless its host opens its documents.
+
+The comment inbox push is on by default
+([Comment inbox push](REFERENCE.md#comment-inbox-push)). No profile sets
+`PAGES_COMMENT_INBOX`.
+
+| `PAGES_COMMENT_INBOX` | Comment inbox push |
+| --- | --- |
+| Unset, empty, `true`, `1`, `on` or `yes`, in any letter case | On |
+| Anything else, such as `false` | Off |
+
+- **The first deploy with the inbox.** A Page host writes a
+  `host/comment-inbox-push` record and pushes its threads to the Catalogs of
+  its owner and its thread participants when it next loads, or when its
+  comments next change. Each Catalog creates its inbox tables on the first
+  delivery. A Page whose host does not load stays out of every inbox until
+  it does. No viewer shows the inbox yet; `/api/tools` carries its read
+  and mark-read operations.
+- **Deleting a Page waits for its inboxes.** A permanent deletion repeats
+  its last step until every Catalog the record names has removed the Page,
+  as for search. This runs with the inbox off too, and a Catalog that has
+  inbox tables applies the removal.
+- **Inbox off.** No Page host pushes or writes `host/comment-inbox-push`,
+  except to reduce and delete it in a permanent deletion, and a Catalog
+  answers a push with 404. Rows and records stay where they
+  are; comments, revocations and moves to Trash in that time reach no inbox
+  until the inbox is on again and the Page's host loads.
 
 ## Optional Slack Work Objects
 
@@ -868,7 +960,7 @@ Rules in D1 override the default for one account or one email domain:
 
 ```sql
 CREATE TABLE pages_quota_rules (
-  match_kind TEXT NOT NULL CHECK (match_kind IN ('email', 'domain')),
+  match_kind TEXT NOT NULL CHECK (match_kind IN ('principal', 'email', 'domain')),
   match_value TEXT NOT NULL,
   page_limit INTEGER NOT NULL CHECK (page_limit >= 0),
   note TEXT,
@@ -879,9 +971,10 @@ CREATE TABLE pages_quota_rules (
 
 | Precedence | Rule | Example |
 | --- | --- | --- |
-| 1 | `email` equal to the account's server-verified email | `('email', 'rgbkrk@gmail.com', 1000)` |
-| 2 | `domain` equal to that email's domain, lowercased | `('domain', 'anaconda.com', 500)` |
-| 3 | the target default | `PAGES_DEFAULT_PAGE_QUOTA` |
+| 1 | `principal` equal to the authenticated account ID | `('principal', 'user:example:Member42', 1000)` |
+| 2 | `email` equal to the account's server-verified email | `('email', 'rgbkrk@gmail.com', 1000)` |
+| 3 | `domain` equal to that email's domain, lowercased | `('domain', 'anaconda.com', 500)` |
+| 4 | the target default | `PAGES_DEFAULT_PAGE_QUOTA` |
 
 A rule replaces the default and may be lower. Setting `0` pauses the account:
 it cannot create, restore, or add sub-pages or Projects, while existing Pages
@@ -890,8 +983,10 @@ the default.
 
 - **Normalization.** Store emails lowercased and trimmed, and domains
   lowercased without `@`; the resolver normalizes the same way and ignores
-  values that cannot match. An account with no verified email always gets the
-  default.
+  values that cannot match. For a principal rule, copy the exact case-sensitive
+  `principal` from the account’s `list_pages` result. It applies across credentials,
+  including older OAuth grants without verified email. A Project editor adding
+  a Page uses the owner's current principal rule, even while the owner is offline.
 - **Caching and D1 failures.** The Worker creates the table on first use (via
   its own `pages_quota_schema` version table) and refreshes it once per isolate
   every 5 minutes, so changes take up to 5 minutes to apply. If D1 fails,
@@ -915,6 +1010,7 @@ A command without `--target` exits 2 before it sends anything.
 ```bash
 node scripts/quota-rules.mjs --target page10 check      # tables, schema version, rule count
 node scripts/quota-rules.mjs --target page10 list
+node scripts/quota-rules.mjs --target page10 set principal user:example:Member42 1000
 node scripts/quota-rules.mjs --target page10 get    email rgbkrk@gmail.com
 node scripts/quota-rules.mjs --target page10 set    email rgbkrk@gmail.com 1000 --note "design partner"
 node scripts/quota-rules.mjs --target page10 set    domain anaconda.com 500
@@ -935,7 +1031,7 @@ The SSH user must be root or able to `sudo -n -u` the target's service user
 (`nteract-page10`, `nteract-pages2`, and so on): the service's
 loopback firewall resets connections from any other uid.
 
-- **Values.** The script never accepts SQL. The kind is `email` or `domain`.
+- **Values.** The script never accepts SQL. The kind is `principal`, `email`, or `domain`.
   Values are normalized as the Worker normalizes them
   (`worker/quota-rule-match.mjs`, shared by both), and a value no account could
   match is refused. The limit is a whole number from 0 to 10,000. Values and
@@ -958,7 +1054,8 @@ loopback firewall resets connections from any other uid.
   target's bucket. celld creates an empty database for a `database_id` it
   hasn't seen, so a wrong id would otherwise write somewhere no Worker reads.
   Before every write, `set` and `delete` run the `check` query: both
-  `pages_quota_rules` and `pages_quota_schema` must exist, at schema version 1.
+  `pages_quota_rules` and `pages_quota_schema` must exist. Schema version 1 supports email and domain rules. Principal
+  rules require version 2.
   The script never creates a table. The Worker's migration owns both, so after
   deploying a quota build, call `list_pages` once before the first rule.
 - **Receipts name the target.** Every `set` and `delete` result, every
@@ -1287,7 +1384,7 @@ No route is exempt. The deploy helpers poll `/health` and `/state` on the
 local listener, which carries no Cloudflare headers, and outside probes use
 `https://`. The same goes for operator calls on the host such as
 `curl -H 'Host: page10.runtimed.run' http://127.0.0.1:9480/...`, and for
-`npm run dev` on localhost. `X-Forwarded-Proto` is not read: the gateway treats
+`pnpm run dev` on localhost. `X-Forwarded-Proto` is not read: the gateway treats
 it as untrusted client input.
 
 HSTS has no `includeSubDomains` or `preload`. Other `runtimed.run` hosts are not
@@ -1518,6 +1615,10 @@ access** on Pages and Projects. authsu supplies no verified email address for
 claiming email invitations. Its native bearer tokens cannot authorize the
 Pages MCP endpoint. Use the OAuth credentials issued by Pages.
 
+For individual access, an authsu issuer can advertise `directory:read` in OIDC discovery and allow it on the first-party login resource. After a fresh sign-in, open the Page’s **Share** menu, search the person’s registered display name, check their account ID when names coincide, and select **Can view** and add them. The person must have enrolled in the same authsu organization. They can open the Page on their first Pages sign-in. An organization invitation alone creates no Page access.
+
+Pages asks authsu to confirm the selected account at grant time. The grant applies to that Page and persists until its owner removes it. A short-lived access token is sealed in the owner’s membership record for directory requests and replaced on session renewal. An older issuer keeps the existing sign-in flow.
+
 ### Kilo sign-in
 
 A Kilo deployment needs two more settings, and refuses to sign anyone in
@@ -1573,7 +1674,7 @@ its own grant's lifetime. Quota rules read the proof at its own verification
 time, so they apply for the session's whole life and the grant's. A Kilo
 agent token (below) carries the address for its lease and claims
 invitations with it; quota rules read only API-key addresses and browser or
-OAuth proof, so a Kilo token gets the default quota. Company-domain view
+OAuth proof. A Kilo token gets its principal quota or the deployment default. Company-domain view
 stays off on a Kilo deployment whatever Kilo sends: the Kilo provider
 reviews no company domains.
 
@@ -2395,7 +2496,7 @@ one pin and one digest cover the Pages Worker and the frame shell it embeds.
 
 | File | Contents |
 | --- | --- |
-| `output/worker.js` | One ES module with no imports, the frame bootstrap document inlined. `npm run build` bundles it from `output/worker.mjs` |
+| `output/worker.js` | One ES module with no imports, the frame bootstrap document inlined. `pnpm run build` bundles it from `output/worker.mjs` |
 | `output/wrangler.json` | `outputStructuralConfig()` in [cloudflare-stage.mjs](scripts/cloudflare-stage.mjs): `main`, `no_bundle`, `compatibility_date`. No name, route, account, `workers_dev`, binding or variable |
 
 The manifest lists both files in `entries` and their structural fields as
@@ -2714,10 +2815,11 @@ environment. Changing this setting does not grant widgets credentials, Page
 write access, or microphone access.
 
 The output shell is its own Worker, `output/worker.mjs`, on its own domain.
-`npm run build` bundles it into `dist/output/worker.js`, and the
+`pnpm run build` bundles it into `dist/output/worker.js`, and the
 [release package](#deployment-neutral-release-package) ships that module as
 `output/worker.js`. `wrangler.output.toml` deploys the same module by hand
-to `pages.kilousercontent.com`; its build command is `npm run build`. Its
+to `pages.kilousercontent.com`; its build command is `pnpm run build`. Deploy
+it from `apps/pages`, so that the build command runs in this package. Its
 `/health` answers `pages-output-v2 <build_id>`. Run unbundled, as in
 `scripts/output-smoke.mjs`, it answers `pages-output-v2` with no id.
 
@@ -2787,7 +2889,7 @@ directory. For an R2 bucket behind a custom domain, with a CORS rule that
 allows `GET` and `HEAD` from any origin:
 
 ```sh
-npm run build
+pnpm run build
 node scripts/publish-library-catalog.mjs <bucket>
 ```
 

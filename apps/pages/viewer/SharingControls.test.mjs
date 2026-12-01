@@ -848,3 +848,74 @@ test("a Page owner sees the sign-in service's email invitation limitation", asyn
   assert.match(f.container.textContent, /choose a role under Link access/);
   assert.ok(f.container.querySelector('input[type="email"]'));
 });
+
+test("the picker distinguishes equal names and adds the selected account as viewer", async (t) => {
+  const ids = ["0190a0b0-0000-7000-8000-00000000a001", "0190a0b0-0000-7000-8000-00000000a002"];
+  const posts = [];
+  const ledger = { ...organizationLedger(null), memberSearch: true };
+  const f = await fixture(t, async (url, options) => {
+    if (String(url).startsWith("/api/organization-members"))
+      return json({
+        members:
+          JSON.parse(options.body).query === "River"
+            ? ids.map((id) => ({ id, name: "River Park", account_id: id }))
+            : [],
+      });
+    if (options.method === "POST") posts.push(JSON.parse(options.body));
+    return json(ledger);
+  });
+  await f.toggle();
+  await flush();
+  await typeName(f.container, "Unknown");
+  await afterPause();
+  assert.match(
+    f.container.querySelector(".member-picker-status").textContent,
+    /joined this organization/,
+  );
+  await typeName(f.container, "River");
+  await afterPause();
+  const buttons = [...f.container.querySelectorAll(".member-picker-results button")];
+  assert.deepEqual(
+    buttons.map((b) => b.querySelector("small").textContent),
+    ids.map((id) => `Account ${id}`),
+  );
+  assert.deepEqual(
+    buttons.map((b) => b.getAttribute("aria-label")),
+    ids.map((id) => `Add River Park, account ${id}, Can view`),
+  );
+  await act(() => buttons[1].click());
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].member_id, ids[1]);
+  assert.equal(posts[0].role, "viewer");
+});
+
+test("the owner can distinguish bare account grants and people who share a name", async (t) => {
+  const ids = ["0a500000-0000-4000-8000-000000000001", "0a500000-0000-4000-8000-000000000002"];
+  const members = ids.map((id) => ({ principal: `user:authsu:${id}`, role: "viewer" }));
+  const f = await fixture(t, () => json({ ...ledger(), members }));
+  await f.toggle();
+  const names = () =>
+    [...f.container.querySelectorAll("[data-sharing-person] strong")].map((e) => e.textContent);
+  assert.deepEqual(
+    names().slice(1),
+    ids.map((id) => `Account ${id}`),
+  );
+  for (const member of members) member.displayName = "Alex";
+  const named = await fixture(t, () => json({ ...ledger(), members }));
+  await named.toggle();
+  const rows = [...named.container.querySelectorAll("[data-sharing-person]")].slice(1);
+  assert.deepEqual(
+    rows.map((e) => e.querySelector("strong").textContent),
+    ["Alex", "Alex"],
+  );
+  assert.deepEqual(
+    rows.map((e) => e.querySelector("span").textContent),
+    ids.map((id) => `Account ${id}`),
+  );
+  assert.deepEqual(
+    [...named.container.querySelectorAll('button[aria-label^="Remove Alex"]')].map((button) =>
+      button.getAttribute("aria-label"),
+    ),
+    ids.map((id) => `Remove Alex, Account ${id}`),
+  );
+});

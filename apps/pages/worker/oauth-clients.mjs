@@ -17,6 +17,8 @@
  *
  * There is no dynamic registration and no client secret. */
 
+import { BodyTooLargeError, isLoopbackHost, readBoundedText } from "./http-safety.mjs";
+
 export const CHATGPT_CLIENT = "https://chatgpt.com/oauth/client.json";
 // Codex publishes a distinct client metadata document with its loopback callback.
 export const CODEX_CLIENT = "https://chatgpt.com/oauth/codex/client.json";
@@ -38,8 +40,7 @@ export const metadataFetchTimeouts = { fetch: 5000, wait: 10_000, poll: 5 };
 // How long past its timeout a fetch still holds its client id. A fetch that
 // never settles, because its request was dropped, frees the id after this.
 const FETCH_HOLD_SLACK_MS = 1000;
-// The IPv6 loopback literal is left out: a Content-Security-Policy source
-// cannot name it, so the consent form could not be sent back to it.
+// The supported HTTP callback hosts for native clients.
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost"]);
 // Names that never belong to a public site: reserved for local networks,
 // tests and other resolvers. A document host must not end in one.
@@ -64,6 +65,7 @@ const CLIENT_NAMES = new Map([
   [CHATGPT_CLIENT, "ChatGPT"],
   [CODEX_CLIENT, "Codex"],
   ["pages-kilo", "Kilo"],
+  ["https://kilo.ai/docs/oauth/kilo/client.json", "Kilo"],
   [LOCAL_TEST_CLIENT, "Local test client"],
   ["https://claude.ai/oauth/mcp-oauth-client-metadata", "Claude"],
   ["https://claude.ai/oauth/claude-code-client-metadata", "Claude Code"],
@@ -162,7 +164,7 @@ export function namedClient(clientId, origin, env) {
     clientId === LOCAL_TEST_CLIENT &&
     env.PAGES_E2E_ONLY === "true" &&
     env.NOTEBOOK_CLOUD_LOCAL_OIDC === "true" &&
-    ["localhost", "127.0.0.1", "[::1]"].includes(new URL(origin).hostname)
+    isLoopbackHost(new URL(origin).hostname)
   )
     return named(origin, origin + "/oauth/test/callback");
   return null;
@@ -177,9 +179,7 @@ function redirectUrl(value) {
   } catch {
     return null;
   }
-  // The consent page names the callback's origin and path in its
-  // Content-Security-Policy. A path with a character that could end or extend
-  // the policy (";", ",", a quote) is no callback at all.
+  // Keep the supported callback path alphabet the same for every client.
   if (url.username || url.password || !/^[A-Za-z0-9._~%/+=@:-]*$/.test(url.pathname)) return null;
   if (url.protocol === "https:") return url;
   return url.protocol === "http:" && LOOPBACK_HOSTS.has(url.hostname) ? url : null;
@@ -192,7 +192,7 @@ export function loopbackRedirect(redirectUri) {
 }
 
 /** Whether `client` may be sent back to `redirectUri`. A callback is `https`
- * or loopback `http`, has a path a policy source can name, and must be one
+ * or loopback `http`, has a supported path, and must be one
  * the client lists, compared as a string.
  * The one exception is the port of a loopback callback (RFC 8252 section
  * 7.3): a native app binds whichever port is free, so its listed callback
@@ -229,17 +229,6 @@ export function loopbackNameClash(redirectUri, origin) {
   if (!url || pages.protocol !== "http:" || !LOOPBACK_HOSTS.has(pages.hostname)) return null;
   if (url.hostname !== pages.hostname) return null;
   return pages.hostname === "localhost" ? "127.0.0.1" : "localhost";
-}
-
-/** The `form-action` source for a validated callback. Chromium checks
- * `form-action` across the redirect that follows the consent form's POST, so
- * the consent page has to admit the callback it will be sent to. A policy
- * source cannot carry a query, so the policy matches the callback's origin
- * and path. A callback on the Pages origin needs no source beyond 'self'. */
-export function formActionSource(redirectUri, origin) {
-  const url = redirectUrl(redirectUri);
-  if (!url || url.origin === new URL(origin).origin) return "";
-  return url.origin + url.pathname;
 }
 
 function displayName(value) {
@@ -302,41 +291,12 @@ export function clientFromMetadata(url, metadata) {
  * not the runtime ties the body to the signal that fetched it, and without
  * waiting for the body's cancellation to finish. */
 export async function boundedText(body, limit, signal) {
-  if (!body) return "";
-  const reader = body.getReader();
-  const aborted =
-    signal &&
-    new Promise((_, reject) => {
-      if (signal.aborted) reject(signal.reason);
-      else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
-    });
-  // Unobserved once the body has been read.
-  aborted?.catch(() => {});
-  const chunks = [];
-  let length = 0;
   try {
-    for (;;) {
-      const { value, done } = await (aborted
-        ? Promise.race([reader.read(), aborted])
-        : reader.read());
-      if (done) break;
-      length += value.byteLength;
-      if (length > limit) throw new RangeError("Body too large");
-      chunks.push(value);
-    }
+    return await readBoundedText(body, limit, { signal, fatal: true });
   } catch (error) {
-    await (aborted ? Promise.race([reader.cancel(), aborted]) : reader.cancel()).catch(() => {});
+    if (error instanceof BodyTooLargeError) throw new RangeError("Body too large");
     throw error;
-  } finally {
-    reader.releaseLock();
   }
-  const bytes = new Uint8Array(length);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
 }
 
 /** When a fetched document stops being fresh, in milliseconds: its max-age

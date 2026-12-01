@@ -7,6 +7,7 @@
  * (`AUTHSU_CLIENT_PATH`), which authsu fetches to learn the callback. */
 
 import { identityProvider } from "../identity-provider.mjs";
+import { isLoopbackHost } from "./http-safety.mjs";
 
 /** The principal namespace authsu accounts sign in under on this deployment. */
 export const authsuPrincipalNamespace = (env) =>
@@ -19,19 +20,15 @@ export const AUTHSU_CLIENT_PATH = "/oauth/client.json";
  * Pages sign-in uses. */
 export const AUTHSU_CALLBACK_PATH = "/oidc";
 /** What authsu is asked for: who signed in, their name and address, and a
- * refresh token so a session can be renewed. */
+ * refresh token so a session can be renewed. Discovery can also offer directory:read. */
 export const AUTHSU_SCOPE = "openid email profile offline_access";
 
-const LOOPBACK = ["localhost", "127.0.0.1", "[::1]"];
-
-/** This deployment's authsu sign-in settings, or null when it doesn't use
- * authsu. `PAGES_AUTHSU_URL` turns it on and must be a bare `https:` origin;
- * a loopback `http:` origin is accepted only beside the local test issuer
- * flag. `PAGES_AUTHSU_RESOURCE` is the login resource authsu knows this
- * deployment by; it defaults to the Pages origin. A set but unusable value
- * throws, so a misconfigured deployment fails loudly and never falls back to
- * another sign-in. */
-export function authsuSignIn(env, request) {
+/** This deployment's authsu issuer origin, or null when it doesn't use authsu.
+ * `PAGES_AUTHSU_URL` turns it on and must be a bare `https:` origin; a
+ * loopback `http:` origin is accepted only beside the local test issuer flag.
+ * A set but unusable value throws, so a misconfigured deployment fails loudly
+ * and never falls back to another sign-in. */
+export function authsuIssuer(env) {
   const configured = env?.PAGES_AUTHSU_URL;
   if (!configured || identityProvider(env).id !== "authsu") return null;
   let issuer;
@@ -40,7 +37,7 @@ export function authsuSignIn(env, request) {
   } catch {
     throw new Error("authsu sign-in is misconfigured");
   }
-  const local = env.NOTEBOOK_CLOUD_LOCAL_OIDC === "true" && LOOPBACK.includes(issuer.hostname);
+  const local = env.NOTEBOOK_CLOUD_LOCAL_OIDC === "true" && isLoopbackHost(issuer.hostname);
   if (
     (issuer.protocol !== "https:" && !(local && issuer.protocol === "http:")) ||
     String(configured).replace(/\/$/, "") !== issuer.origin ||
@@ -48,6 +45,17 @@ export function authsuSignIn(env, request) {
     issuer.password
   )
     throw new Error("authsu sign-in is misconfigured");
+  return issuer.origin;
+}
+
+/** This deployment's authsu sign-in settings, or null when it doesn't use
+ * authsu. `PAGES_AUTHSU_RESOURCE` is the login resource authsu knows this
+ * deployment by; it defaults to the Pages origin. A set but unusable value
+ * throws, so a misconfigured deployment fails loudly and never falls back to
+ * another sign-in. */
+export function authsuSignIn(env, request) {
+  const issuer = authsuIssuer(env);
+  if (!issuer) return null;
   const origin = new URL(env.NOTEBOOK_CLOUD_PUBLIC_ORIGIN || request.url).origin;
   const resource = env.PAGES_AUTHSU_RESOURCE?.trim() || origin;
   // A resource indicator is an absolute URI without a fragment. Preserve its
@@ -55,7 +63,7 @@ export function authsuSignIn(env, request) {
   if (!URL.canParse(resource) || /[\s#]/u.test(resource))
     throw new Error("PAGES_AUTHSU_RESOURCE must be an absolute URI without a fragment");
   return {
-    issuer: issuer.origin,
+    issuer,
     origin,
     clientId: `${origin}${AUTHSU_CLIENT_PATH}`,
     callback: `${origin}${AUTHSU_CALLBACK_PATH}`,
@@ -64,12 +72,16 @@ export function authsuSignIn(env, request) {
   };
 }
 
+/** The same account must receive the same principal at sign-in and when picked from the directory. */
+export const authsuPrincipal = (namespace, subject) =>
+  `${namespace}:${encodeURIComponent(subject)}`;
+
 /** The identity an authsu account stands for: its id and, when authsu sent
  * them, its name and address. The address is reported as authsu reports it.
  * authsu doesn't verify addresses, so it is never marked verified here, and
  * the session carries no email proof (app-session.ts). */
 export function authsuIdentity(config, claims) {
-  const principal = `${config.namespace}:${encodeURIComponent(claims.sub)}`;
+  const principal = authsuPrincipal(config.namespace, claims.sub);
   const name = typeof claims.name === "string" ? claims.name.trim() : "";
   const email = typeof claims.email === "string" ? claims.email.trim() : "";
   return {

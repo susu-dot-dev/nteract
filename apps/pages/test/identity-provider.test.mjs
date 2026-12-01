@@ -128,11 +128,50 @@ test("the guide, the connect page, the recipes and the refusals say what the pro
   assert.ok(credentialRequired(production).message.includes(`Bearer <${key.name}>`));
 });
 
-test("authsu sign-in is called Susu and cannot claim email invitations", () => {
+test("authsu sign-in uses the Pages account label and cannot claim email invitations", () => {
   const provider = identityProvider({ PAGES_AUTHSU_URL: "https://auth.example" });
-  assert.equal(provider.label, "Susu");
-  assert.equal(provider.accountLabel, undefined);
+  assert.equal(provider.label, "authsu");
+  assert.equal(provider.accountLabel, "Pages");
   assert.equal(provider.emailInvitationsClaimable, false);
+});
+
+test("OAuth-only access endpoint instructions gate email invites and company domains on the provider", () => {
+  const accessParagraph = (env) => {
+    const guide = agentGuide(env);
+    const start = guide.indexOf("\nget_page_access returns your effective access;");
+    assert.notEqual(start, -1);
+    const end = guide.indexOf("\n\n", start + 1);
+    return guide.slice(start + 1, end === -1 ? undefined : end).replace(/\s+/g, " ");
+  };
+
+  const authsuParagraph = accessParagraph({
+    ...origin,
+    PAGES_AUTHSU_URL: "https://auth.example",
+  });
+  assert.doesNotMatch(authsuParagraph, /\binvite \(email\b/);
+  assert.doesNotMatch(
+    authsuParagraph,
+    /\b(?:domainOptions|domainProof|domainView|set_domain_view)\b/,
+  );
+  assert.match(authsuParagraph, /Actions are set_role .* and revoke_invite \(invite_id\)\./);
+  assert.match(authsuParagraph, /\bset_organization_access\b/);
+
+  const kiloParagraph = accessParagraph(kilo);
+  assert.match(kiloParagraph, /\binvite \(email\b/);
+  assert.doesNotMatch(
+    kiloParagraph,
+    /\b(?:domainOptions|domainProof|domainView|set_domain_view)\b/,
+  );
+
+  const oidcParagraph = accessParagraph({
+    ...origin,
+    NOTEBOOK_CLOUD_OIDC_ISSUER: "https://identity.example/realms/pages",
+    NOTEBOOK_CLOUD_OIDC_CLIENT_ID: "pages",
+    NOTEBOOK_CLOUD_OIDC_PRINCIPAL_NAMESPACE: "realm-pages",
+  });
+  assert.match(oidcParagraph, /\binvite \(email\b/);
+  assert.match(oidcParagraph, /\bdomainOptions\b/);
+  assert.match(oidcParagraph, /\bset_domain_view\b/);
 });
 
 test("PAGES_KILO_APP_URL selects Kilo, which has no API key and vouches for some accounts' email", () => {
@@ -197,10 +236,21 @@ test("the guide and the connect page for a provider with no API key describe OAu
     // An entry left from an API-key setup would be refused: both surfaces say to
     // take its header out.
     assert.match(text, /remove its\s+(?:<code>)?Authorization(?:<\/code>)?\s+header/, name);
-    assert.ok(text.includes(claudeCodeOAuthCommand("https://pages.example")), name);
     assert.match(text, /no API keys/, name);
     assert.ok(text.includes("list_pages"), name);
   }
+  assert.ok(guide.includes(claudeCodeOAuthCommand("https://pages.example")), "guide");
+  assert.ok(!page.includes(claudeCodeOAuthCommand("https://pages.example")), "page without egress");
+  const pageWithMetadata = await (
+    await connectAgentResponse(new Request("https://pages.example/connect"), {
+      ...kilo,
+      PAGES_OAUTH_METADATA_EGRESS: "public-https",
+    })
+  ).text();
+  assert.ok(
+    pageWithMetadata.includes(claudeCodeOAuthCommand("https://pages.example")),
+    "page with egress",
+  );
   for (const heading of [
     "API-key connection",
     "Save the key privately",
@@ -423,4 +473,25 @@ test("the scan reaches nested directories and skips tests and tooling", (t) => {
   ])
     writeFileSync(path.join(root, file), "");
   assert.deepEqual(shippedFiles(root), ["guide.mjs", "viewer/panels/deep/Provider.jsx"]);
+});
+
+test("the published Kilo config follows the host's metadata egress setting", async () => {
+  for (const profile of [kilo, production]) {
+    for (const enabled of [false, true]) {
+      const env = { ...profile, PAGES_OAUTH_METADATA_EGRESS: enabled ? "public-https" : undefined };
+      const page = await (
+        await connectAgentResponse(new Request("https://pages.example/connect"), env)
+      ).text();
+      const snippet = page.match(/id="kilo-config">([^<]+)<\/code>/)[1].replaceAll("&quot;", '"');
+      const guide = agentGuide(env);
+      const guideConfig = guide
+        .split("### Kilo Desktop / CLI (OAuth)")[1]
+        .match(/```json\s+([\s\S]*?)```/)[1];
+      for (const config of [snippet, guideConfig]) {
+        const { oauth } = JSON.parse(config).mcp.pages;
+        assert.equal(oauth.clientId, enabled ? undefined : "pages-kilo");
+        assert.equal(oauth.clientSecret, undefined);
+      }
+    }
+  }
 });

@@ -11,7 +11,7 @@ import "./comments.css";
 
 export const COMMENT_POPOVER_LABEL = "Comment on selection";
 export const PASSAGE_REMOVED_NOTE =
-  "The original passage was removed or replaced. Copy any text you want to keep before discarding this draft.";
+  "The original passage was removed or replaced. Select another passage and choose Comment to move this draft there.";
 // Placement when the passage and its block are gone: the composer docks at
 // the bottom center of the window so its text, note and Cancel stay usable.
 const DETACHED = Object.freeze({ placement: "detached" });
@@ -39,11 +39,11 @@ const observe = (Observer, target, options) =>
  * block when the passage is not rendered. */
 function anchorFor(container, blockId) {
   const marks = container?.querySelectorAll("[data-comment-draft]") ?? [];
-  // An atomic chart spans the entire plot. Its add-comment control is the
+  // An image or chart can span the entire page width. Its add-comment control is the
   // useful visual anchor, including when a saved draft is reopened.
   for (const mark of marks) {
-    if (marks.length !== 1 || !mark.matches(".wordgard-view-node")) continue;
-    const control = mark.querySelector("[data-chart-comment]");
+    if (marks.length !== 1 || !mark.matches(".wordgard-view-node, .pages-image-node")) continue;
+    const control = mark.querySelector(".embed-comment");
     if (control && !control.hidden) {
       const rect = control.getBoundingClientRect();
       if (rect.width > 0 && rect.height > 0)

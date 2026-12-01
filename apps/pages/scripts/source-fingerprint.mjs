@@ -68,23 +68,17 @@ export function sourceFingerprint(app, { root = repository(app), verifyInstalled
           ? path.resolve(path.dirname(file), name)
           : name.startsWith("@cloud/")
             ? path.join(root, "apps/notebook-cloud/src", name.slice(7))
-            : name.startsWith("@nteract/output-frame")
-              ? path.join(
-                  root,
-                  "packages/output-frame/src",
-                  name.endsWith("/lifecycle")
-                    ? "lifecycle.mjs"
-                    : name.endsWith("/runtime")
-                      ? "runtime.mjs"
-                      : "host.mjs",
-                )
-              : name === "@nteract/local-oidc"
-                ? path.join(root, "packages/local-oidc/src/index.ts")
-                : name === "@nteract/identity"
-                  ? path.join(root, "packages/identity/src/index.ts")
-                  : name === "@nteract/session"
-                    ? path.join(root, "packages/session/src/index.ts")
-                    : undefined;
+            : name === "@nteract/output-frame"
+              ? path.join(root, "packages/output-frame/src/host.mjs")
+              : name.startsWith("@nteract/output-frame/")
+                ? path.join(root, "packages/output-frame/src", name.slice(22))
+                : name === "@nteract/local-oidc"
+                  ? path.join(root, "packages/local-oidc/src/index.ts")
+                  : name === "@nteract/identity"
+                    ? path.join(root, "packages/identity/src/index.ts")
+                    : name === "@nteract/session"
+                      ? path.join(root, "packages/session/src/index.ts")
+                      : undefined;
         // An import into a generated directory, such as the pinned upstream
         // checkout, is not source: setup.mjs and upstream-provenance.json pin it.
         if (base && generated(base)) base = undefined;
@@ -107,14 +101,12 @@ export function sourceFingerprint(app, { root = repository(app), verifyInstalled
             if (!outputPackageVerified) {
               outputPackageVerified = true;
               const installed = verifyInstalled
-                ? path.dirname(
-                    path.dirname(
-                      createRequire(path.join(app, "package.json")).resolve(
-                        "@nteract/output-frame",
-                      ),
-                    ),
-                  )
+                ? path.join(app, "node_modules", "@nteract", "output-frame")
                 : null;
+              if (installed && !existsSync(path.join(installed, "package.json")))
+                throw new Error(
+                  "Cannot find module '@nteract/output-frame'. Run pnpm install from the repository root.",
+                );
               const files = [
                 "package.json",
                 ...readdirSync(path.join(packageRoot, "src")).map((entry) => `src/${entry}`),
@@ -124,7 +116,7 @@ export function sourceFingerprint(app, { root = repository(app), verifyInstalled
                 const copy = installed && path.join(installed, entry);
                 if (copy && (!existsSync(copy) || !readFileSync(source).equals(readFileSync(copy))))
                   throw new Error(
-                    "Installed @nteract/output-frame differs from this checkout. Run npm run setup in apps/pages to refresh it.",
+                    "Installed @nteract/output-frame differs from this checkout. Run pnpm install from the repository root to refresh it.",
                   );
                 add(source);
               }
@@ -156,14 +148,14 @@ export function sourceFingerprint(app, { root = repository(app), verifyInstalled
   // The walk covers these. Naming them fails the fingerprint when one is missing.
   for (const name of [
     "package.json",
-    "package-lock.json",
     "upstream-provenance.json",
     "patch-upstream.mjs",
+    "patch-wordgard.mjs",
     "setup.mjs",
     "UPSTREAM.md",
   ])
     add(path.join(app, name));
-  for (const name of ["package.json", "pnpm-lock.yaml"])
+  for (const name of ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"])
     if (existsSync(path.join(root, name))) add(path.join(root, name));
   const files = Object.fromEntries(
     [...inputs]

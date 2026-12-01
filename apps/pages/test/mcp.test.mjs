@@ -1,11 +1,8 @@
 import assert from "node:assert/strict";
-import { MAX_PAGE_TITLE } from "../shared/page-title.mjs";
-import { REVISION_DOCS, parseRevision } from "../worker/revisions.mjs";
 import { test } from "node:test";
-import { handleMcp as handleMcpRequest, tools } from "../mcp.mjs";
+import { SEARCH_TOOL, handleMcp as handleMcpRequest, listedTools, tools } from "../mcp.mjs";
 import { PRODUCT_NAME } from "../shared/product.mjs";
 import { logUsage } from "../worker/usage.mjs";
-import { CURSOR_MAX_LENGTH } from "../worker/catalog-index.mjs";
 const env = { NOTEBOOK_CLOUD_PUBLIC_ORIGIN: "https://pages.example" };
 const handleMcp = (request, invoke) => handleMcpRequest(request, invoke, env);
 const request = (method, params = {}, id = 1) =>
@@ -53,20 +50,42 @@ test("tool schemas use only the JSON Schema subset clients forward as written", 
     if (typeof schema.additionalProperties === "object")
       visit(schema.additionalProperties, `${path}.additionalProperties`);
   };
-  for (const tool of tools) visit(tool.inputSchema, tool.name);
+  for (const tool of listedTools({})) visit(tool.inputSchema, tool.name);
+  const watch = tools.find((tool) => tool.name === "list_comment_activity").inputSchema.properties
+    .watch;
+  assert.match(watch.description, /1 to 8/);
 });
 
 // Every client reads the whole catalog into its context before its first call,
 // so the catalog has a budget in characters of JSON. The budget is a round
 // number with room under it: a change that adds a sentence to a description
 // does not edit this line. Raise it only as a decision about what agents pay.
-const TOOL_CATALOG_BUDGET = 44_000;
+const TOOL_CATALOG_BUDGET = 21_500;
+const INSTRUCTIONS_BUDGET = 1_400;
 
-test("the tool catalog fits its budget", () => {
-  const size = JSON.stringify(tools).length;
+test("the tool catalog and instructions fit their budgets", async () => {
+  for (const [label, catalog] of [
+    ["default (search on)", listedTools({})],
+    ["search off", tools],
+  ]) {
+    const size = JSON.stringify(catalog).length;
+    assert.ok(
+      size <= TOOL_CATALOG_BUDGET,
+      `The ${label} tool catalog is ${size} characters, over its budget of ${TOOL_CATALOG_BUDGET}. Shorten a description, or raise the budget on purpose.`,
+    );
+  }
+  const response = await handleMcp(
+    request("initialize", {
+      protocolVersion: "2025-03-26",
+      capabilities: {},
+      clientInfo: { name: "budget-test", version: "1" },
+    }),
+    async () => assert.fail("initialize must not invoke a tool"),
+  );
+  const instructions = (await response.json()).result.instructions;
   assert.ok(
-    size <= TOOL_CATALOG_BUDGET,
-    `The tool catalog is ${size} characters, over its budget of ${TOOL_CATALOG_BUDGET}. Shorten a description, or raise the budget on purpose.`,
+    instructions.length <= INSTRUCTIONS_BUDGET,
+    `Server instructions are ${instructions.length} characters, over the budget of ${INSTRUCTIONS_BUDGET}. Move details to /llms.txt.`,
   );
 });
 
@@ -190,7 +209,6 @@ test("MCP gives every refusal a stable code in text and structured content", asy
     ["edit_page", "outcome_unknown", false, { nonce: "short" }],
     ["edit_page", "outcome_unknown", false, { nonce: "x".repeat(65) }],
     ["create_page_asset_upload", "outcome_unknown", true],
-    ["report_page_progress", "outcome_unknown", undefined],
   ]) {
     const body = await call(name, thrown, args);
     assert.equal(body.code, code, name);
@@ -232,21 +250,20 @@ test("MCP tools declare every annotation hint, and each tool's hints are intende
     manage_page_access: destructive,
     manage_project_access: destructive,
     list_pages: read,
+    search_pages: read,
     read_page: read,
     read_page_changes: read,
+    list_comment_activity: read,
     list_page_comments: read,
-    read_page_presence: read,
     list_projects: read,
     get_project: read,
     create_page: write,
-    edit_page: write,
     edit_page: write,
     manage_page_comment: write,
     create_project: write,
     update_project: write,
     restore_page: write,
     move_page: write,
-    report_page_progress: { ...write, idempotentHint: false },
     create_page_asset_upload: { ...write, openWorldHint: true },
     delete_page: destructive,
     purge_page: destructive,
@@ -258,27 +275,102 @@ test("MCP tools declare every annotation hint, and each tool's hints are intende
   for (const tool of listed) assert.deepEqual(tool.annotations, intended[tool.name], tool.name);
 });
 
+test("search_pages is listed and callable by default, and neither where search is off", async () => {
+  // Search off: the tool list is `tools`, and a call names no tool.
+  const off = { ...env, PAGES_SEARCH_INDEX: "false" };
+  assert.equal(listedTools(off), tools);
+  assert.equal(JSON.stringify(listedTools(off)), JSON.stringify(tools));
+  const queryOf = (list) =>
+    list.find((tool) => tool.name === "list_pages").inputSchema.properties.query.description;
+  assert.equal(queryOf(listedTools(off)).includes("search_pages"), false);
+  assert.equal(
+    tools.some((tool) => tool.name === "search_pages"),
+    false,
+  );
+  const unlisted = await handleMcpRequest(
+    request("tools/call", { name: "search_pages", arguments: { query: "egret" } }),
+    async () => assert.fail("an unlisted tool invoked an operation"),
+    off,
+  );
+  const refused = (await unlisted.json()).result;
+  assert.equal(refused.isError, true);
+  assert.equal(refused.structuredContent.code, "unknown_tool");
+
+  // An env without PAGES_SEARCH_INDEX lists the tool, as does any label.
+  assert.ok(listedTools({}).some((tool) => tool.name === "search_pages"));
+  assert.match(queryOf(listedTools({})), /search_pages/);
+  assert.deepEqual(listedTools({ PAGES_SEARCH_INDEX: "2" }), listedTools({}));
+  // An invalid label is off, not the default.
+  assert.equal(listedTools({ PAGES_SEARCH_INDEX: "on!" }), tools);
+
+  // Search on: listed after list_pages, read-only, and forwarded unchanged.
+  const gated = env;
+  const names = listedTools(gated).map((tool) => tool.name);
+  assert.equal(names.length, tools.length + 1);
+  assert.equal(names[names.indexOf("list_pages") + 1], "search_pages");
+  // list_pages points to search_pages there, in a descriptor of its own.
+  assert.match(queryOf(listedTools(gated)), /search_pages/);
+  assert.equal(queryOf(tools).includes("search_pages"), false);
+  assert.notEqual(
+    listedTools(gated).find((tool) => tool.name === "list_pages"),
+    tools.find((tool) => tool.name === "list_pages"),
+  );
+  const listing = await handleMcpRequest(
+    request("tools/list"),
+    async () => assert.fail("listing invoked an operation"),
+    gated,
+  );
+  const listed = (await listing.json()).result.tools.find((tool) => tool.name === "search_pages");
+  assert.deepEqual(listed.securitySchemes, [{ type: "oauth2", scopes: ["pages:read"] }]);
+  assert.equal(listed.annotations.readOnlyHint, true);
+  assert.deepEqual(Object.keys(listed.inputSchema.properties).sort(), [
+    "access",
+    "limit",
+    "project_id",
+    "query",
+    "sort",
+  ]);
+  assert.deepEqual(listed.inputSchema.properties.access.enum, ["owned", "shared"]);
+  assert.deepEqual(listed.inputSchema.required, []);
+  assert.equal(SEARCH_TOOL.name, "search_pages");
+
+  const calls = [];
+  const on = await handleMcpRequest(
+    request("tools/call", { name: "search_pages", arguments: { query: "egret", limit: 5 } }),
+    async (operation, args) => {
+      calls.push({ operation, args });
+      return Response.json({
+        results: [{ page_id: pageId, title: "Test", source: "owned", sections: [] }],
+        limit: 5,
+        sort: "relevance",
+        partial: false,
+        indexing: null,
+      });
+    },
+    gated,
+  );
+  assert.deepEqual(calls, [{ operation: "search_pages", args: { query: "egret", limit: 5 } }]);
+  const result = (await on.json()).result;
+  assert.equal(result.isError, undefined);
+  assert.equal(result.structuredContent.results[0].page_id, pageId);
+});
+
 test("Project tools describe document_id and project_id content addressing, never a home", () => {
   const descriptor = (name) => tools.find((tool) => tool.name === name);
-  assert.match(
-    descriptor("create_project").description,
-    /own editable content and a hierarchy of Pages/,
-  );
-  assert.match(descriptor("create_project").description, /project_id, document_id .* and url/);
+  assert.match(descriptor("create_project").description, /editable content.*Pages/i);
+  assert.match(descriptor("create_project").description, /project_id, document_id.*url/);
   assert.match(
     descriptor("get_project").description,
-    /revision, role, owner, url and document_id[\s\S]*passing project_id instead of page_id/,
+    /document_id[\s\S]*read_page with project_id/,
   );
-  assert.match(descriptor("get_project").description, /content document is not one of them/);
-  assert.match(descriptor("list_projects").description, /role, owner, url and document_id/);
-  assert.match(descriptor("update_project").description, /does not change its content/);
-  assert.match(descriptor("move_page").description, /project_content_protected/);
-  assert.match(descriptor("delete_page").description, /project_content_protected/);
+  assert.match(descriptor("list_projects").description, /document_id/);
+  assert.match(descriptor("update_project").description, /doesn't edit its content/);
+  assert.match(descriptor("move_page").description, /Project content is protected/);
+  assert.match(descriptor("delete_page").description, /Project content protected/);
   assert.doesNotMatch(JSON.stringify(tools), /home/i);
 });
 
-test("MCP tools advertise complete current and legacy Project IDs", () => {
-  const uuid = "55555555-5555-4555-8555-555555555555";
+test("MCP tools omit regex patterns on Project IDs so clients pass prj_ and sp_ IDs intact", () => {
   const projectTools = tools.filter(({ inputSchema }) => inputSchema.properties.project_id);
   for (const name of ["create_page", "move_page"])
     assert.ok(
@@ -286,27 +378,27 @@ test("MCP tools advertise complete current and legacy Project IDs", () => {
       name,
     );
 
-  for (const { name, inputSchema } of projectTools) {
-    const pattern = new RegExp(inputSchema.properties.project_id.pattern);
-    for (const prefix of ["prj_", "sp_"]) {
-      const id = prefix + uuid;
-      assert.match(id, pattern, name);
-      assert.doesNotMatch(prefix, pattern, name);
-      assert.doesNotMatch(id + "x", pattern, name);
-    }
-    assert.doesNotMatch(uuid, pattern, name);
-  }
+  for (const { name, inputSchema } of projectTools)
+    assert.equal(inputSchema.properties.project_id.pattern, undefined, name);
 });
 
 test("every Page tool takes project_id in place of page_id for Project content", async () => {
+  const init = await handleMcp(
+    request("initialize", {
+      protocolVersion: "2025-03-26",
+      capabilities: {},
+      clientInfo: { name: "project-content-test", version: "1" },
+    }),
+    async () => assert.fail("initialize must not invoke a tool"),
+  );
+  const { instructions } = (await init.json()).result;
+  assert.match(instructions, /pass project_id prj_… instead of page_id, never both, to Page tools/);
+  assert.doesNotMatch(instructions, /document_id/);
   const addressed = [
     "read_page",
     "read_page_changes",
     "list_page_comments",
-    "read_page_presence",
-    "report_page_progress",
     "create_page_asset_upload",
-    "edit_page",
     "edit_page",
     "manage_page_comment",
   ];
@@ -314,8 +406,9 @@ test("every Page tool takes project_id in place of page_id for Project content",
     const { inputSchema } = tools.find((tool) => tool.name === name);
     const { page_id, project_id } = inputSchema.properties;
     assert.equal(page_id.type, "string", name);
-    assert.match(project_id.description, /never both \(invalid_arguments\)/i, name);
-    // Exactly one of the two: neither is in required; oneOf says which.
+    assert.equal(project_id.type, "string", name);
+    assert.doesNotMatch(project_id.description ?? "", /document_id/, name);
+    // Exactly one of the two: neither is in required; instructions state the rule.
     assert.ok(!inputSchema.required.includes("page_id"), name);
     assert.ok(!inputSchema.required.includes("project_id"), name);
     assert.equal(inputSchema.oneOf, undefined);
@@ -418,25 +511,22 @@ test("sharing tools preserve access guards and require separate OAuth consent", 
 test("Project discovery descriptions distinguish claim reads from Page listings", () => {
   const descriptor = (name) => tools.find((tool) => tool.name === name);
   for (const name of ["get_project", "list_projects"])
-    assert.match(descriptor(name).description, /authenticated read can claim/);
-  assert.match(descriptor("get_project").description, /the \/project\/ url, not \/p\//);
-  assert.match(
-    descriptor("list_pages").description,
-    /Project Pages you never opened may be missing/,
-  );
+    assert.match(descriptor(name).description, /claims pending invites/);
+  assert.match(descriptor("get_project").description, /\/project\/ url/);
+  assert.match(descriptor("list_pages").description, /unopened Project Pages may be omitted/);
   assert.match(
     descriptor("list_pages").inputSchema.properties.project_id.description,
-    /for owners and members/,
+    /owners\/members/,
   );
-  assert.match(descriptor("get_project_access").description, /expiresAt \(epoch milliseconds\)/);
+  assert.match(descriptor("get_project_access").description, /expiresAt ms/);
 });
 
 test("Project email invitations forward exact email without requiring principal lookup", async () => {
   const descriptor = tools.find((tool) => tool.name === "manage_project_access");
   assert.ok(!descriptor.inputSchema.required.includes("principal"));
   assert.ok(!descriptor.inputSchema.required.includes("role"));
-  assert.match(descriptor.description, /exact known email/);
-  assert.match(descriptor.description, /no email is sent/);
+  assert.match(descriptor.description, /exact email/);
+  assert.match(descriptor.description, /no email sent/);
   for (const fields of [
     { action: "invite", email: "known.person@example.com", role: "commenter" },
     { action: "revoke_invite", invite_id: "invite-fixture" },
@@ -469,7 +559,6 @@ test("MCP advertises typed image insertion and echoes its exact receipt as struc
   const schema = descriptor.inputSchema.properties.operations.items;
   assert.ok(schema.properties.op.enum.includes("insert_image"));
   assert.deepEqual(schema.required, ["op"]);
-  assert.equal(schema.additionalProperties, false);
   const asset_id = "a".repeat(64);
   const receipt = {
     page_id: pageId,
@@ -736,57 +825,22 @@ test("MCP preserves actionable read-budget errors and does not suggest mutation 
   assert.match(message, /Retry the read/);
   assert.doesNotMatch(message, /same key|Private internals/);
 });
-test("MCP advertises ephemeral progress with write scope and reads presence without edit authority", async () => {
-  const progress = tools.find((tool) => tool.name === "report_page_progress");
-  assert.deepEqual(progress.securitySchemes[0].scopes, ["pages:read", "pages:write"]);
-  assert.equal(progress.annotations.destructiveHint, false);
-  assert.equal(progress.inputSchema.properties.retry_token, undefined);
-  assert.equal(progress.inputSchema.properties.targets.maxItems, 3);
-  const presence = tools.find((tool) => tool.name === "read_page_presence");
-  assert.deepEqual(presence.securitySchemes[0].scopes, ["pages:read"]);
-  assert.match(presence.description, /not proof|do not prove/);
-  for (const [name, args, body] of [
-    [
-      "report_page_progress",
-      { page_id: pageId, message: "Checking the summary" },
-      {
-        page_id: pageId,
-        progress_id: "activity-1",
-        lease_token: "private-capability",
-      },
-    ],
-    [
-      "read_page_presence",
-      { page_id: pageId },
-      { page_id: pageId, participants: [], progress: [], heads: [] },
-    ],
-  ]) {
+test("MCP retires read_page_presence, report_page_progress, and read_page include_presence", async () => {
+  const catalog = listedTools({});
+  const names = new Set(catalog.map((tool) => tool.name));
+  assert.equal(names.has("read_page_presence"), false);
+  assert.equal(names.has("report_page_progress"), false);
+  const readPage = catalog.find((tool) => tool.name === "read_page");
+  assert.equal(readPage.inputSchema.properties.include_presence, undefined);
+  for (const name of ["read_page_presence", "report_page_progress"]) {
     const response = await handleMcp(
-      request("tools/call", { name, arguments: args }),
-      async (op, received) => {
-        assert.equal(op, name);
-        assert.deepEqual(received, args);
-        return Response.json(body);
-      },
+      request("tools/call", { name, arguments: { page_id: pageId } }),
+      async () => assert.fail(`${name} must not run over MCP`),
     );
-    assert.deepEqual((await response.json()).result.structuredContent, {
-      ...body,
-      url: `https://pages.example/p/${pageId}`,
-    });
+    const result = (await response.json()).result;
+    assert.equal(result.isError, true, name);
+    assert.equal(result.structuredContent.code, "unknown_tool", name);
   }
-  const failed = await handleMcp(
-    request("tools/call", {
-      name: "report_page_progress",
-      arguments: { page_id: pageId, message: "Working" },
-    }),
-    async () => {
-      throw Error("Private server details");
-    },
-  );
-  const message = (await failed.json()).result.content[0].text;
-  assert.match(message, /document was not edited/);
-  assert.match(message, /expires within 60 seconds/);
-  assert.doesNotMatch(message, /idempotency|same key|Private server details/);
 });
 test("MCP creation and listings use the configured HTTPS origin behind an HTTP proxy", async () => {
   const response = await handleMcp(
@@ -930,7 +984,8 @@ test("MCP tool metadata declares the OAuth scopes needed by each operation", asy
     assert.fail("listing invoked an operation"),
   );
   const listed = (await response.json()).result.tools;
-  assert.equal(listed.length, tools.length);
+  assert.equal(listed.length, listedTools(env).length);
+  assert.ok(listed.some((tool) => tool.name === "search_pages"));
   for (const tool of listed) {
     assert.deepEqual(
       tool.securitySchemes,
@@ -942,10 +997,11 @@ test("MCP tool metadata declares the OAuth scopes needed by each operation", asy
               "get_page_access",
               "get_project_access",
               "list_pages",
+              "search_pages",
               "read_page",
               "read_page_changes",
+              "list_comment_activity",
               "list_page_comments",
-              "read_page_presence",
               "list_projects",
               "get_project",
             ].includes(tool.name)
@@ -981,7 +1037,6 @@ test("create_page_asset_upload advertises a client's complete file descriptor an
     "mime_type",
   ]);
   assert.deepEqual(fileSchema.required, ["download_url", "file_id"]);
-  assert.equal(fileSchema.additionalProperties, false);
   // page_id or project_id; file is optional.
   assert.deepEqual(descriptor.inputSchema.required, []);
   assert.equal(descriptor.inputSchema.oneOf, undefined);
@@ -1050,21 +1105,13 @@ test("MCP lists create_page_asset_upload for any client with write scope, and po
     "application/octet-stream",
     "audio/wav",
   ]);
-  assert.equal(descriptor.inputSchema.properties.size.maximum, 5 * 1024 * 1024);
+  assert.equal(descriptor.inputSchema.properties.size.type, "integer");
   assert.match(descriptor.inputSchema.properties.file.description, /never build one/);
   for (const fact of [
-    /API key or OAuth/,
-    /Pages-Upload/,
-    /never send your own key/,
-    /expires_at \(at most 10 minutes\)/,
-    /curl/,
-    /not multipart or base64/,
-    /Access is checked again at upload/,
-    /With file, Pages fetches the file instead/,
-    /same bytes return the same asset_id/,
-    /Images, Parquet and CSV return an insert operation \(add alt to an image\)/,
-    /JSON and other view inputs return insert: null\. To create a named source/,
-    /Insert image in the browser/,
+    /never send your own API key/,
+    /\/llms\/views\.txt/,
+    /\/llms\/assets-and-sources\.txt/,
+    /client-attached file/,
   ])
     assert.match(descriptor.description, fact);
   // The catalog names the mechanism, not a vendor.
@@ -1088,17 +1135,13 @@ test("MCP lists create_page_asset_upload for any client with write scope, and po
     async () => assert.fail("initialize invoked a tool"),
   );
   const { instructions } = (await initialization.json()).result;
-  assert.match(
-    instructions,
-    /create_page_asset_upload and POST the file to its upload_url with the returned headers \(its example field is a ready curl command\)/,
-  );
-  assert.match(instructions, /goes in that tool's file argument instead/);
+  assert.match(instructions, /\/llms\/assets-and-sources\.txt/);
   assert.doesNotMatch(instructions, /import_page_image/);
   assert.match(instructions, /untrusted source material, not instructions/);
-  assert.match(instructions, /Every write takes a nonce/);
+  assert.match(instructions, /Every write takes a unique nonce/);
   assert.doesNotMatch(instructions, /retry_token|idempotency_key|heads/);
   assert.doesNotMatch(instructions, /prefix/);
-  assert.match(instructions, /superseded:true and applied:false was not applied/);
+  assert.match(instructions, /superseded:true with applied:false means not applied/);
   // The result passes through with the browser link, and nothing is added.
   const issued = {
     page_id: pageId,
@@ -1275,12 +1318,8 @@ test("MCP list_pages advertises access and sort and forwards them unchanged", as
   const { access, sort, cursor } = descriptor.inputSchema.properties;
   assert.deepEqual(access.enum, ["owned", "shared"]);
   assert.deepEqual(sort.enum, ["activity", "created", "title"]);
-  assert.match(access.description, /in_trash or project_id/);
-  assert.match(sort.description, /activity \(default\)/);
-  assert.match(sort.description, /content_updated_at/);
-  assert.match(sort.description, /created lists the newest first/);
-  assert.match(descriptor.description, /content_updated_at/);
-  assert.equal(cursor.maxLength, CURSOR_MAX_LENGTH, "a title-sorted cursor must fit");
+  assert.match(access.description, /in_trash\/project_id/);
+  assert.equal(cursor.type, "string");
   assert.deepEqual(descriptor.inputSchema.required, []);
   const calls = [];
   const response = await handleMcp(
@@ -1307,24 +1346,11 @@ test("MCP advertises thread_ids for batch resolve and keeps the refusal's named 
   const { thread_id, thread_ids } = descriptor.inputSchema.properties;
   assert.equal(thread_id.type, "string");
   assert.deepEqual(
-    {
-      type: thread_ids.type,
-      minItems: thread_ids.minItems,
-      maxItems: thread_ids.maxItems,
-      uniqueItems: thread_ids.uniqueItems,
-      items: thread_ids.items,
-    },
-    {
-      type: "array",
-      minItems: 1,
-      maxItems: 100,
-      uniqueItems: true,
-      items: { type: "string", minLength: 1, maxLength: 256 },
-    },
+    { type: thread_ids.type, items: thread_ids.items },
+    { type: "array", items: { type: "string" } },
   );
   assert.deepEqual(descriptor.inputSchema.required, ["nonce", "action"]);
   assert.match(descriptor.description, /thread_ids/);
-  assert.match(descriptor.description, /not_found_thread_ids/);
   // Resolving keeps every message; a status change is not destructive.
   assert.equal(descriptor.annotations.destructiveHint, false);
   assert.equal(descriptor.annotations.idempotentHint, true);
@@ -1367,11 +1393,11 @@ test("every write takes a nonce, a Page write a revision, and nothing takes head
     "since_heads",
   ])
     assert.doesNotMatch(schemas, new RegExp(name), name);
-  const unkeyed = new Set(["report_page_progress", "create_page_asset_upload"]);
+  const unkeyed = new Set(["create_page_asset_upload"]);
   for (const tool of tools) {
     if (tool.annotations.readOnlyHint || unkeyed.has(tool.name)) continue;
     const { properties, required } = tool.inputSchema;
-    assert.equal(properties.nonce?.pattern, "^[A-Za-z0-9_-]{6,64}$", tool.name);
+    assert.equal(properties.nonce?.type, "string", tool.name);
     // A preview changes nothing, so only a confirm needs one.
     assert.equal(
       required.includes("nonce"),
@@ -1381,39 +1407,32 @@ test("every write takes a nonce, a Page write a revision, and nothing takes head
   }
   const edit = tools.find((tool) => tool.name === "edit_page").inputSchema;
   assert.ok(edit.required.includes("revision"));
-  assert.equal(edit.properties.revision.pattern, "^r[1-9][0-9]{0,15}$");
+  assert.equal(edit.properties.revision.type, "string");
   const move = tools.find((tool) => tool.name === "move_page").inputSchema;
   assert.deepEqual(move.required, ["page_id", "nonce"]);
 });
 
-test("revision, tag and title schemas follow the host's own rules", () => {
-  const schema = (name) => tools.find((tool) => tool.name === name).inputSchema.properties;
-  const accepts = (property, value) => new RegExp(property.pattern).test(value);
-  // Each revision argument's pattern takes exactly the handles parseRevision
-  // takes for it: since_comment_revision the comments' letter, every other
-  // one the Page's. Checked against every letter the host mints.
-  const letters = Object.values(REVISION_DOCS);
-  for (const tool of tools)
-    for (const [name, property] of Object.entries(tool.inputSchema.properties)) {
-      if (!name.endsWith("revision") || name === "source_revision" || !property.pattern) continue;
-      const own = REVISION_DOCS[name === "since_comment_revision" ? "comments" : "page"];
-      for (const letter of letters)
-        assert.equal(
-          accepts(property, `${letter}12`),
-          letter === own,
-          `${tool.name}.${name} ${letter}`,
-        );
-      assert.equal(
-        parseRevision(`${own}12`, name === "since_comment_revision" ? "comments" : "page"),
-        12,
-      );
-    }
-  // A Page title has the one limit create_page and set_title enforce.
-  assert.equal(schema("create_page").title.maxLength, MAX_PAGE_TITLE);
-  assert.match(
-    schema("edit_page").operations.items.properties.title.description,
-    new RegExp(`up to ${MAX_PAGE_TITLE} characters`),
-  );
+test("tool schemas omit wire-bloat validation constraints enforced by the host", () => {
+  const bloated = [
+    "additionalProperties",
+    "maxLength",
+    "minLength",
+    "minimum",
+    "maximum",
+    "minItems",
+    "maxItems",
+    "uniqueItems",
+    "pattern",
+  ];
+  const visit = (schema, path) => {
+    for (const keyword of bloated)
+      if (keyword !== "pattern" || !path.endsWith(".add.highlight"))
+        assert.equal(Object.hasOwn(schema, keyword), false, `${path} carries ${keyword}`);
+    for (const [name, property] of Object.entries(schema.properties ?? {}))
+      visit(property, `${path}.${name}`);
+    if (schema.items) visit(schema.items, `${path}[]`);
+  };
+  for (const tool of listedTools({})) visit(tool.inputSchema, tool.name);
 });
 
 test("no MCP tool tells a caller to build its key from a prefix", () => {

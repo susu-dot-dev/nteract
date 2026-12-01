@@ -14,6 +14,12 @@
 // ContentActivity's hold on the arming request removed, so the unit test "a
 // change observed outside a live request waits for one to run its effects"
 // (worker/content-activity.test.mjs) is what pins that hold.
+//
+// Then comments: another account starts a thread on the owner's Page, the
+// owner's agent replies, and the other account answers. The thread waits on
+// the owner, so the owner's library counts it in the Inbox, which opens the
+// thread on its Page and marks it read. list_comment_activity is checked
+// over MCP.
 import assert from "node:assert/strict";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -38,11 +44,11 @@ const isoTime = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const SETTLE_MS = 3000;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function mcp(operation, args = {}) {
+async function mcp(operation, args = {}, who = "owner") {
   const response = await fetch(`${origin}/mcp`, {
     method: "POST",
     headers: {
-      Authorization: `Bearer ${keys.owner}`,
+      Authorization: `Bearer ${keys[who]}`,
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
     },
@@ -132,19 +138,7 @@ async function agentEdits(pageId) {
 /** Two typed edits in one window, then the tab closes: the trailing flush
  * runs after its socket is gone. */
 async function tabEdits(pageId) {
-  browser = await chromium.launch({ headless: true });
-  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
-  tab = await context.newPage();
-  tab.on("pageerror", (error) => report.errors.push(error.message));
-  const begin = await context.request.get(`${origin}/api/auth/login`, { maxRedirects: 0 });
-  assert.equal(begin.status(), 302);
-  const authorize = new URL(begin.headers().location);
-  authorize.searchParams.set("login_hint", "dev@localhost");
-  await tab.goto(authorize.href, { waitUntil: "domcontentloaded", timeout: 60000 });
-  await expect(tab.getByRole("button", { name: /, switch page$/ })).toBeVisible({
-    timeout: 60000,
-  });
-  await sleep(SETTLE_MS);
+  const context = await signedInTab();
   await tab.goto(`${origin}/p/${pageId}`);
   const content = tab.locator("wg-content");
   await expect(content).toContainText("We ship on Friday.");
@@ -171,9 +165,189 @@ async function tabEdits(pageId) {
   return trailing;
 }
 
+async function signedInTab() {
+  browser ??= await chromium.launch({ headless: true });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  tab = await context.newPage();
+  tab.on("pageerror", (error) => report.errors.push(error.message));
+  const begin = await context.request.get(`${origin}/api/auth/login`, { maxRedirects: 0 });
+  assert.equal(begin.status(), 302);
+  const authorize = new URL(begin.headers().location);
+  authorize.searchParams.set("login_hint", "dev@localhost");
+  await tab.goto(authorize.href, { waitUntil: "domcontentloaded", timeout: 60000 });
+  await expect(tab.getByRole("button", { name: /, switch page$/ })).toBeVisible({
+    timeout: 60000,
+  });
+  await sleep(SETTLE_MS);
+  return context;
+}
+
+/** The library's Inbox control once its count reads `label`. The Page
+ * host pushes after the comment's request, so the library is loaded again
+ * until the count arrives. */
+async function inboxLink(label, timeout = 30_000) {
+  const deadline = Date.now() + timeout;
+  for (;;) {
+    await tab.goto(origin + "/pages");
+    const link = tab.locator("a.library-inbox");
+    // The count arrives after the library paints. Wait for its answer before
+    // deciding to load again: a reload drops the request in flight.
+    try {
+      await expect(link).toHaveAttribute("aria-label", label, {
+        timeout: Math.max(1_000, Math.min(10_000, deadline - Date.now())),
+      });
+      return link;
+    } catch (error) {
+      if (Date.now() >= deadline)
+        throw Error(`The Inbox never read ${label}: ${await link.getAttribute("aria-label")}`, {
+          cause: error,
+        });
+    }
+  }
+}
+
+/** The /inbox row whose text holds `opening`, once its preview shows
+ * `reply`. The owner's agent's reply already counts the thread as waiting,
+ * so the badge can read 1 before the other account's last reply reaches the
+ * owner's Catalog; a row followed then would mark the earlier message. The
+ * screen lists once per visit, so /inbox is loaded again until the reply
+ * shows. */
+async function finalReplyRow(opening, reply, timeout = 30_000) {
+  const deadline = Date.now() + timeout;
+  for (;;) {
+    const row = tab.locator(".inbox-row").filter({ hasText: opening });
+    try {
+      await expect(row).toContainText(reply, {
+        timeout: Math.max(1_000, Math.min(5_000, deadline - Date.now())),
+      });
+      return row;
+    } catch (error) {
+      if (Date.now() >= deadline)
+        throw Error(`The Inbox row never showed ${reply}: ${await row.allTextContents()}`, {
+          cause: error,
+        });
+      await tab.reload();
+    }
+  }
+}
+
+/** Another account comments on the owner's Page, and answers the owner's
+ * agent's reply. The owner's library counts the thread, which waits on the
+ * owner (a thread the owner never joined is not counted), /inbox lists it
+ * under the Page's title, following it opens the thread on the Page and
+ * marks it read, and the count is gone on the way back. */
+async function checkInbox(pageId, title) {
+  await signedInTab();
+  const alice = (await mcp("list_pages", { limit: 1 }, "editor")).principal;
+  assert.ok(alice);
+  await mcp("manage_page_access", {
+    page_id: pageId,
+    action: "set_role",
+    principal: alice,
+    role: "commenter",
+    expected_revision: 0,
+    nonce: crypto.randomUUID(),
+  });
+  const { blocks } = await mcp("read_page", { page_id: pageId }, "editor");
+  const opened = await mcp(
+    "manage_page_comment",
+    {
+      page_id: pageId,
+      action: "add",
+      node_id: blocks[0].node_id,
+      body: "Can we ship?",
+      nonce: crypto.randomUUID(),
+    },
+    "editor",
+  );
+  const thread_id = opened.result.thread_id;
+  await mcp("manage_page_comment", {
+    page_id: pageId,
+    action: "reply",
+    thread_id,
+    body: "Which day?",
+    nonce: crypto.randomUUID(),
+  });
+  await mcp(
+    "manage_page_comment",
+    {
+      page_id: pageId,
+      action: "reply",
+      thread_id,
+      body: "Friday works.",
+      nonce: crypto.randomUUID(),
+    },
+    "editor",
+  );
+  const link = await inboxLink(/^Inbox, \d+ waiting on you$/);
+  await expect(link).toHaveAttribute("aria-label", "Inbox, 1 waiting on you");
+  await tab.screenshot({ path: path.join(output, "library-inbox.png") });
+  await link.click();
+  await expect(tab).toHaveURL(`${origin}/inbox`);
+  await expect(tab.getByRole("heading", { level: 1, name: "Inbox" })).toBeVisible();
+  await expect(tab.locator(".inbox-group-heading")).toHaveText(title);
+  const row = await finalReplyRow("Can we ship?", "Friday works.");
+  await tab.screenshot({ path: path.join(output, "inbox.png") });
+  const marked = tab.waitForResponse(
+    (response) =>
+      response.url().endsWith("/api/tools") &&
+      (response.request().postData() ?? "").includes('"mark_comment_inbox_read"'),
+  );
+  await row.click();
+  await expect(tab).toHaveURL(new RegExp(`/p/${pageId}`));
+  await expect(tab.locator(".thread-messages")).toContainText("Can we ship?");
+  const answer = await (await marked).json();
+  assert.equal(answer.held, true, "the owner's inbox holds the Page");
+  assert.equal(answer.unread.waiting, 0);
+  assert.equal(answer.unread.total, 0);
+  await tab.goBack();
+  await expect(tab).toHaveURL(`${origin}/inbox`);
+  await tab.goBack();
+  await expect(tab).toHaveURL(`${origin}/pages`);
+  await expect(tab.locator("a.library-inbox")).toHaveAttribute("aria-label", "Inbox");
+  await expect(tab.locator(".library-inbox-count")).toHaveCount(0);
+  complete("another account's thread reaches the Inbox, opens on its Page and is marked read");
+}
+
+async function checkCommentActivity(pageId) {
+  const { blocks } = await mcp("read_page", { page_id: pageId });
+  const opened = await mcp("manage_page_comment", {
+    page_id: pageId,
+    action: "add",
+    node_id: blocks[0].node_id,
+    body: "Is it ready?",
+    nonce: crypto.randomUUID(),
+  });
+  const discovered = await mcp("list_comment_activity");
+  const watch = discovered.pages.map(({ page_id, comment_revision }) => ({
+    page_id,
+    comment_revision,
+  }));
+  await mcp("manage_page_comment", {
+    page_id: pageId,
+    action: "reply",
+    thread_id: opened.result.thread_id,
+    body: "Ready for Friday",
+    nonce: crypto.randomUUID(),
+  });
+  const polled = await mcp("list_comment_activity", { watch });
+  assert.deepEqual(
+    polled.pages.flatMap((page) => page.messages.map((message) => message.preview)),
+    ["Ready for Friday"],
+  );
+  // Eight newer Pages put this quiet one outside discovery's first batch.
+  for (let i = 0; i < 8; i++)
+    await mcp("create_page", { title: "Recent library item " + i, nonce: crypto.randomUUID() });
+  const firstBatch = await mcp("list_comment_activity");
+  assert.ok(firstBatch.next_cursor);
+  assert.ok(!firstBatch.pages.some((page) => page.page_id === pageId));
+  complete("one list_comment_activity poll returns only the new reply");
+}
+
 let browser, tab;
 try {
-  const agentPage = await create(`Agent edits ${Date.now()}`);
+  const agentTitle = `Agent edits ${Date.now()}`;
+  const agentPage = await create(agentTitle);
   const tabPage = await create(`Tab edits ${Date.now()}`);
   complete("new Pages list no content time");
 
@@ -188,6 +362,8 @@ try {
     "the edited Pages lead sort: activity, newest first",
   );
   complete("the edited Pages lead sort: activity");
+  await checkInbox(agentPage, agentTitle);
+  await checkCommentActivity(tabPage);
 } catch (error) {
   report.failure = error.stack ?? String(error);
   report.errors.push(error.message);

@@ -131,7 +131,7 @@ const longBody = (topic) =>
   [
     `About ${topic}: this note runs long on purpose.`,
     ...Array.from(
-      { length: 8 },
+      { length: 45 },
       (_, index) => `Point ${index + 1}. A reviewer reads every line before resolving.`,
     ),
   ].join("\n");
@@ -268,6 +268,7 @@ try {
 
     const cdp = await context.newCDPSession(page);
     const conversation = await centerOf(".review-conversation .thread-view-scroll");
+    entry.touchPoint = conversation;
     entry.touch.conversation = [];
     for (const distance of [-1200, 1200, -1200])
       entry.touch.conversation.push(await touchDrag(cdp, conversation, distance));
@@ -377,8 +378,19 @@ try {
       Math.abs(entry.afterExit - start) <= 1,
       `${at}: exiting review leaves the Page where it was (${start} -> ${entry.afterExit})`,
     );
-    const clampedAgain = await messagesClamped();
-    check(clampedAgain.more > 0, `${at}: the panel's thread view still offers Show more`);
+    const panelBody = await messagesClamped();
+    const panelPoint = await centerOf(".thread-view-scroll");
+    const beforeWheel = await scrollY();
+    await wheel(panelPoint, 1500);
+    check(
+      (await reviewed.locator(".thread-view-scroll").evaluate((el) => el.scrollTop)) > 0,
+      `${at}: the conversation scrolls under the pointer`,
+    );
+    check(
+      (await wheel(panelPoint, 3000)) === beforeWheel,
+      `${at}: scrolling the thread leaves the Page in place`,
+    );
+    check(panelBody.more === 0, `${at}: the panel keeps the full conversation visible`);
     await page.screenshot({ path: `${output}/review-${at}-exited.png` });
     // Resolve from the ordinary thread panel while the editor stays visible.
     const passage = (id) => page.locator(`.comment-passage[data-comment-thread="${id}"]`);
@@ -389,15 +401,25 @@ try {
     });
     await expect(passage(threadIds[0]).first()).toBeAttached();
     await reviewed.getByRole("button", { name: "Resolve", exact: true }).click();
-    await expect(reviewed).toHaveAttribute("data-thread-id", threadIds[0]);
+    await expect(reviewed).toHaveAttribute("data-thread-id", threadIds[1]);
+    await expect(reviewed.getByRole("button", { name: "Reopen", exact: true })).toBeVisible();
     await expect(passage(threadIds[1])).toHaveCount(0);
     await expect(passage(threadIds[0]).first()).toBeAttached();
+    await page.getByRole("button", { name: "Previous thread", exact: true }).click();
+    await expect(reviewed).toHaveAttribute("data-thread-id", threadIds[0]);
     await reviewed.getByRole("button", { name: "Resolve", exact: true }).click();
-    await expect(
-      page.locator("#page-comments").getByText("All caught up.", { exact: true }),
-    ).toBeVisible();
+    await expect(reviewed.getByRole("button", { name: "Reopen", exact: true })).toBeVisible();
     await expect(passage(threadIds[0])).toHaveCount(0);
     if (width !== WIDTHS.at(-1)) {
+      // The resolves above are this tab's edits. Reopen once the host holds
+      // them, or a resolve that syncs after the reopen wins.
+      await expect
+        .poll(async () =>
+          (await call("list_page_comments", { page_id: pageId, state: "open" })).comments
+            .map((thread) => thread.id)
+            .filter((id) => threadIds.includes(id)),
+        )
+        .toEqual([]);
       for (const thread_id of threadIds)
         await mutate("manage_page_comment", { page_id: pageId, action: "reopen", thread_id });
     }

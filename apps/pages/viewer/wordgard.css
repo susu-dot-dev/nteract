@@ -332,9 +332,23 @@
 /* A Page image (wordgard-images.mjs): the img, with Comment and Expand in its
    top-right corner while it is hovered, holds focus, or is selected in the
    focused editor (an unfocused block keeps its selection undrawn). The
-   widget's own element stays inline: Wordgard measures it for vertical caret
+   unaligned widget stays inline: Wordgard measures it for vertical caret
    motion, and an inline-block there stops ArrowDown leaving the last line. The
    box inside it is inline-block so the corner is the image's. */
+.wordgard-document [data-image-align] {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  margin-left: 0;
+  margin-right: auto;
+}
+.wordgard-document [data-image-align="center"] {
+  margin-left: auto;
+}
+.wordgard-document [data-image-align="right"] {
+  margin-left: auto;
+  margin-right: 0;
+}
 .wordgard-document .pages-image-box {
   position: relative;
   display: inline-block;
@@ -352,9 +366,19 @@
   transition: opacity 120ms ease-out;
 }
 .wordgard-document .pages-image:is(:hover, :focus-within) .pages-image-actions,
+.wordgard-document .pages-image-actions:has(.embed-comment-count:not([hidden])),
+.wordgard-document
+  .pages-image-node:is(.comment-draft-passage, .comment-passage-active)
+  .pages-image-actions,
 .wordgard-editor:focus-within .wg-selected-node > .pages-image .pages-image-actions {
   opacity: 1;
   pointer-events: auto;
+}
+@media (hover: none), (pointer: coarse) {
+  .wordgard-document .pages-image-actions:has(> .embed-discussion:not([hidden])) {
+    opacity: 1;
+    pointer-events: auto;
+  }
 }
 /* An image that hasn't drawn is a line of text: no controls over it. */
 .wordgard-document .pages-image:not([data-image-state="ready"]) .pages-image-actions,
@@ -725,6 +749,11 @@
   position: static;
   margin-inline-start: auto;
 }
+.pages-anywidget-view .pages-chart-header > h3 {
+  margin: 0;
+  flex: 1;
+  min-width: 0;
+}
 .pages-chart-frame {
   min-width: 0;
   padding: 12px 12px 8px;
@@ -732,9 +761,22 @@
   border-radius: 6px;
   overflow: hidden;
 }
+.pages-chart-canvas {
+  position: relative;
+}
+.pages-chart-canvas iframe,
+.pages-chart-canvas img,
 .pages-chart-canvas svg {
   display: block;
   max-width: 100%;
+}
+.pages-chart-canvas iframe {
+  width: 100%;
+  border: 0;
+}
+.pages-chart[data-chart-status="drawing"] .pages-chart-canvas iframe {
+  position: absolute;
+  inset: 0 0 auto 0;
 }
 .pages-chart-message {
   margin: 0;
@@ -751,8 +793,8 @@
 
    Until the chart draws, the embed reserves the height this browser last
    drew it at (`--pages-view-reserve`, set by wordgard-views.mjs from
-   view-heights.mjs), or the default, 387px: what a Vega-Lite bar chart with
-   a title and no height in its spec draws at here (vega-chart.mjs
+   view-heights.mjs), or the default, 401px: what a Vega-Lite bar chart with
+   a title and no height in its spec draws at here (vega-frame.mjs
    DEFAULT_HEIGHT for the plot, plus the x axis, the frame and the title
    row), measured in Chromium with a 1280px window (scripts/views-layout-smoke.mjs).
    The frame with its sentence stretches to fill the reserve, and the
@@ -782,7 +824,7 @@
   ),
   [data-embed-state="failed"]
 ) {
-  min-height: var(--pages-view-reserve, 387px);
+  min-height: var(--pages-view-reserve, 401px);
 }
 .wordgard-view-embed:not(
     :has(
@@ -827,54 +869,6 @@
   color: var(--muted-foreground);
   font-size: 13px;
 }
-/* Vega's tooltip (vega-tooltip with theme "pages"), on the body above the
-   Page. Its own stylesheet is off; these rules give it the Page's tokens. */
-.vg-tooltip {
-  visibility: hidden;
-  position: fixed;
-  z-index: 60;
-  max-width: 320px;
-  padding: 6px 8px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--popover, var(--background));
-  color: var(--popover-foreground, var(--foreground));
-  box-shadow: 0 4px 16px rgb(0 0 0 / 12%);
-  font:
-    12px/1.4 Inter,
-    ui-sans-serif,
-    system-ui,
-    sans-serif;
-  pointer-events: none;
-  white-space: pre-line;
-}
-.vg-tooltip.visible {
-  visibility: visible;
-}
-.vg-tooltip h2 {
-  margin: 0 0 6px;
-  font-size: 13px;
-}
-.vg-tooltip table {
-  border-spacing: 0;
-}
-.vg-tooltip td {
-  padding: 1px 0;
-  vertical-align: text-top;
-}
-.vg-tooltip td.key {
-  max-width: 150px;
-  padding-right: 10px;
-  overflow: hidden;
-  color: var(--muted-foreground);
-  text-overflow: ellipsis;
-}
-.vg-tooltip td.value {
-  max-width: 260px;
-  font-variant-numeric: tabular-nums;
-  font-weight: 500;
-  overflow-wrap: anywhere;
-}
 .wordgard-diagram-header,
 .wordgard-diagram-actions {
   -webkit-user-select: none;
@@ -909,17 +903,17 @@
 .wordgard-diagram-actions .wordgard-diagram-action[hidden] {
   display: none;
 }
-.chart-discussion {
+.embed-discussion {
   display: flex;
   align-items: center;
   border-radius: 999px;
   background: var(--background);
   box-shadow: inset 0 0 0 1px var(--border);
 }
-.chart-discussion[hidden] {
+.embed-discussion[hidden] {
   display: none;
 }
-.wordgard-diagram-actions .chart-discussion > .wordgard-diagram-action {
+.wordgard-diagram-actions .embed-discussion > .wordgard-diagram-action {
   min-width: 30px;
   width: auto;
   padding-inline: 6px 8px;
@@ -928,25 +922,29 @@
   border-radius: 0 999px 999px 0;
   color: var(--muted-foreground);
 }
-.wordgard-diagram-actions .chart-discussion > .chart-comment-count {
+.wordgard-diagram-actions .embed-discussion > .embed-comment-count {
   padding-inline: 10px 6px;
   justify-content: flex-end;
   border-radius: 999px 0 0 999px;
   font-size: 13px;
   font-variant-numeric: tabular-nums;
 }
-.chart-discussion:has([data-chart-threads][hidden]) {
+.embed-discussion:has(.embed-comment-count[hidden]) {
   box-shadow: none;
 }
-.wordgard-diagram-actions
-  .chart-discussion:has([data-chart-threads][hidden])
-  > [data-chart-comment] {
+.wordgard-diagram-actions .embed-discussion:has(.embed-comment-count[hidden]) > .embed-comment {
   min-width: 32px;
   padding-inline: 8px;
   justify-content: center;
   border-radius: 999px;
 }
-.chart-discussion > .wordgard-diagram-action:focus-visible {
+.wordgard-diagram-actions .embed-discussion:has(.embed-comment[hidden]) > .embed-comment-count {
+  min-width: 32px;
+  padding-inline: 10px;
+  justify-content: center;
+  border-radius: 999px;
+}
+.embed-discussion > .wordgard-diagram-action:focus-visible {
   outline-offset: -2px;
 }
 .wordgard-diagram-action svg {
@@ -958,7 +956,7 @@
   background: var(--accent);
   color: var(--accent-foreground);
 }
-.wordgard-diagram-actions .chart-discussion > .wordgard-diagram-action:is(:hover, :focus-visible) {
+.wordgard-diagram-actions .embed-discussion > .wordgard-diagram-action:is(:hover, :focus-visible) {
   background: var(--accent);
   color: var(--foreground);
 }
@@ -1132,10 +1130,8 @@
     height: 44px;
     min-height: 44px;
   }
-  .wordgard-diagram-actions .chart-discussion > .wordgard-diagram-action,
-  .wordgard-diagram-actions
-    .chart-discussion:has([data-chart-threads][hidden])
-    > [data-chart-comment] {
+  .wordgard-diagram-actions .embed-discussion > .wordgard-diagram-action,
+  .wordgard-diagram-actions .embed-discussion:has(.embed-comment-count[hidden]) > .embed-comment {
     min-width: 44px;
   }
   .diagram-viewer-bar {
@@ -1332,7 +1328,7 @@
   background: var(--accent);
 }
 
-/* `!=` and `->` drawn as ≠ and →. The typed characters stay in the DOM (for
+/* `!=`, `->` and `<-` drawn as ≠, → and ←. The typed characters stay in the DOM (for
    the caret, selection and copy) but are transparent; the symbol is painted
    over their two-character box. See wordgard-symbols.mjs. */
 .wordgard-document wg-content .wg-symbol {

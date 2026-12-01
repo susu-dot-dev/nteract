@@ -29,7 +29,9 @@
  * - `memberPrincipal(memberId)`: the principal a member's grant names.
  *
  * `search` answers `{ members }` and `resolve` answers `{ member }` (null for
- * nobody), each member `{ id, name, imageUrl }` with no address. Either may
+ * nobody), each member `{ id, name, imageUrl }` with no address. A directory may
+ * also set `accountId` to the public account ID the picker should display
+ * for disambiguation. Either may
  * answer `{ refused }` instead: `"credential"` when the directory doesn't
  * accept the person's credential, `"membership"` when the person isn't a
  * member of the organization now, or `"request"` when it doesn't accept the
@@ -65,6 +67,14 @@ export class DirectoryRateLimited extends Error {
     this.name = "DirectoryRateLimited";
     if (Number.isSafeInteger(retryAfterMs) && retryAfterMs > 0) this.retryAfterMs = retryAfterMs;
   }
+}
+
+/** A directory's `Retry-After`, as whole seconds, in milliseconds, at most an
+ * hour; undefined for anything else. */
+export function retryAfterMs(header) {
+  if (!/^\d{1,4}$/.test(header?.trim() ?? "")) return undefined;
+  const seconds = Number(header.trim());
+  return seconds > 0 ? Math.min(seconds, 3600) * 1000 : undefined;
 }
 
 /** The directory answered with something Pages doesn't accept. */

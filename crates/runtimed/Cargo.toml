@@ -19,11 +19,10 @@ path = "src/main.rs"
 
 [dependencies]
 runtimed-client = { path = "../runtimed-client" }
-runtimed-outputs = { path = "../runtimed-outputs" }
 runtimed-service = { path = "../runtimed-service" }
 runtimed-settings-sync = { path = "../runtimed-settings-sync" }
 nteract-telemetry = { path = "../nteract-telemetry" }
-nteract-markdown-wasm = { path = "../nteract-markdown-wasm" }
+nteract-markdown-engine = { path = "../nteract-markdown-engine" }
 notebook-protocol = { path = "../notebook-protocol" }
 notebook-wire = { path = "../notebook-wire" }
 notebook-cloud-transport = { path = "../notebook-cloud-transport", features = ["registry"] }
@@ -93,9 +92,6 @@ notebook-doc = { path = "../notebook-doc", features = ["persistence"] }
 # RuntimeStateHandle — typed handle for per-notebook RuntimeStateDoc
 runtime-doc = { path = "../runtime-doc" }
 
-# Trust verification (shared with notebook crate)
-runt-trust = { path = "../runt-trust" }
-
 # Workspace and dev mode utilities
 runt-workspace = { path = "../runt-workspace" }
 
@@ -134,5 +130,6 @@ serial_test = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
 notebook-sync = { path = "../notebook-sync" }
 runt-workspace = { path = "../runt-workspace" }
+runtimed-outputs = { path = "../runtimed-outputs" }
 async-rust-lsp = "0.3"
 zeromq = "0.7.0"

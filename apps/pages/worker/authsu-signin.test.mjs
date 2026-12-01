@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { openServerSecret, readServerAppSession, SERVER_SESSION_COOKIE } from "@nteract/session";
+import { world } from "./projects-fixture.mjs";
 import worker from "./index.mjs";
 import { ServerSessionGrantRejected } from "@nteract/session";
 import { startLocalAuthsu } from "../scripts/fixtures/local-authsu.mjs";
@@ -85,14 +86,15 @@ async function startPagesDocument(getEnv) {
   return server;
 }
 
-async function fixture(t, extra = {}) {
-  const authsu = await startLocalAuthsu();
+async function fixture(t, extra = {}, issuerOptions) {
+  const authsu = await startLocalAuthsu(issuerOptions);
   authsu.signIn(person);
   let env;
   const pages = await startPagesDocument(() => env);
   const origin = `http://127.0.0.1:${pages.address().port}`;
+  const db = new SqliteD1();
   env = {
-    DB: new SqliteD1(),
+    DB: db,
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
     NOTEBOOK_CLOUD_LOCAL_OIDC: "true",
     NOTEBOOK_CLOUD_OIDC_FLOW: "server",
@@ -106,7 +108,7 @@ async function fixture(t, extra = {}) {
     restore.mock.restore();
     await authsu.close();
     await new Promise((resolve) => pages.close(resolve));
-    env.DB.sqlite.close();
+    db.sqlite.close();
   });
   const request = (path, { method = "GET", cookie } = {}) =>
     new Request(new URL(path, origin), { method, headers: cookie ? { cookie } : {} });
@@ -342,7 +344,11 @@ test("a superseded authsu callback leaves the newer browser session untouched", 
   assert.equal(stale.status, 400);
   assert.equal(reasons(f.lines).at(-1).reason, "code_refused");
   assert.match(await stale.text(), /Try again/);
-  assert.deepEqual(stale.headers.getSetCookie(), []);
+  assert.equal(setCookie(stale, SERVER_SESSION_COOKIE), undefined);
+  const olderCookieName = older.cookie.split("=")[0];
+  assert.deepEqual(stale.headers.getSetCookie(), [
+    `${olderCookieName}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax`,
+  ]);
   assert.deepEqual(await readServerAppSession(f.env, sessionRequest, now), session);
   assert.deepEqual(rows(f.env), []);
 });
@@ -824,7 +830,7 @@ test("only GET reaches the sign-in routes", async (t) => {
 test("the Pages provider description for authsu holds what the guide and connect page read", () => {
   const provider = identityProvider({ PAGES_AUTHSU_URL: "https://auth.example.test" });
   assert.equal(provider.id, "authsu");
-  assert.equal(provider.label, "Susu");
+  assert.equal(provider.label, "authsu");
   assert.equal(provider.apiKey, null);
   assert.deepEqual(provider.companyDomains, []);
   assert.equal(provider.organizations, true);
@@ -946,7 +952,7 @@ test("authsu reports organizations, through its own directory", async (t) => {
   // An account authsu named no usable organization for holds none.
   for (const organizationId of [undefined, "", "  ", 7, "x".repeat(200)])
     assert.deepEqual(directory.memberships({ organizationId }).organizations, []);
-  // authsu has no member lookup: nothing is advertised and nothing is searched.
+  // A sign-in without directory consent offers no picker.
   assert.deepEqual(authsuDirectory(f.env).memberships({}).capabilities, []);
   await assert.rejects(directory.search({}), { name: "DirectoryUnavailable" });
   await assert.rejects(directory.resolve({}), { name: "DirectoryUnavailable" });
@@ -977,7 +983,7 @@ test("the organization id is kept in the sealed session bundle and never in the 
   assert.equal(bundle.nonce, f.authsu.authorizations()[0].nonce);
   // No name is kept either: authsu's token carries only the id.
   assert.equal("orgName" in bundle.profile, false);
-  assert.equal("accessToken" in bundle, false, "the access token is never stored");
+  assert.equal("accessToken" in bundle, false, "the session bundle contains no access token");
   assert.doesNotMatch(
     JSON.stringify(f.env.DB.sqlite.prepare("SELECT * FROM pages_organization_memberships").all()),
     /Ada/,
@@ -1190,4 +1196,274 @@ test("private home starts sign-in for guests and opens Pages for a returning ses
   const returning = await visit(setCookie(completed, SERVER_SESSION_COOKIE));
   assert.equal(returning.status, 302);
   assert.equal(returning.headers.get("location"), "/pages");
+});
+
+test("a directory pick grants viewer on one Page to one enrolled account", async (t) => {
+  const first = { id: "0190a0b0-0000-7000-8000-00000000a001", name: "River Park", orgId };
+  const second = { ...first, id: "0190a0b0-0000-7000-8000-00000000a002" };
+  const f = await fixture(
+    t,
+    { PAGES_AUTHSU_PRINCIPAL_NAMESPACE: "user:passkey" },
+    { directoryMembers: [first, second] },
+  );
+  const w = await world(t, { authsu: f.env });
+  f.env.DB = w.env.DB;
+  const owner = await signInWithOrg(f);
+  const call = async (cookie, path, body) => {
+    const response = await worker.fetch(
+      new Request(new URL(path, f.origin), {
+        method: body ? "POST" : "GET",
+        headers: { cookie, origin: f.origin, "content-type": "application/json" },
+        ...(body && { body: JSON.stringify(body) }),
+      }),
+      w.env,
+    );
+    return { status: response.status, data: await response.json() };
+  };
+  const tool = (cookie, operation, args) =>
+    call(cookie, "/api/tools", { operation, arguments: args });
+  const create = async (title) => {
+    const r = await tool(owner, "create_page", { title, nonce: w.key() });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    return r.data.page_id;
+  };
+  const page = await create("Walkthrough");
+  const sibling = await create("Private notes");
+  const search = (query) =>
+    call(owner, "/api/organization-members", { organization_id: orgId, query });
+  assert.deepEqual((await search("Unknown")).data, { members: [] });
+  assert.deepEqual(
+    (await search("River")).data.members.map((m) => [m.name, m.account_id]),
+    [
+      [first.name, first.id],
+      [second.name, second.id],
+    ],
+  );
+  const renewed = await renew(f, owner);
+  assert.equal(renewed.identity.principal, `user:passkey:${person.id}`);
+  const path = `/api/access?page=${page}`;
+  const ledger = await call(owner, path);
+  assert.equal(ledger.data.memberSearch, true);
+  const grant = (member_id) =>
+    call(owner, path, {
+      action: "grant_organization_member",
+      organization_id: orgId,
+      member_id,
+      role: "viewer",
+      expected_revision: ledger.data.access.revision,
+      nonce: w.key(),
+    });
+  f.authsu.revoke(first.id);
+  assert.equal((await grant(first.id)).data.code, "member_not_found");
+  const granted = await grant(second.id);
+  assert.equal(granted.status, 200, JSON.stringify(granted.data));
+  assert.deepEqual(
+    granted.data.members.map((m) => [m.principal, m.role]),
+    [[`user:passkey:${second.id}`, "viewer"]],
+  );
+  const reader = await signInWithOrg(f, second);
+  assert.equal((await tool(reader, "read_page", { page_id: page })).status, 200);
+  const edit = await tool(reader, "edit_page", {
+    page_id: page,
+    nonce: w.key(),
+    revision: await w.revision(page),
+    operations: [{ op: "set_title", title: "Updated" }],
+  });
+  assert.equal(edit.status, 403, JSON.stringify(edit.data));
+  const privateSibling = await tool(reader, "read_page", { page_id: sibling });
+  assert.equal(privateSibling.status, 403, JSON.stringify(privateSibling.data));
+  assert.equal((await call(owner, `/api/access?page=${sibling}`)).data.members.length, 0);
+});
+
+test("failed authsu callbacks clear their per-state login cookie once observed or consumed", async (t) => {
+  const f = await fixture(t);
+  const clearsCookie = (response, cookie) => {
+    const name = cookie.split("=")[0];
+    assert.ok(
+      response.headers
+        .getSetCookie()
+        .some((header) => header.startsWith(`${name}=;`) && header.includes("Max-Age=0")),
+      `expected ${name} to be cleared: ${JSON.stringify(response.headers.getSetCookie())}`,
+    );
+  };
+
+  // Expired transaction clears the per-state cookie.
+  const expired = await begin(f);
+  const expiredAddress = await throughAuthsu(expired.authorize);
+  f.env.DB.sqlite
+    .prepare("UPDATE authsu_login_transactions SET expires_at = ?")
+    .run(Math.floor(Date.now() / 1000));
+  const expiredRes = await callback(f, expiredAddress, expired.cookie);
+  assert.equal(expiredRes.status, 400);
+  clearsCookie(expiredRes, expired.cookie);
+
+  // Provider token failure clears the per-state cookie.
+  const failedToken = await begin(f);
+  const failedTokenAddress = await throughAuthsu(failedToken.authorize);
+  f.authsu.respond((_req, res) => res.writeHead(500).end());
+  const failedTokenRes = await callback(f, failedTokenAddress, failedToken.cookie);
+  assert.equal(failedTokenRes.status, 503);
+  clearsCookie(failedTokenRes, failedToken.cookie);
+
+  // Replay of a missing transaction still clears the cookie when the browser sent it.
+  const missingRes = await callback(f, failedTokenAddress, failedToken.cookie);
+  assert.equal(missingRes.status, 400);
+  clearsCookie(missingRes, failedToken.cookie);
+
+  // A missing transaction without the cookie emits no Set-Cookie.
+  const noCookieRes = await callback(f, failedTokenAddress, undefined);
+  assert.equal(noCookieRes.status, 400);
+  assert.deepEqual(noCookieRes.headers.getSetCookie(), []);
+
+  // provider_error clears the per-state cookie when present, and emits none when absent.
+  const providerErr = await begin(f);
+  const providerErrState = new URL(providerErr.authorize).searchParams.get("state");
+  const providerErrWithCookie = await callback(
+    f,
+    `/oidc?error=access_denied&state=${providerErrState}`,
+    providerErr.cookie,
+  );
+  assert.equal(providerErrWithCookie.status, 400);
+  assert.equal(reasons(f.lines).at(-1).reason, "provider_error");
+  clearsCookie(providerErrWithCookie, providerErr.cookie);
+  const providerErrNoCookie = await callback(
+    f,
+    `/oidc?error=access_denied&state=${providerErrState}`,
+    undefined,
+  );
+  assert.equal(providerErrNoCookie.status, 400);
+  assert.deepEqual(providerErrNoCookie.headers.getSetCookie(), []);
+
+  // A failure thrown after lookup (e.g. session persistence error) still clears the cookie.
+  const sessionFail = await begin(f);
+  const sessionFailAddress = await throughAuthsu(sessionFail.authorize);
+  const origPrepare = f.env.DB.prepare.bind(f.env.DB);
+  f.env.DB.prepare = (sql) => {
+    if (/INSERT INTO oidc_server_sessions/.test(sql)) throw new Error("session write failed");
+    return origPrepare(sql);
+  };
+  const sessionFailRes = await callback(f, sessionFailAddress, sessionFail.cookie);
+  f.env.DB.prepare = origPrepare;
+  assert.equal(sessionFailRes.status, 503);
+  assert.equal(setCookie(sessionFailRes, SERVER_SESSION_COOKIE), undefined);
+  clearsCookie(sessionFailRes, sessionFail.cookie);
+});
+
+test("initial code exchange omitting unchanged scope still grants directory access when discovery advertised it", async (t) => {
+  const colleague = { id: "0190a0b0-0000-7000-8000-00000000a00a", name: "Dana Cruz", orgId };
+  const f = await fixture(t, {}, { directoryMembers: [colleague] });
+  f.authsu.signIn(withOrg);
+  resetMembershipCache();
+  const started = await begin(f);
+  const address = await throughAuthsu(started.authorize);
+  const nonce = new URL(started.authorize).searchParams.get("nonce");
+  const now = Math.floor(Date.now() / 1000);
+  f.authsu.respond((_req, res) =>
+    res.writeHead(200, { "content-type": "application/json" }).end(
+      JSON.stringify({
+        token_type: "Bearer",
+        access_token: "initial-omitted-scope-token",
+        refresh_token: "susu_rt_initial_omitted_scope",
+        expires_in: 900,
+        id_token: f.authsu.sign({
+          iss: f.authsu.origin,
+          aud: f.origin + AUTHSU_CLIENT_PATH,
+          sub: withOrg.id,
+          name: withOrg.name,
+          email: withOrg.email,
+          oid: orgId,
+          nonce,
+          iat: now,
+          exp: now + 300,
+        }),
+      }),
+    ),
+  );
+  const done = await callback(f, address, started.cookie);
+  assert.equal(done.status, 303);
+  const stored = f.env.DB.sqlite
+    .prepare("SELECT directory_credential, capabilities FROM pages_organization_memberships")
+    .get();
+  assert.ok(stored.directory_credential, "directory credential sealed when scope omitted");
+  assert.deepEqual(JSON.parse(stored.capabilities), ["member_search"]);
+  const sessionRow = f.env.DB.sqlite.prepare("SELECT * FROM oidc_server_sessions").get();
+  const bundle = await openServerSecret(
+    f.env,
+    sessionRow.sealed,
+    `session:${sessionRow.id}:${sessionRow.context}`,
+  );
+  assert.equal(bundle.directoryScope, true);
+});
+
+test("refresh omitting unchanged scope preserves directory access, while explicit scope without it drops it", async (t) => {
+  const colleague = { id: "0190a0b0-0000-7000-8000-00000000a009", name: "Sam Lee", orgId };
+  const f = await fixture(t, {}, { directoryMembers: [colleague] });
+  const cookie = await signInWithOrg(f);
+  const checkPicker = async () => {
+    const response = await worker.fetch(
+      new Request(new URL("/api/organization-members", f.origin), {
+        method: "POST",
+        headers: { cookie, origin: f.origin, "content-type": "application/json" },
+        body: JSON.stringify({ organization_id: orgId, query: "Sam" }),
+      }),
+      f.env,
+    );
+    return { status: response.status, body: await response.json() };
+  };
+  assert.equal((await checkPicker()).body.members.length, 1);
+
+  // Refresh #1 omits `scope` per RFC 6749 §5.1: directory access stays active.
+  f.authsu.respond((_req, res) =>
+    res.writeHead(200, { "content-type": "application/json" }).end(
+      JSON.stringify({
+        token_type: "Bearer",
+        access_token: "refreshed-omitted-scope-token",
+        refresh_token: "susu_rt_omitted_scope",
+        expires_in: 900,
+      }),
+    ),
+  );
+  assert.ok((await renew(f, cookie)).identity);
+  const afterOmitted = f.env.DB.sqlite
+    .prepare("SELECT directory_credential, capabilities FROM pages_organization_memberships")
+    .get();
+  assert.ok(afterOmitted.directory_credential, "directory credential preserved on omitted scope");
+  assert.deepEqual(JSON.parse(afterOmitted.capabilities), ["member_search"]);
+
+  // Refresh #2 explicitly omits directory:read from `scope`: directory access is dropped.
+  f.authsu.respond((_req, res) =>
+    res.writeHead(200, { "content-type": "application/json" }).end(
+      JSON.stringify({
+        token_type: "Bearer",
+        access_token: "refreshed-narrowed-token",
+        refresh_token: "susu_rt_narrowed",
+        expires_in: 900,
+        scope: "openid profile",
+      }),
+    ),
+  );
+  assert.ok((await renew(f, cookie)).identity);
+  const afterDropped = f.env.DB.sqlite
+    .prepare("SELECT directory_credential, capabilities FROM pages_organization_memberships")
+    .get();
+  assert.equal(afterDropped.directory_credential, null);
+  assert.deepEqual(JSON.parse(afterDropped.capabilities), []);
+
+  // Refresh #3 omits `scope` after it was dropped: directory access stays dropped.
+  f.authsu.respond((_req, res) =>
+    res.writeHead(200, { "content-type": "application/json" }).end(
+      JSON.stringify({
+        token_type: "Bearer",
+        access_token: "refreshed-still-dropped-token",
+        refresh_token: "susu_rt_still_dropped",
+        expires_in: 900,
+      }),
+    ),
+  );
+  assert.ok((await renew(f, cookie)).identity);
+  const afterStillDropped = f.env.DB.sqlite
+    .prepare("SELECT directory_credential, capabilities FROM pages_organization_memberships")
+    .get();
+  assert.equal(afterStillDropped.directory_credential, null);
+  assert.deepEqual(JSON.parse(afterStillDropped.capabilities), []);
 });

@@ -1,5 +1,5 @@
 import { readServerAppSessionByLookup, serverSessionLookup } from "@nteract/session";
-import { pagesPublicOrigin } from "../agent-guide.mjs";
+import { pagesPublicOrigin } from "../shared/public-origin.mjs";
 import { readAccessToken } from "./oauth-store.mjs";
 import { domainAccessForIdentity } from "./domain-access.mjs";
 import { withAdmissionReason } from "./admission-reasons.mjs";
@@ -30,6 +30,7 @@ import {
 import { rememberedServerAppSession } from "./session-memo.mjs";
 import { timingFor } from "./server-timing.mjs";
 import { editRefusalFields } from "./edit-refusal.mjs";
+import { BodyTooLargeError, readBoundedText } from "./http-safety.mjs";
 
 export class HttpError extends Error {
   constructor(status, message, code) {
@@ -645,6 +646,8 @@ export const CLIENT_ERROR_CODES = Object.freeze([
   "account_unavailable",
   "unknown_operation",
   "invalid_arguments",
+  "invalid_file_download_url",
+  "unsupported_file_download_host",
   "invalid_page_id",
   "page_not_found",
   "oauth_invalid_token",
@@ -663,6 +666,8 @@ export const CLIENT_ERROR_CODES = Object.freeze([
   "purge_preview_required",
   "purge_preview_invalid",
   "invalid_edit_selector",
+  "invalid_delete",
+  "invalid_replace",
   "invalid_move",
   "replace_match_too_large",
   "invalid_comment_selector",
@@ -930,28 +935,16 @@ export function json(value, status = 200) {
 }
 
 export async function readJson(request) {
-  const reader = request.body?.getReader();
-  if (!reader) throw new HttpError(400, "JSON body required");
-  let size = 0;
-  const chunks = [];
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.byteLength;
-    if (size > 1024 * 1024) {
-      await reader.cancel();
-      throw new HttpError(413, "Request is too large");
-    }
-    chunks.push(value);
-  }
-  const bytes = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.length;
+  if (!request.body) throw new HttpError(400, "JSON body required");
+  let text;
+  try {
+    text = await readBoundedText(request.body, 1024 * 1024);
+  } catch (error) {
+    if (error instanceof BodyTooLargeError) throw new HttpError(413, "Request is too large");
+    throw error;
   }
   try {
-    return JSON.parse(new TextDecoder().decode(bytes));
+    return JSON.parse(text);
   } catch {
     throw new HttpError(400, "Invalid JSON");
   }

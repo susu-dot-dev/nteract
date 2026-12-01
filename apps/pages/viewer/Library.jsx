@@ -14,6 +14,13 @@
 // In grid mode each card loads its Page's card preview as it scrolls into
 // view (page-cards.mjs); the loader lives as long as this mount.
 //
+// The Inbox control links to /inbox (Inbox.jsx) with the number of unread
+// threads waiting on the account's person: threads it takes part in, the
+// rows /inbox lists by default. The shell's InboxCount
+// (comment-inbox-count.mjs) holds the number;
+// this library asks it to refresh after it paints and when the tab comes
+// back into view, and hides the control on a deployment without an inbox.
+//
 // Group headings fold their rows. Which groups are folded is local UI state,
 // kept per account and grouping in this browser (library-folds.mjs), so a
 // fold survives a reload, Load more and rows that join the group later.
@@ -33,6 +40,17 @@
 // row action that changes anything (Copy link only copies), so nothing on
 // a device row waits for the live session. What a shown page says besides its rows (the
 // account's quota, the principal that answered) goes to onAnswer.
+//
+// A non-empty query also asks search_pages (body-search.mjs) for each request
+// the Listing lists, so both searches share its debounce. Its matches show
+// as the "In the text" section above the rows (BodySearchSection.jsx). That
+// code is its own chunk, which BodySearchLoader (body-search-loader.mjs)
+// imports on the first listed query; until it is in, the library shows no
+// body search. Body search is bound to `principal`, the account the library
+// shows: it asks nothing while that is unknown, and the section shows only
+// answers for it. A deployment without body search shows nothing of it and
+// is never asked again in this tab for that account, nor is the chunk
+// loaded for it.
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   ArrowDownUp,
@@ -45,6 +63,7 @@ import {
   Copy,
   FileText,
   HardDrive,
+  Inbox as InboxIcon,
   LayoutGrid,
   List,
   Plus,
@@ -55,12 +74,14 @@ import {
   Users,
 } from "lucide-react";
 import {
+  INBOX_PATH,
   LIBRARY_SORTS,
   clampPagesQuery,
   groupApplies,
   libraryRequest,
   libraryPath,
   normalizeLibraryView,
+  normalizePagesQuery,
   sameLibraryRequest,
   sameLibraryView,
 } from "../shared/routes.mjs";
@@ -82,15 +103,15 @@ import {
   writeFolds,
 } from "./library-folds.mjs";
 import { listingCache } from "./listing-cache.mjs";
-import { useStore } from "./store.mjs";
 import { readDisplayMode, writeDisplayMode } from "./display-mode.mjs";
-import { timeCell } from "./relative-time.mjs";
 import { Clock } from "./clock.mjs";
 import { PageCardPreview } from "./PageCardPreview.jsx";
 import { IDLE_CARD, PageCards, cardKeyOf, drawnCard } from "./page-cards.mjs";
 import { CardShrinkOffers } from "./card-shrink-offers.mjs";
 import { ChoiceMenu } from "./ChoiceMenu.jsx";
-import { IndexNav, ListingFooter, follow, useConnected } from "./IndexViews.jsx";
+import { BODY_SEARCH_MEMORY, BodySearchLoader } from "./body-search-loader.mjs";
+import { Store, useStore } from "./store.mjs";
+import { ActivityTime, IndexNav, ListingFooter, follow, useConnected } from "./IndexViews.jsx";
 
 /** The tabs, list_pages' `access`. */
 export const LIBRARY_TABS = Object.freeze([
@@ -148,7 +169,11 @@ export function Library({
   onRetry,
   onAnswer,
   cache = listingCache,
+  searchMemory = BODY_SEARCH_MEMORY,
+  loadBodySearch,
   clock: givenClock,
+  inboxCount = null,
+  onOpenInbox,
 }) {
   const start = useMemo(() => normalizeLibraryView(shown), []);
   const [text, setText] = useState(start.query);
@@ -178,6 +203,16 @@ export function Library({
     });
     return created;
   });
+  // search_pages beside the title search, for each request the listing lists.
+  const bodySearch = useConnected(
+    () =>
+      new BodySearchLoader({
+        call: tool,
+        memory: searchMemory,
+        principal,
+        ...(loadBodySearch ? { load: loadBodySearch } : {}),
+      }),
+  );
   // The request the address last showed. Mounting lists the route's own view,
   // so it never reports a change; a choice reports itself before it loads, and
   // a typed search is reported once it lists.
@@ -196,8 +231,16 @@ export function Library({
           replace: true,
         });
       });
-    return () => subscription.unsubscribe();
-  }, [listing]);
+    const searched = listing.store
+      .select((current) => current.state.params, sameLibraryRequest)
+      .subscribe((listed) => {
+        if (listed) bodySearch.show(listed);
+      });
+    return () => {
+      subscription.unsubscribe();
+      searched.unsubscribe();
+    };
+  }, [listing, bodySearch]);
   // A new `view` from the owner (Back or Forward to another library address)
   // takes effect here; one this library reported itself already shows.
   const shownKey = libraryPath("/", normalizeLibraryView(shown));
@@ -212,8 +255,33 @@ export function Library({
     reported.current = libraryRequest(next);
     listing.load(next);
   }, [shownKey, listing]);
+  // Body search follows the account the library shows.
+  useEffect(() => {
+    bodySearch.bind(principal);
+  }, [bodySearch, principal]);
+  // The Inbox count is asked for after the library paints, beside its
+  // listing, and again whenever this tab comes back into view. The shell
+  // binds it to the signed-in account.
+  useEffect(() => {
+    if (!inboxCount) return;
+    inboxCount.refresh();
+    const again = () => {
+      if (document.visibilityState === "visible") inboxCount.refresh();
+    };
+    window.addEventListener("focus", again);
+    document.addEventListener("visibilitychange", again);
+    return () => {
+      window.removeEventListener("focus", again);
+      document.removeEventListener("visibilitychange", again);
+    };
+  }, [inboxCount, principal]);
+  const inbox = useStore(inboxCount?.store ?? NO_INBOX_COUNT);
   const snapshot = useStore(listing.store);
   const view = listingView(snapshot);
+  // The loaded body search, once its chunk is in.
+  useStore(bodySearch.store);
+  const { search: textSearch, module: textModule } = bodySearch;
+  const bodyState = useStore(textSearch?.store ?? NO_TEXT_SEARCH);
   // The params a choice starts from: what is listed, with the text typed so
   // far, so a choice made mid-search carries it. Choosing what already shows
   // (the current tab, say) does nothing, unless the listing failed.
@@ -225,7 +293,10 @@ export function Library({
     reported.current = libraryRequest(next);
     applied.current = libraryPath("/", next);
     latest.current.onViewChange(next, { replace: false });
-    if (!sameLibraryRequest(next, listing.params()) || view.failed) listing.load(next);
+    if (!sameLibraryRequest(next, listing.params()) || view.failed) {
+      listing.load(next);
+      if (view.failed) bodySearch.show(next);
+    }
   };
 
   const [display, setDisplay] = useState(() => readDisplayMode(browser()));
@@ -356,7 +427,16 @@ export function Library({
       ]
     : EMPTY;
   const Rows = display === "grid" ? PageGrid : PageList;
-  const empty = view.empty && rows.length === 0 && !unknownProject;
+  // The section shows only while the box holds a query, so clearing it
+  // takes the section away before the listing lists the empty query, and
+  // only for the account shown, so another account's render before the
+  // rebind shows none of it.
+  const body =
+    textSearch?.principal === (principal || null)
+      ? textModule.bodySearchView(bodyState, params.access)
+      : NO_BODY_SEARCH;
+  const textSection = normalizePagesQuery(text) ? body.section : null;
+  const empty = view.empty && rows.length === 0 && !unknownProject && !textSection?.results.length;
   // A request for another view: the bar runs and the rows it replaces dim.
   const pending = view.loading || view.searching;
   return (
@@ -371,7 +451,9 @@ export function Library({
           onSubmit={(event) => {
             event.preventDefault();
             // A search reports itself once it lists, like typing.
-            listing.load({ ...listing.params(), query: text });
+            const next = { ...listing.params(), query: text };
+            listing.load(next);
+            bodySearch.show(next);
           }}
         >
           <label className="picker-search library-search">
@@ -400,6 +482,14 @@ export function Library({
           </label>
         </form>
         <div className="library-actions">
+          {inboxCount && inbox.name !== "unavailable" && (
+            <InboxLink
+              waiting={
+                inbox.name === "counted" && inbox.principal === principal ? inbox.waiting : 0
+              }
+              onOpen={onOpenInbox}
+            />
+          )}
           <button className="subtle-button" onClick={onTrash}>
             <Trash2 size={16} aria-hidden="true" /> Trash
           </button>
@@ -474,6 +564,15 @@ export function Library({
             </button>
           </p>
         )}
+        {/* Matches in Page text, above the title matches. */}
+        {textSection && (
+          <textModule.BodySearchSection
+            section={textSection}
+            now={now}
+            onOpen={onOpen}
+            onWarm={onWarm}
+          />
+        )}
         {/* Only over an empty body: above rows (pending copies on this
             device) it would push them down when the first page lands. The
             bar along the control row still runs. */}
@@ -484,14 +583,28 @@ export function Library({
         )}
         {view.failed && !unknownProject && (
           <p className="index-status library-state">
-            <button className="subtle-button" onClick={() => onRetry(() => listing.load(params))}>
+            <button
+              className="subtle-button"
+              onClick={() =>
+                onRetry(() => {
+                  listing.load(params);
+                  bodySearch.show(params);
+                })
+              }
+            >
               Try again
             </button>
           </p>
         )}
-        {empty && (
-          <p className="muted index-status library-empty library-state">{emptyMessage(params)}</p>
-        )}
+        {empty &&
+          (params.query && body.available ? (
+            <div className="library-state library-empty-state">
+              <p className="muted index-status library-empty">{emptyMessage(params)}</p>
+              <p className="muted library-empty-note">{textModule.SEARCH_COVERAGE}</p>
+            </div>
+          ) : (
+            <p className="muted index-status library-empty library-state">{emptyMessage(params)}</p>
+          ))}
         {rows.length > 0 && (
           <Rows
             sections={sections}
@@ -517,9 +630,35 @@ export function Library({
 }
 
 const EMPTY = Object.freeze([]);
+/** The count the library reads without an InboxCount: no Inbox control. */
+const NO_INBOX_COUNT = new Store({ name: "unknown", principal: null });
+const NO_BODY_SEARCH = Object.freeze({ section: null, available: false });
+/** The store the library reads while body search hasn't loaded. */
+const NO_TEXT_SEARCH = new Store(null);
 
 /** The window whose localStorage holds the display mode, when there is one. */
 const browser = () => (typeof window === "undefined" ? undefined : window);
+
+/** The Inbox control: a link to /inbox with the count of threads waiting on
+ * the person beside it. A count of zero, or one not known yet, shows no
+ * number. */
+function InboxLink({ waiting, onOpen }) {
+  return (
+    <a
+      className="subtle-button library-inbox"
+      href={INBOX_PATH}
+      aria-label={waiting > 0 ? `Inbox, ${waiting} waiting on you` : "Inbox"}
+      onClick={follow(() => onOpen?.())}
+    >
+      <InboxIcon size={16} aria-hidden="true" /> Inbox
+      {waiting > 0 && (
+        <span className="library-inbox-count" aria-hidden="true">
+          {waiting > 99 ? "99+" : waiting}
+        </span>
+      )}
+    </a>
+  );
+}
 
 /** Grid or list, remembered for this browser. */
 function DisplayToggle({ mode, onChange }) {
@@ -544,19 +683,6 @@ const DISPLAY_CHOICES = Object.freeze([
   { value: "grid", label: "Grid view", Icon: LayoutGrid },
   { value: "list", label: "List view", Icon: List },
 ]);
-
-/** A row's Last activity time: the compact label on screen, and the relative
- * and full local time for screen readers ("Last active 2 days ago, …"). */
-function ActivityTime({ value, now }) {
-  const cell = timeCell(value, now);
-  const Tag = cell.dateTime ? "time" : "span";
-  return (
-    <Tag className="index-time" dateTime={cell.dateTime ?? undefined}>
-      <span aria-hidden="true">{cell.label}</span>
-      <span className="sr-only">{cell.spoken}</span>
-    </Tag>
-  );
-}
 
 /** The icon beside a group's label, by its accent (groupAccent). */
 const GROUP_ICONS = Object.freeze({

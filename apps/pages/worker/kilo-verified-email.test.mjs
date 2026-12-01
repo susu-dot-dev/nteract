@@ -2,6 +2,7 @@
 // the exchange's parse, a browser session's email proof, a Kilo agent
 // token's verified address and an OAuth grant made from a Kilo session.
 import assert from "node:assert/strict";
+import { consentReturn } from "../test/consent-return.mjs";
 import { test } from "node:test";
 import {
   NOTEBOOK_CLOUD_IDENTITY_PROOF_MAX_AGE_SECONDS,
@@ -275,8 +276,13 @@ test("a Kilo agent token claims Page and Project invitations to its verified add
   assert.equal(identity.credentialKind, "kilo-token");
   assert.equal(identity.verifiedEmail, address);
   await assertClaims(env, identity);
-  // Quota rules read only API-key addresses and browser or OAuth proof.
-  assert.equal(quotaEvidence(identity), null);
+  // Quota rules read verified addresses from API keys and Kilo agent tokens,
+  // as well as browser and OAuth email proofs.
+  assert.deepEqual(quotaEvidence(identity), {
+    email: address,
+    domain: "example.test",
+    key: `email:${address}`,
+  });
   // The leased account keeps the address: the next request asks Kilo nothing.
   const exchanged = kilo.exchanges().length;
   const token = kilo.mintToken(holder, {
@@ -307,6 +313,7 @@ test("a Kilo agent token without a usable verified address claims nothing", asyn
   ]) {
     const identity = await tokenIdentity(env, kilo, holder);
     assert.equal(identity.verifiedEmail, undefined);
+    assert.equal(quotaEvidence(identity), null);
     await assertClaimsNothing(env, identity);
   }
 });
@@ -359,8 +366,7 @@ test("an OAuth client approved from a Kilo session keeps the session's email pro
     }),
     env,
   );
-  assert.equal(approved.status, 303, await approved.clone().text());
-  const code = new URL(approved.headers.get("location")).searchParams.get("code");
+  const code = (await consentReturn(approved)).searchParams.get("code");
   const issued = await handleOAuth(
     new Request(`${origin}/oauth/token`, {
       method: "POST",

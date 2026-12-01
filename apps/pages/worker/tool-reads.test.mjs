@@ -5,6 +5,8 @@ import { createPageData, initializePage, projectPage, applyPageOperation } from 
 import { comment, newCommentsDoc } from "../model/comments-test-support.mjs";
 import { projectReadComments } from "../model/read-comments.mjs";
 import { blockAddress, nodeAddresses } from "../model/addresses.mjs";
+import { readTargets } from "../model/agent-presence.mjs";
+import { PageActivity } from "./page-activity.mjs";
 import { readTool } from "./tool-reads.mjs";
 import { revisionTable } from "./revisions-fixture.mjs";
 import { setSources, sourcesGenesis } from "../model/sources-doc.mjs";
@@ -36,21 +38,26 @@ const read = (doc, args = {}, op = "read_page") =>
     commentsDoc: commentsOf.get(doc),
   });
 
-test("presence is opt-in, captured before the revision is named, and counted in the read budget", async (t) => {
+test("presence is automatic when active, omitted when idle, captured before the revision is named, and counted in the read budget", async (t) => {
   const { doc, revisions } = fixture(t);
   const heads = A.getHeads(doc);
   const events = [];
-  const presence = { heads, observed_at: 123, participants: [], progress: [] };
+  const activeParticipant = {
+    heads,
+    observed_at: 123,
+    participants: [{ principal: "user:one", displayName: "One" }],
+    progress: [],
+  };
   const result = await readTool(
     doc,
     "read_page",
-    { include_content: false, include_presence: true },
+    { comments: "none" },
     {
       commentsDoc: commentsOf.get(doc),
       getPresence(captured) {
         events.push("presence");
         assert.equal(captured, doc);
-        return presence;
+        return activeParticipant;
       },
       revisions: {
         ...revisions,
@@ -62,22 +69,259 @@ test("presence is opt-in, captured before the revision is named, and counted in 
     },
   );
   assert.deepEqual(events, ["presence", "revisions"]);
-  assert.deepEqual(result.body.presence, presence);
+  assert.deepEqual(result.body.presence, activeParticipant);
   assert.deepEqual(await revisions.heads("page", result.body.revision), heads);
   assert.deepEqual(A.getHeads(doc), heads);
+
+  const activeProgress = {
+    heads,
+    observed_at: 124,
+    participants: [],
+    progress: [{ message: "Reviewing" }],
+  };
+  const withProgress = await readTool(
+    doc,
+    "read_page",
+    { page_id: doc.page_id },
+    {
+      commentsDoc: commentsOf.get(doc),
+      getPresence: () => activeProgress,
+      revisions,
+    },
+  );
+  assert.deepEqual(withProgress.body.presence, activeProgress);
+
+  const activeAgent = {
+    heads,
+    observed_at: 124,
+    participants: [],
+    progress: [],
+    agents: [{ session: "agent-1", state: "reading" }],
+  };
+  const withAgent = await readTool(
+    doc,
+    "read_page",
+    { comments: "none" },
+    {
+      commentsDoc: commentsOf.get(doc),
+      getPresence: () => activeAgent,
+      revisions,
+    },
+  );
+  assert.deepEqual(withAgent.body.presence, activeAgent);
+
+  // Outline-only reads (include_content: false) omit presence so agent quotes
+  // never leak body passages into content-free responses.
+  const outlineOnly = await readTool(
+    doc,
+    "read_page",
+    { include_content: false },
+    { commentsDoc: commentsOf.get(doc), getPresence: () => activeAgent, revisions },
+  );
+  assert.equal(outlineOnly.body.presence, undefined);
+
+  const idle = { heads, observed_at: 125, participants: [], progress: [], agents: [] };
+  const idleSelected = await readTool(
+    doc,
+    "read_page",
+    { comments: "none" },
+    { commentsDoc: commentsOf.get(doc), getPresence: () => idle, revisions },
+  );
+  assert.equal(idleSelected.body.presence, undefined);
+  const idleLegacy = await readTool(
+    doc,
+    "read_page",
+    { page_id: doc.page_id },
+    { commentsDoc: commentsOf.get(doc), getPresence: () => idle, revisions },
+  );
+  assert.equal(idleLegacy.body.presence, undefined);
+
   const tooBig = await readTool(
     doc,
     "read_page",
-    { include_content: false, include_presence: true, max_bytes: 4096 },
+    { comments: "none", max_bytes: 4096 },
     {
-      getPresence: () => ({ progress: [{ message: "x".repeat(10000) }] }),
+      getPresence: () => ({ participants: [], progress: [{ message: "x".repeat(10000) }] }),
       revisions,
     },
   );
   assert.equal(tooBig.status, 413);
   assert.equal(tooBig.body.presence, undefined);
-  assert.equal((await read(doc, { include_presence: "yes" })).status, 400);
-  assert.equal((await read(doc, { include_presence: false })).body.presence, undefined);
+  assert.equal((await read(doc, { include_presence: true })).status, 400);
+  assert.equal((await read(doc, { include_presence: false })).status, 400);
+});
+
+test("presence quotes a passage only where the same read returns its block whole", async (t) => {
+  const initial = A.change(
+    A.from(createPageData({ pageId: "presence-fixture", title: "Presence fixture" })),
+    (draft) => initializePage(draft, "# First\n\nKeep this passage."),
+  );
+  const firstKey = Object.keys(initial.blocks)[0];
+  const doc = A.change(initial, (draft) => {
+    applyPageOperation(draft, {
+      operation: "edit_page",
+      arguments: {
+        operations: [
+          {
+            op: "insert_markdown",
+            after_node_id: blockAddress(draft, firstKey),
+            markdown: "Other content.",
+          },
+        ],
+      },
+    });
+  });
+  t.after(() => A.free(doc));
+  const heads = A.getHeads(doc);
+  const secondKey = Object.keys(doc.blocks).find((key) => key !== firstKey);
+  const [first, second] = [firstKey, secondKey].map((key) => blockAddress(doc, key));
+
+  const person = { principal: "user:one", displayName: "One", driver: "Browser" };
+  const agent = {
+    ...person,
+    driver: "Agent",
+    actor: { id: "agent-1" },
+    namespace: "user",
+    credentialKind: "api-key",
+    canWrite: true,
+    expiresAt: 120_000,
+  };
+  const activity = new PageActivity({
+    pageId: doc.page_id,
+    access: () => ({ canRead: true, canWrite: true, generation: 1 }),
+    profiles: () => ({ browser: person }),
+    now: () => 1000,
+  });
+  const options = {
+    revisions: revisionTable(),
+    commentsDoc: newCommentsDoc(),
+    getPresence: (captured) => activity.read(captured),
+  };
+  const body = async (args = {}) => {
+    const result = await readTool(doc, "read_page", { page_id: doc.page_id, ...args }, options);
+    assert.equal(result.status, 200);
+    return result.body;
+  };
+
+  // A person's selection in the first block, a progress target in the second,
+  // and an agent's reading marker over the whole first block.
+  const path = ["blocks", firstKey, "richText"];
+  const at = doc.blocks[firstKey].richText.indexOf("Keep this passage");
+  activity.receive({
+    senderId: "browser",
+    message: {
+      kind: "selection",
+      value: {
+        block_id: firstKey,
+        start: A.getCursor(doc, path, at),
+        end: A.getCursor(doc, path, at + "Keep this passage".length),
+        backward: false,
+        heads,
+      },
+    },
+  });
+  activity.report(
+    doc,
+    agent,
+    {
+      page_id: doc.page_id,
+      message: "Reviewing",
+      targets: [{ node_id: second, match_text: "Other content" }],
+    },
+    heads,
+  );
+  const selected = { node_ids: [first] };
+  const marker = readTargets(doc, selected, await body(selected));
+  assert.equal(
+    activity.agentEvent(
+      agent,
+      "read",
+      marker.map((target) => ({ ...target, heads })),
+    ),
+    true,
+  );
+
+  const passages = ({ participants, progress, agents }) => [
+    participants[0].selection,
+    progress[0].targets[0],
+    agents[0].targets[0],
+  ];
+  const quotes = (read) => passages(read.presence).map((passage) => passage.quote);
+  // The roster itself, as read_page_presence returns it, quotes every passage.
+  const roster = passages(activity.read(doc));
+  const [selection, target, reading] = roster.map((passage) => passage.quote);
+  assert.deepEqual(
+    [selection, target, reading],
+    ["Keep this passage", "Other content", "First\nKeep this passage."],
+  );
+
+  // A read of the whole Page returns every block, so every quote.
+  assert.deepEqual(quotes(await body()), [selection, target, reading]);
+  assert.deepEqual(quotes(await body({ comments: "none" })), [selection, target, reading]);
+
+  // A read without content has no presence, so none of the Page's text.
+  const outline = await body({ include_content: false });
+  assert.equal(outline.presence, undefined);
+  assert.doesNotMatch(JSON.stringify(outline), /Keep this passage|Other content/);
+
+  // A read of some blocks quotes the passages in those blocks. The others
+  // keep where they are and lose only their text.
+  assert.deepEqual(quotes(await body({ node_ids: [first] })), [selection, undefined, reading]);
+  const other = await body({ node_ids: [second] });
+  assert.deepEqual(quotes(other), [undefined, target, undefined]);
+  const located = ({ quote: _quote, ...passage }) => passage;
+  assert.deepEqual(passages(other.presence), [located(roster[0]), roster[1], located(roster[2])]);
+  assert.deepEqual(
+    passages(other.presence).map(({ node_id, status }) => [node_id, status]),
+    [
+      [first, "attached"],
+      [second, "attached"],
+      [first, "attached"],
+    ],
+  );
+
+  // A section or search read returns its blocks in part, so it quotes nothing.
+  for (const selector of [{ section: "First" }, { search: ["Keep this"] }]) {
+    const partial = await body(selector);
+    assert.ok(partial.blocks.length > 0);
+    assert.ok(partial.blocks.every((block) => block.partial));
+    assert.match(JSON.stringify(partial.blocks), /Keep this passage/);
+    assert.deepEqual(quotes(partial), [undefined, undefined, undefined]);
+  }
+
+  // A node is read as `nodes`, never as a whole block, so naming one quotes
+  // nothing; beside a named block, only that block's passages are quoted.
+  const [heading] = nodeAddresses(doc, firstKey);
+  const node = await body({ node_ids: [heading] });
+  assert.deepEqual(node.blocks, []);
+  assert.deepEqual(
+    node.nodes.map((entry) => entry.node_id),
+    [heading],
+  );
+  assert.deepEqual(quotes(node), [undefined, undefined, undefined]);
+  assert.deepEqual(quotes(await body({ node_ids: [heading, second] })), [
+    undefined,
+    target,
+    undefined,
+  ]);
+
+  // A read over its budget is refused without presence.
+  const refused = await readTool(
+    doc,
+    "read_page",
+    { page_id: doc.page_id, comments: "none", max_bytes: 4096 },
+    {
+      ...options,
+      getPresence: (captured) => ({
+        ...activity.read(captured),
+        progress: Array.from({ length: 40 }, () => activity.read(captured).progress[0]),
+      }),
+    },
+  );
+  assert.equal(refused.status, 413);
+  assert.equal(refused.body.code, "read_budget_exceeded");
+  assert.equal(refused.body.presence, undefined);
+  assert.doesNotMatch(JSON.stringify(refused.body), /Keep this passage|Other content/);
 });
 
 test("a read with only page_id returns every block and thread by id; explicit body reads exclude comments and keep the revision", async (t) => {

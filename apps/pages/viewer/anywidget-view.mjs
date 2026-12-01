@@ -21,6 +21,7 @@ import {
   toArray,
 } from "rxjs";
 import { checkViewSpec } from "../shared/view-spec.mjs";
+import { VEGA_CHART_LIBRARY } from "../shared/widget-imports.mjs";
 import {
   MODULE_MEDIA_TYPE,
   OUTPUT_MAX_TOTAL_BYTES,
@@ -31,6 +32,7 @@ import { viewDependencies } from "../shared/view-dependencies.mjs";
 import { fetchOutputAsset } from "./output-assets.mjs";
 import { mountModuleOutput, readHostContext } from "@nteract/output-frame";
 import { hostLibraryRevision, libraryMap$ } from "./library-catalog.mjs";
+import { embedDiscussion } from "./embed-discussion.mjs";
 import { themeStore } from "./theme.mjs";
 
 // How many of a view's inputs load at once while it mounts. This bounds the
@@ -150,12 +152,25 @@ export function mount(
         origin: libraryOrigin,
         current: hostLibraryRevision(),
       }),
+    comments = null,
   },
 ) {
   const doc = container.ownerDocument;
   const root = container.appendChild(doc.createElement("section"));
   root.className = "pages-anywidget-view";
-  const title = root.appendChild(doc.createElement("h3"));
+  let title;
+  if (comments) {
+    const header = root.appendChild(doc.createElement("div"));
+    header.className = "pages-chart-header";
+    title = header.appendChild(doc.createElement("h3"));
+    const actions = header.appendChild(doc.createElement("div"));
+    actions.className = "wordgard-diagram-actions";
+    actions.setAttribute("role", "group");
+    actions.setAttribute("aria-label", "View actions");
+    embedDiscussion(actions, "view", comments);
+  } else {
+    title = root.appendChild(doc.createElement("h3"));
+  }
   const message = root.appendChild(doc.createElement("p"));
   // A pointer selection in the status line belongs to the browser, including Copy.
   message.tabIndex = -1;
@@ -246,7 +261,14 @@ export function mount(
                       outcome.kind === "failed"
                         ? unavailable(outcome.message)
                         : new Observable(() => {
-                            const libraries = outcome.libraries;
+                            const filteredLibraries = outcome.libraries
+                              ? Object.entries(outcome.libraries).filter(
+                                  ([name]) => name !== VEGA_CHART_LIBRARY,
+                                )
+                              : [];
+                            const libraries = filteredLibraries.length
+                              ? Object.fromEntries(filteredLibraries)
+                              : undefined;
                             const controller = new AbortController();
                             let changes;
                             // Presentation changes do not change code/input identity.
@@ -428,9 +450,10 @@ export function mount(
                                     assets,
                                     ...(Object.keys(imports).length && { imports }),
                                     ...(libraries && { libraries }),
-                                    ...(outcome.integrity && {
-                                      libraryIntegrity: outcome.integrity,
-                                    }),
+                                    ...(libraries &&
+                                      outcome.integrity && {
+                                        libraryIntegrity: outcome.integrity,
+                                      }),
                                   },
                                   {
                                     files,

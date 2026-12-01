@@ -1016,3 +1016,84 @@ for (const [name, answers] of [
     assert.deepEqual(asked.slice(before), [manifestUrl(pinnedRevision)]);
     assert.deepEqual(mounts[0].payload.libraries, d3At(pinnedRevision, "d3.js"));
   });
+
+test("interactive views mount View comments gated on comment access", (t) => {
+  const { window } = new JSDOM("<!doctype html><html><body></body></html>", {
+    url: "https://pages.example/p/1",
+  });
+  t.after(() => window.close());
+  const container = window.document.body.appendChild(window.document.createElement("div"));
+  const sources = new PageSourceStore({
+    pageId: PAGE,
+    doc$: new BehaviorSubject(sourcesDoc),
+    request: async () => new Response(null, { status: 404 }),
+  });
+  let allowed = false,
+    count = 2,
+    shown = 0,
+    opened = 0;
+  const view = mount(container, {
+    view$: new BehaviorSubject({ status: "loading" }),
+    sources,
+    frameUrl: FRAME,
+    comments: {
+      allowed: () => allowed,
+      count: () => count,
+      show: () => shown++,
+      open: () => opened++,
+    },
+  });
+  t.after(() => view.destroy());
+  const group = container.querySelector(".embed-discussion");
+  const counter = container.querySelector("[data-view-threads]");
+  const add = container.querySelector("[data-view-comment]");
+  assert.equal(group.getAttribute("aria-label"), "View comments");
+  assert.equal(add.hidden, true);
+  assert.equal(counter.hidden, true);
+  assert.equal(group.hidden, true);
+  counter.click();
+  add.click();
+  assert.equal(shown, 0);
+  assert.equal(opened, 0);
+  allowed = true;
+  add.dispatchEvent(new window.Event("pages-comment-access"));
+  assert.equal(group.hidden, false);
+  assert.equal(add.hidden, false);
+  assert.equal(counter.hidden, false);
+  assert.equal(counter.textContent, "2");
+  counter.click();
+  add.click();
+  assert.equal(shown, 1);
+  assert.equal(opened, 1);
+});
+
+test("user module views exclude the internal @nteract/vega-chart catalog entry", async (t) => {
+  const { VEGA_CHART_LIBRARY } = await import("../shared/widget-imports.mjs");
+  const bothManifest = JSON.stringify({
+    imports: { d3: "d3.js", [VEGA_CHART_LIBRARY]: "nteract-vega-chart.js" },
+    files: { "d3.js": "1".repeat(64), "nteract-vega-chart.js": "2".repeat(64) },
+  });
+  const bothRev = await sha256(encoder.encode(bothManifest));
+  const both = mountWithLibraries(t, viewRecord(null, "plot"), {
+    current: bothRev,
+    answers: [new Response(bothManifest, { status: 200 })],
+  });
+  await until(() => both.mounts.length === 1, "view with d3 + vega catalog never mounted");
+  assert.deepEqual(both.mounts[0].payload.libraries, {
+    d3: `${ORIGIN}/catalog/${bothRev}/d3.js`,
+  });
+  assert.ok(both.mounts[0].payload.libraryIntegrity);
+
+  const vegaOnlyManifest = JSON.stringify({
+    imports: { [VEGA_CHART_LIBRARY]: "nteract-vega-chart.js" },
+    files: { "nteract-vega-chart.js": "2".repeat(64) },
+  });
+  const vegaOnlyRev = await sha256(encoder.encode(vegaOnlyManifest));
+  const vegaOnly = mountWithLibraries(t, viewRecord(null, "plot"), {
+    current: vegaOnlyRev,
+    answers: [new Response(vegaOnlyManifest, { status: 200 })],
+  });
+  await until(() => vegaOnly.mounts.length === 1, "view with vega-only catalog never mounted");
+  assert.equal(vegaOnly.mounts[0].payload.libraries, undefined);
+  assert.equal(vegaOnly.mounts[0].payload.libraryIntegrity, undefined);
+});

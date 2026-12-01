@@ -1,4 +1,6 @@
-use nteract_markdown_engine::{error_to_json, project_markdown, render_plan_json};
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
+use nteract_markdown_engine::error_to_json;
 use std::sync::Mutex;
 
 static LAST_OUTPUT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
@@ -39,7 +41,7 @@ pub unsafe extern "C" fn nteract_markdown_project(pointer: *const u8, len: usize
         Ok(source) => project_to_json(source),
         Err(error) => error_to_json(&format!("source was not valid UTF-8: {error}"), "rust-wasm"),
     };
-    let mut output = LAST_OUTPUT.lock().expect("wasm output lock poisoned");
+    let mut output = LAST_OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
     *output = json.into_bytes();
     output.len()
 }
@@ -48,20 +50,17 @@ pub unsafe extern "C" fn nteract_markdown_project(pointer: *const u8, len: usize
 pub extern "C" fn nteract_markdown_result_ptr() -> *const u8 {
     LAST_OUTPUT
         .lock()
-        .expect("wasm output lock poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .as_ptr()
 }
 
 #[no_mangle]
 pub extern "C" fn nteract_markdown_result_len() -> usize {
-    LAST_OUTPUT.lock().expect("wasm output lock poisoned").len()
+    LAST_OUTPUT.lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
 pub fn project_to_json(source: &str) -> String {
-    match project_markdown(source) {
-        Ok(plan) => render_plan_json(&plan, source, "rust-wasm"),
-        Err(error) => error_to_json(&error.to_string(), "rust-wasm"),
-    }
+    nteract_markdown_engine::project_to_json(source, "rust-wasm")
 }
 
 #[cfg(test)]

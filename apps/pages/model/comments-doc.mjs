@@ -36,7 +36,7 @@ import * as A from "@automerge/automerge/slim";
  * A thread is the shape a thread had inside the Page document, unchanged, so
  * the migration copies it whole and every reader projects it the same way.
  * `CommentAnchor` is `{ kind: "block", blockId }` or `{ kind: "selection",
- * anchor: Endpoint, head: Endpoint }` with `Endpoint = { blockId,
+ * anchor: Endpoint, head: Endpoint, quote?: string }` with `Endpoint = { blockId,
  * textObjectId, relativePositionBase64 }`. Anchors resolve against the Page
  * document; the comments document never names a host or an origin.
  *
@@ -70,6 +70,8 @@ export const THREAD_STATUSES = Object.freeze(["open", "resolved"]);
  * without it would write comments into the Page document, so it opens the
  * Page read-only and the host refuses its writes. */
 export const COMMENTS_FEATURE = "comments-doc";
+export const COMMENT_QUOTE_FEATURE = "comment-quote";
+export const COMMENT_QUOTE_LENGTH = 320;
 /** The schema feature the comments document carries once a message author
  * holds `actor`. */
 export const COMMENT_AGENT_FEATURE = "comment-agent";

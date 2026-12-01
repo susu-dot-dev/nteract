@@ -259,7 +259,7 @@ test("/connect carries link-preview tags that name the configured origin", async
   assert.equal(dom.head.querySelectorAll('meta[name="description"]').length, 1);
 });
 
-test("authsu setup and the agent guide describe this Susu account and its sharing options", async () => {
+test("authsu setup and the agent guide describe this Pages account and its sharing options", async () => {
   const deployment = {
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
     PAGES_AUTHSU_URL: "https://auth.example.org",
@@ -273,14 +273,11 @@ test("authsu setup and the agent guide describe this Susu account and its sharin
   for (const text of [dom.body.textContent, instructions]) {
     assert.match(text, /OAuth/);
     assert.match(text, /kilo mcp auth pages/);
-    // People know authsu as Susu, so that is the name copy uses; "authsu" means
-    // nothing to them.
     assert.doesNotMatch(
       text,
-      /Anaconda|authsu account|Kilo account|Kilo agent token|use an API key/i,
+      /Anaconda|Susu account|authsu account|Kilo account|Kilo agent token|use an API key/i,
     );
   }
-  assert.match(instructions, /signs people and agents in with Susu\s+accounts/);
   assert.match(instructions, /Email invitations cannot be claimed here/);
   assert.match(instructions, /your organization appears under Link access/);
   assert.doesNotMatch(instructions, /email is the sharing entry point/);

@@ -45,12 +45,6 @@ export function threadTitle(markdown) {
   return { title: ellipsis(sentence.replace(/\.$/, ""), TITLE_MAX), lead: false };
 }
 
-/** Whether a message body is long enough to clamp behind Show more. */
-export function isLongBody(markdown, { characters = 320, lines = 5 } = {}) {
-  const source = String(markdown ?? "");
-  return source.length > characters || source.split("\n").filter(Boolean).length > lines;
-}
-
 const firstName = (name) => name.split(/\s+/)[0] || name;
 
 export function initials(name) {
@@ -97,10 +91,20 @@ export function attribution(author) {
   };
 }
 
+/** The byline's words for an attribution: the name, and "for Kyle" when an
+ * agent wrote it. Every byline (the panel's, the inbox row's, the text one)
+ * takes its words from here. */
+export function bylineParts(who) {
+  return {
+    name: who.name,
+    onBehalf: who.agent ? `for ${who.onBehalfOf}` : null,
+  };
+}
+
 /** The byline as text: "Ada", or "Agent 019e2a for Kyle". */
 export function bylineText(author) {
-  const who = attribution(author);
-  return [who.name, who.agent && `for ${who.onBehalfOf}`].filter(Boolean).join(" ");
+  const { name, onBehalf } = bylineParts(attribution(author));
+  return [name, onBehalf].filter(Boolean).join(" ");
 }
 
 /** "now", "12m", "3h", "4d", then a short date. */

@@ -319,6 +319,13 @@ export class SyncHost {
     });
   }
 
+  /** Resolves once the work queued for `id` so far has run: every frame
+   * handed over before the call is applied or refused, and its `change`
+   * listeners have run. Never rejects; an unknown `id` resolves at once. */
+  async settled(id) {
+    await this.#docs.get(id)?.queue;
+  }
+
   /** Heads of the last durable commit (what /api/saved reports). */
   async durableHeads(id) {
     const doc = this.#docs.get(id);
@@ -812,14 +819,14 @@ export class SyncHost {
     } catch (error) {
       // Only trusted attempts may be replayed without browser authorization.
       // Keep our own bytes: callers can journal or modify error.changes.
-      if (!(error instanceof Error)) error = new Error(String(error), { cause: error });
+      const err = error instanceof Error ? error : new Error(String(error), { cause: error });
       if (conn.trusted) {
         const changes = fresh.map((bytes) => bytes.slice());
-        error.changes = fresh.map((bytes) => bytes.slice());
-        error.queued = true;
+        err.changes = fresh.map((bytes) => bytes.slice());
+        err.queued = true;
         doc.durability = durabilityStep(doc.durability, {
           type: "failed",
-          error,
+          error: err,
           heads: A.getHeads(next),
           changes,
           // Reaching persistence proves these exact bytes passed trusted policy.
@@ -832,7 +839,7 @@ export class SyncHost {
       // Reload history and claims before queued work can compact or extend it;
       // publishedHeads ensures an ambiguous commit is published exactly once.
       doc.reloadNeeded = true;
-      throw error;
+      throw err;
     } finally {
       for (const actor of claims.keys()) this.#reserved.delete(actor);
     }

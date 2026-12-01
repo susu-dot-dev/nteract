@@ -11,12 +11,17 @@
  * scripts call there. The REST routes take the same schema, plus REST_ARGUMENTS
  * for the operations only they call. An operation with none takes no arguments.
  */
-import { CLEAR, tools } from "../mcp.mjs";
+import { CLEAR, SEARCH_TOOL, tools } from "../mcp.mjs";
 import { SETTABLE_ATTRS } from "../model/node-registry.mjs";
 import { HttpError } from "./auth.mjs";
 
+// SEARCH_TOOL is listed only where search is on; its operation
+// takes the same arguments wherever it is called.
 const SCHEMA_ARGUMENTS = new Map(
-  tools.map((tool) => [tool.name, Object.keys(tool.inputSchema.properties ?? {})]),
+  [...tools, SEARCH_TOOL].map((tool) => [
+    tool.name,
+    Object.keys(tool.inputSchema.properties ?? {}),
+  ]),
 );
 
 /**
@@ -34,6 +39,11 @@ const browserSession = (identity) => identity?.credentialKind === "oidc";
 export const API_ARGUMENTS = Object.freeze({
   // The library grid's cards. No MCP tool describes it.
   page_cards: ["page_ids"],
+  // The comment inbox (comment-inbox-read.mjs). No MCP tool describes
+  // either operation. A mark names the account whose rows it read; another
+  // signed-in account is refused before anything is written.
+  list_comment_inbox: ["view", "after", "before", "limit"],
+  mark_comment_inbox_read: ["page_id", "marks", "through", "view", "expected_principal"],
   // A reply by thread_id; manage_page_comment's reply action takes the same.
   reply_page_comment: [
     "page_id",
@@ -52,6 +62,19 @@ export const API_ARGUMENTS = Object.freeze({
   // The share dialog's organization member picker (grant_organization_member,
   // organization-members.mjs). The MCP tool doesn't offer it yet.
   manage_project_access: ["member_id"],
+  // Presence and explicit progress leases are served over /api/tools rather
+  // than the MCP tool catalog.
+  read_page_presence: ["page_id", "project_id"],
+  report_page_progress: [
+    "page_id",
+    "project_id",
+    "progress_id",
+    "lease_token",
+    "message",
+    "targets",
+    "revision",
+    "clear",
+  ],
 });
 
 /** Arguments of the operations only the REST routes call. */

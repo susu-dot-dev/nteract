@@ -358,7 +358,6 @@ nteract/nteract
 │   ├── kernel-launch/     # Shared kernel launching API
 │   ├── kernel-env/        # Environment progress reporting
 │   ├── runt-mcp/          # Rust-native MCP server
-│   ├── runt-trust/        # Notebook trust extraction
 │   ├── runt-workspace/    # Workspace detection utilities
 │   ├── runtimed-client/   # Shared client library for daemon
 │   ├── repr-llm/          # LLM-friendly text summaries of visualizations
@@ -382,7 +381,7 @@ nteract/nteract
 Choose the workflow for the project you're changing:
 
 - **Notebooks and runtime:** use the prerequisites and `cargo xtask` commands below.
-- **Pages:** use its [npm workspace setup and tests](apps/pages/README.md#run-locally).
+- **Pages:** use its [setup and tests](apps/pages/README.md#run-locally). It is a package in the root pnpm workspace.
 - **Sift:** use its [standalone development guide](packages/sift/README.md#quick-start).
 
 ### Prerequisites

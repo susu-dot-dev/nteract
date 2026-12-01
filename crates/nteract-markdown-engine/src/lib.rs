@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
 use markdown::mdast;
 use markdown::unist::Position;
 use markdown::{Constructs, ParseOptions};
@@ -5,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 mod render_json;
 
-pub use render_json::{error_to_json, render_plan_json};
+pub use render_json::{error_to_json, project_to_json, render_plan_json};
 
 const DEFAULT_WIDTH: usize = 720;
 const AVG_CHAR_WIDTH: usize = 8;

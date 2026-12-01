@@ -62,11 +62,13 @@ import {
   KiloUnavailable,
 } from "./kilo-exchange.mjs";
 import { html } from "./oauth.mjs";
+import { safeReturnTo } from "./http-safety.mjs";
 
 const BINDING_COOKIE = "__Host-pages_kilo_handoff";
 const LOGIN_PATH = "/api/auth/login";
 // How long a person has to get through Kilo's page, sign-in included.
 const HANDOFF_SECONDS = 600;
+const INLINE_CLEANUP_LIMIT = 100;
 // How long a session lasts before the browser signs in again.
 const SESSION_SECONDS = 8 * 60 * 60;
 const MAX_CODE_LENGTH = 2048;
@@ -86,10 +88,33 @@ const MIGRATIONS = Object.freeze([
       )`,
     ]),
   }),
+  Object.freeze({
+    version: 2,
+    name: "handoffs_expiry_index",
+    statements: Object.freeze([
+      "CREATE INDEX IF NOT EXISTS kilo_handoffs_expiry ON kilo_handoffs(expires_at)",
+    ]),
+  }),
 ]);
 const ready = isolateSetup((db) =>
   migrateSchema(db, { table: "kilo_handoff_schema", migrations: MIGRATIONS }),
 );
+
+/** Deletes at most `limit` expired handoff rows. `now` is in seconds, like expires_at. */
+export async function deleteExpiredKiloHandoffs(env, { now, limit }) {
+  if (!Number.isSafeInteger(now) || now < 0) throw new Error("Invalid handoff cleanup time");
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000)
+    throw new Error("Invalid handoff cleanup limit");
+  if (!env.DB) throw new Error("Kilo handoff cleanup requires database storage");
+  await ready(env.DB);
+  const result = await env.DB.prepare(
+    `DELETE FROM kilo_handoffs WHERE state_hash IN
+    (SELECT state_hash FROM kilo_handoffs WHERE expires_at <= ? ORDER BY expires_at LIMIT ?)`,
+  )
+    .bind(now, limit)
+    .run();
+  return result.meta?.changes ?? 0;
+}
 
 /** The provider `serverOidcSessionStatus` needs for a deployment that signs
  * in with Kilo, or undefined when this one doesn't. A Kilo session can't be
@@ -108,28 +133,6 @@ const noStore = (response) => {
   response.headers.set("Cache-Control", "no-store");
   return response;
 };
-
-/** A same-origin path to land on after sign-in, or `/`. The URL parser decides
- * what the browser would open, so a value it reads as another origin, such as
- * one hiding a second slash behind a tab, is refused. So is one whose
- * normalized path starts with two slashes, as `/a/..//host` does: handed back
- * to a browser, that path is another origin. */
-function safeReturnTo(value, origin) {
-  if (typeof value !== "string" || !value.startsWith("/") || /[\\\t\r\n]/.test(value)) return "/";
-  let url;
-  try {
-    url = new URL(value, origin);
-  } catch {
-    return "/";
-  }
-  if (
-    url.origin !== origin ||
-    url.pathname.startsWith("//") ||
-    url.pathname.startsWith("/api/auth/")
-  )
-    return "/";
-  return url.pathname + url.search + url.hash;
-}
 
 /** The secret this browser's binding cookie holds, or null. Two cookies of
  * the name, or a value that isn't a binding, hold nothing. */
@@ -153,7 +156,10 @@ async function beginHandoff(request, env, config) {
   const binding = bindingOf(request) ?? randomSecret();
   const now = Math.floor(Date.now() / 1000);
   await env.DB.batch([
-    env.DB.prepare("DELETE FROM kilo_handoffs WHERE expires_at <= ?").bind(now),
+    env.DB.prepare(
+      `DELETE FROM kilo_handoffs WHERE state_hash IN
+      (SELECT state_hash FROM kilo_handoffs WHERE expires_at <= ? ORDER BY expires_at LIMIT ?)`,
+    ).bind(now, INLINE_CLEANUP_LIMIT),
     env.DB.prepare(
       "INSERT INTO kilo_handoffs (state_hash, binding_hash, return_to, expires_at) VALUES (?, ?, ?, ?)",
     ).bind(await secretHash(state), await secretHash(binding), returnTo, now + HANDOFF_SECONDS),

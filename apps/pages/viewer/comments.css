@@ -218,17 +218,11 @@ button.anchor-chip:hover {
 .message-body {
   position: relative;
 }
-.message-body-clamped {
-  max-height: calc(1.5em * 4 + 0.65rem);
-  overflow: hidden;
-  -webkit-mask-image: linear-gradient(to bottom, #000 60%, transparent);
-  mask-image: linear-gradient(to bottom, #000 60%, transparent);
-}
 .comments .message p {
   margin: 0.1rem 0 0.4rem;
   line-height: 1.5;
 }
-.comments .message-more {
+.comments .message-edit {
   display: inline-flex;
   align-items: center;
   gap: 0.2rem;
@@ -411,7 +405,7 @@ button.anchor-chip:hover {
     height: 40px;
     margin-top: -8px;
   }
-  .comments .message-more,
+  .comments .message-edit,
   .anchor-chip {
     min-height: 32px;
   }
@@ -877,6 +871,95 @@ button.anchor-chip:hover {
   font-weight: 500;
   color: var(--foreground);
 }
+/* The comment inbox (/inbox, Inbox.jsx): the panel's filters and thread
+   rows across Pages, under one heading per Page. An unread row carries a dot
+   in the anchor color beside its time. */
+.inbox-view .inbox-filters {
+  max-width: 24rem;
+  padding: 0;
+  margin: 0 0 1rem;
+}
+.inbox-view .comments-filter {
+  height: 32px;
+  font-size: 0.82rem;
+}
+.inbox-notice,
+.inbox-failed {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.75rem;
+  margin: 0 0 1rem;
+  font-size: 0.85rem;
+  color: var(--muted-foreground);
+}
+.inbox-failed {
+  color: var(--foreground);
+}
+.inbox-group {
+  margin: 0 0 1.25rem;
+}
+.inbox-group-heading {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+  padding: 6px 10px 5px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  letter-spacing: 0;
+  white-space: nowrap;
+}
+.inbox-group-heading a {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--muted-foreground);
+  text-decoration: none;
+}
+.inbox-group-heading a:hover {
+  color: var(--foreground);
+  text-decoration: underline;
+}
+.inbox-group-heading::after {
+  content: "";
+  flex: 1;
+  min-width: 1rem;
+  height: 1px;
+  background: var(--line);
+}
+.inbox-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.inbox-row {
+  color: var(--foreground);
+}
+.inbox-row-unread .thread-row-title {
+  font-weight: 700;
+}
+.inbox-unread-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--comment-anchor-line);
+}
+.inbox-row-author {
+  font-weight: 500;
+  color: var(--foreground);
+}
+.inbox-row .thread-state {
+  flex: none;
+  font-size: 0.72rem;
+  color: var(--muted-foreground);
+}
+.inbox-more-threads {
+  margin: 4px 10px 0 47px;
+  font-size: 0.75rem;
+  color: var(--muted-foreground);
+}
 .comments-keys,
 .review-keys {
   display: flex;
@@ -926,6 +1009,7 @@ button.anchor-chip:hover {
   outline: none;
 }
 .thread-view-scroll {
+  overscroll-behavior: contain;
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -1220,6 +1304,7 @@ button.anchor-chip:hover {
   flex: 1;
   min-height: 0;
   display: grid;
+  grid-template-rows: minmax(0, 1fr);
   grid-template-columns: minmax(240px, 300px) minmax(0, 1fr) minmax(360px, 440px);
 }
 .review-navigator,
@@ -1381,7 +1466,8 @@ button.anchor-chip:hover {
 @media (max-width: 900px) {
   .comments.comments-review[open],
   .document.with-comments > .comments.comments-review[open] {
-    inset: auto 0 0 0;
+    inset: auto 0 var(--vv-bottom, 0px);
+    height: min(78dvh, 680px, var(--vv-height, 100dvh));
   }
   .review-grid {
     grid-template-columns: minmax(0, 1fr);
@@ -1394,7 +1480,7 @@ button.anchor-chip:hover {
 }
 /* The middle column already shows the passage in its Page. */
 @media (min-width: 1201px) {
-  .review-conversation .thread-passage {
+  .review-conversation .thread-passage:not(.thread-passage-detached) {
     display: none;
   }
 }
@@ -1479,6 +1565,12 @@ button.anchor-chip:hover {
   );
 }
 
+.document-copy :is(.pages-image-node, .wordgard-view-node).copy-passage,
+.passage-snippet :is(.pages-image-node, .wordgard-view-node).copy-passage {
+  background: transparent;
+  border-bottom: 0;
+}
+
 /* WebKit collapses the flex panes in an auto-height modal dialog. Keep
    the thread list and its reply form inside the visible viewport. */
 .comments.comments-sheet[open] {
@@ -1524,4 +1616,17 @@ body:has(.mobile-bar) :is(.reading-comment-action, .selection-comment-action) {
   margin: 0 0 0.6rem;
   max-height: 3.75em;
   overflow-wrap: anywhere;
+}
+
+.message-edit-dialog {
+  width: min(32rem, calc(100vw - 2rem));
+  max-height: 85dvh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  margin: auto;
+  padding: 1rem;
+  border: 1px solid var(--border);
+  border-radius: 0.75rem;
+  background: var(--surface);
+  color: var(--foreground);
 }

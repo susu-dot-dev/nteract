@@ -1,4 +1,5 @@
-import { pagesPublicOrigin } from "./agent-guide.mjs";
+import { metadataEgressConfigured } from "./worker/oauth-clients.mjs";
+import { pagesPublicOrigin } from "./shared/public-origin.mjs";
 import { identityProvider } from "./identity-provider.mjs";
 import { OAUTH_REFRESH_REUSE_SECONDS } from "./shared/oauth-grant.mjs";
 import {
@@ -54,7 +55,7 @@ export const INSTRUCTIONS_SOURCE_NOTE = `<p class="setup-note" id="instructions-
 // An agent is named by its credential, not by anything a client sends: see
 // "Who acted" in the agent guide. There are no label headers to set up.
 
-function apiKeyContent(setup, provider) {
+function apiKeyContent(setup, provider, metadataEnabled) {
   const key = provider.apiKey;
   return {
     intro: `<p>Coding agents, CLIs, and scripts connect with an ${key.name}. ChatGPT and other interactive cloud clients sign in with OAuth. Your agent can prepare the settings while you create a key or authorize access.</p>`,
@@ -132,25 +133,27 @@ function apiKeyContent(setup, provider) {
     <p>Follow the client's sign-in link, check your Pages account and permissions, then approve access. You don't need to create or transfer an API key.</p>
     <p>Access tokens last 10 minutes. Each refresh token is replaced on use. The client refreshes on its next request, so nothing has to run in the background. The connection ends 30 days after you approve it, however often it refreshes. After that, authorize again.</p>
     <p><strong>Several processes can share one OAuth connection.</strong> Kilo Desktop, the CLI, and your worktrees use the same stored tokens, and when two of them refresh in the same moment each gets its own. Don't copy the stored tokens to another machine. A refresh token used more than ${OAUTH_REFRESH_REUSE_SECONDS} seconds after another process spent it is treated as replayed, and Pages revokes the whole connection. For unattended work, use an API key: nothing has to refresh it.</p>
-    <p class="setup-note">This deployment supports the ChatGPT OAuth client. Client metadata and permissions are discovered automatically. If your client asks for manual details or reports a different callback, follow the <a href="/llms.txt">agent guide</a>. Other OAuth clients need deployment support.</p>
+    <p class="setup-note">${metadataEnabled ? 'This deployment supports the ChatGPT OAuth client. Client metadata and permissions are discovered automatically. If your client asks for manual details or reports a different callback, follow the <a href="/llms.txt">agent guide</a>. Other OAuth clients need deployment support.' : 'This deployment supports the configured ChatGPT OAuth client (enter client ID <code>pages-chatgpt</code> and leave the client secret empty). Client metadata discovery is disabled on this server, so other OAuth clients must be configured on the deployment. If your client asks for manual details or reports a different callback, follow the <a href="/llms.txt">agent guide</a>.'}</p>
     <details class="setup-details" id="kilo-oauth"><summary>Kilo with OAuth</summary>
       <p>OAuth fits Kilo when you don't want to manage a key. Kilo Desktop, the CLI, and your worktrees share one connection. It ends after 30 days and you authorize again; the API-key recipe above has no such limit.</p>
       <p>Merge into <code>~/.config/kilo/kilo.jsonc</code> (or your customized XDG config directory), preserving other settings.</p>
-      <pre class="setup-value"><code id="kilo-config">${escapeHtml(kiloConfig(setup.origin))}</code></pre>
+      <pre class="setup-value"><code id="kilo-config">${escapeHtml(kiloConfig(setup.origin, metadataEnabled))}</code></pre>
       <button type="button" class="setup-copy" data-copy="kilo-config" data-copy-message="Kilo OAuth config copied. Merge it into global config, then run kilo mcp auth pages." hidden>Copy Kilo config</button>
       <p>For an existing Pages connection, remove its <code>Authorization</code> header and replace <code>oauth: false</code> with the OAuth settings above. Leave the old key file alone; other clients may use it.</p>
       <pre class="setup-value"><code id="kilo-login">kilo mcp auth pages</code></pre>
       <button type="button" class="setup-copy" data-copy="kilo-login" data-copy-message="Login command copied. Run it and follow the browser sign-in link." hidden>Copy login command</button>
       <p>Complete the browser sign-in and approve access. Reload the Pages server or restart Kilo Desktop, then ask it to list your Pages. If it later needs authorization, run the login command again.</p>
-      <p class="setup-note">Use the configured client ID shown above; no client secret or API key is needed. <a href="/llms.txt">Full recipe and troubleshooting</a></p>
+      <p class="setup-note">${metadataEnabled ? "Omit clientId and clientSecret. Kilo supplies its published identity." : "Use the fixed client ID shown above and omit clientSecret."} <a href="/llms.txt">Full recipe and troubleshooting</a></p>
     </details>
   </section>`,
   };
 }
 
 // The page for a provider with no API keys. Every client connects by OAuth.
-function oauthOnlyContent(setup, provider) {
-  const otherClientsParagraph = `<p>Add a remote MCP server using <strong>Streamable HTTP</strong> and the server URL above, and choose OAuth. A client whose client ID is the https URL of its client ID metadata document can connect. Pages reads the document after you sign in and accepts only a callback it lists. A client that offers only dynamic client registration cannot connect, because Pages has no registration endpoint.</p>`;
+function oauthOnlyContent(setup, metadataEnabled) {
+  const otherClientsParagraph = metadataEnabled
+    ? `<p>Add a remote MCP server using <strong>Streamable HTTP</strong> and the server URL above, and choose OAuth. A client whose client ID is the https URL of its client ID metadata document can connect. Pages reads the document after you sign in and accepts only a callback it lists. A client that offers only dynamic client registration cannot connect, because Pages has no registration endpoint.</p>`
+    : `<p>Client metadata discovery is disabled on this server, and Pages has no dynamic client registration endpoint. Only clients configured on this deployment (such as the Kilo recipe above) can connect by OAuth until the operator enables client metadata discovery.</p>`;
   return {
     intro: `<p>Agents sign in through OAuth. This deployment has no API keys. Your agent can prepare the settings while you authorize access.</p>`,
     sections: `  <section aria-labelledby="setup-client"><h2 id="setup-client"><span>1</span> Add the server to your client</h2>
@@ -159,16 +162,18 @@ function oauthOnlyContent(setup, provider) {
     <pre class="setup-value"><code id="mcp-endpoint">${escapeHtml(setup.endpoint)}</code></pre>
     <details class="setup-details" id="kilo"><summary>Kilo Desktop / CLI</summary>
       <p>Merge into <code>~/.config/kilo/kilo.jsonc</code>, the global config (or your customized XDG config directory), preserving other settings. This is the Desktop/CLI format. Project configs and the older VS Code extension use different rules.</p>
-      <pre class="setup-value"><code id="kilo-config">${escapeHtml(kiloConfig(setup.origin))}</code></pre>
+      <pre class="setup-value"><code id="kilo-config">${escapeHtml(kiloConfig(setup.origin, metadataEnabled))}</code></pre>
       <button type="button" class="setup-copy" data-copy="kilo-config" data-copy-message="Kilo OAuth config copied. Merge it into global config, then run kilo mcp auth pages." hidden>Copy Kilo config</button>
       <p>If you already have a Pages entry for this deployment, remove its <code>Authorization</code> header and replace its <code>oauth</code> setting with the one above. Leave any key file alone; entries for other deployments may still read it.</p>
       <p>Then sign in from your terminal:</p>
       <pre class="setup-value"><code id="kilo-login">kilo mcp auth pages</code></pre>
       <button type="button" class="setup-copy" data-copy="kilo-login" data-copy-message="Login command copied. Run it and follow the browser sign-in link." hidden>Copy login command</button>
       <p>Reload the Pages server or restart Kilo Desktop, then ask it to list your Pages. If it later needs authorization, run the login command again.</p>
-      <p class="setup-note">The configured client ID is <code>pages-kilo</code>. No client secret is needed. <a href="/llms.txt">Full recipe and troubleshooting</a></p>
+      <p class="setup-note">${metadataEnabled ? "Omit clientId and clientSecret. Kilo supplies its published identity." : "Use the fixed client ID shown above and omit clientSecret."} <a href="/llms.txt">Full recipe and troubleshooting</a></p>
     </details>
-    <details class="setup-details" id="claude"><summary>Claude (web, desktop, mobile)</summary>
+    ${
+      metadataEnabled
+        ? `<details class="setup-details" id="claude"><summary>Claude (web, desktop, mobile)</summary>
       <p>Add a custom connector with the server URL above. Leave the client ID and secret empty. In the connector dialog the defaults are right: <strong>Sign in now</strong> and <strong>Use Claude's published identity</strong>.</p>
     </details>
     <details class="setup-details" id="claude-code"><summary>Claude Code</summary>
@@ -176,9 +181,11 @@ function oauthOnlyContent(setup, provider) {
       <pre class="setup-value"><code id="claude-code-add">${escapeHtml(claudeCodeOAuthCommand(setup.origin))}</code></pre>
       <button type="button" class="setup-copy" data-copy="claude-code-add" data-copy-message="Command copied. Run it in your terminal." hidden>Copy add command</button>
       <p>Then run <code>/mcp</code> in Claude Code, choose <code>pages</code>, and authenticate in the browser.</p>
-    </details>
+    </details>`
+        : `<p class="setup-note">Claude and Claude Code require client metadata discovery, which is disabled on this deployment.</p>`
+    }
     <details class="setup-details" id="chatgpt"><summary>ChatGPT</summary>
-      <p>Add a custom MCP server in your connection settings, choose <strong>OAuth</strong>, and enter the server URL above. Client metadata and permissions are discovered automatically. If ChatGPT reports a different callback, follow the <a href="/llms.txt">agent guide</a>.</p>
+      <p>Add a custom MCP server in your connection settings, choose <strong>OAuth</strong>, and enter the server URL above. ${metadataEnabled ? "Client metadata and permissions are discovered automatically." : "Client metadata discovery is disabled on this server; enter <code>pages-chatgpt</code> as the client ID and leave the client secret empty."} If ChatGPT reports a different callback, follow the <a href="/llms.txt">agent guide</a>.</p>
     </details>
     <details class="setup-details" id="other-client"><summary>Other MCP clients</summary>
       ${otherClientsParagraph}
@@ -204,8 +211,8 @@ const CONNECT_DESCRIPTION = "Let your agent read, edit, and comment on your Page
 
 function connectPage(setup, provider, env) {
   const { intro, sections } = provider.apiKey
-    ? apiKeyContent(setup, provider)
-    : oauthOnlyContent(setup, provider);
+    ? apiKeyContent(setup, provider, metadataEgressConfigured(env))
+    : oauthOnlyContent(setup, metadataEgressConfigured(env));
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${escapeHtml(tabTitle("Connect an agent"))}</title>
@@ -216,6 +223,7 @@ ${FAVICON_LINK}<script src="${THEME_SCRIPT}"></script><link rel="stylesheet" hre
   <h1>${CONNECT_TITLE}</h1>
   <p class="setup-intro">${CONNECT_DESCRIPTION}</p>
   ${intro}
+  ${metadataEgressConfigured(env) ? "" : '<p class="setup-note">Client metadata discovery is disabled on this server. For OAuth, use a configured client such as the Kilo recipe below.</p>'}
   <details class="setup-details"><summary>Give your agent the setup steps</summary>
     <pre class="setup-value setup-prose"><code id="setup-prompt">${escapeHtml(setupPrompt(setup.origin, provider))}</code></pre>
     <button type="button" class="setup-copy" data-copy="setup-prompt" data-copy-message="Setup instructions copied. Paste them into your agent chat." hidden>Copy setup instructions</button>

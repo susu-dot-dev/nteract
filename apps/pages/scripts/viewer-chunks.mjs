@@ -60,11 +60,6 @@ export function digestHash(digest) {
 }
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
-/** The dist path the chart Worker (viewer/chart-worker.mjs) ships under: one
- * more content-hashed chunk, named from its bytes the way a shell asset is, so
- * every target admits it and staging checks its digest like any chunk. */
-export const chartWorkerChunk = (bytes) => `public/chunks/${digestHash(sha256(bytes))}.js`;
-
 /** The dist path a shell asset ships under, e.g. public/app-ABCDEFGH.js. */
 export function hashedAssetPath(name, bytes) {
   if (!VIEWER_ASSETS.includes(name)) throw new Error(`Unknown viewer asset ${name}`);
@@ -185,6 +180,7 @@ export function viewerSplit(metafile) {
 }
 
 const EDITOR_ENTRY_INPUT = "../viewer/page-editor.mjs";
+const BODY_SEARCH_ENTRY_INPUT = "../viewer/body-search-chunk.mjs";
 /**
  * The ceiling on the home route's critical path: app.js plus every chunk it
  * imports statically, in raw (uncompressed) bytes. The library at / can't
@@ -192,15 +188,20 @@ const EDITOR_ENTRY_INPUT = "../viewer/page-editor.mjs";
  * measurement: when it was last set the path was 1,171,669 bytes (1,144.2
  * KiB) raw, with the library's device cache in it, and the ceiling about 3%
  * above that. Its largest piece was the Wordgard editor chunk that
- * MarginThreads.jsx pulls in. Raise it in a change that says why.
+ * MarginThreads.jsx pulls in. The library's Inbox count and the tab's read
+ * marks for the comment inbox (comment-inbox-count.mjs,
+ * comment-inbox-marks.mjs) took it to 1,210,972 bytes; the inbox screen
+ * itself is its own chunk. Raise it in a change that says why.
  */
-export const CRITICAL_PATH_CEILING = 1_207_000;
+export const CRITICAL_PATH_CEILING = 1_215_000;
 
 /**
  * The home route's critical path, checked: the files (app.js and its static
  * chunks) and their raw size. Throws when the path holds the Page editor's
  * entry or a WASM runtime, which load only when the editor starts
- * (viewer/editor-loader.mjs), or when it grows past `ceiling`.
+ * (viewer/editor-loader.mjs), the library's body-search chunk, which loads
+ * on its first listed query (viewer/body-search-loader.mjs), or when it
+ * grows past `ceiling`.
  */
 export function criticalPath(metafile, ceiling = CRITICAL_PATH_CEILING) {
   const files = staticOutputs(metafile);
@@ -208,6 +209,10 @@ export function criticalPath(metafile, ceiling = CRITICAL_PATH_CEILING) {
     for (const input of Object.keys(metafile.outputs[file].inputs)) {
       if (input === EDITOR_ENTRY_INPUT)
         throw new Error(`app.js must load page-editor.mjs lazily; ${file} holds it statically`);
+      if (input === BODY_SEARCH_ENTRY_INPUT)
+        throw new Error(
+          `app.js must load body-search-chunk.mjs lazily; ${file} holds it statically`,
+        );
       if (WASM_RUNTIME_INPUT.test(input) || input.endsWith(".wasm"))
         throw new Error(`app.js must not reach a WASM runtime statically; ${file} holds ${input}`);
     }
@@ -228,9 +233,9 @@ const VEGA_INPUT = /node_modules\/vega[^/]*\//;
 
 /**
  * The chart chunk a view embed loads (viewer/view-chart.mjs) and its size in
- * bytes. Vega and Vega-Lite are its alone: neither app.js nor the editor
- * chunk reaches them through static imports, so a Page with no chart near
- * the viewport never downloads them.
+ * bytes. Neither app.js nor the editor chunk loads view-chart statically, and
+ * no viewer output bundles Vega (Vega runs in the output frame via the library
+ * catalog).
  */
 export function chartChunk(metafile) {
   const holding = (input) =>
@@ -244,11 +249,13 @@ export function chartChunk(metafile) {
   for (const entry of [VIEWER_ENTRY, editor])
     for (const output of staticOutputs(metafile, entry)) {
       if (output === chart) throw new Error(`${entry} must load the chart chunk lazily`);
-      const vega = Object.keys(metafile.outputs[output].inputs).find((input) =>
-        VEGA_INPUT.test(input),
-      );
-      if (vega) throw new Error(`${output} holds ${vega}; Vega belongs in the chart chunk`);
     }
+  for (const [output, info] of Object.entries(metafile.outputs)) {
+    if (output.endsWith(".map")) continue;
+    const vega = Object.keys(info.inputs).find((input) => VEGA_INPUT.test(input));
+    if (vega)
+      throw new Error(`${output} holds ${vega}; Vega belongs in the output-frame library catalog`);
+  }
   return { chunk: chart, bytes: metafile.outputs[chart].bytes, editor };
 }
 

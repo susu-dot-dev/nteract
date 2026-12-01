@@ -6,7 +6,7 @@ code and its colocated tests for exact contracts; this file maps them. The
 protected deployed service may run an earlier revision.
 
 All reads and writes go through Wordgard; ProseMirror is absent from the
-production graph. [DIRECTION.md](DIRECTION.md#what-changes-from-today) lists
+production graph. [DIRECTION.md](DIRECTION.md#open-work) lists
 what the next format and tool surface change.
 
 ## Published link previews
@@ -476,6 +476,11 @@ else replaces the screen with a Reload notice and leaves the Page unchanged.
   Insert table chooses dimensions; Table options changes rows and columns. Tab
   moves between cells and appends a row at the end. The first row is the header.
   Column resizing/moving and merged cells are not implemented.
+- **List shortcuts:** at the start of an existing paragraph, type `1. ` to
+  wrap its text in a numbered list. In a bulleted or numbered list, Tab nests
+  the current item under its preceding sibling. Shift+Tab promotes it when
+  the parent list has the same kind and the nested list ends its parent item.
+  At the outermost level, Shift+Tab moves keyboard focus out of the editor.
 - **Task lists:** use Task list or type `- [ ] ` / `- [x] `. Enter creates an
   unchecked item; an empty item returns to prose. Native list-item markers store
   checked state independently of the text, so checkbox and text edits can merge.
@@ -1314,10 +1319,10 @@ S256, resource validation, sign-in, and consent
   the Pages hostname are refused on every port so browsers never send the Pages
   session cookie there (local servers use the alternate loopback name via
   `PAGES_HOST`; see [Run locally](README.md#run-locally)). Paths containing `;`,
-  `,`, or quotes are refused so the consent page's `form-action` matches the
-  callback origin and path. The consent screen identifies the client by its
-  `client_id` host, shows the return host, and quotes the document's name as a
-  claim. Token and revocation endpoints never fetch; dynamic registration is
+  `,`, or quotes are refused. After approval or cancellation, Pages shows a
+  return link to the validated callback. The consent form posts only to Pages.
+  The consent screen identifies the client by its `client_id` host, shows the
+  return host, and quotes the document's name as a claim. Token and revocation endpoints never fetch; dynamic registration is
   disabled.
 - **Tokens, replay & scope limits:** authorization codes are single-use; access
   tokens last 10 minutes; rotating refresh tokens are bounded by an absolute
@@ -1540,8 +1545,16 @@ sockets whose attachment fits within 1,900 bytes use Durable Object WebSocket
 hibernation (`ctx.acceptWebSocket` and `alarm()`) when supported by the host
 runtime, keeping only non-secret policy fields and HMAC-derived `{ kid, id }`
 lookup entries in each socket attachment ([hibernation.mjs](worker/hibernation.mjs));
-non-OIDC credentials (API keys, OAuth, Kilo tokens) and oversized attachments stay
-on the resident path. A single Page alarm drives browser dwell ticks (`page.read` /
+non-OIDC credentials (API keys, OAuth, Kilo tokens) and attachments that don't fit
+when the socket is accepted stay on the resident path. A socket joins up to 13
+documents: the Page, its comments, its sources and up to `MAX_VIEWS` (10) views.
+With a large identity they don't fit in the attachment. The Page DO then keeps them
+under `host/socket-joined/<sender>` and the attachment moves to version 2, which
+names none, so the socket keeps hibernating. A cold wake that restores sockets
+reads the lists back, closes a socket whose list is missing with `4503
+temporarily_unavailable`, and deletes lists no open socket names. Closing the
+socket deletes its list; a list whose close the host never saw otherwise stays
+until the Page is deleted. A single Page alarm drives browser dwell ticks (`page.read` /
 `page.visit`), 60-second OIDC session and organization membership re-checks
 (`readServerAppSessionByLookup` and `organizationLeases`), Project safety-net
 lease renewals, and fail-closed lease expiry. `PageActivity` stores its `{ epoch,
@@ -1744,7 +1757,11 @@ feature, when it writes the message. Sync admission refuses a synced author that
 browser can't claim an agent. Messages stored by earlier builds may hold `author.agent`
 (`{ name?, model? }`, what a client said about itself); it is read as nothing and never written.
 `target` is a cursor anchor into the Page document, `{ kind: "block", blockId }`
-or `{ kind: "selection", anchor, head }`, resolved against the Page on read.
+or `{ kind: "selection", anchor, head, quote? }`, resolved against the Page on read.
+New passage comments carry the `comment-quote` schema feature. The sidebar
+shows the live passage while its anchor survives, and its saved excerpt (up
+to 320 UTF-16 code units) if the passage is removed. Earlier selection anchors
+without an excerpt show the removal notice.
 The Page's rich text carries no comment marks and no hint. Its first change is
 a pure function of the id, so a host that creates it twice stores one document.
 Reactions aren't implemented; the shape leaves room for a per-thread
@@ -2598,9 +2615,9 @@ from Arrow JS on purpose:
 The editor, editable or read-only, draws each `view` node as its chart
 ([viewer/wordgard-views.mjs](viewer/wordgard-views.mjs)). Cards and previews
 draw the node's own figure naming its view id, and load no chart code. Near
-the viewport an embed loads the chart chunk
-([viewer/view-chart.mjs](viewer/view-chart.mjs): Vega, Vega-Lite and the
-Arrow decoder) and holds its view while the chart is mounted.
+the viewport an embed loads the chart embed chunk
+([viewer/view-chart.mjs](viewer/view-chart.mjs): the `@nteract/output-frame`
+host adapter and `ColumnSet` decoder) and holds its view while the chart is mounted.
 
 The viewer opens each held view's document read-only by its derived id on the
 live connection ([viewer/view-replicas.mjs](viewer/view-replicas.mjs)), with
@@ -2619,11 +2636,11 @@ draws.
 Each data name resolves through the Page's source store: `{ source_id }`
 follows the source, and `{ source_id, revision }` reads that revision's
 history state. Each source version is fetched and decoded once
-([viewer/view-arrow.mjs](viewer/view-arrow.mjs)) into Arrow IPC bytes. Each
-chart sends its own copy to the chart Worker, which reads the values as a
-chart reads them ([viewer/chart-arrow.mjs](viewer/chart-arrow.mjs)): decimals
-at their scale, 64-bit integers and times as numbers, nested values as plain
-arrays and objects. A data name whose source is missing, or whose pinned
+([viewer/view-arrow.mjs](viewer/view-arrow.mjs)) and passed into the
+cross-origin `@nteract/output-frame` sandbox as a `ColumnSet` file, where the
+`@nteract/vega-chart` catalog module ([viewer/vega-frame.mjs](viewer/vega-frame.mjs))
+renders the interactive Vega-Lite chart with `vega-interpreter` and per-item
+SVG sanitization. A data name whose source is missing, or whose pinned
 revision the history no longer holds, draws as no rows with one sentence
 naming the source under the chart. A spec `checkChartSpec` refuses, or one
 the renderer refuses at draw, shows its sentence; a chart that throws
@@ -2789,7 +2806,14 @@ in the same full-screen viewer as diagrams and charts; it fits at no more than
 its natural size. While editing, a click selects the image and a double-click
 expands it; while reading, a click expands it. A comment on an image anchors to
 its embed marker the way a chart comment does, quotes `Image`, and detaches when
-the image is deleted. Clipboard
+the image is deleted. Its corner control shows the open thread count. The count
+opens an existing thread and the speech bubble starts another. The image and
+its passage preview stay untinted.
+
+Selecting an image in the editor exposes **Image alignment**. Inline is the
+default. Left, center and right place that occurrence on its own line within
+its text column. Both `insert_image` and `set_image` accept `align`. Choosing
+inline clears the stored alignment. Clipboard
 serialization still emits one canonical image with inert preservation metadata.
 Project-transfer bundle v5 (`BUNDLE_VERSION = 5` in
 [project-transfer.mjs](scripts/project-transfer.mjs)) carries dark-image
@@ -3336,7 +3360,7 @@ document an adopted one replaces.
 Edits from the API go through the host's Repo and the same admission queue.
 `sync/*.test.mjs` covers the backend, host, store and gates;
 `worker/plain-sync.test.mjs` covers registration, restart and a browser
-through the Page host; `npm run test:contract` runs Repo 3's
+through the Page host; `pnpm run test:contract` runs Repo 3's
 backend contract.
 
 ### Edit writers
@@ -3417,6 +3441,7 @@ it from the first match of:
 
 | Rule | Matches |
 | --- | --- |
+| `principal` | the exact, case-sensitive authenticated account ID across all its credentials |
 | `email` | the account's server-verified email, normalized as invites normalize it |
 | `domain` | that email's domain, lowercased; subdomains don't match |
 | default | `PAGES_DEFAULT_PAGE_QUOTA` for the deploy target, 250 when unset |
@@ -3424,8 +3449,7 @@ it from the first match of:
 A matching rule replaces the default, so it can lower it. `0` pauses the
 account: it can't create or restore Pages, but it can still move them to Trash. A quota never deletes or hides existing Pages. Only server-verified email
 counts: an API key's whoami email, or the HMAC bindings a browser session or
-OAuth grant carries. An identity without one gets the default without reading
-D1. Rules live in D1's `pages_quota_rules` table, which the gateway reads whole
+OAuth grant carries. Without email evidence, the account gets its principal rule or the default. Rules live in D1's `pages_quota_rules` table, which the gateway reads whole
 (at most 1,000 rows) once per isolate every five minutes. A failed or slow read
 gives every account the default for 30 seconds and logs the failure; it never
 lifts a limit.
@@ -3456,10 +3480,10 @@ account, whatever the listing's filters, and `principal`, the account that
 answered. `list_projects` returns `principal` too. The Pages library shows usage from 90% of the limit.
 
 A Page a Project editor adds counts against the Project owner's limit, never the
-editor's. The owner's verified email never reaches an editor's request, so the
-owner's Catalog applies the limit its own gateway last forwarded with the
-owner's `list_pages` (`host/page-limit`), or the target default before the
-owner has listed. A full owner limit refuses the editor with
+editor's. The owner's Catalog checks the current principal rule when it admits
+a new Page from an editor. If there is no principal rule, the Catalog uses
+the email, domain or default limit from the owner's last `list_pages`, or the
+target default before the first listing. A full owner limit refuses the editor with
 `409 project_owner_quota_exceeded`, carrying `limit` but not the owner's count.
 
 ## Build updates
@@ -4212,8 +4236,7 @@ doesn't, because clients read an absent hint as destructive and open-world.
 Reads are read-only. Keyed writes are idempotent and not destructive: edits stay
 in Automerge history. `delete_page`, `purge_page` and `delete_project` are destructive; Trash is
 reversible, but it revokes every collaborator's access until restored.
-`report_page_progress` is not idempotent because each call without a lease
-starts another session. `create_page_asset_upload` is an ordinary write (it
+`create_page_asset_upload` is an ordinary write (it
 needs write scope). It is open-world, because with `file` it downloads the
 client's file, and idempotent: without `file` a repeat issues another
 equivalent capability, and with it the same bytes reuse one asset.
@@ -5452,18 +5475,469 @@ string, so `list_pages` refuses it with its own `invalid_list_arguments`. A
 repeated parameter is 400 `invalid_arguments`, as is an unknown one. Any method
 but GET is 405. In a tag expression, write spaces as `+` or `%20`.
 
+### Body-text search
+
+On by default. The Worker's `PAGES_SEARCH_INDEX` sets it
+([search-gate.mjs](worker/search-gate.mjs)):
+
+| Value | Search |
+| --- | --- |
+| Unset, or empty after trimming | On, under the label `1` |
+| `false`, `0`, `off` or `no`, in any letter case | Off |
+| Any other epoch label: 1 to 32 letters, digits, `.`, `_` or `-` | On, under that label |
+| Anything else | Off. A mistyped value never runs under the default label |
+
+With search off, no Page host or Catalog reads or writes anything described
+here, `/api/tools` `search_pages` answers 404 `search_unavailable`, and MCP
+omits the tool and answers `unknown_tool`. The design record
+is the [indexed search memo](../../docs/memos/pages-indexed-search.md).
+
+Each Catalog stores the label its index was last brought current under. A
+Catalog that finds a different label marks every live row incomplete and
+forgets every Page its backfill settled or backed off, so its next backfill
+asks every Page's host again. Nothing reaches the indexes while search is
+off, so turning it back on takes a label the deployment has not used before,
+such as `2`, not the unset default.
+
+**The index.** Each account's Catalog object holds a full-text index of the
+Pages that account owns and the Pages shared with it directly, in the object's
+SQLite storage ([user-search-index.mjs](worker/user-search-index.mjs)). It
+holds each Page's title and its body text cut into sections at headings
+([search-sections.mjs](model/search-sections.mjs)). Comments are not indexed.
+A person who reaches a Page only through a Project or a link audience has no
+copy of it.
+
+**How a Page reaches it.** The Page host keeps a search push record,
+`host/search-push`, and brings its readers' indexes up to date in passes
+([search-push-writer.mjs](worker/search-push-writer.mjs)). A pass pushes the
+Page's section rows to the owner and to each person with a direct grant of a
+reading role, and sends a removal to anyone who held the Page and no longer
+reads it. A pass runs after each content-activity flush (at most once a
+minute per Page), after an access change, after a move to Trash or a restore,
+and when the host loads and finds something pending. Trash removes a Page
+from every index; a restore pushes it back. A failed pass retries with
+backoff on the Page's next request. Pushes and removals carry the host's
+access, lifecycle and push revisions, and an index refuses one that is behind.
+The push revision rises when the Page's search rows change or its content
+time moves, so a formatting-only edit still updates each index's time.
+
+A permanent deletion finishes only when every Catalog that may hold the Page
+has removed it. A Catalog leaves the record on a 200 answer or a 400 (it read
+the removal and refused its form); any other answer, or none, keeps it. The
+step repeats, as a failed tag delete does, while any Catalog is kept; the
+record goes with the last one. A Page deleted while search was off keeps its
+record. When a Catalog's backfill later asks about it, the host sends the
+removals the record still names before it answers.
+
+**`search_pages`.** An MCP tool and an `/api/tools` operation. With search
+on, the MCP tool is listed after `list_pages` (`listedTools` in
+[mcp.mjs](mcp.mjs)), and `list_pages`' `query` description points to it.
+With search off, the tool list is `tools` alone and a call answers
+`unknown_tool`. The tool's description points to an agent guide,
+`/llms/search.txt` ([agent-search-guide.mjs](agent-search-guide.mjs)): query
+syntax, what is searched, the answer's fields and when a miss does not prove
+absence. With search on, `/llms.txt` links the guide. With search off,
+`/llms.txt` has no search section and the guide's path answers 404.
+
+| Argument | Meaning |
+| --- | --- |
+| `query` | Words to find in titles and bodies. Every word must match, by its stem; a `"quoted phrase"` matches as a phrase; the last word matches as a prefix. Empty or absent lists Pages by newest content. At most 200 characters and 16 terms. |
+| `limit` | 1 to 50, default 20. |
+| `sort` | `relevance` (default) or `recent`. |
+| `project_id` | Only Pages in this Project. Only a Project the caller owns; any other answers 404 `search_scope_unavailable`. |
+| `access` | `owned` or `shared`: only results of that `source`, filtered before ranking and the limit. `shared` with `project_id` answers 400 `invalid_arguments`, since a Project's Pages are its owner's. |
+
+The answer is `{ results, limit, sort, partial, indexing, principal }`. Each
+result has `page_id`, `title`, `url`, `source` (`owned` or `shared`),
+`content_updated_at` and up to three `sections`, each with the heading's
+`anchor` and `node_id` as `read_page` reports them, `heading`, `heading_path`
+and a `snippet` of `{ text, marks }`, where `marks` are the `[start, end]`
+ranges of `text` that matched. There is no cursor.
+
+An index row is a candidate, never a grant. The Catalog shows an owned hit
+only while its own entry for the Page is active; it wakes no Page object. A
+shared hit shows only after the Page's host has checked the caller's own
+credentials, the check a listing makes, and found the Page active with
+documents it opens. A shared Page whose stored document format this build does
+not open shows no text, as `read_page` serves it none. An owned one still
+shows its snippet to its owner, and opening it shows the refusal. A host that
+does not answer drops the hit and sets `partial`. When checks drop hits, the search asks the index for more
+candidates, up to 200, until the limit is filled or the matches run out. If
+the 200th candidate is reached with the limit unfilled and more matches left,
+`partial` is set too. The operation runs in the Catalog's `search` lane,
+outside its serial queue ([catalog-lanes.mjs](worker/catalog-lanes.mjs)), and
+writes no Catalog key.
+
+Relevance ranks by text match and by how recently the Page's content
+changed. Nothing records who opened a Page, so a person's own activity does
+not enter the ranking.
+
+**Backfill.** A listed Page is behind when the index has no complete row
+for it, or the row is older than the content time on the account's own entry
+for the Page. The backfill also sweeps: every live row whose Page the
+account's entries do not list is asked about too. `indexing` is `{ pending }`
+while this account has Pages to ask, and null otherwise. A search arms the
+Catalog's alarm; each alarm asks the hosts of up to 20 of them to sync
+(`/internal/search-sync`, naming this account) and arms the next
+([search-backfill.mjs](worker/search-backfill.mjs)). The host pushes to the
+account that asked whatever its record says, so an index that lost its text
+gets it back, and answers with the Page's state.
+
+- A deleted Page, or one with no record, loses every row in the index.
+- A listed Page whose host answers that the account is not a direct reader,
+  or that it cannot open the Page's documents, is not asked again and stops
+  counting as pending. A later push for the Page makes it ordinary again.
+- An unlisted row whose host answers that the account is not a reader is
+  removed at the revisions it held when asked. A later grant passes that
+  removal.
+- An unlisted row whose host still pushes to the account, such as a
+  Project's content document, is not asked again once the host has synced
+  it or answers that it cannot open the Page's documents.
+- A host that does not answer, or whose sync fails, is asked again after a
+  backoff that doubles from one minute to one day.
+
+Once nothing is left, a search compares again only after one of the account's
+entries changes; a change during a pass makes the next search compare again.
+An account that never searches is never backfilled; its Pages still arrive as
+their hosts load.
+
+**In the library.** A non-empty query in the library's search box also asks
+`search_pages` for ten results, on the title search's debounce and in its
+Project; a newer query aborts the request in flight
+([body-search.mjs](viewer/body-search.mjs)). Body search is bound to the
+account the library shows: it asks nothing while the account is unknown, and
+an answer whose `principal` is another account, or none, is discarded before
+any of its text is kept. Results with a section match
+show as an "In the text" section above the rows: the Page title, a "Shared
+with you" chip, the content time, and up to three matches, each with its
+heading trail and the matched words marked. A match opens the Page at its
+heading ([BodySearchSection.jsx](viewer/BodySearchSection.jsx)). The Your
+items and Shared with you tabs send `access`, so the server filters before
+it ranks, and a tab change is a new request; the section also drops any
+result from another source.
+Status lines say when Pages are still indexing or shared Pages could not be
+checked. When neither search finds anything, the empty message adds what
+search covers. Nothing shows for a title-only hit (the rows list it), a
+Project the person does not own, or a failed request. Until `search_pages`
+has answered for the account, one request is in flight at a time and a newer
+query waits for it instead of aborting it. So a deployment that answers
+`search_unavailable` is asked once per tab and account; the library then
+looks and requests as it does without body search.
+The body-search code is its own chunk, not on the home route's critical
+path: the library imports it on the first listed query, for an account the
+tab does not remember as having no body search, and asks `search_pages` once
+it has loaded ([body-search-loader.mjs](viewer/body-search-loader.mjs)).
+
 ### Progress and presence
 
-`report_page_progress` creates an independent host-memory session with a private
-lease token. Only its caller can update or clear it; status expires within 60
-seconds and requires current edit access. It creates no document changes or
-receipts. Optional passage targets use native cursor anchors and detach when
-the passage is replaced/deleted. Restart and access changes clear activity;
-external credential revocation is observed on a later authentication check.
+`read_page_presence` and `report_page_progress` are `/api/tools` operations
+(retired from the MCP tool catalog). `report_page_progress` creates an
+independent host-memory session with a private lease token. Only its caller can
+update or clear it; status expires within 60 seconds and requires current edit
+access. It creates no document changes or receipts. Optional passage targets use
+native cursor anchors and detach when the passage is replaced/deleted. Restart
+and access changes clear activity; external credential revocation is observed on
+a later authentication check.
 
 `read_page_presence` returns recent browser selections and agent activity without
-the body or edit authority; `read_page({include_presence:true,...})` includes the
-same projection. Peer identity comes from authenticated admission, while driver
-labels and progress text remain claims. Selection is not proof of typing, and
-progress is not proof of a completed edit. Counts, message sizes, and wire bytes
-are bounded. The UI clears its quiet activity disclosure on connection/access loss.
+the body or edit authority. Content `read_page` calls automatically include the same
+`presence` projection (excluding the caller's own inferred agent entry) whenever
+`participants`, `progress`, or `agents` is non-empty, and omit `presence` on
+idle Pages and `include_content: false` outline reads. Peer identity comes from authenticated admission,
+while driver labels and progress text remain claims. Selection is not proof of
+typing, and progress is not proof of a completed edit. Counts, message sizes, and
+wire bytes are bounded. The UI clears its quiet activity disclosure on
+connection/access loss.
+
+A browser selection, a progress target and an agent's passage marker each name
+their block (`node_id`) and `status`. An attached one also has UTF-16 offsets
+and can carry `quote`, up to 256 UTF-16 units of the passage's current text. An
+agent's block marker (`kind: "block"`, after an edit that inserts, moves or
+replaces a block) names its block alone. `quote` is Page content, so a
+`read_page` returns it only for a block that same read returns whole
+([`worker/read-presence.mjs`](worker/read-presence.mjs)).
+The block and status are on every read that has `presence`, and the offsets
+while the passage is attached.
+
+| Read | `quote` in `presence` |
+| --- | --- |
+| `read_page_presence` | Every attached passage |
+| `read_page` of the whole Page: `page_id` alone, or selectors that leave content on and name no `node_ids`, `section` or `search` | Every attached passage |
+| `read_page` with `node_ids` naming blocks | Passages in those blocks |
+| `read_page` with `node_ids` naming nodes | None: nodes come back as `nodes`, with no block |
+| `read_page` with `section` or `search` | None: these return blocks in part (`partial: true`) |
+| `read_page` with `include_content: false` or of sources or views alone, a refused `read_page` (such as `read_budget_exceeded`), `list_page_comments`, `read_page_changes` | No `presence` |
+
+An agent that needs the text of a passage it was not given reads that block by
+`node_ids`.
+
+
+### Recent comments across Pages
+
+`list_comment_activity` lists recent comment messages, their authors and the
+Page each came from. No viewer screen shows it; the library's Inbox reads the
+[comment inbox](#comment-inbox-read) instead.
+
+Agents can call `list_comment_activity` with no arguments to discover up to eight
+library Pages, or pass `project_id` for Pages inherited through a Project. Pass
+`next_cursor` as `cursor` to continue discovery. To follow specific Pages, send
+`watch: [{page_id, comment_revision}, …]` with each Page's last successful
+baseline. The Page host checks current access on each read. Each Page returns up
+to eight new message previews. Edits, removals and resolution do not count as
+new replies. If `omitted_messages` is present, `read_page_changes` with the
+returned `revision`, the previous comments baseline and `comments: "all"` reads
+the delta with its own byte budget. On `unavailable` retain the prior baseline;
+on `resync_required` omit that Page's baseline once for a fresh snapshot.
+
+### Comment inbox push
+
+On by default. The Worker's `PAGES_COMMENT_INBOX` turns it off with any value
+other than `true`, `1`, `on` or `yes`, such as `false`
+([comment-inbox-gate.mjs](worker/comment-inbox-gate.mjs)). Off, no Page host
+pushes and a Catalog answers a push with 404; a purged Page's removal still
+applies. The library's Inbox shows the inbox
+([Comment inbox in the viewer](#comment-inbox-in-the-viewer));
+[Comment inbox read](#comment-inbox-read) has the operations it calls. The design record is the
+[comment notifications memo](../../docs/memos/pages-comment-notifications.md).
+
+A Page host pushes its comment threads to the Catalogs of the people they
+concern ([comment-inbox-writer.mjs](worker/comment-inbox-writer.mjs)):
+
+- **Who receives it.** The Page's owner gets every thread as `owned`. Each
+  account that wrote a message that is not deleted gets the threads it wrote
+  in as `shared`, unless its member row is a removal. That holds even while
+  a Project still admits the account: it reads the thread on the Page, not
+  in its inbox. At most 64 accounts per Page. A Page that is not active (in
+  Trash, or deleted) has no recipients.
+- **Access that lapses.** An account with no member row was admitted
+  through a Project, an organization or a domain grant when it wrote. The
+  host cannot see that grant lapse, so the account's Catalog keeps taking
+  the quote, opening and newest-message preview of the threads it wrote in,
+  replies written after the lapse included. So whatever lists an inbox
+  confirms the account's access with the Page host, on the server, before
+  it returns a `shared` row's text, as `search_pages` does for a shared hit.
+- **What a push holds.** One row per thread: status, quoted passage, opening
+  message, message count, up to eight writers, the newest message with its
+  author, driver and agent name, and whether the recipient's account wrote
+  in the thread (`participating`). Text is on one line and cut to 160 UTF-16
+  code units. A push names every row the recipient should hold for the Page,
+  newest activity first, up to 200 rows and 512 KiB, and the Catalog replaces
+  the Page's rows with it.
+- **Which message is newest.** The one written last, read from the comments
+  document's own operation order
+  ([comment-order.mjs](model/comment-order.mjs)). A message's `created_at` is
+  its author's clock and is only shown.
+- **When.** Every change to the comments document asks for a pass: a new
+  message, an edit, a deletion, a resolve or a reopen. So do access and
+  lifecycle changes, a content flush that finds a new title (a body edit
+  asks for none), and a host that loads with something pending. The listener
+  only records; a live request starts the pass, as for search. A comment
+  that arrives over a socket is applied on the sync host's queue, after its
+  frame's handler has handed it over. Each resident socket's request starts
+  a pass when one is asked for, and the handler of a comments frame waits
+  for the frame to be applied and then starts one, which covers a socket
+  woken from hibernation. A failed delivery retries with backoff.
+- **The record.** `host/comment-inbox-push` in the Page host holds the push
+  revision, a snapshot of the rows and title, the comments document's heads,
+  which revision each Catalog acknowledged (`held`), and every account a
+  push was ever sent to (`reached`). A principal is written into `held`
+  before its push or removal leaves.
+- **The fence.** Each push and removal carries the host's ACL revision, its
+  lifecycle revision and the push revision, which rises whenever the rows or
+  the title change. A Catalog refuses a delivery with any of the three below
+  what it stores.
+- **Removal.** A principal in `held` that is no longer a recipient gets a
+  removal: the Catalog deletes the Page's rows and keeps a tombstone of the
+  three revisions, and read marks stay. Trash removes the Page from every
+  inbox and a restore pushes it back. A permanent deletion sends a purged
+  removal to every principal in `held` or `reached`, and repeats until each
+  Catalog has applied it before the record goes. It runs with the setting
+  off as well. A purge is the last state a Page has in an inbox: the Catalog
+  applies it at any revisions, drops the Page's read marks, and from then on
+  takes no push and no read mark for the Page.
+
+A row is unread for the account's person when someone else, their own agent
+included, wrote its newest message and no read mark covers it. A thread the
+account takes part in needs a mark that names its newest message, so every
+reply counts. A thread the account only holds, as the Page's owner does,
+needs any mark, so it counts once. A Catalog keeps the mark that names a
+row's newest message and the last four others it received, so a mark that
+arrives ahead of its thread's push, or late ones for older messages, do not
+make a read thread unread. It keeps marks only for a Page it holds rows
+for.
+
+A Catalog takes a push or a removal outside its serial queue, in the `inbox`
+lane ([catalog-lanes.mjs](worker/catalog-lanes.mjs)). A purge the Catalog
+started holds that queue until the Page host answers, and the host removes
+the Page from this same inbox first, so a queued removal would wait on the
+purge that waits on it.
+
+In each Catalog the rows live in `comment_inbox_threads`, the fences and
+tombstones in `comment_inbox_pages`, and the read marks and arrival counter
+in `comment_inbox_reads` and `comment_inbox_state`
+([user-comment-inbox.mjs](worker/user-comment-inbox.mjs)). The Catalog
+creates them on the first delivery it receives with the setting on.
+
+### Comment inbox read
+
+Two `/api/tools` operations read an account's inbox and write its read
+marks ([comment-inbox-read.mjs](worker/comment-inbox-read.mjs)). No MCP tool
+describes either, so they add nothing to an agent's tool list. Both answer
+404 `comment_inbox_unavailable` with the inbox off. They run in the
+account's own Catalog, in its `inbox` lane, outside the serial queue.
+
+`list_comment_inbox` takes `view` (`unread`, the default; `waiting`, the
+unread threads the account takes part in; `open`; `resolved`; `agents`, the
+open threads a person spoke last in), `limit` (1 to 100, default 50), and
+the cursors `before` and `after`. It answers:
+
+- `threads`: one row per thread, newest arrival first, with `page_id`,
+  `title`, `source`, `page_truncated`, `thread_id`, `status`, `quote`,
+  `opening`, `message_count`, `participating`, `actors`, `last`
+  (`message_id`, `created_at`, `author`, `preview`), `activity_seq` and
+  `unread`. `page_truncated` is true when the Page's last push held only
+  its newest threads, so the Page has more threads for this account than
+  the inbox holds.
+- `cursor`: the inbox's arrival counter now.
+- `next_before`: the `before` of the next page, or null on the last one.
+- `partial`: true when a Page host did not answer and its rows are left out.
+- `unread`: `{ total, shared, waiting, pages }`, where `shared` is the
+  part of `total` on Pages the account does not own, `waiting` is the part
+  of `total` in threads the account takes part in (`participating`), the
+  rows the `waiting` view lists, and `pages` maps a Page id to its count.
+
+A row whose newest message changes takes a new arrival number, and so does
+a row the account begins taking part in (`participating` turns true), so it
+joins the `waiting` view after any `cursor` returned before. A row that
+moves up during a read is on none of its `next_before` pages. A
+complete read is those pages and then a catch-up: a call with `after` set
+to the first page's `cursor`, and that call's own `next_before` pages with
+the same `after`. A reader that keeps a cursor replaces it only when a
+catch-up ends, with the `cursor` of the catch-up's first call. A `partial`
+answer's `cursor` is already past the rows it left out, so a reader sends a
+`partial` call again later and keeps no cursor from a read that had one.
+
+An `owned` row is returned as stored. A `shared` row is returned only after
+the Page's host confirms, with the caller's credentials, that the account
+can open the active Page; up to 16 Pages are asked at once, three seconds
+each. A row the host denies is left out. So is one in Trash, and one whose
+documents this build does not open, as `search_pages` leaves out such a
+hit.
+
+The rows and the `unread` counts are one reading of the inbox, taken before
+any host is asked. `total`, `shared` and `waiting` make no access check: `shared` can
+count rows a listing leaves out, and `total - shared` counts only the
+account's own Pages. `pages` names Pages, so it has the account's own Pages
+and the `shared` Pages a host confirmed in the same call, and no other.
+
+`mark_comment_inbox_read` takes one of two forms. It needs a credential
+that can write, and it asks no Page host. Its `unread` is the counts as
+they stand afterwards, with only the account's own Pages in `pages`.
+Either form takes `expected_principal`, the account whose rows the caller
+read; when it names another account than the signed-in one, the mark is
+403 `inbox_other_account` and nothing is written.
+
+- `{ page_id, marks: [{ thread_id, message_id }] }`: for up to 200 threads
+  of one Page, the newest message the person's view displayed. It answers
+  `{ held, unread }`. The inbox keeps marks only for a Page it holds rows
+  for, because a Page's permanent deletion reaches the inboxes the Page
+  pushed to and would leave any other mark behind. A view can be ahead of
+  a Page's first push to the account; the answer is then `held: false`,
+  nothing is kept, and the viewer sends the mark once more a few seconds
+  later. A Project id is 400 `project_id_as_page_id`.
+- `{ through, view }`: every row of `view` as it stood at a `cursor` a
+  listing returned. `view` is `unread` (the default, every row) or
+  `waiting` (rows of threads the account takes part in, so an unread thread
+  the account never joined stays unread); any other value, or `view`
+  without `through`, is 400. It answers `{ unread }`. A row that arrived
+  later stays unread. A `through` ahead of the inbox's counter is 400: sent
+  again after a lost answer, it would read rows that arrived in between.
+
+A mark names message ids, so sending one twice changes nothing. Marking
+read is a person's action; an agent's queue is the `agents` view, which
+keeps no marks.
+
+#### Comment inbox in the viewer
+
+- **The count.** The library's **Inbox** control shows `unread.waiting`,
+  the unread threads waiting on the person, from one `list_comment_inbox`
+  call with `limit: 1`
+  ([comment-inbox-count.mjs](viewer/comment-inbox-count.mjs)). The call
+  goes out after the library paints, beside its own listing, and again
+  when the tab regains focus or becomes visible and on each return to the
+  library. Nothing polls. A failed call shows the control without a
+  number; `comment_inbox_unavailable` hides it for the account in this
+  tab. The answers to the inbox screen's reads and to marks move the
+  number with their own `unread.waiting`, and cancel a count call still in
+  flight, so its older count can't come back. Every number the control
+  takes is a `waiting` count. Mark requests that overlapped report no count, since
+  their answers can arrive out of order; the count is read again once the
+  last of them settles.
+- **The account.** Every `list_comment_inbox` answer names its
+  `principal`. The count and the screen publish nothing from an answer for
+  an account other than the one the library shows. The screen says
+  "Another account answered. Checking who is signed in.", and both ask the
+  shell to check who is signed in, as the library listings do. Every mark
+  sends `expected_principal`, the account whose rows or Page session it
+  read, and a mark with no known account isn't sent. A 403
+  `inbox_other_account` takes the same path.
+- **The screen.** `/inbox` ([Inbox.jsx](viewer/Inbox.jsx)) lists the
+  threads newest arrival first, grouped by Page where each Page first
+  appears, with the Comments panel's rows. The view is the address's
+  `view`: **For you** (`waiting`, the default and the bare `/inbox`) lists
+  exactly the threads the Inbox count counts; **Unread** (`unread`) lists
+  every unread thread, new threads on Pages the account owns and never
+  joined included; then **Open** and **Resolved**. An unknown `view` is
+  For you. An empty For you says "Nothing is waiting on you.", and when
+  other threads are unread it says how many and links to Unread. When For
+  you or Unread is read to its end with no rows and its own count above
+  zero, the counted threads are on Pages the account can't open now, and
+  the screen says so, and that **Mark all read** clears them when the
+  credential can write. The count comes from the newest page and the rows
+  from every page, so that holds only when no row arrived during the read
+  (a later page's `cursor` above the first page's). After an arrival the
+  view is read again from its first page once; if that read sees another
+  arrival, the screen says "New activity arrived while the inbox loaded."
+  with **Retry**. Choosing another view clears
+  the rows until its first page lands. **Load more** follows
+  `next_before`. A page with no rows and a `next_before` (the host left
+  out rows it couldn't confirm access to) is followed without a click, up
+  to three pages in a row; then **Load more** waits. A group whose rows
+  say `page_truncated` says that the Page has more threads. A `partial`
+  answer keeps its rows and adds one line, "Some Pages did not answer.",
+  with **Retry**, which lists the first page again. The view says it is
+  empty only when it was read to its end with nothing left out.
+- **Mark all read** sends `{ through, view }` with the first answer's
+  `cursor`. From For you `view` is `waiting`, so it clears only the rows
+  For you lists; from any other view it is `unread`.
+  Choosing another view while it is in flight doesn't cancel it; when it
+  lands, the view selected then is listed again. A credential that can't
+  write gets no **Mark all read**.
+- **Following a row.** A row is a link to its Page with `?thread=`.
+  Following it pushes that address, and the Page opens the thread once
+  its comments are in. The address keeps `?thread=` while that Page shows,
+  as it keeps a heading's fragment, so a reload or **Back** to it opens
+  the thread again. **Copy link** and the canonical address leave it out.
+- **Marks.** Following a row sends a mark for its `last.message_id`,
+  unless the credential can't write. The Comments panel sends one when it
+  shows a thread while the tab can be seen, and again when a new message
+  arrives while it shows, naming the thread's newest message in the order
+  the host uses ([comment-order.mjs](model/comment-order.mjs)). A reply
+  that arrives while the tab is hidden is marked when the tab shows again,
+  if its thread still shows. A message the person wrote from the browser
+  needs none. Marks for one Page within half a second share a request
+  ([comment-inbox-marks.mjs](viewer/comment-inbox-marks.mjs)). The
+  navigation never waits for one.
+- **Once each.** A mark the server kept (`held: true`) isn't sent again
+  while the tab remembers it: the newest three per thread. A newer mark
+  never displaces one, so following an older row later can't make the
+  panel send the newer mark twice. A mark the server didn't confirm is
+  forgotten, so a later visit to the thread sends it again; nothing
+  resends it on its own.
+- **`held: false`.** The Page's first push hasn't reached the account's
+  inbox. The viewer sends the same mark once more after five seconds. If
+  that isn't held either, the mark is forgotten.
+- **Stopping.** A failed mark is silent. A 401, a 403 for a read-only
+  credential or `comment_inbox_unavailable` stops marks for the rest of
+  the tab's session with that account; a session without write access
+  sends none.

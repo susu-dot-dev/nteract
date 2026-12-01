@@ -178,6 +178,9 @@ async function fixture(t, { agent = "agent-1" } = {}) {
   };
   return {
     mcp,
+    // The full roster read_page_presence serves at the host. The caller's own
+    // entry stays in it; read_page drops that entry from what it returns.
+    roster: () => page.activityState().read(doc),
     page,
     handle,
     storage,
@@ -263,7 +266,7 @@ test("block operations target the block; targeted reads show reading markers", a
   await f.call("read_page", {});
   assert.equal(f.broadcasts.filter((b) => b.kind === "page-activity").at(-1).revision, revision);
 
-  const presence = await f.call("read_page_presence", {});
+  const presence = await f.roster();
   assert.equal(presence.agents[0].targets[0].quote, "fade");
 });
 
@@ -342,4 +345,29 @@ test("two MCP sessions of one agent show as two carets through /mcp", async (t) 
   for (const agent of agents) assert.match(agent.session, /^[0-9a-f]{16}$/);
   await f.mcp("read_page", { search: ["Monday"] }, "11111111-2222-4333-8444-555555555555");
   assert.equal(f.agents().length, 2);
+});
+
+test("read_page omits the caller's own inferred presence and includes another active session's", async (t) => {
+  const f = await fixture(t);
+  const firstSession = "11111111-2222-4333-8444-555555555555";
+  const secondSession = "66666666-7777-4888-9999-000000000000";
+  await f.mcp("read_page", { search: ["fade"] }, firstSession);
+  const soloRead = await f.mcp("read_page", {}, firstSession);
+  assert.equal(soloRead.presence, undefined);
+  const otherRead = await f.mcp("read_page", {}, secondSession);
+  assert.equal(otherRead.presence?.agents.length, 1);
+  assert.equal(otherRead.presence.agents[0].state, "reading");
+  assert.equal(otherRead.presence.agents[0].targets[0].quote, "fade");
+  // /api/tools read_page also omits its own entry, while read_page_presence keeps the full roster.
+  await f.call("read_page", { search: ["Monday"] });
+  const apiRead = await f.call("read_page", {});
+  assert.deepEqual(
+    apiRead.presence?.agents.map((a) => a.targets[0].quote),
+    ["fade"],
+  );
+  const full = await f.roster();
+  assert.deepEqual(
+    full.agents.map((a) => a.targets[0].quote),
+    ["fade", "Monday"],
+  );
 });

@@ -1,13 +1,12 @@
+import { Elt } from "wordgard/doc";
 import { Decoration, Widget } from "wordgard/editor";
 import { GardSelection } from "wordgard/state";
+import { validAlignment } from "../model/node-registry.mjs";
+import { COMMENT_ACCESS_EVENT, embedDiscussion } from "./embed-discussion.mjs";
 import { PagesImage } from "./wordgard-model.mjs";
 import { imageLifecycle } from "./image-lifecycle.mjs";
-import { diagramButton, maximizeButton } from "./diagram-icons.mjs";
+import { maximizeButton } from "./diagram-icons.mjs";
 import { openImageViewer } from "./diagram-viewer.mjs";
-
-/** The event WordgardEditor sends a comment control when comment access
- * changes. */
-export const COMMENT_ACCESS_EVENT = "pages-comment-access";
 
 /** Events on the image's own controls (Comment and Expand) are the image's;
  * everything else reaches Wordgard, which selects the node. */
@@ -54,7 +53,7 @@ const image = Widget.define({
         if (expandButton) expandButton.hidden = phase !== "ready";
       },
     });
-    const state = { lifecycle, viewer: null };
+    const state = { lifecycle, viewer: null, comment: null };
     mounted.set(dom, state);
 
     const open = (opener) => {
@@ -99,18 +98,7 @@ const image = Widget.define({
     actions.className = "wordgard-diagram-actions pages-image-actions";
     actions.setAttribute("role", "group");
     actions.setAttribute("aria-label", "Image actions");
-    if (comments) {
-      const comment = actions.appendChild(diagramButton("Comment on image", "comment", "", doc));
-      comment.dataset.imageComment = "";
-      comment.hidden = !comments.allowed();
-      comment.addEventListener("pointerdown", (event) => event.preventDefault());
-      comment.addEventListener("click", () => {
-        if (comments.allowed()) comments.open(dom);
-      });
-      comment.addEventListener(COMMENT_ACCESS_EVENT, () => {
-        comment.hidden = !comments.allowed();
-      });
-    }
+    if (comments) state.comment = embedDiscussion(actions, "image", comments, dom);
     if (expandButton) {
       actions.append(expandButton);
       expandButton.addEventListener("pointerdown", (event) => event.preventDefault());
@@ -120,7 +108,15 @@ const image = Widget.define({
     return dom;
   },
   connect(_value, dom) {
-    mounted.get(dom)?.lifecycle.connect();
+    const state = mounted.get(dom);
+    state?.lifecycle.connect();
+    // Defer the post-connect refresh until after Wordgard finishes updating its
+    // DOM/change-set mapping; calling posAtDOM synchronously inside connect()
+    // flushes mid-patch DOM state and triggers Mismatched change set lengths.
+    const EventCtor = dom.ownerDocument.defaultView?.Event ?? Event;
+    queueMicrotask(() => {
+      if (dom.isConnected) state?.comment?.dispatchEvent(new EventCtor(COMMENT_ACCESS_EVENT));
+    });
   },
   disconnect(_value, dom) {
     const state = mounted.get(dom);
@@ -145,6 +141,18 @@ const image = Widget.define({
  * (`{ allowed, open(dom) }`) adds Comment on image.
  */
 export const wordgardImages = ({ comments = null, expand = false } = {}) =>
-  Decoration.Tag.shape(PagesImage, (tag) => image.of({ attrs: tag.param, comments, expand }), {
-    atom: true,
-  });
+  Decoration.Tag.shape(
+    PagesImage,
+    (tag) => {
+      const { align } = tag.param;
+      return Elt.mk(
+        "span",
+        {
+          class: "pages-image-node",
+          ...(validAlignment(align) && { "data-image-align": align }),
+        },
+        [image.of({ attrs: tag.param, comments, expand })],
+      );
+    },
+    { atom: true },
+  );

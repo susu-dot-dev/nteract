@@ -12,9 +12,9 @@ Keep the two distinct.
 | Setup and tests | [README.md](README.md#run-locally) |
 | Targets and releases | [DEPLOYMENT.md](DEPLOYMENT.md) |
 
-The gate workflow is still `authenticated-automerge-spike.yml` ("Pages
-experiment"). The page10 controller and `scripts/promote-artifact.mjs` pin
-that name, so it changes with them. Pages is a product.
+The gate workflow is `authenticated-automerge-spike.yml` ("Pages experiment").
+`scripts/promote-artifact.mjs` pins that name, so it changes with it. Pages is a
+product.
 
 ## Rules for rich-text work
 
@@ -60,6 +60,8 @@ that name, so it changes with them. Pages is a product.
     behind it (Page tags in `page_tags`, quota rules, memberships,
     invitations, sessions and OAuth grants). Never name it `pages_catalog_*`,
     and no reconcile pass, repair or migration may clear or rewrite its rows.
+    The exception is a quota schema migration, which may copy existing rules into a replacement
+    table in one transaction. Test that limits and operator notes survive.
     Add a Durable Object only for state with a real-time or single-writer
     need; do not add one to mirror D1 data that needs only REST access.
   - Don't call a table an index, a cache or a projection unless something can
@@ -72,39 +74,41 @@ that name, so it changes with them. Pages is a product.
 
 ## Shared source
 
-Pages is not in the pnpm workspace. It reads shared source in place through
-the `paths` entries in `tsconfig.json`, which the esbuild build and the `tsx`
-test runner both read. `.npmrc` sets `install-links=true`, so a `file:`
-dependency is a copy that goes stale; don't add one for source that changes
-with Pages.
+Pages is in the root pnpm workspace (`@nteract/pages`) and declares shared
+workspace packages (`@nteract/identity`, `@nteract/session`,
+`@nteract/local-oidc`, `@nteract/output-frame`) as `workspace:*` dependencies.
+`tsconfig.json` `paths` lets `esbuild`, `tsx`, and `tsc` resolve workspace
+TypeScript source directly.
 
 - Import a shared package by name: `@nteract/identity`, `@nteract/session`,
-  `@nteract/local-oidc`. Don't add a relative import that leaves `apps/pages`.
-  A few older ones remain; move one to a package name when you touch it.
+  `@nteract/local-oidc`, `@nteract/output-frame`. Don't add a relative import
+  that leaves `apps/pages`. A few older ones remain; move one to a package name
+  when you touch it.
 - `@cloud/*` reaches into `apps/notebook-cloud/src`. Don't add imports through
   it. When Pages needs code from there, move the code into a package first and
   import the package from both apps.
 
-When adding a shared source directory, include all four items in one pull
+When adding a shared source directory, include all three items in one pull
 request:
 
-1. Add its path mapping to `tsconfig.json`.
+1. Declare the `workspace:*` dependency in `package.json` (and path mapping in
+   `tsconfig.json` if importing TypeScript source directly).
 2. Add it to `scripts/source-fingerprint.mjs`.
-3. Update the path filters and sparse checkouts in the Pages workflows.
-4. State the new shared source directory in the pull request description.
-
-The page10 controller has a separate list of Pages paths. The maintainer
-updates that list.
+3. Update the path filters in the Pages workflows.
 
 ## Develop and verify
 
-Run setup and the Pages build from `apps/pages`
+Install workspace dependencies from the repository root (`pnpm install`), then
+run setup and the Pages build from `apps/pages`
 ([Run locally](README.md#run-locally)). Pages uses celld and a loopback OIDC
 issuer; `cargo xtask dev` doesn't start it.
 
 1. Run the narrow tests for the contract you changed.
-2. Run `npm test` and the build.
-3. Sync backend changes: also run `npm run test:contract`.
+2. Run `pnpm run typecheck`, `pnpm test`, and `pnpm run build`. New
+   `.ts`/`.tsx` files and `.mjs` files marked `// @ts-check` are strictly
+   checked by `tsconfig.typecheck.json`; add `// @ts-check` or migrate to `.ts`
+   when touching boundary modules.
+3. Sync backend changes: also run `pnpm run test:contract`.
 4. Browser changes: run the relevant E2E suites and check wide and narrow
    widths ([Verify changes](README.md#verify-changes)).
 5. From the repo root, before committing: `cargo xtask lint --fix`.

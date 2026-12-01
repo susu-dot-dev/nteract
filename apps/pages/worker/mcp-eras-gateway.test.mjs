@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { createAuthFixture } from "../auth-fixtures.mjs";
-import { tools } from "../mcp.mjs";
+import { listedTools } from "../mcp.mjs";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import worker from "./index.mjs";
 import {
@@ -65,7 +65,7 @@ test("2026-07-28 admission matches legacy: only tools/list and ping skip the cre
   assert.equal(listed.status, 200, await listed.clone().text());
   const result = (await listed.json()).result;
   assert.equal(result.resultType, "complete");
-  assert.deepEqual(result.tools, JSON.parse(JSON.stringify(tools)));
+  assert.deepEqual(result.tools, JSON.parse(JSON.stringify(listedTools(env))));
   // ping is no longer part of the protocol: it passes the anonymous gate as
   // before, and the modern leg answers that it has no such method.
   const pinged = await worker.fetch(modern("ping", {}, { clientInfo }), env);
@@ -106,11 +106,11 @@ test("a 2026-07-28 client's declared clientInfo names it in usage and presence",
   t.mock.method(console, "info", (line) => lines.push(JSON.parse(line)));
   const toolCalls = () =>
     lines.filter((line) => line.event === USAGE_EVENT && line.action === "tool.call");
-  const presence = (clientInfo, headers) =>
+  const readPage = (clientInfo, headers) =>
     worker.fetch(
       modern(
         "tools/call",
-        { name: "read_page_presence", arguments: { page_id: pageId } },
+        { name: "read_page", arguments: { page_id: pageId } },
         { token, clientInfo, headers },
       ),
       env,
@@ -119,7 +119,7 @@ test("a 2026-07-28 client's declared clientInfo names it in usage and presence",
 
   const first = { name: "connector", version: "2.0" };
   // A modern client's Mcp-Session-Id is ignored, never used for presence.
-  const called = await presence(first, { "Mcp-Session-Id": "stale-session-0001" });
+  const called = await readPage(first, { "Mcp-Session-Id": "stale-session-0001" });
   assert.equal(called.status, 200, await called.clone().text());
   assert.equal(called.headers.get("mcp-session-id"), null);
   const body = await called.json();
@@ -127,20 +127,20 @@ test("a 2026-07-28 client's declared clientInfo names it in usage and presence",
   assert.equal(forwardedSessions.at(-1), await modernMcpClientId(first));
   const call = toolCalls().at(-1);
   assert.equal(call.surface, "mcp");
-  assert.equal(call.operation, "read_page_presence");
+  assert.equal(call.operation, "read_page");
   assert.equal(call.mcp_client, "connector/2.0");
   assert.equal(call.client, undefined, "the client label is only mcp_client");
   assert.match(call.session, /^[0-9a-f]{16}$/);
 
   // The same client keeps its presence tag across stateless requests; another
   // client, or one with no clientInfo, gets its own.
-  assert.equal((await presence(first)).status, 200);
+  assert.equal((await readPage(first)).status, 200);
   assert.equal(toolCalls().at(-1).session, call.session);
-  assert.equal((await presence({ name: "connector", version: "2.1" })).status, 200);
+  assert.equal((await readPage({ name: "connector", version: "2.1" })).status, 200);
   const other = toolCalls().at(-1);
   assert.equal(other.mcp_client, "connector/2.1");
   assert.notEqual(other.session, call.session);
-  assert.equal((await presence(undefined)).status, 200);
+  assert.equal((await readPage(undefined)).status, 200);
   const anonymousClient = toolCalls().at(-1);
   assert.equal(forwardedSessions.at(-1), MODERN_MCP_CLIENT_UUID);
   assert.equal(anonymousClient.mcp_client, undefined);
@@ -284,7 +284,7 @@ test("the official SDK client speaks 2026-07-28 to the Worker without a handshak
     const listed = await client.listTools();
     assert.deepEqual(
       listed.tools.map((tool) => tool.name),
-      tools.map((tool) => tool.name),
+      listedTools(env).map((tool) => tool.name),
     );
     const called = await client.callTool({ name: "list_pages", arguments: {} });
     assert.equal(called.isError, undefined);
@@ -311,7 +311,7 @@ test("the official SDK client in legacy mode still initializes", async (t) => {
     assert.equal(client.getNegotiatedProtocolVersion(), "2025-11-25");
     assert.match(transport.sessionId, /^[0-9a-f-]{36}\.[A-Za-z0-9_-]+$/);
     const listed = await client.listTools();
-    assert.equal(listed.tools.length, tools.length);
+    assert.equal(listed.tools.length, listedTools(env).length);
   } finally {
     await client.close();
   }

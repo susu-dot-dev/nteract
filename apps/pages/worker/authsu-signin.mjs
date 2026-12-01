@@ -13,10 +13,9 @@
  * session is created only if the callback carries the cookie the sign-in
  * started with, so a callback opened in another browser signs nobody in.
  *
- * Pages keeps authsu's refresh token sealed in the session row, and nothing
- * else of authsu's but the account's organization id (`oid`): the access token
- * is not needed once the ID token proves who signed in, so it is never
- * stored. The session renews by exchanging the
+ * Pages seals the refresh token in the session row. A directory-scoped
+ * access token is sealed separately in the organization's membership record.
+ * The session renews by exchanging the
  * refresh token; authsu rotates it on every exchange, so a renewal whose
  * answer was lost can't be repeated, and authsu ending the grant (a revoked
  * Pages agent or account) ends the session here at its next renewal.
@@ -25,6 +24,8 @@
  * the address without a verification proof (authsu-config.mjs). */
 import {
   createServerSession,
+  evictOidcMetadata,
+  loadOidcMetadata,
   ServerSessionGrantRejected,
   verifyOidcIdTokenClaims,
   cookieValue,
@@ -45,8 +46,22 @@ import {
   authsuIdentity,
   authsuSignIn,
 } from "./authsu-config.mjs";
+import {
+  authsuFetch,
+  discardBody,
+  readLimited,
+  AuthsuUnavailable,
+  AuthsuProtocolError,
+} from "./authsu-http.mjs";
 import { html } from "./oauth.mjs";
-import { AUTHSU_ORGANIZATION_CLAIM, authsuOrganizationId } from "./authsu-directory.mjs";
+import { safeReturnTo } from "./http-safety.mjs";
+import {
+  AUTHSU_ORGANIZATION_CLAIM,
+  DIRECTORY_SCOPE,
+  authsuOrganizationId,
+  hasDirectoryScope,
+  sealDirectoryAccess,
+} from "./authsu-directory.mjs";
 import {
   organizationDirectory,
   recordOrganizationMemberships,
@@ -58,9 +73,8 @@ const LOGIN_PATH = "/api/auth/login";
 const CALLBACK_PATH = "/oidc";
 // How long a person has to get through authsu's sign-in page.
 const LOGIN_SECONDS = 600;
+const INLINE_CLEANUP_LIMIT = 100;
 const MAX_CODE_LENGTH = 2048;
-const FETCH_TIMEOUT_MS = 10_000;
-const MAX_BODY_BYTES = 64 * 1024;
 // The shape `randomSecret` gives a state and a binding.
 const SECRET = /^[A-Za-z0-9_-]{43}$/;
 
@@ -79,27 +93,34 @@ const MIGRATIONS = Object.freeze([
       )`,
     ]),
   }),
+  Object.freeze({
+    version: 2,
+    name: "login_transactions_expiry_index",
+    statements: Object.freeze([
+      "CREATE INDEX IF NOT EXISTS authsu_login_transactions_expiry ON authsu_login_transactions(expires_at)",
+    ]),
+  }),
 ]);
 const ready = isolateSetup((db) =>
   migrateSchema(db, { table: "authsu_login_schema", migrations: MIGRATIONS }),
 );
 
-/** authsu's endpoints could not be reached, or answered 429 or 5xx. Signing in
- * again may work. */
-class AuthsuUnavailable extends Error {
-  constructor(status) {
-    super("authsu is temporarily unavailable");
-    this.name = "AuthsuUnavailable";
-    this.status = status;
-  }
+/** Deletes at most `limit` expired login transactions. `now` is in seconds, like expires_at. */
+export async function deleteExpiredAuthsuLoginTransactions(env, { now, limit }) {
+  if (!Number.isSafeInteger(now) || now < 0) throw new Error("Invalid sign-in cleanup time");
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000)
+    throw new Error("Invalid sign-in cleanup limit");
+  if (!env.DB) throw new Error("Authsu sign-in cleanup requires database storage");
+  await ready(env.DB);
+  const result = await env.DB.prepare(
+    `DELETE FROM authsu_login_transactions WHERE state_hash IN
+    (SELECT state_hash FROM authsu_login_transactions WHERE expires_at <= ? ORDER BY expires_at LIMIT ?)`,
+  )
+    .bind(now, limit)
+    .run();
+  return result.meta?.changes ?? 0;
 }
-/** authsu answered with something this module doesn't accept. */
-class AuthsuProtocolError extends Error {
-  constructor(message = "authsu returned an invalid response") {
-    super(message);
-    this.name = "AuthsuProtocolError";
-  }
-}
+
 /** authsu refused the code or the refresh token: the grant is over. */
 class AuthsuGrantRefused extends Error {}
 
@@ -122,29 +143,15 @@ function sameClient(binding, config) {
   );
 }
 
-/** A same-origin path to land on after sign-in, or `/`. */
-function safeReturnTo(value, origin) {
-  if (typeof value !== "string" || !value.startsWith("/") || /[\\\t\r\n]/.test(value)) return "/";
-  let url;
-  try {
-    url = new URL(value, origin);
-  } catch {
-    return "/";
-  }
-  if (
-    url.origin !== origin ||
-    url.pathname.startsWith("//") ||
-    url.pathname === CALLBACK_PATH ||
-    url.pathname.startsWith("/api/auth/")
-  )
-    return "/";
-  return url.pathname + url.search + url.hash;
-}
-
 function bindingOf(request, name) {
   const value = cookieValue(request, name);
   return value && SECRET.test(value) ? value : null;
 }
+
+const hasCookie = (request, name) =>
+  (request.headers.get("cookie") ?? "")
+    .split(";")
+    .some((part) => part.trim().startsWith(`${name}=`));
 
 // Keep the __Host- prefix: browsers require Secure, Path=/ and no Domain,
 // so a sibling subdomain cannot set a binding on behalf of Pages.
@@ -152,86 +159,72 @@ const bindingCookie = (name, value, maxAge) =>
   `${name}=${value}; Path=/; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Lax`;
 const transactionCookie = (stateHash) => `${LEGACY_BINDING_COOKIE}_${stateHash}`;
 
-async function readLimited(response) {
-  if (!response.body) return "";
-  const reader = response.body.getReader();
-  const chunks = [];
-  let size = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > MAX_BODY_BYTES) {
-        try {
-          await reader.cancel();
-        } catch {}
+/** authsu's authorize and token endpoints, from its discovery document. Both
+ * must be on the issuer's own origin. Uses `@nteract/session`'s isolate-wide
+ * settled discovery cache when fetching with the default `fetch`. */
+export async function authsuEndpoints(config, fetcher = fetch) {
+  let document;
+  let cached = false;
+  if (fetcher === fetch) {
+    try {
+      document = await loadOidcMetadata(config.issuer);
+      cached = true;
+    } catch (error) {
+      // Matches the AuthError message contract thrown by `@nteract/session`'s loadOidcMetadata.
+      const message = error?.message ?? "";
+      const status = /^OIDC discovery fetch failed: (\d+)$/.exec(message)?.[1];
+      if (status) {
+        const code = Number(status);
+        if (code === 429 || code >= 500) throw new AuthsuUnavailable(code);
         throw new AuthsuProtocolError();
       }
-      chunks.push(value);
+      if (
+        /^OIDC discovery document is invalid$/.test(message) ||
+        /^OIDC discovery issuer is invalid$/.test(message)
+      )
+        throw new AuthsuProtocolError();
+      throw new AuthsuUnavailable();
     }
-  } catch (error) {
-    if (error instanceof AuthsuProtocolError) throw error;
-    throw new AuthsuUnavailable();
+  } else {
+    const response = await authsuFetch(
+      fetcher,
+      `${config.issuer}/.well-known/openid-configuration`,
+    );
+    if (response.status === 429 || response.status >= 500) {
+      await discardBody(response);
+      throw new AuthsuUnavailable(response.status);
+    }
+    if (!response.ok) {
+      await discardBody(response);
+      throw new AuthsuProtocolError();
+    }
+    try {
+      document = JSON.parse(await readLimited(response));
+    } catch (error) {
+      if (error instanceof AuthsuUnavailable) throw error;
+      throw new AuthsuProtocolError();
+    }
   }
-  const bytes = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return new TextDecoder().decode(bytes);
-}
-
-/** A request to authsu. Redirects are refused: a code, a verifier or a
- * refresh token must stay at the endpoint discovery named. */
-async function authsuFetch(fetcher, url, init = {}) {
-  let response;
-  try {
-    response = await fetcher(url, {
-      ...init,
-      headers: { Accept: "application/json", ...init.headers },
-      redirect: "manual",
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    });
-  } catch {
-    throw new AuthsuUnavailable();
-  }
-  if (response.status >= 300 && response.status < 400) {
-    void response.body?.cancel().catch(() => {});
+  const fail = () => {
+    if (cached) evictOidcMetadata(config.issuer, document);
     throw new AuthsuProtocolError();
-  }
-  return response;
-}
-
-/** authsu's authorize and token endpoints, from its discovery document. Both
- * must be on the issuer's own origin. */
-export async function authsuEndpoints(config, fetcher = fetch) {
-  const response = await authsuFetch(fetcher, `${config.issuer}/.well-known/openid-configuration`);
-  if (response.status === 429 || response.status >= 500)
-    throw new AuthsuUnavailable(response.status);
-  if (!response.ok) throw new AuthsuProtocolError();
-  let document;
-  try {
-    document = JSON.parse(await readLimited(response));
-  } catch (error) {
-    if (error instanceof AuthsuUnavailable) throw error;
-    throw new AuthsuProtocolError();
-  }
+  };
   const endpoint = (name) => {
     let url;
     try {
       url = new URL(document?.[name]);
     } catch {
-      throw new AuthsuProtocolError();
+      fail();
     }
-    if (url.origin !== config.issuer || url.username || url.password || url.hash)
-      throw new AuthsuProtocolError();
+    if (url.origin !== config.issuer || url.username || url.password || url.hash) fail();
     return url.href;
   };
-  if (document?.issuer !== config.issuer) throw new AuthsuProtocolError();
+  if (document?.issuer !== config.issuer) fail();
   return {
     authorization: endpoint("authorization_endpoint"),
+    directory:
+      Array.isArray(document.scopes_supported) &&
+      document.scopes_supported.includes(DIRECTORY_SCOPE),
     token: endpoint("token_endpoint"),
   };
 }
@@ -246,8 +239,10 @@ async function exchange(fetcher, endpoint, params) {
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: params,
   });
-  if (response.status === 429 || response.status >= 500)
+  if (response.status === 429 || response.status >= 500) {
+    await discardBody(response);
     throw new AuthsuUnavailable(response.status);
+  }
   let value;
   try {
     value = JSON.parse(await readLimited(response));
@@ -305,7 +300,10 @@ async function beginLogin(request, env, config, fetcher) {
   const stateHash = await secretHash(state);
   const now = Math.floor(Date.now() / 1000);
   await env.DB.batch([
-    env.DB.prepare("DELETE FROM authsu_login_transactions WHERE expires_at <= ?").bind(now),
+    env.DB.prepare(
+      `DELETE FROM authsu_login_transactions WHERE state_hash IN
+      (SELECT state_hash FROM authsu_login_transactions WHERE expires_at <= ? ORDER BY expires_at LIMIT ?)`,
+    ).bind(now, INLINE_CLEANUP_LIMIT),
     env.DB.prepare(
       "INSERT INTO authsu_login_transactions (state_hash, binding_hash, sealed, expires_at) VALUES (?, ?, ?, ?)",
     ).bind(
@@ -320,7 +318,7 @@ async function beginLogin(request, env, config, fetcher) {
     response_type: "code",
     client_id: config.clientId,
     redirect_uri: config.callback,
-    scope: AUTHSU_SCOPE,
+    scope: endpoints.directory ? `${AUTHSU_SCOPE} ${DIRECTORY_SCOPE}` : AUTHSU_SCOPE,
     resource: config.resource,
     state,
     nonce: transaction.nonce,
@@ -377,13 +375,11 @@ function profileOf(claims) {
 
 /** What a verified ID token and a token answer prove: the identity, and the
  * grant to seal for renewal. */
-async function grantFrom(config, tokens, { nonce, subject, expiresInCap }) {
+async function grantFrom(config, tokens, { nonce, expiresInCap }) {
   if (!tokens.id_token) throw new AuthsuProtocolError("missing ID token");
   const claims = await verifyOidcIdTokenClaims(config, tokens.id_token, {
     extensionClaims: [AUTHSU_ORGANIZATION_CLAIM],
-    // A refresh may omit the nonce, but a nonce it returns must match.
     nonce,
-    ...(subject ? { subject, allowMissingNonce: true } : {}),
   });
   const now = Math.floor(Date.now() / 1000);
   return {
@@ -399,11 +395,37 @@ async function grantFrom(config, tokens, { nonce, subject, expiresInCap }) {
  * membership evidence, so the person and any Pages agent they connect hold a
  * lease for it (organization-memberships.mjs). An account authsu named no
  * organization for records none. A failed write is the caller's to handle:
- * a session over a missing record would read an older listing. */
-export async function recordOrganization(env, identity, organizationId, sentAt) {
+ * a session over a missing record would read an older listing.
+ *
+ * `tokens` and `config` seal the directory credential. A caller with no
+ * authsu token response to seal (the /mcp resource path, which only
+ * introspects a token: worker/auth.mjs) passes neither and records the
+ * organizations without a credential. The newer-or-equal write keeps a
+ * credential an earlier browser sign-in stored (organization-memberships.mjs),
+ * so directory lookups still depend on that sign-in. */
+export async function recordOrganization(
+  env,
+  identity,
+  organizationId,
+  sentAt,
+  tokens,
+  config,
+  directoryOptions,
+) {
   const directory = organizationDirectory(env);
   if (!directory) return;
-  const { organizations, credential, capabilities } = directory.memberships({ organizationId });
+  const { organizations, credential, capabilities } = directory.memberships({
+    organizationId,
+    directoryCredential: await sealDirectoryAccess(
+      env,
+      config,
+      identity.principal,
+      organizationId,
+      tokens,
+      sentAt,
+      directoryOptions,
+    ),
+  });
   await recordOrganizationMemberships(
     env,
     identity.principal,
@@ -423,21 +445,22 @@ async function completeLogin(request, env, config, fetcher) {
   const params = new URL(request.url).searchParams;
   const state = params.get("state");
   const code = params.get("code");
-  if (params.has("error")) return signInFailed(400, "provider_error");
-  if (
-    !state ||
-    !SECRET.test(state) ||
-    !code ||
-    code.length > MAX_CODE_LENGTH ||
-    params.getAll("state").length !== 1 ||
-    params.getAll("code").length !== 1
-  )
+  const validState = Boolean(state && SECRET.test(state) && params.getAll("state").length === 1);
+  const stateHash = validState ? await secretHash(state) : null;
+  const scopedName = stateHash ? transactionCookie(stateHash) : null;
+  const hadScopedCookie = scopedName ? hasCookie(request, scopedName) : false;
+  const clearScoped = (response, clear = true) => {
+    if (clear && scopedName)
+      response.headers.append("Set-Cookie", bindingCookie(scopedName, "", 0));
+    return response;
+  };
+  if (params.has("error")) return clearScoped(signInFailed(400, "provider_error"), hadScopedCookie);
+  if (!validState || !code || code.length > MAX_CODE_LENGTH || params.getAll("code").length !== 1)
     return signInFailed(400, "callback_malformed");
   // RFC 9207: a response that names another issuer is a mix-up attempt.
   if (params.has("iss") && params.get("iss") !== config.issuer)
     return signInFailed(400, "issuer_mismatch");
   const now = Math.floor(Date.now() / 1000);
-  const stateHash = await secretHash(state);
   // One statement takes the row, whichever browser the callback reached, so a
   // state is good for one callback.
   const row = await env.DB.prepare(
@@ -452,89 +475,114 @@ async function completeLogin(request, env, config, fetcher) {
     try {
       session = await readServerAppSession(env, request, now);
     } catch {}
-    if (session) return noStore(new Response(null, { status: 303, headers: { Location: "/" } }));
-    return signInFailed(400, "transaction_missing");
+    if (session)
+      return clearScoped(
+        noStore(new Response(null, { status: 303, headers: { Location: "/" } })),
+        hadScopedCookie,
+      );
+    return clearScoped(signInFailed(400, "transaction_missing"), hadScopedCookie);
   }
-  if (row.expires_at <= now) return signInFailed(400, "transaction_expired");
   // Only transactions started by an older Worker have an unprefixed hash.
   // A new transaction never accepts the shared cookie.
   const scoped = row.binding_hash.startsWith(STATE_BINDING_PREFIX);
-  const name = scoped ? transactionCookie(stateHash) : LEGACY_BINDING_COOKIE;
-  const expected = scoped ? row.binding_hash.slice(STATE_BINDING_PREFIX.length) : row.binding_hash;
-  const binding = bindingOf(request, name);
-  if (!binding || (await secretHash(binding)) !== expected)
-    return signInFailed(400, "binding_mismatch");
-  let transaction;
-  try {
-    transaction = await openServerSecret(env, row.sealed, `authsu-login:${stateHash}`);
-  } catch {
-    return signInFailed(400, "transaction_unreadable");
-  }
-  if (transaction.issuer !== config.issuer || !sameClient(transaction.client, config))
-    return signInFailed(400, "deployment_changed");
-  const returnTo = safeReturnTo(transaction.returnTo, config.origin);
-  let grant;
-  let tokens;
-  try {
-    const endpoints = await authsuEndpoints(config, fetcher);
-    tokens = await exchange(
-      fetcher,
-      endpoints.token,
-      new URLSearchParams({
-        grant_type: "authorization_code",
-        client_id: config.clientId,
-        code,
-        redirect_uri: config.callback,
-        code_verifier: transaction.verifier,
-      }),
-    );
-    grant = await grantFrom(config, tokens, {
-      nonce: transaction.nonce,
-      expiresInCap: PROOF_CAP_SECONDS,
-    });
-  } catch (error) {
-    if (error instanceof AuthsuUnavailable)
-      return signInFailed(503, "authsu_unavailable", returnTo);
-    if (error instanceof AuthsuGrantRefused) return signInFailed(400, "code_refused", returnTo);
-    if (error instanceof AuthsuProtocolError)
-      return signInFailed(502, "authsu_protocol_error", returnTo);
-    // A bad ID token (signature, issuer, audience, nonce) is a refusal of the
-    // sign-in, not an outage.
-    if (error?.name === "AuthError" && error.status >= 500)
-      return signInFailed(503, "authsu_unavailable", returnTo);
-    if (error?.name === "AuthError") return signInFailed(403, "id_token_invalid", returnTo);
-    throw error;
-  }
-  // A session is created only over a stored answer, as for Kilo.
-  try {
-    await recordOrganization(env, grant.identity, grant.organizationId, Date.now());
-  } catch {
-    return signInFailed(503, "membership_unrecorded", returnTo);
-  }
-  const sessionCookie = await createServerSession(
-    request,
-    env,
-    {
-      identity: grant.identity,
-      expiresAt: grant.expiresAt,
-      bundle: {
-        kind: "authsu",
-        issuer: config.issuer,
-        client: clientBinding(config),
-        subject: grant.subject,
-        nonce: transaction.nonce,
-        refreshToken: tokens.refresh_token,
-        // authsu issues an ID token only at the code exchange, so a renewal has
-        // no name or address of its own: it reuses these.
-        profile: grant.profile,
-      },
-    },
-    browserSessionOptions,
-  );
-  const headers = new Headers({ Location: returnTo, "Set-Cookie": sessionCookie });
   // Older transactions may still share their binding until its ten-minute expiry.
-  if (scoped) headers.append("Set-Cookie", bindingCookie(name, "", 0));
-  return noStore(new Response(null, { status: 303, headers }));
+  const finish = (response) => clearScoped(response, scoped || hadScopedCookie);
+  let returnTo = "/";
+  try {
+    if (row.expires_at <= now) return finish(signInFailed(400, "transaction_expired"));
+    const name = scoped ? scopedName : LEGACY_BINDING_COOKIE;
+    const expected = scoped
+      ? row.binding_hash.slice(STATE_BINDING_PREFIX.length)
+      : row.binding_hash;
+    const binding = bindingOf(request, name);
+    if (!binding || (await secretHash(binding)) !== expected)
+      return finish(signInFailed(400, "binding_mismatch"));
+    let transaction;
+    try {
+      transaction = await openServerSecret(env, row.sealed, `authsu-login:${stateHash}`);
+    } catch {
+      return finish(signInFailed(400, "transaction_unreadable"));
+    }
+    if (transaction.issuer !== config.issuer || !sameClient(transaction.client, config))
+      return finish(signInFailed(400, "deployment_changed"));
+    returnTo = safeReturnTo(transaction.returnTo, config.origin);
+    let endpoints;
+    let grant;
+    let tokens;
+    const sentAt = Date.now();
+    try {
+      endpoints = await authsuEndpoints(config, fetcher);
+      tokens = await exchange(
+        fetcher,
+        endpoints.token,
+        new URLSearchParams({
+          grant_type: "authorization_code",
+          client_id: config.clientId,
+          code,
+          redirect_uri: config.callback,
+          code_verifier: transaction.verifier,
+        }),
+      );
+      grant = await grantFrom(config, tokens, {
+        nonce: transaction.nonce,
+        expiresInCap: PROOF_CAP_SECONDS,
+      });
+    } catch (error) {
+      if (error instanceof AuthsuUnavailable)
+        return finish(signInFailed(503, "authsu_unavailable", returnTo));
+      if (error instanceof AuthsuGrantRefused)
+        return finish(signInFailed(400, "code_refused", returnTo));
+      if (error instanceof AuthsuProtocolError)
+        return finish(signInFailed(502, "authsu_protocol_error", returnTo));
+      // A bad ID token (signature, issuer, audience, nonce) is a refusal of the
+      // sign-in, not an outage.
+      if (error?.name === "AuthError" && error.status >= 500)
+        return finish(signInFailed(503, "authsu_unavailable", returnTo));
+      if (error?.name === "AuthError")
+        return finish(signInFailed(403, "id_token_invalid", returnTo));
+      throw error;
+    }
+    const inheritedDirectoryScope = Boolean(endpoints?.directory);
+    const directoryScope = hasDirectoryScope(tokens, { inheritedDirectoryScope });
+    // A session is created only over a stored answer, as for Kilo.
+    try {
+      await recordOrganization(env, grant.identity, grant.organizationId, sentAt, tokens, config, {
+        inheritedDirectoryScope,
+      });
+    } catch {
+      return finish(signInFailed(503, "membership_unrecorded", returnTo));
+    }
+    let sessionCookie;
+    try {
+      sessionCookie = await createServerSession(
+        request,
+        env,
+        {
+          identity: grant.identity,
+          expiresAt: grant.expiresAt,
+          bundle: {
+            kind: "authsu",
+            issuer: config.issuer,
+            client: clientBinding(config),
+            subject: grant.subject,
+            nonce: transaction.nonce,
+            refreshToken: tokens.refresh_token,
+            // authsu issues an ID token only at the code exchange, so a renewal has
+            // no name or address of its own: it reuses these.
+            profile: grant.profile,
+            ...(directoryScope && { directoryScope: true }),
+          },
+        },
+        browserSessionOptions,
+      );
+    } catch {
+      return finish(signInFailed(503, "session_unrecorded", returnTo));
+    }
+    const headers = new Headers({ Location: returnTo, "Set-Cookie": sessionCookie });
+    return finish(noStore(new Response(null, { status: 303, headers })));
+  } catch {
+    return finish(signInFailed(500, "callback_failed", returnTo));
+  }
 }
 
 /** The provider `serverOidcSessionStatus` needs for a deployment that signs in
@@ -596,22 +644,29 @@ export function authsuSessionProvider(env, request, fetcher = fetch) {
       // the next renewal can write fresh evidence. If a new ID token changed
       // or removed the organization, the old lease cannot authorize this session.
       const organizationId = authsuOrganizationId(claims);
+      const inheritedDirectoryScope = bundle.directoryScope === true;
+      const directoryScope = hasDirectoryScope(tokens, { inheritedDirectoryScope });
       try {
-        await recordOrganization(env, identity, organizationId, sentAt);
+        await recordOrganization(env, identity, organizationId, sentAt, tokens, config, {
+          inheritedDirectoryScope,
+        });
       } catch {
         if (organizationId !== authsuOrganizationId(bundle.profile))
           throw new ServerSessionGrantRejected();
       }
+      const nextBundle = {
+        ...bundle,
+        client: clientBinding(config),
+        refreshToken: tokens.refresh_token,
+        // A renewal that does carry an ID token updates what is kept.
+        ...(tokens.id_token && { profile: profileOf(claims) }),
+      };
+      if (directoryScope) nextBundle.directoryScope = true;
+      else delete nextBundle.directoryScope;
       return {
         identity,
         expiresAt: Math.floor(Date.now() / 1000) + Math.min(tokens.expires_in, PROOF_CAP_SECONDS),
-        bundle: {
-          ...bundle,
-          client: clientBinding(config),
-          refreshToken: tokens.refresh_token,
-          // A renewal that does carry an ID token updates what is kept.
-          ...(tokens.id_token && { profile: profileOf(claims) }),
-        },
+        bundle: nextBundle,
       };
     },
   };

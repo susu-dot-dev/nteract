@@ -41,9 +41,26 @@ export class Storage {
     this.values.set(key, structuredClone(value));
   }
   async delete(key) {
+    if (Array.isArray(key)) {
+      let count = 0;
+      for (const name of key) if (this.values.delete(name)) count++;
+      return count;
+    }
     return this.values.delete(key);
   }
   async sync() {}
+  /** The armed alarm's time in ms, or null; a test fires it by calling the
+   * object's `alarm()`. */
+  alarmAt = null;
+  async setAlarm(at) {
+    this.alarmAt = at instanceof Date ? at.getTime() : at;
+  }
+  async getAlarm() {
+    return this.alarmAt;
+  }
+  async deleteAlarm() {
+    this.alarmAt = null;
+  }
   async list({ prefix = "", startAfter, limit = Infinity } = {}) {
     return new Map(
       [...this.values]
@@ -65,15 +82,22 @@ export class Storage {
  * `organizations(who, list)` changes that list and mints a new token, so the
  * next call makes a new exchange. With `memberSearch` too, the fake Kilo sends
  * a member search proof, advertises `member_search` and answers member
- * searches; `capabilities` replaces what it advertises. */
+ * searches; `capabilities` replaces what it advertises.
+ *
+ * Body-text search is off unless `search` is true: the tests built on this
+ * fixture measure their own feature, and the default Catalog storage has no
+ * SQLite to index into. The comment inbox push is off for the same
+ * reasons. */
 export async function world(
   t,
   {
     index = "1",
     storage: newStorage = () => new Storage(),
     kilo: kiloPeople,
+    authsu,
     memberSearch = false,
     capabilities,
+    search = false,
   } = {},
 ) {
   const auth = await createAuthFixture();
@@ -94,7 +118,7 @@ export async function world(
         ? send(input, init)
         : auth.fetch(input, init),
     );
-  } else t.mock.method(globalThis, "fetch", auth.fetch);
+  } else if (!authsu) t.mock.method(globalThis, "fetch", auth.fetch);
   const owner = kilo ? "user:kilo:owner-person" : `user:anaconda-fixture:${auth.subject}`;
   const member = kilo ? "user:kilo:member-person" : "user:anaconda-fixture:member-user";
   let minted = 0;
@@ -151,7 +175,7 @@ export async function world(
     },
   });
   const env = {
-    ...auth.env,
+    ...(authsu ?? auth.env),
     ...(kilo && {
       NOTEBOOK_CLOUD_PUBLIC_ORIGIN: "https://pages.invalid",
       NOTEBOOK_CLOUD_LOCAL_OIDC: "true",
@@ -161,6 +185,8 @@ export async function world(
     }),
     DB: db,
     ...(index && { PAGES_CATALOG_INDEX: index }),
+    ...(!search && { PAGES_SEARCH_INDEX: "false" }),
+    PAGES_COMMENT_INBOX: "false",
     PAGES: { getByName: (id) => faulty(id, () => pageHost(id)) },
     PROJECTS: {
       getByName: (id) =>

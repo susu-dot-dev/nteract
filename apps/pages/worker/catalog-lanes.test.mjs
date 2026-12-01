@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import worker from "./index.mjs";
-import { CARDS_LANE, CARDS_LANE_HEADER, catalogLane } from "./catalog-lanes.mjs";
+import {
+  CARDS_LANE,
+  CARDS_LANE_HEADER,
+  CATALOG_LANE_HEADER,
+  INBOX_LANE,
+  INBOX_OPERATIONS,
+  SEARCH_LANE,
+  catalogLane,
+} from "./catalog-lanes.mjs";
 import { gatewayFixture } from "./gateway-fixture.mjs";
 import { cardKey, pageCard } from "../model/page-card.mjs";
 import { PAGE_CARD_KEY } from "./page-card-writer.mjs";
@@ -21,6 +29,68 @@ test("catalogLane: only the cards header on /internal/catalog leaves the queue",
   assert.equal(lane("/internal/location"), "location");
   assert.equal(lane("/internal/project-discovery"), "discovery");
   assert.equal(lane("/internal/space/access-changed"), "discovery");
+});
+
+test("catalogLane: search routes and the search header on /internal/catalog take the search lane", () => {
+  assert.equal(CARDS_LANE_HEADER, CATALOG_LANE_HEADER);
+  assert.equal(lane("/internal/search-push"), "search");
+  assert.equal(lane("/internal/search-remove"), "search");
+  assert.equal(lane("/internal/catalog", { [CATALOG_LANE_HEADER]: SEARCH_LANE }), "search");
+  assert.equal(lane("/internal/title", { [CATALOG_LANE_HEADER]: SEARCH_LANE }), "queued");
+  assert.equal(lane("/internal/search-sync"), "queued");
+});
+
+test("catalogLane: the comment inbox's host routes take the inbox lane", () => {
+  assert.equal(lane("/internal/comment-inbox-push"), "inbox");
+  assert.equal(lane("/internal/comment-inbox-remove"), "inbox");
+  assert.equal(lane("/internal/comment-inbox"), "queued");
+});
+
+test("catalogLane: the inbox header on /internal/catalog takes the inbox lane", () => {
+  assert.equal(lane("/internal/catalog", { [CATALOG_LANE_HEADER]: INBOX_LANE }), "inbox");
+  assert.equal(lane("/internal/title", { [CATALOG_LANE_HEADER]: INBOX_LANE }), "queued");
+  assert.deepEqual([...INBOX_OPERATIONS], ["list_comment_inbox", "mark_comment_inbox_read"]);
+});
+
+test("the gateway sends the comment inbox's operations in the inbox lane", async (t) => {
+  const fixture = await gatewayFixture(t);
+  const seen = [];
+  fixture.env.CATALOGS = {
+    getByName: () => ({
+      async fetch(request) {
+        const body = await request.clone().json();
+        seen.push({ operation: body.operation, lane: request.headers.get(CATALOG_LANE_HEADER) });
+        return Response.json({
+          threads: [],
+          unread: { total: 0, shared: 0, waiting: 0, pages: {} },
+        });
+      },
+    }),
+  };
+  for (const [operation, args] of [
+    ["list_comment_inbox", {}],
+    ["mark_comment_inbox_read", { through: 0 }],
+  ]) {
+    const response = await worker.fetch(
+      new Request("https://pages.invalid/api/tools", {
+        method: "POST",
+        headers: {
+          authorization: fixture.bearer,
+          "content-type": "application/json",
+          // A client's own lane header is dropped.
+          [CATALOG_LANE_HEADER]: "queued",
+        },
+        body: JSON.stringify({ operation, arguments: args }),
+      }),
+      fixture.env,
+    );
+    assert.equal(response.status, 200, operation);
+    await response.body?.cancel();
+  }
+  assert.deepEqual(seen, [
+    { operation: "list_comment_inbox", lane: INBOX_LANE },
+    { operation: "mark_comment_inbox_read", lane: INBOX_LANE },
+  ]);
 });
 
 async function cardsWorld(t) {
@@ -143,6 +213,29 @@ test("the cards lane answers only page_cards", async (t) => {
       ),
       2000,
       `${operation} in the cards lane waited for the queue`,
+    );
+    assert.equal(response.status, 400, operation);
+  }
+});
+
+test("the search lane answers no other operation and never waits for the queue", async (t) => {
+  const { w, holdQueue } = await cardsWorld(t);
+  const release = holdQueue();
+  t.after(release);
+  for (const operation of ["list_pages", "create_page", "page_cards", "delete_page"]) {
+    const response = await within(
+      w.catalog().fetch(
+        new Request("https://pages.invalid/internal/catalog", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${w.auth.apiKey()}`,
+            [CATALOG_LANE_HEADER]: SEARCH_LANE,
+          },
+          body: JSON.stringify({ operation, arguments: {} }),
+        }),
+      ),
+      2000,
+      `${operation} in the search lane waited for the queue`,
     );
     assert.equal(response.status, 400, operation);
   }

@@ -30,6 +30,10 @@
       "blocks": ["dataframe"]
     },
     {
+      "id": "comment-quote",
+      "description": "A selection anchor can keep a short excerpt to show when the passage is removed."
+    },
+    {
       "id": "comment-agent",
       "description": "A comment message's author may carry actor: { id }, the agent the identity provider says wrote it for the person, and, in messages written before agents were verified, agent: { name?, model? }. A build without this feature would not validate the fields, so it opens the comments read-only."
     },

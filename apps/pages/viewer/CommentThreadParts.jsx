@@ -1,63 +1,31 @@
 // The pieces every comments layout shares: avatars, the author line, the
-// anchor chip, a clamped message body and runs of replies. Display only.
-import { useEffect, useId, useState } from "react";
-import { ChevronDown, ChevronUp, ListChecks, Table, Text, Unlink } from "lucide-react";
+// anchor chip, a message body and runs of replies. Display only.
+import { ListChecks, Table, Text, Unlink } from "lucide-react";
 import { CommentContent } from "./CommentRichText.jsx";
+import { Avatar, useNow } from "./CommentAvatar.jsx";
 import {
   attribution,
+  bylineParts,
   fullTime,
-  isLongBody,
   messageRuns,
   relativeTime,
 } from "./comment-thread-display.mjs";
 
-/** The current time, refreshed each minute so relative times stay honest. */
-export function useNow(intervalMs = 60_000) {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), intervalMs);
-    return () => clearInterval(timer);
-  }, [intervalMs]);
-  return now;
-}
-
-/** The corner badge on an agent's avatar: the initial of the person it acts
- * for. The byline's "for Kyle" names the person too. */
-function AvatarBadge({ who }) {
-  return <span className="comment-avatar-badge">{who.personInitials.slice(0, 1)}</span>;
-}
-
-export function Avatar({ author, size = 24 }) {
-  const who = attribution(author);
-  return (
-    <span
-      className={"comment-avatar" + (who.agent ? " comment-avatar-agent" : "")}
-      style={{
-        "--avatar-size": `${size}px`,
-        "--avatar-color": who.color,
-        "--avatar-foreground": who.foreground,
-      }}
-      title={who.label}
-      aria-hidden="true"
-    >
-      {who.initials}
-      {who.agent && <AvatarBadge who={who} />}
-    </span>
-  );
-}
+export { Avatar, useNow };
 
 /** Name, "for Kyle" when an agent wrote it, and when. The full attribution and
  * the exact time are the tooltip. */
 export function MessageAuthor({ message, now }) {
   const who = attribution(message.author);
+  const byline = bylineParts(who);
   const time = message.createdAt ? fullTime(message.createdAt) : "";
   const title = time ? `${who.label} · ${time}` : who.label;
   return (
     <div className="message-author" title={title}>
-      <strong>{who.name}</strong>
-      {who.agent && (
+      <strong>{byline.name}</strong>
+      {byline.onBehalf && (
         <span className="comment-delegate" aria-label={`on behalf of ${who.person}`}>
-          for {who.onBehalfOf}
+          {byline.onBehalf}
         </span>
       )}
       {message.createdAt && (
@@ -111,39 +79,9 @@ export function AnchorChip({ anchor, onReveal, className = "" }) {
   );
 }
 
-/** A message body that clamps when long, with Show more. */
-export function MessageBody({ message, source }) {
-  const long = isLongBody(message.body);
-  const [expanded, setExpanded] = useState(false);
-  const id = useId();
-  return (
-    <>
-      <div id={id} className={"message-body" + (long && !expanded ? " message-body-clamped" : "")}>
-        <CommentContent message={message} source={source} />
-      </div>
-      {long && (
-        <button
-          type="button"
-          className="subtle-button message-more"
-          aria-expanded={expanded}
-          aria-controls={id}
-          onClick={() => setExpanded((value) => !value)}
-        >
-          {expanded ? "Show less" : "Show more"}
-          {expanded ? (
-            <ChevronUp size={14} aria-hidden="true" />
-          ) : (
-            <ChevronDown size={14} aria-hidden="true" />
-          )}
-        </button>
-      )}
-    </>
-  );
-}
-
 /** One message with its avatar column. `continued` hides the avatar and
  * author line for a message in the same author's run. */
-export function Message({ message, source, now, continued = false, clamp = true }) {
+export function Message({ message, source, now, continued = false, editFor }) {
   const who = attribution(message.author);
   return (
     <div
@@ -163,22 +101,19 @@ export function Message({ message, source, now, continued = false, clamp = true 
       </div>
       <div className="message-main">
         {!continued && <MessageAuthor message={message} now={now} />}
-        {clamp ? (
-          <MessageBody message={message} source={source} />
-        ) : (
-          <div className="message-body">
-            <CommentContent message={message} source={source} />
-          </div>
-        )}
+
+        <div className="message-body">
+          <CommentContent message={message} source={source} />
+        </div>
+        {editFor?.(message, source)}
       </div>
     </div>
   );
 }
 
 /** Messages grouped into same-author runs, joined by a thin line in each
- * author's color. `sourceOf(message)` gives each message's stored source.
- * `clamp` puts long bodies behind Show more. */
-export function MessageRuns({ messages, sourceOf, now, clamp = true }) {
+ * author's color. `sourceOf(message)` gives each message's stored source. */
+export function MessageRuns({ messages, sourceOf, now, editFor }) {
   const runs = messageRuns(messages);
   return runs.map((run, index) => (
     <div
@@ -194,7 +129,7 @@ export function MessageRuns({ messages, sourceOf, now, clamp = true }) {
           source={sourceOf(message)}
           now={now}
           continued={position > 0}
-          clamp={clamp}
+          editFor={editFor}
         />
       ))}
     </div>

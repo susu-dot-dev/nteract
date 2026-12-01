@@ -136,8 +136,8 @@ const KILO = Object.freeze({
 const AUTHSU = Object.freeze({
   id: "authsu",
   /** What people call the provider, in running text. */
-  // authsu is the software; people know it as Susu, so user-facing copy says so.
-  label: "Susu",
+  label: "authsu",
+  accountLabel: "Pages",
   emailInvitationsClaimable: false,
   /** Email domains an owner may open a Page to. authsu has none. */
   companyDomains: reviewedDomains([]),
