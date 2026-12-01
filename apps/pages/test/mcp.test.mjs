@@ -1220,6 +1220,35 @@ test("only verified OAuth credential failures produce tool reauthorization chall
     assert.equal(challenge.includes("127.0.0.1"), false);
   }
 });
+test("an authsu token's reauthorization challenge names the app resource and its mcp:* and pages:share scopes", async () => {
+  const token = `susu_at_${"A".repeat(43)}`;
+  const challenge = async (name, status, code) => {
+    const req = request("tools/call", { name, arguments: { page_id: pageId } });
+    req.headers.set("authorization", `Bearer ${token}`);
+    const response = await handleMcp(req, async () =>
+      Response.json({ error: "Denied", code }, { status }),
+    );
+    const result = (await response.json()).result;
+    return result._meta["mcp/www_authenticate"][0];
+  };
+  const metadata = 'resource_metadata="https://pages.example/.well-known/oauth-protected-resource"';
+  // A read tool asks for mcp:read, a write tool for read and write, a sharing
+  // tool also for pages:share (no mcp scope shares). Never the pages:* read or write.
+  for (const [name, scope] of [
+    ["read_page", "mcp:read"],
+    ["edit_page", "mcp:read mcp:write"],
+    ["manage_page_access", "mcp:read mcp:write pages:share"],
+    ["get_page_access", "mcp:read pages:share"],
+  ]) {
+    const insufficient = await challenge(name, 403, "oauth_insufficient_scope");
+    assert.ok(insufficient.includes(metadata), name);
+    assert.match(insufficient, /error="insufficient_scope"/, name);
+    assert.ok(insufficient.includes(`scope="${scope}"`), `${name}: ${insufficient}`);
+  }
+  const invalid = await challenge("read_page", 401, "oauth_invalid_token");
+  assert.ok(invalid.includes(metadata));
+  assert.match(invalid, /error="invalid_token"/);
+});
 test("initialize hands out a presence session id; other calls don't, and stay stateless", async () => {
   const init = await handleMcp(
     request("initialize", {

@@ -1,6 +1,7 @@
 // Node-only loopback fake of the authsu routes Pages signs in through: OpenID
 // discovery, the key set, the authorize endpoint and the token endpoint. It
-// also answers introspection, which Pages calls for an MCP access token.
+// also answers introspection, which Pages calls for an access token an agent or
+// a client presents as a bearer credential.
 //
 // It follows authsu's contract (docs/oauth_design.md in that repository), not
 // a looser one: the client is a metadata document it fetches and whose
@@ -30,6 +31,15 @@
 // token opens the directory route. A wrong or missing secret is a 401
 // `invalid_client` with `WWW-Authenticate: Basic`.
 //
+// Introspection (RFC 7662) is for the app client alone, as at authsu. It takes
+// the same HTTP Basic credential as the exchange (a missing or wrong secret is
+// a 401 `invalid_client`, and an unset or unusable `appClientSecret` is a 503),
+// reads only `token` (and an optional `client_id` that must agree with the
+// header), and answers for the app resource: every token that is not a live
+// access token for it is one `{"active":false}`. An active answer has
+// `aud` = the app's origin, and `act: { sub }` only when an agent holds the
+// grant: a grant the user holds has no `act`.
+//
 // An account is `{ id, name?, email?, orgId? }`; `orgId` is the `oid` claim, authsu's
 // extension claim for the account's one organization. `signIn(account)` sets who the browser
 // is at authsu, or nobody with `null`. `claims(fn)` rewrites the claims of the
@@ -52,6 +62,9 @@ export const AUTH_SCOPES = Object.freeze(["directory:read", "org:read"]);
 /** What a token exchange may issue, and the client id that may ask. */
 export const EXCHANGE_SCOPES = Object.freeze(["org:read", "directory:read"]);
 export const APP_CLIENT_ID = "app.susu.dev";
+/** A secret in the shape authsu's `ParseClientSecret` takes, for tests that
+ * start the fixture as the app's authsu and configure Pages with the same. */
+export const APP_CLIENT_SECRET = "fixture-app-client-secret-0123456789abcdef";
 const EXCHANGE_GRANT = "urn:ietf:params:oauth:grant-type:token-exchange";
 const ACCESS_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:access_token";
 const EXCHANGE_SECONDS = 300;
@@ -80,13 +93,14 @@ const send = (res, status, value, headers = {}) =>
     .writeHead(status, { "content-type": "application/json", ...headers })
     .end(JSON.stringify(value));
 
-export async function startLocalAuthsu({
-  port = 0,
-  now = Date.now,
-  accessSeconds = 900,
-  directoryMembers,
-  appClientSecret,
-} = {}) {
+export async function startLocalAuthsu(options = {}) {
+  const {
+    port = 0,
+    now = Date.now,
+    accessSeconds = 900,
+    directoryMembers,
+    appClientSecret,
+  } = options;
   const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const jwk = { ...publicKey.export({ format: "jwk" }), kid: "fake-1", use: "sig", alg: "RS256" };
   const sign = (claims) => {
@@ -109,16 +123,39 @@ export async function startLocalAuthsu({
   let rewriteClaims = null;
   let override = null;
   let introspectOverride = null;
+  // The app resource's identifier, as authsu's audience table holds it. It is
+  // learned from the client document of the first authorize request, or named
+  // with the `appOrigin` option for a token minted before any sign-in.
+  let appOrigin = options.appOrigin ?? "";
   const revoked = new Set();
-  // Access tokens `mcpToken` minted, by token: what introspection answers.
-  const mcpTokens = new Map();
+  // Access tokens `appToken` minted directly, by token: what introspection
+  // answers besides the tokens a sign-in or an authorization issued.
+  const minted = new Map();
   const introspections = [];
+  // A token a sign-in issued is also a live access token for the app resource.
+  const appAccess = (token) => {
+    const issued = appAccessTokens.get(token);
+    if (!issued) return null;
+    const { grant, at } = issued;
+    const consentCurrent = grant.consentOrder === newestExchanged.get(grantKey(grant));
+    return {
+      account: grant.account,
+      resource: grant.resource,
+      scope: grant.scope.join(" "),
+      clientId: grant.clientId,
+      agentId: grant.agentId,
+      issuedAt: at,
+      expiresAt: at + accessSeconds,
+      revoked: !consentCurrent,
+    };
+  };
 
   const grantKey = (grant) => JSON.stringify([grant.account.id, grant.clientId, grant.resource]);
   // The resources this issuer knows, by exact identifier. The app's is whatever
   // Pages' client id is the origin of; it is learned from the client document.
   const resourcesFor = (clientId) => {
     const app = new URL(clientId).origin;
+    appOrigin = app;
     return new Map([
       [app, { scopes: APP_SCOPES, defaults: APP_DEFAULT_SCOPES }],
       [origin, { scopes: AUTH_SCOPES, defaults: [] }],
@@ -136,7 +173,7 @@ export async function startLocalAuthsu({
       iat: at,
       exp: at + 300,
       auth_time: at,
-      act: { sub: grant.agentId ?? "agent-1" },
+      ...(grant.agentId ? { act: { sub: grant.agentId } } : {}),
       ...(grant.account.orgId ? { oid: grant.account.orgId } : {}),
       ...(grant.nonce ? { nonce: grant.nonce } : {}),
       ...(grant.account.name ? { name: grant.account.name } : {}),
@@ -145,8 +182,9 @@ export async function startLocalAuthsu({
     const rewritten = rewriteClaims ? rewriteClaims(claims) : claims;
     rewriteClaims = null;
     const access = `susu_at_${randomBytes(32).toString("base64url")}`;
-    // The app resource's token opens nothing here but a token exchange.
-    if (grant.resource !== origin) appAccessTokens.set(access, grant);
+    // The app resource's token opens nothing here but a token exchange and
+    // introspection.
+    if (grant.resource !== origin) appAccessTokens.set(access, { grant, at });
     return {
       access_token: access,
       token_type: "Bearer",
@@ -218,7 +256,7 @@ export async function startLocalAuthsu({
     if (form.has("requested_token_type") && form.get("requested_token_type") !== ACCESS_TOKEN_TYPE)
       return oauthError(res, 400, "invalid_request");
     // The subject must be a live access token of the user's grant for the app.
-    const grant = appAccessTokens.get(form.get("subject_token"));
+    const grant = appAccessTokens.get(form.get("subject_token"))?.grant;
     if (
       !grant ||
       revoked.has(grant.account.id) ||
@@ -402,25 +440,41 @@ export async function startLocalAuthsu({
       }
       return send(res, 400, { error: "unsupported_grant_type" });
     }
-    // RFC 7662 as authsu serves it: no caller authentication, a form body with
-    // `token` and `resource`, and one `{"active":false}` for every token that
-    // is not a live access token issued for exactly that resource.
+    // RFC 7662 as authsu serves it: the app client authenticates by HTTP Basic,
+    // the body is `token` alone, and every token that is not a live access
+    // token for the app resource is one `{"active":false}`.
     if (req.method === "POST" && url.pathname === "/oauth/introspect") {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       const form = new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
-      introspections.push({ ...Object.fromEntries(form), headers: { ...req.headers } });
-      if (!form.get("token") || !form.get("resource"))
-        return send(res, 400, { error: "invalid_request" });
+      introspections.push({
+        ...Object.fromEntries(form),
+        headers: { ...req.headers },
+      });
+      // Without a usable secret the service is broken, not the client: 503.
+      if (!appClientSecret || !/^[\x21-\x7e]{32,256}$/.test(appClientSecret))
+        return oauthError(res, 503, "temporarily_unavailable");
+      const credentials = basicCredentials(req.headers.authorization);
+      if (
+        !credentials ||
+        credentials.id !== APP_CLIENT_ID ||
+        credentials.secret !== appClientSecret ||
+        (form.has("client_id") && form.get("client_id") !== credentials.id)
+      )
+        return oauthError(res, 401, "invalid_client", {
+          "www-authenticate": 'Basic realm="authsu"',
+        });
+      if (!form.get("token")) return oauthError(res, 400, "invalid_request");
       if (introspectOverride) {
         const fn = introspectOverride;
         introspectOverride = null;
         return fn(req, res);
       }
-      const live = mcpTokens.get(form.get("token"));
+      const token = form.get("token");
+      const live = minted.get(token) ?? appAccess(token);
       if (
         !live ||
-        live.resource !== form.get("resource") ||
+        live.resource !== appOrigin ||
         live.revoked ||
         revoked.has(live.account.id) ||
         live.expiresAt <= Math.floor(now() / 1000)
@@ -434,7 +488,7 @@ export async function startLocalAuthsu({
         exp: live.expiresAt,
         iat: live.issuedAt,
         sub: live.account.id,
-        act: { sub: live.agentId },
+        ...(live.agentId ? { act: { sub: live.agentId } } : {}),
         aud: live.resource,
         iss: origin,
         ...(live.account.orgId ? { oid: live.account.orgId } : {}),
@@ -462,16 +516,19 @@ export async function startLocalAuthsu({
     respond(fn) {
       override = fn;
     },
-    /** Issues an access token for `resource`, as authsu's token endpoint
-     * would after a client's own authorization. Returns the token; `revoke`
-     * on the result ends just this one. */
-    mcpToken(
+    /** Issues an access token for the app resource, as authsu's token endpoint
+     * would after a client's own authorization. `agentId` is the agent that
+     * holds the grant; leave it out for a grant the user holds, which has no
+     * `act`. `resource` defaults to the app, and a token for any other
+     * resource (authsu's own origin, say) is inactive when introspected, as at
+     * authsu. Returns the token; `revoke` on the result ends just this one. */
+    appToken(
       who,
       {
-        resource,
-        scope = "mcp:read mcp:write",
+        resource = appOrigin,
+        scope = "pages:read pages:write",
         clientId = "https://client.example/oauth/client.json",
-        agentId = "agent-1",
+        agentId,
         seconds = accessSeconds,
       } = {},
     ) {
@@ -487,7 +544,7 @@ export async function startLocalAuthsu({
         expiresAt: issuedAt + seconds,
         revoked: false,
       };
-      mcpTokens.set(token, live);
+      minted.set(token, live);
       return {
         token,
         revoke() {

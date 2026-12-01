@@ -4,7 +4,7 @@ import * as A from "@automerge/automerge";
 import { deflateRawSync } from "node:zlib";
 import { generateAutomergeUrl, interpretAsDocumentId } from "../shared/automerge-url.mjs";
 import { createAuthFixture } from "../auth-fixtures.mjs";
-import { startLocalAuthsu } from "../scripts/fixtures/local-authsu.mjs";
+import { APP_CLIENT_SECRET, startLocalAuthsu } from "../scripts/fixtures/local-authsu.mjs";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import { blockAddress } from "../model/addresses.mjs";
 import { createPageData, initializePage } from "../model/page.mjs";
@@ -74,18 +74,22 @@ async function fixture(t) {
   const tokens = { owner: auth.apiKey(), member: auth.apiKey({ userId: "member-user" }) };
   // authsu issues the agent tokens, for the same two people the API keys name,
   // under the same principal namespace so one owner is reached either way.
-  const authsu = await startLocalAuthsu();
+  const authsu = await startLocalAuthsu({
+    appOrigin: "https://pages.invalid",
+    appClientSecret: APP_CLIENT_SECRET,
+  });
   t.after(() => authsu.close());
   loopback.add(authsu.origin);
   const people = { owner: "fixture-user", member: "member-user" };
   const agentToken = (agentId, who = "owner") =>
-    authsu.mcpToken(
+    authsu.appToken(
       { id: people[who], name: who },
-      { resource: "https://pages.invalid/mcp", agentId },
+      { resource: "https://pages.invalid", scope: "mcp:read mcp:write", agentId },
     ).token;
   const useAuthsu = () => {
     env.DB = sqliteD1(t).open();
     env.PAGES_AUTHSU_URL = authsu.origin;
+    env.PAGES_AUTHSU_CLIENT_SECRET = APP_CLIENT_SECRET;
     env.NOTEBOOK_CLOUD_LOCAL_OIDC = "true";
     env.NOTEBOOK_CLOUD_PUBLIC_ORIGIN = "https://pages.invalid";
     env.PAGES_AUTHSU_PRINCIPAL_NAMESPACE = "user:anaconda-fixture";

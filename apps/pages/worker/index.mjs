@@ -109,7 +109,7 @@ import {
 import { agentGuideResponse } from "../agent-guide.mjs";
 import { pagesPublicOrigin } from "../shared/public-origin.mjs";
 import { connectAgentResponse } from "../connect-agent.mjs";
-import { handleOAuth, mcpAuthChallenge } from "./oauth.mjs";
+import { handleOAuth, mcpAuthChallenge, withAuthsuChallenge } from "./oauth.mjs";
 import { oauthGrantActive } from "./oauth-store.mjs";
 import { handleAccountAuth } from "./account-auth.mjs";
 import { forgetServerAppSession } from "./session-memo.mjs";
@@ -148,6 +148,8 @@ import { pageCard } from "../model/page-card.mjs";
 import {
   authenticate,
   accountIdentity,
+  authsuScopesNeeded,
+  presentsAuthsuToken,
   extractOidcSessionCheck,
   requireSameOrigin,
   requireWrite,
@@ -1817,6 +1819,16 @@ function toolUsage(request, surface, operation, args, kind = "tool", env, timing
   };
 }
 
+/** A refused authsu bearer token gets the RFC 6750 challenge on every route it
+ * may reach (401 `invalid_token`, 403 `insufficient_scope`), pointing at the
+ * app resource's metadata, so a REST client can recover as an MCP client does.
+ * Routes catch their own refusals, so the challenge is added to the answer
+ * here rather than where the error is thrown. */
+async function challengeAuthsuRefusal(request, env, response) {
+  if (![401, 403].includes(response.status) || !presentsAuthsuToken(request, env)) return response;
+  return withAuthsuChallenge(env, response, { scopes: authsuScopesNeeded(request) });
+}
+
 export default {
   async fetch(request, env, ctx) {
     // celld answers a stub fetch to a saturated object itself, with a plain
@@ -1838,7 +1850,14 @@ export default {
       if (authsuMisconfigured) return withTransportSecurity(request, authsuMisconfigured);
       return withTransportSecurity(
         request,
-        advertiseBuild(request, await gateway.fetch(request, legibleEnv(env), ctx)),
+        advertiseBuild(
+          request,
+          await challengeAuthsuRefusal(
+            request,
+            env,
+            await gateway.fetch(request, legibleEnv(env), ctx),
+          ),
+        ),
       );
     } finally {
       flushUsage(env, ctx);

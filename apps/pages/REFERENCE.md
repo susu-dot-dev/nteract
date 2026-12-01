@@ -1337,6 +1337,48 @@ S256, resource validation, sign-in, and consent
   and stops working on revocation (see
   [Upload capabilities](#upload-capabilities)).
 
+An authsu deployment does not serve any of that. Pages is a resource server of
+authsu, an OAuth 2.1 authorization server
+([worker/authsu-resource.mjs](worker/authsu-resource.mjs); setup in
+[DEPLOYMENT.md](DEPLOYMENT.md#authsu-resource-server)):
+
+- **Resource and metadata:** the resource is the Pages app, identified by its
+  public origin (`https://pages.example.org`), not `<origin>/mcp`. `/mcp` and
+  the REST routes are routes of that one resource.
+  `/.well-known/oauth-protected-resource` (and the `/mcp` suffix some clients
+  request) answer `resource` = the origin, `authorization_servers` = `[<authsu
+  issuer>]` and `scopes_supported` = `pages:read pages:write pages:share
+  mcp:read mcp:write`. A 401 from `/mcp` points `resource_metadata` at the bare
+  path. Pages' own `/oauth/authorize`, `/oauth/token`, `/oauth/revoke` and
+  `/.well-known/oauth-authorization-server` answer 404.
+- **Detection & introspection:** a bearer shaped `susu_at_<43 characters>` is
+  introspected at `POST <issuer>/oauth/introspect` on every request, with HTTP
+  Basic as authsu's app client (`app.susu.dev` and `PAGES_AUTHSU_CLIENT_SECRET`)
+  and a body of `token` alone. Without a usable secret Pages asks nothing and
+  accepts nothing (503 `sign_in_unavailable`, retryable). A 4xx or 5xx from
+  authsu, a redirect, an unreadable or oversized body, or an `active: true`
+  answer for another issuer, an expired `exp` or with no `sub` is the same 503,
+  never a verdict on the token. An `active: false` answer, or one whose `aud` is
+  not the Pages origin, is `oauth_invalid_token` (401).
+- **Routes:** the same agent routes as a Kilo agent token: `/mcp`,
+  `/api/tools`, `GET /api/pages`, one tag of one Page, `GET /whoami` and the
+  internal hops they forward to. Every other route is 403 before authsu is
+  asked.
+- **Scopes:** `pages:read` and `mcp:read` are read, `pages:write` and
+  `mcp:write` are write, `pages:share` is sharing (no `mcp:` scope shares). The
+  route chooses the family: `/mcp` takes `mcp:*` and the REST routes take
+  `pages:*`, so a token holds the least it needs for the surface it uses; the
+  forwarded internal hops and `/whoami` accept either, since the outer route
+  already decided. Write does not imply read. A token without the scope its
+  route needs is 403 `oauth_insufficient_scope`, with `WWW-Authenticate:
+  Bearer resource_metadata="...", error="insufficient_scope", scope="..."`;
+  a refused token gets `error="invalid_token"` on every route. Scopes only
+  narrow what the person's own access allows. Other names in `scope` (OpenID
+  Connect words, authsu's own scopes) are ignored.
+- **Who acted:** see [Who acted](#who-acted). The introspection answer's
+  `sub` is the person and `act.sub`, when an agent holds the grant, is the
+  actor. A user-held grant has no `act` and is the person alone.
+
 Kilo deployments also accept a Kilo agent token as a bearer credential for
 headless Kilo harnesses without a browser
 ([worker/kilo-token.mjs](worker/kilo-token.mjs); contract in
@@ -1452,20 +1494,27 @@ words or the owner's published preview reach its title and preview tags.
 Who made an edit or comment is read from the credential and nothing else. There
 are two ways in through authsu, and they differ on purpose:
 
-- **A person signing in as themselves** (browser OAuth, a cookie session) is the
-  person alone. The identity has `principal` and no `actor`, `driver` is
-  `Browser`, and the request is admitted. This path never asks authsu to
-  introspect a token, so the actor rule below does not apply to it.
-- **An MCP client's token** is a verified (person, agent) pair: authsu's
-  introspection answer has `sub` (the person) and `act.sub` (the agent). The
-  identity keeps the person as `principal` and carries the agent as
-  `actor: { id }`; every access check still runs as the person.
-  [worker/authsu-resource.mjs](worker/authsu-resource.mjs) refuses an active
-  token without a usable `act.sub` as `oauth_invalid_token` (401), and the host
-  does not fall back to the person alone for it. `requireActor`
-  ([model/author.mjs](model/author.mjs)) refuses, as the same 401, any identity
-  whose `actor` is present but not `{ id }`. An identity with no `actor` at all
-  is the person alone and is not refused.
+- **A person in the browser** (browser OAuth, a cookie session) is the person
+  alone. The identity has `principal` and no `actor`, `driver` is `Browser`, and
+  the request is admitted. This path never asks authsu to introspect a token,
+  so the actor rule below does not apply to it.
+- **A bearer token** (`susu_at_...`, presented to `/mcp` or a REST route) is
+  introspected at authsu ([worker/authsu-resource.mjs](worker/authsu-resource.mjs)).
+  The answer has `sub` (the person) and, only when an agent holds the grant,
+  `act.sub` (the agent). The identity keeps the person as `principal`; every
+  access check still runs as the person.
+  - **Agent-held grant** (`act.sub` present): the identity carries the agent as
+    `actor: { id }` and `driver` is `Agent`.
+  - **User-held grant** (no `act`): the person is using the app through a
+    client, like a browser session. The identity has no `actor`, `driver` is
+    `API`, and the request is admitted as the person alone.
+  - **An `act` that names no usable agent** (not an object, no `sub`, an empty
+    or over-long `sub`, or `null`) is refused as `oauth_invalid_token` (401).
+    The host does not fall back to the person alone for it: a credential that
+    claims an agent and names none never degrades. `requireActor`
+    ([model/author.mjs](model/author.mjs)) refuses, as the same 401, any
+    identity whose `actor` is present but not `{ id }`. An identity with no
+    `actor` at all is the person alone and is not refused.
 
 Because a person alone and a person's agent are told apart by `actor`, a Page
 can be limited to people by requiring that the request has no `actor` and
@@ -1481,7 +1530,8 @@ telemetry ([worker/usage.mjs](worker/usage.mjs)).
 
 `driver` is the host's own label for how a request arrived, set in
 [worker/auth.mjs](worker/auth.mjs): `Browser` for a cookie session, `Agent` for
-an authsu agent token, `API` for any other bearer credential. It is never read
+an authsu token an agent holds, `API` for any other bearer credential
+(including an authsu token the user holds themselves). It is never read
 to decide whether a writer is an agent: that is true when the writer carries an
 `actor`. A credential with no agent (a browser session, or any other bearer
 Pages accepts) acts as the person alone and gets no agent presence, caret or
@@ -3368,8 +3418,9 @@ source write, and comment writes) records its writer
 `authorOf` shape comments and sources store: `{ principal, displayName,
 driver, actor? }`, its display name cut to `WRITER_LIMITS` as a source's is
 ([model/author.mjs](model/author.mjs)). `principal` is the person. `actor` is
-`{ id }`, the agent authsu issued the credential to (`act.sub` of its
-introspection answer, [worker/authsu-resource.mjs](worker/authsu-resource.mjs)),
+`{ id }`, the agent that holds the grant authsu issued the credential for
+(`act.sub` of its introspection answer,
+[worker/authsu-resource.mjs](worker/authsu-resource.mjs)),
 so a writer with an `actor` is "agent `id` on behalf of `principal`", and one
 without is the person alone ([Who acted](#who-acted)). The host sets `actor`
 from the verified credential; nothing a client sends can set or change it, and
