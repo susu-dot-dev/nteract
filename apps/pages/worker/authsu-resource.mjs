@@ -79,10 +79,6 @@ export const SCOPE_FAMILY = Object.freeze({ mcp: "mcp", pages: "pages", any: "an
 const FAMILY_SCOPES = Object.freeze({
   mcp: Object.freeze({ read: [AUTHSU_MCP_READ_SCOPE], write: [AUTHSU_MCP_WRITE_SCOPE] }),
   pages: Object.freeze({ read: [AUTHSU_PAGES_READ_SCOPE], write: [AUTHSU_PAGES_WRITE_SCOPE] }),
-  any: Object.freeze({
-    read: [AUTHSU_MCP_READ_SCOPE, AUTHSU_PAGES_READ_SCOPE],
-    write: [AUTHSU_MCP_WRITE_SCOPE, AUTHSU_PAGES_WRITE_SCOPE],
-  }),
 });
 
 /** What a token may do on a route of `family`, from the scopes it carries:
@@ -90,14 +86,29 @@ const FAMILY_SCOPES = Object.freeze({
  * OAuth grant: a token with only a write scope reads nothing. Sharing is
  * `pages:share` on every family: no `mcp:` scope shares, so a token that
  * reaches sharing through `/mcp` needs it as well (it is the app's, not the
- * MCP endpoint's). */
+ * MCP endpoint's).
+ *
+ * `any` is for a request the gateway forwarded from a route that already
+ * applied its own family, and whose forwarded path no longer says which. It
+ * can't be more permissive than either route, or a token that is read-only at
+ * `/mcp` could write on the hop. It takes a family only when the token is
+ * consistent across both: the same level in `mcp:*` and `pages:*`, or a level
+ * in the one family it holds a scope of. A token that holds a higher level in
+ * one family than the other gets the lower. */
 export function scopesFor(scopes, family) {
-  const names = FAMILY_SCOPES[family] ?? FAMILY_SCOPES.any;
   const holds = (list) => list.some((name) => scopes.has(name));
+  const canShare = scopes.has(AUTHSU_PAGES_SHARE_SCOPE);
+  if (family !== SCOPE_FAMILY.any) {
+    const names = FAMILY_SCOPES[family];
+    return { canRead: holds(names.read), canWrite: holds(names.write), canShare };
+  }
+  const levels = Object.values(FAMILY_SCOPES).filter(
+    ({ read, write }) => holds(read) || holds(write),
+  );
   return {
-    canRead: holds(names.read),
-    canWrite: holds(names.write),
-    canShare: scopes.has(AUTHSU_PAGES_SHARE_SCOPE),
+    canRead: levels.length > 0 && levels.every(({ read }) => holds(read)),
+    canWrite: levels.length > 0 && levels.every(({ write }) => holds(write)),
+    canShare,
   };
 }
 

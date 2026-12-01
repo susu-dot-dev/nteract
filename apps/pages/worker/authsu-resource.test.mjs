@@ -341,9 +341,21 @@ test("scopes map to read, write and share, per scope family", () => {
   // The families are not interchangeable on the routes that name one.
   assert.equal(scopesFor(holds("pages:read", "pages:write"), SCOPE_FAMILY.mcp).canRead, false);
   assert.equal(scopesFor(holds("mcp:read", "mcp:write"), SCOPE_FAMILY.pages).canRead, false);
-  // The forwarded hops take either.
+  // The forwarded hops take either family, but never more than the route the
+  // request came through gave: a level counts only if every family the token
+  // holds a scope of has it.
   assert.equal(scopesFor(holds("pages:read"), SCOPE_FAMILY.any).canRead, true);
-  assert.equal(scopesFor(holds("mcp:write"), SCOPE_FAMILY.any).canWrite, true);
+  assert.equal(scopesFor(holds("mcp:read", "mcp:write"), SCOPE_FAMILY.any).canWrite, true);
+  assert.deepEqual(scopesFor(holds("mcp:read", "pages:write"), SCOPE_FAMILY.any), {
+    canRead: false,
+    canWrite: false,
+    canShare: false,
+  });
+  assert.equal(
+    scopesFor(holds("mcp:read", "pages:read", "pages:write"), SCOPE_FAMILY.any).canWrite,
+    false,
+    "read-only at /mcp stays read-only on the hop",
+  );
   // Sharing is `pages:share` and nothing else grants it.
   assert.equal(scopesFor(holds("mcp:read", "mcp:write"), SCOPE_FAMILY.any).canShare, false);
 });
@@ -370,6 +382,12 @@ test("/mcp takes mcp:* and the REST routes take pages:*, each least-privilege", 
       path,
     );
   }
+  // A token whose families disagree gets the lower level on the hops, so it
+  // cannot write there what /mcp would refuse it.
+  const skewed = f.authsu.appToken(ada, { agentId: "a", scope: "mcp:read pages:read pages:write" });
+  assert.equal((await authenticate(mcp(skewed.token), f.env)).canWrite, false);
+  const hop = await authenticate(call(skewed.token, { path: "/internal/tool" }), f.env);
+  assert.equal(hop.canWrite, false);
   // The forwarded hops accept either family: the gateway already checked.
   for (const token of [mcpOnly.token, pagesOnly.token])
     for (const path of ["/internal/catalog", "/internal/tool", "/whoami"])

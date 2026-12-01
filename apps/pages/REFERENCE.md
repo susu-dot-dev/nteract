@@ -1368,8 +1368,10 @@ authsu, an OAuth 2.1 authorization server
   `mcp:write` are write, `pages:share` is sharing (no `mcp:` scope shares). The
   route chooses the family: `/mcp` takes `mcp:*` and the REST routes take
   `pages:*`, so a token holds the least it needs for the surface it uses; the
-  forwarded internal hops and `/whoami` accept either, since the outer route
-  already decided. Write does not imply read. A token without the scope its
+  forwarded internal hops and `/whoami` accept either family but never grant
+  more than the outer route did (a level counts only if every family the token
+  holds a scope of has it, so a token read-only at `/mcp` is read-only on the
+  hops). Write does not imply read. A token without the scope its
   route needs is 403 `oauth_insufficient_scope`, with `WWW-Authenticate:
   Bearer resource_metadata="...", error="insufficient_scope", scope="..."`;
   a refused token gets `error="invalid_token"` on every route. Scopes only

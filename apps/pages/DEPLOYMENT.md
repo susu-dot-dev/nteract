@@ -1661,7 +1661,9 @@ The families are not interchangeable: `/mcp` takes `mcp:*`, and the REST routes
 take `pages:*`. A token with only `pages:*` is 403 `insufficient_scope` at
 `/mcp`, and the reverse. Write does not imply read. `pages:share` is the only
 scope that shares, and it must be on the token for a sharing tool even through
-`/mcp`. The OpenID Connect words and authsu's own scopes on a token are ignored.
+`/mcp`. The forwarded internal hops accept either family but never grant more than the
+route the request came through. The OpenID Connect words and authsu's own scopes
+on a token are ignored.
 Pages' own `/oauth/authorize`, `/oauth/token`, `/oauth/revoke` and
 `/.well-known/oauth-authorization-server` answer 404, and its protected-resource
 metadata names authsu as the authorization server.
