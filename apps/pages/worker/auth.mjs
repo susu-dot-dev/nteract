@@ -226,15 +226,20 @@ export function presentsAuthsuToken(request, env) {
   }
 }
 
-/** The scopes an authsu token needs on this request's route, for the
- * `scope` of an `insufficient_scope` challenge: `mcp:read` for `/mcp` (and
- * `mcp:write` for writing, which only the tool knows), `pages:read` for the
- * REST routes. Sharing is `pages:share`. */
+/** The routes only a token holding `pages:share` reaches: the hops the sharing
+ * tools forward to. */
+const SHARING_ROUTES = Object.freeze(["/internal/space/access", "/internal/access"]);
+
+/** The scopes an authsu token needs on this request's route, for the `scope`
+ * of an `insufficient_scope` challenge: `pages:share` on the sharing hops,
+ * `mcp:read` for `/mcp` (`mcp:write` for writing, which only the tool knows)
+ * and `pages:read` for the REST routes. */
 export function authsuScopesNeeded(request) {
-  const family = authsuFamilyFor(request);
-  if (family === SCOPE_FAMILY.mcp) return [AUTHSU_MCP_READ_SCOPE];
-  if (new URL(request.url).pathname.includes("access")) return [AUTHSU_PAGES_SHARE_SCOPE];
-  return [AUTHSU_PAGES_READ_SCOPE];
+  const { pathname } = new URL(request.url);
+  if (SHARING_ROUTES.includes(pathname)) return [AUTHSU_PAGES_SHARE_SCOPE];
+  return authsuFamilyFor(request) === SCOPE_FAMILY.mcp
+    ? [AUTHSU_MCP_READ_SCOPE]
+    : [AUTHSU_PAGES_READ_SCOPE];
 }
 
 /** Kilo token answers whose membership evidence is in D1. The token lease
@@ -320,7 +325,8 @@ function requireVerifiedActor(identity) {
 
 /** The refusal for an authsu token without the scope its route needs: a 403
  * `insufficient_scope`, which the gateway answers with a `WWW-Authenticate`
- * challenge naming the scopes it would take (`authsuChallenge`). */
+ * challenge naming the scopes it would take (`challengeAuthsuRefusal` in
+ * index.mjs). */
 function insufficientScope(message) {
   return withAdmissionReason(
     new HttpError(403, message, "oauth_insufficient_scope"),
@@ -389,10 +395,7 @@ async function authenticateAuthsuToken(request, env, authsu, token) {
   const { canRead, canWrite, canShare } = scopesFor(answer.scopes, family);
   // The sharing hops need `pages:share` before anything else is looked at, as
   // for a Pages OAuth token.
-  if (
-    ["/internal/space/access", "/internal/access"].includes(new URL(request.url).pathname) &&
-    !canShare
-  )
+  if (SHARING_ROUTES.includes(new URL(request.url).pathname) && !canShare)
     throw insufficientScope("Pages sharing permission is required");
   if (!canRead) throw insufficientScope("Pages read permission is required");
   const identity = authsuIdentity({ namespace: authsu.namespace }, { sub: answer.subject });
@@ -523,9 +526,10 @@ async function authenticateRequest(request, env) {
         env,
       );
     }
-    // A token authsu issued for `/mcp`. Pages can't read it, so it asks authsu
-    // on every request (authsu-resource.mjs); revoking the grant ends access at
-    // once. Only the shape is checked here: authsu decides the rest.
+    // A token authsu issued for the Pages app resource. Pages can't read it, so
+    // it asks authsu on every request (authsu-resource.mjs); revoking the grant
+    // ends access at once. Only the shape is checked here: authsu decides the
+    // rest.
     const authsu = isAuthsuAccessToken(token) ? authsuResource(env, request) : null;
     if (authsu) return authenticateAuthsuToken(request, env, authsu, token);
     // Tested after the prefixes Pages issues, which no JWT carries. A Kilo

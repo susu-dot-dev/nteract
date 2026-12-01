@@ -281,7 +281,7 @@ export async function introspectAccessToken(
   // it is refused as invalid so the client reconnects and asks for the app
   // resource. authsu's own answer for this endpoint is always the app's, so
   // this guards a misconfigured or foreign issuer, never a good token.
-  if (answer.aud !== config.resource) return { active: false, reason: "audience" };
+  if (answer.aud !== config.resource) return { active: false };
   if (!subject || answer.iss !== config.issuer || expiresAt === null || expiresAt <= now())
     throw new AuthsuIntrospectionUnavailable("answer_mismatch");
   // Checked after the answer is known to be authsu's for this question: the
