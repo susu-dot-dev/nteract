@@ -86,6 +86,12 @@ async function fixture(t) {
       { id: people[who], name: who },
       { resource: "https://pages.invalid", scope: "mcp:read mcp:write", agentId },
     ).token;
+  // A grant the person holds themselves: authsu names no agent (no `act`).
+  const userToken = (who = "owner") =>
+    authsu.appToken(
+      { id: people[who], name: who },
+      { resource: "https://pages.invalid", scope: "mcp:read mcp:write" },
+    ).token;
   const useAuthsu = () => {
     env.DB = sqliteD1(t).open();
     env.PAGES_AUTHSU_URL = authsu.origin;
@@ -143,6 +149,7 @@ async function fixture(t) {
     loopback,
     authsu,
     agentToken,
+    userToken,
     useAuthsu,
     useApiKeys,
   };
@@ -357,6 +364,40 @@ test("an edit by an authsu agent reads back as that agent on behalf of the perso
   assert.deepEqual(read.writers[0].actor, { id: "agent-7" });
   assert.equal(read.writers[0].driver, "Agent");
   assert.equal(Object.hasOwn(read.writers[0], "agent"), false, "no client label is stored");
+});
+
+test("an edit with an authsu grant the user holds reads back as the person alone, with no actor", async (t) => {
+  const f = await fixture(t);
+  const r0 = await revision(f);
+  f.useAuthsu();
+  const response = await f.host.fetch(
+    new Request("https://pages.invalid/internal/tool", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${f.userToken()}`,
+        // The client cannot make itself an agent.
+        "x-pages-agent": "agent-99",
+        "x-pages-actor": "agent-99",
+        "x-pages-driver": "Kilo",
+      },
+      body: JSON.stringify({
+        operation: "edit_page",
+        arguments: {
+          page_id: pageId,
+          revision: r0,
+          nonce: "authsu-user-edit-1",
+          operations: [replace(f.host, "Original", "By the person")],
+        },
+      }),
+    }),
+  );
+  assert.equal(response.status, 200, await response.clone().text());
+  const read = await changesSince(f, r0);
+  assert.equal(read.writers.length, 1);
+  assert.equal(read.writers[0].principal, owner);
+  assert.equal(read.writers[0].driver, "API");
+  assert.equal(Object.hasOwn(read.writers[0], "actor"), false, "the person is not an agent");
+  assert.equal(Object.hasOwn(read.writers[0], "agent"), false);
 });
 
 test("a browser edit reads back with the principal its actor claim names", async (t) => {
