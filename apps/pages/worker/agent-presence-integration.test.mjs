@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { test } from "node:test";
 import * as A from "@automerge/automerge";
 import { createAuthFixture } from "../auth-fixtures.mjs";
-import { startLocalAuthsu } from "../scripts/fixtures/local-authsu.mjs";
+import { APP_CLIENT_SECRET, startLocalAuthsu } from "../scripts/fixtures/local-authsu.mjs";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import { createPageData, initializePage, orderedBlockIds } from "../model/page.mjs";
 import { resolvePeerSelection } from "../model/presence.mjs";
@@ -58,7 +58,10 @@ async function fixture(t, { agent = "agent-1" } = {}) {
   t.mock.method(globalThis, "fetch", (url, options) =>
     loopback.has(new URL(String(url)).origin) ? realFetch(url, options) : auth.fetch(url, options),
   );
-  const authsu = await startLocalAuthsu();
+  const authsu = await startLocalAuthsu({
+    appOrigin: "https://pages.invalid",
+    appClientSecret: APP_CLIENT_SECRET,
+  });
   t.after(() => authsu.close());
   loopback.add(authsu.origin);
   // authsu's people are the fixture's people, under the same namespace.
@@ -69,9 +72,10 @@ async function fixture(t, { agent = "agent-1" } = {}) {
   const token = agent
     ? (() => {
         auth.env.PAGES_AUTHSU_URL = authsu.origin;
-        return authsu.mcpToken(
+        auth.env.PAGES_AUTHSU_CLIENT_SECRET = APP_CLIENT_SECRET;
+        return authsu.appToken(
           { id: auth.subject, name: "Fixture Person" },
-          { resource: "https://pages.invalid/mcp", agentId: agent },
+          { resource: "https://pages.invalid", scope: "pages:read pages:write", agentId: agent },
         ).token;
       })()
     : apiKey;

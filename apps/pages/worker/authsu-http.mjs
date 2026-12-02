@@ -88,7 +88,7 @@ export function authsuClientSecret(env) {
  * secret are form-urlencoded, joined by a colon and base64 encoded. Only this
  * form is used: authsu takes no `client_secret` body parameter and no
  * `client_assertion`. */
-function basicAuthorization(secret) {
+export function basicAuthorization(secret) {
   const form = (value) => encodeURIComponent(value).replace(/%20/g, "+");
   const bytes = new TextEncoder().encode(`${form(AUTHSU_APP_CLIENT_ID)}:${form(secret)}`);
   return `Basic ${btoa(String.fromCharCode(...bytes))}`;

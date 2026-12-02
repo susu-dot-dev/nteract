@@ -1541,9 +1541,10 @@ identifies itself by the URL of its client metadata document and holds no
 secret. The organization directory uses a second, confidential identity, the
 app client, through [token exchange](#authsu-passkey-sign-in) below.
 People register a passkey and sign in on the issuer's frontend. Pages opens its
-own browser session after the authorization code exchange. MCP clients connect
-to the Pages OAuth server at the Pages origin and receive a Pages token for
-the scopes the person approves.
+own browser session after the authorization code exchange. MCP and REST
+clients get their token from authsu itself, for the Pages app resource, and
+present it to Pages, which is only a [resource server](#authsu-resource-server):
+it runs no OAuth server of its own on an authsu deployment.
 
 For a Pages site at `https://pages.example.org`, configure these Pages variables:
 
@@ -1637,9 +1638,74 @@ Pages shows **Try again**. A cancelled sign-in creates no Pages session.
 The issuer can supply an organization ID, which Pages can offer under **Link
 access** on Pages and Projects. authsu supplies no verified email address for
 claiming email invitations. Tokens authsu issues are bound to the audience
-they were issued for (the Pages app, or authsu's own API) and are not accepted
-by the Pages MCP endpoint. Agents connect with the OAuth credentials Pages
-issues.
+they were issued for (the Pages app, or authsu's own API). Pages accepts only
+the one for the Pages app, and [asks authsu](#authsu-resource-server) about it
+on every request.
+
+#### authsu resource server
+
+On an authsu deployment, Pages is the **app resource** of authsu: the resource
+whose identifier is its public origin, `NOTEBOOK_CLOUD_PUBLIC_ORIGIN`. A client
+(an MCP harness, a script) discovers authsu from Pages'
+`/.well-known/oauth-protected-resource`, signs the person in at authsu and asks
+for scopes of the app resource:
+
+| Scope | Meaning at Pages |
+| --- | --- |
+| `pages:read` | Read, on every agent route (`/mcp`, `/api/tools`, `/api/pages`, a Page's tags) |
+| `pages:write` | Write, on the same routes |
+| `pages:share` | Change who a Page or Project is shared with |
+
+These are the scopes Pages' own OAuth server issues, and they mean the same on
+every route. Write does not imply read, and sharing needs `pages:share` on the
+token for a sharing tool. The OpenID Connect words and authsu's own scopes on a
+token are ignored.
+Pages' own `/oauth/authorize`, `/oauth/token`, `/oauth/revoke` and
+`/.well-known/oauth-authorization-server` answer 404, and its protected-resource
+metadata names authsu as the authorization server.
+
+authsu access tokens are opaque, so Pages asks authsu about each one with
+`POST <issuer>/oauth/introspect` (RFC 7662), on every request. It authenticates
+as the same app client as the [directory exchange](#authsu-directory-token-exchange),
+with the same secret and the same HTTP Basic header, and sends the `token` and
+no `resource`: authsu answers for the app resource only. The one secret therefore
+serves both. Set `PAGES_AUTHSU_CLIENT_SECRET` (a Worker secret) to the value of
+authsu's `APP_CLIENT_SECRET`:
+
+```bash
+wrangler secret put PAGES_AUTHSU_CLIENT_SECRET
+```
+
+**Without a usable secret, Pages accepts no authsu token.** It sends nothing and
+answers 503 `sign_in_unavailable` (retryable), and logs `oauth.token_refused`
+with `reason` `authsu_not_configured` (secret unset) or
+`authsu_client_secret_unusable` (set, but not 32 to 256 visible ASCII
+characters; the value is never logged). Browser sign-in is unaffected. A
+`PAGES_AUTHSU_URL` or `PAGES_AUTHSU_RESOURCE` that is itself unusable is a
+different failure: every request, health checks included, answers 500
+`server_misconfigured` before any token is read, as described above. The
+same 503 follows a rotated secret (authsu answers `invalid_client`), an issuer
+whose own secret is unset, any other non-200 answer, a redirect, an unreadable
+or oversized answer, and an `active: true` answer for another issuer or already
+expired: none of these is a verdict on the token. An inactive token, and one
+issued for any other audience (authsu's own API, or a path such as `<origin>/mcp`),
+is 401 `invalid_token`. Pages checks `iss` against the issuer, `aud` against its
+own origin, `exp` and `sub`, and keeps nothing between requests, so revoking a
+grant, an agent or an account at authsu ends access at the next request.
+
+The person is `sub`. When an agent holds the grant, `act.sub` is the agent, and
+what the request writes is attributed to both (a Page shows "Agent <id> on behalf
+of" the person). A grant the user holds has no `act`: it is the person using the
+app through a client, admitted with no agent attribution. An `act` that is
+present but names no usable agent is refused with 401. Scopes only narrow what
+the person's own access allows. The challenge for a refused token carries
+`WWW-Authenticate: Bearer resource_metadata="<origin>/.well-known/oauth-protected-resource",
+error="invalid_token"` or `error="insufficient_scope", scope="..."`.
+
+Pages and authsu must agree on the origin: authsu's audience table holds the
+Pages origin as the app resource, and a mismatch makes every token inactive.
+Pages principals are `<PAGES_AUTHSU_PRINCIPAL_NAMESPACE or user:authsu>:<sub>`,
+the same for a browser session and a token.
 
 #### authsu directory token exchange
 
@@ -1667,7 +1733,9 @@ no refresh token. Pages seals it for the account and organization and keeps
 neither the user's access token nor the exchanged one in the clear.
 
 Without the secret, or with one that is not 32 to 256 visible ASCII characters,
-Pages sends no exchange and the directory is off. A wrong or rotated secret is
+Pages sends no exchange and the directory is off. The same secret authenticates
+[introspection](#authsu-resource-server), so Pages also accepts no authsu bearer
+token. A wrong or rotated secret is
 answered `invalid_client`, and an issuer without the secret configured answers
 503. In every case people still sign in, sessions still renew and **Link
 access** by organization stays available; only the member search in the **Share**

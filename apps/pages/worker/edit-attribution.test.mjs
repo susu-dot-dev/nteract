@@ -4,7 +4,7 @@ import * as A from "@automerge/automerge";
 import { deflateRawSync } from "node:zlib";
 import { generateAutomergeUrl, interpretAsDocumentId } from "../shared/automerge-url.mjs";
 import { createAuthFixture } from "../auth-fixtures.mjs";
-import { startLocalAuthsu } from "../scripts/fixtures/local-authsu.mjs";
+import { APP_CLIENT_SECRET, startLocalAuthsu } from "../scripts/fixtures/local-authsu.mjs";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import { blockAddress } from "../model/addresses.mjs";
 import { createPageData, initializePage } from "../model/page.mjs";
@@ -74,18 +74,28 @@ async function fixture(t) {
   const tokens = { owner: auth.apiKey(), member: auth.apiKey({ userId: "member-user" }) };
   // authsu issues the agent tokens, for the same two people the API keys name,
   // under the same principal namespace so one owner is reached either way.
-  const authsu = await startLocalAuthsu();
+  const authsu = await startLocalAuthsu({
+    appOrigin: "https://pages.invalid",
+    appClientSecret: APP_CLIENT_SECRET,
+  });
   t.after(() => authsu.close());
   loopback.add(authsu.origin);
   const people = { owner: "fixture-user", member: "member-user" };
   const agentToken = (agentId, who = "owner") =>
-    authsu.mcpToken(
+    authsu.appToken(
       { id: people[who], name: who },
-      { resource: "https://pages.invalid/mcp", agentId },
+      { resource: "https://pages.invalid", scope: "pages:read pages:write", agentId },
+    ).token;
+  // A grant the person holds themselves: authsu names no agent (no `act`).
+  const userToken = (who = "owner") =>
+    authsu.appToken(
+      { id: people[who], name: who },
+      { resource: "https://pages.invalid", scope: "pages:read pages:write" },
     ).token;
   const useAuthsu = () => {
     env.DB = sqliteD1(t).open();
     env.PAGES_AUTHSU_URL = authsu.origin;
+    env.PAGES_AUTHSU_CLIENT_SECRET = APP_CLIENT_SECRET;
     env.NOTEBOOK_CLOUD_LOCAL_OIDC = "true";
     env.NOTEBOOK_CLOUD_PUBLIC_ORIGIN = "https://pages.invalid";
     env.PAGES_AUTHSU_PRINCIPAL_NAMESPACE = "user:anaconda-fixture";
@@ -139,6 +149,7 @@ async function fixture(t) {
     loopback,
     authsu,
     agentToken,
+    userToken,
     useAuthsu,
     useApiKeys,
   };
@@ -353,6 +364,40 @@ test("an edit by an authsu agent reads back as that agent on behalf of the perso
   assert.deepEqual(read.writers[0].actor, { id: "agent-7" });
   assert.equal(read.writers[0].driver, "Agent");
   assert.equal(Object.hasOwn(read.writers[0], "agent"), false, "no client label is stored");
+});
+
+test("an edit with an authsu grant the user holds reads back as the person alone, with no actor", async (t) => {
+  const f = await fixture(t);
+  const r0 = await revision(f);
+  f.useAuthsu();
+  const response = await f.host.fetch(
+    new Request("https://pages.invalid/internal/tool", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${f.userToken()}`,
+        // The client cannot make itself an agent.
+        "x-pages-agent": "agent-99",
+        "x-pages-actor": "agent-99",
+        "x-pages-driver": "Kilo",
+      },
+      body: JSON.stringify({
+        operation: "edit_page",
+        arguments: {
+          page_id: pageId,
+          revision: r0,
+          nonce: "authsu-user-edit-1",
+          operations: [replace(f.host, "Original", "By the person")],
+        },
+      }),
+    }),
+  );
+  assert.equal(response.status, 200, await response.clone().text());
+  const read = await changesSince(f, r0);
+  assert.equal(read.writers.length, 1);
+  assert.equal(read.writers[0].principal, owner);
+  assert.equal(read.writers[0].driver, "API");
+  assert.equal(Object.hasOwn(read.writers[0], "actor"), false, "the person is not an agent");
+  assert.equal(Object.hasOwn(read.writers[0], "agent"), false);
 });
 
 test("a browser edit reads back with the principal its actor claim names", async (t) => {

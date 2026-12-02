@@ -13,7 +13,7 @@ import {
   OAuthStoreError,
 } from "./oauth-store.mjs";
 import { browserSessionOptions } from "./browser-account.mjs";
-import { authsuResource, AUTHSU_MCP_SCOPES } from "./authsu-resource.mjs";
+import { authsuResource, AUTHSU_APP_SCOPES } from "./authsu-resource.mjs";
 import { logAuthEvent } from "./auth-events.mjs";
 import { holdUntilSettled } from "./request-hold.mjs";
 import { forgetServerAppSession } from "./session-memo.mjs";
@@ -117,10 +117,13 @@ function methodResponse(allow) {
   return response(null, { status: 405, headers: { Allow: allow } });
 }
 
-/** RFC 9728 metadata for `/mcp`. On a deployment that signs in with authsu
- * the authorization server is authsu: clients take their token from it for
- * this resource, and Pages only checks it (authsu-resource.mjs). Elsewhere
- * Pages is its own authorization server. */
+/** RFC 9728 metadata. On a deployment that signs in with authsu the resource
+ * is the Pages app itself, identified by its public origin, and the
+ * authorization server is authsu: clients take their token from it for this
+ * resource, and Pages only checks it (authsu-resource.mjs). `/mcp` and the REST
+ * routes are routes of that one resource, so both well-known paths answer with
+ * the same document. Elsewhere Pages is its own authorization server, and its
+ * resource is `/mcp`. */
 export function oauthProtectedResourceMetadata(env) {
   const origin = pagesPublicOrigin(env);
   const authsu = authsuResource(env, { url: origin + "/" });
@@ -128,7 +131,7 @@ export function oauthProtectedResourceMetadata(env) {
     return {
       resource: authsu.resource,
       authorization_servers: [authsu.issuer],
-      scopes_supported: [...AUTHSU_MCP_SCOPES],
+      scopes_supported: [...AUTHSU_APP_SCOPES],
       bearer_methods_supported: ["header"],
       resource_name: "Pages",
       resource_documentation: origin + "/connect",
@@ -161,6 +164,16 @@ export function oauthAuthorizationServerMetadata(env) {
     service_documentation: origin + "/connect",
   };
 }
+/** The document a 401 challenge points `resource_metadata` at. For an authsu
+ * deployment the resource is the Pages origin, whose RFC 9728 document is at
+ * the bare well-known path (`/.well-known/oauth-protected-resource`). Pages is
+ * its own authorization server elsewhere, and its resource is `/mcp`. */
+export function protectedResourceMetadataUrl(env) {
+  const origin = pagesPublicOrigin(env);
+  const base = `${origin}/.well-known/oauth-protected-resource`;
+  return authsuResource(env, { url: origin + "/" }) ? base : `${base}/mcp`;
+}
+
 export function mcpAuthChallenge(env, original) {
   if (original.status !== 401) return original;
   const headers = new Headers(original.headers);
@@ -168,8 +181,41 @@ export function mcpAuthChallenge(env, original) {
   // SDK. Advertise capabilities in metadata and let consent enforce the request.
   headers.set(
     "WWW-Authenticate",
-    `Bearer resource_metadata="${pagesPublicOrigin(env)}/.well-known/oauth-protected-resource/mcp"`,
+    `Bearer resource_metadata="${protectedResourceMetadataUrl(env)}"`,
   );
+  headers.set("Cache-Control", "no-store");
+  return new Response(original.body, {
+    status: original.status,
+    statusText: original.statusText,
+    headers,
+  });
+}
+
+/** The RFC 6750 `WWW-Authenticate` value for a refused bearer token on the
+ * authsu resource: `invalid_token` for a 401 and `insufficient_scope` for a
+ * 403, each pointing `resource_metadata` at the app resource's document. A
+ * 403 names the `scopes` the route would take. */
+export function authsuBearerChallenge(env, status, scopes = []) {
+  const metadata = `resource_metadata="${protectedResourceMetadataUrl(env)}"`;
+  if (status === 401) return `Bearer ${metadata}, error="invalid_token"`;
+  return `Bearer ${metadata}, error="insufficient_scope", scope="${scopes.join(" ")}"`;
+}
+
+/** `original` with the authsu challenge for its status, when it is a refusal
+ * of an authsu bearer token: a 401, or a 403 the host coded
+ * `oauth_insufficient_scope`. Any other response is returned as it is. */
+export async function withAuthsuChallenge(env, original, { scopes } = {}) {
+  const insufficient =
+    original.status === 403 &&
+    (
+      await original
+        .clone()
+        .json()
+        .catch(() => null)
+    )?.code === "oauth_insufficient_scope";
+  if (original.status !== 401 && !insufficient) return original;
+  const headers = new Headers(original.headers);
+  headers.set("WWW-Authenticate", authsuBearerChallenge(env, original.status, scopes));
   headers.set("Cache-Control", "no-store");
   return new Response(original.body, {
     status: original.status,

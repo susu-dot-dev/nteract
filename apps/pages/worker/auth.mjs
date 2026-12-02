@@ -12,13 +12,15 @@ import { kiloToken, kiloTokenAccount } from "./kilo-token.mjs";
 import { authsuIdentity } from "./authsu-config.mjs";
 import { requireActor } from "../model/author.mjs";
 import {
-  AUTHSU_READ_SCOPE,
-  AUTHSU_WRITE_SCOPE,
+  AUTHSU_PAGES_READ_SCOPE,
+  AUTHSU_PAGES_SHARE_SCOPE,
   AuthsuActorInvalid,
   AuthsuIntrospectionUnavailable,
+  AuthsuNotConfigured,
   authsuResource,
   introspectAccessToken,
   isAuthsuAccessToken,
+  scopesFor,
 } from "./authsu-resource.mjs";
 import { recordOrganization } from "./authsu-signin.mjs";
 import { tailscalePrincipalAllowed } from "./tailscale-config.mjs";
@@ -44,9 +46,10 @@ export class HttpError extends Error {
  * word, never the caller's: no header or query parameter sets it.
  *
  * - `Browser`: a person in the Pages web app, signed in with a cookie.
- * - `Agent`: an authsu agent token, whose (user, agent) pair authsu verified.
- * - `API`: any other bearer credential. It names the person alone and is
- *   never an agent.
+ * - `Agent`: an authsu token an agent holds, whose (user, agent) pair authsu
+ *   verified.
+ * - `API`: any other bearer credential, including an authsu token the user
+ *   holds themselves. It names the person alone and is never an agent.
  *
  * Whether a writer is an agent is not read from this label: it is true when
  * the identity carries a verified `actor` (model/author.mjs). */
@@ -176,14 +179,40 @@ function onAgentRoute(request, extra = []) {
   );
 }
 
-/** The JSON routes a Kilo agent token may reach beyond /mcp: /api/tools, the
- * page listing, and one tag of one Page (`PUT` or `DELETE`). Pages OAuth
- * grants stay MCP-only. */
+/** The JSON routes a Kilo agent token or an authsu token may reach beyond
+ * /mcp: /api/tools, the page listing, and one tag of one Page (`PUT` or
+ * `DELETE`). Pages OAuth grants stay MCP-only. */
 const KILO_ROUTES = Object.freeze([
   "/api/tools",
   "/api/pages",
   /^\/api\/pages\/[^/]+\/tags\/[^/]+$/,
 ]);
+
+/** Whether `request` carries a bearer shaped like an authsu access token on a
+ * deployment that signs in with authsu, so a refusal of it takes the authsu
+ * challenge. Only the shape is read: no token is sent anywhere. */
+export function presentsAuthsuToken(request, env) {
+  const match = /^Bearer (\S+)$/i.exec(request.headers.get("authorization") ?? "");
+  if (!match || !isAuthsuAccessToken(match[1])) return false;
+  try {
+    return authsuResource(env, request) !== null;
+  } catch {
+    return false;
+  }
+}
+
+/** The routes only a token holding `pages:share` reaches: the hops the sharing
+ * tools forward to. */
+const SHARING_ROUTES = Object.freeze(["/internal/space/access", "/internal/access"]);
+
+/** The scopes an authsu token needs on this request's route, for the `scope`
+ * of an `insufficient_scope` challenge: `pages:share` on the sharing hops and
+ * `pages:read` elsewhere (writing needs `pages:write`, which only the tool
+ * knows). */
+export function authsuScopesNeeded(request) {
+  const { pathname } = new URL(request.url);
+  return [SHARING_ROUTES.includes(pathname) ? AUTHSU_PAGES_SHARE_SCOPE : AUTHSU_PAGES_READ_SCOPE];
+}
 
 /** Kilo token answers whose membership evidence is in D1. The token lease
  * hands every request the same answer object until it ends, so once one
@@ -266,19 +295,32 @@ function requireVerifiedActor(identity) {
   }
 }
 
+/** The refusal for an authsu token without the scope its route needs: a 403
+ * `insufficient_scope`, which the gateway answers with a `WWW-Authenticate`
+ * challenge naming the scopes it would take (`challengeAuthsuRefusal` in
+ * index.mjs). */
+function insufficientScope(message) {
+  return withAdmissionReason(
+    new HttpError(403, message, "oauth_insufficient_scope"),
+    "credential_scope",
+  );
+}
+
 /** The identity of a request carrying an authsu access token, or a refusal.
- * Limited to the MCP routes, like a Pages OAuth token: no sync socket, no
- * browser route and no raw asset read. */
+ * Limited to the MCP and agent REST routes, like a Pages OAuth token: no sync
+ * socket, no browser route and no raw asset read. */
 async function authenticateAuthsuToken(request, env, authsu, token) {
   const timing = timingFor(request);
-  if (!onAgentRoute(request))
+  if (!onAgentRoute(request, KILO_ROUTES))
     throw withAdmissionReason(
-      new HttpError(403, "This credential is limited to Pages MCP"),
+      new HttpError(403, "This credential is limited to Pages agent tools"),
       "credential_scope",
     );
   let answer;
   try {
-    answer = await timing.measure("auth_session", () => introspectAccessToken(authsu, token));
+    answer = await timing.measure("auth_session", () =>
+      introspectAccessToken(authsu, token, { env }),
+    );
   } catch (error) {
     if (error instanceof AuthsuActorInvalid) {
       void logAuthEvent({
@@ -291,11 +333,22 @@ async function authenticateAuthsuToken(request, env, authsu, token) {
         "credential_invalid",
       );
     }
-    if (!(error instanceof AuthsuIntrospectionUnavailable)) throw error;
+    if (
+      !(error instanceof AuthsuIntrospectionUnavailable) &&
+      !(error instanceof AuthsuNotConfigured)
+    )
+      throw error;
     void logAuthEvent({
       action: "oauth.token_refused",
       credential: "oauth",
-      reason: "authsu_unavailable",
+      reason:
+        error instanceof AuthsuNotConfigured
+          ? // As for the directory exchange: an unset secret is a deployment
+            // without it, and one that is set and unusable is a mistake to name.
+            env?.PAGES_AUTHSU_CLIENT_SECRET
+            ? "authsu_client_secret_unusable"
+            : "authsu_not_configured"
+          : "authsu_unavailable",
     });
     throw withAdmissionReason(
       Object.assign(new Error("Susu sign-in is unavailable. Retry the request."), {
@@ -317,13 +370,12 @@ async function authenticateAuthsuToken(request, env, authsu, token) {
       "credential_invalid",
     );
   }
-  if (!answer.scopes.has(AUTHSU_READ_SCOPE) && !answer.scopes.has(AUTHSU_WRITE_SCOPE))
-    throw withAdmissionReason(
-      new HttpError(403, "Pages read permission is required", "oauth_insufficient_scope"),
-      "credential_scope",
-    );
-  // Sharing is the person's, never an agent's: authsu defines no sharing scope,
-  // so a token from it never carries `canShare`.
+  const { canRead, canWrite, canShare } = scopesFor(answer.scopes);
+  // The sharing hops need `pages:share` before anything else is looked at, as
+  // for a Pages OAuth token.
+  if (SHARING_ROUTES.includes(new URL(request.url).pathname) && !canShare)
+    throw insufficientScope("Pages sharing permission is required");
+  if (!canRead) throw insufficientScope("Pages read permission is required");
   const identity = authsuIdentity({ namespace: authsu.namespace }, { sub: answer.subject });
   // Organization evidence follows the person, whichever credential they
   // arrived with (organization-memberships.mjs). A failed write is an outage:
@@ -347,14 +399,16 @@ async function authenticateAuthsuToken(request, env, authsu, token) {
       // authsu's introspection names no person, so the principal stands in.
       displayName: identity.principal,
       accountDisplayName: null,
-      driver: DRIVER_AGENT,
+      // The host's label: an agent holds this grant when authsu names an actor,
+      // and the person themselves otherwise. Neither is read from the client.
+      driver: answer.actorId ? DRIVER_AGENT : DRIVER_API,
       // The agent authsu issued the grant to, with the person above: one
-      // verified (user, agent) pair. Nothing the caller sends names or changes
-      // it.
-      actor: { id: answer.actorId },
+      // verified (user, agent) pair. A grant the user holds has no actor and
+      // is the person alone. Nothing the caller sends names or changes it.
+      ...(answer.actorId && { actor: { id: answer.actorId } }),
       ...(await mcpSession(request, identity.principal)),
-      canWrite: answer.scopes.has(AUTHSU_WRITE_SCOPE),
-      canShare: false,
+      canWrite,
+      canShare,
       credentialKind: "oauth",
       namespace: authsu.namespace,
       // authsu doesn't verify addresses, so there is no email proof to carry.
@@ -450,9 +504,10 @@ async function authenticateRequest(request, env) {
         env,
       );
     }
-    // A token authsu issued for `/mcp`. Pages can't read it, so it asks authsu
-    // on every request (authsu-resource.mjs); revoking the grant ends access at
-    // once. Only the shape is checked here: authsu decides the rest.
+    // A token authsu issued for the Pages app resource. Pages can't read it, so
+    // it asks authsu on every request (authsu-resource.mjs); revoking the grant
+    // ends access at once. Only the shape is checked here: authsu decides the
+    // rest.
     const authsu = isAuthsuAccessToken(token) ? authsuResource(env, request) : null;
     if (authsu) return authenticateAuthsuToken(request, env, authsu, token);
     // Tested after the prefixes Pages issues, which no JWT carries. A Kilo

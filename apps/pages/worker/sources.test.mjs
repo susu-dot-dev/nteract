@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import * as A from "@automerge/automerge";
 import { createAuthFixture } from "../auth-fixtures.mjs";
-import { startLocalAuthsu } from "../scripts/fixtures/local-authsu.mjs";
+import { APP_CLIENT_SECRET, startLocalAuthsu } from "../scripts/fixtures/local-authsu.mjs";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import { MEMBER_FORMATS } from "../model/document-types.mjs";
 import { Storage, pageId } from "./trash-fixture.mjs";
@@ -113,7 +113,10 @@ async function sourcesHost(t, { profile, store = false } = {}) {
   let authsu;
   const agentToken = async (agentId) => {
     if (!authsu) {
-      authsu = await startLocalAuthsu();
+      authsu = await startLocalAuthsu({
+        appOrigin: "https://pages.invalid",
+        appClientSecret: APP_CLIENT_SECRET,
+      });
       t.after(() => authsu.close());
       loopback.add(authsu.origin);
       env.DB = sqliteD1(t).open();
@@ -122,9 +125,10 @@ async function sourcesHost(t, { profile, store = false } = {}) {
       env.PAGES_AUTHSU_PRINCIPAL_NAMESPACE = "user:anaconda-fixture";
     }
     env.PAGES_AUTHSU_URL = authsu.origin;
-    return authsu.mcpToken(
+    env.PAGES_AUTHSU_CLIENT_SECRET = APP_CLIENT_SECRET;
+    return authsu.appToken(
       { id: auth.subject, name: "Fixture Person" },
-      { resource: "https://pages.invalid/mcp", agentId },
+      { resource: "https://pages.invalid", scope: "pages:read pages:write", agentId },
     ).token;
   };
   const hosts = [];
