@@ -9,7 +9,7 @@ import { blockAddress } from "../model/addresses.mjs";
 import { newCommentsDoc } from "../model/comments-test-support.mjs";
 import worker from "./index.mjs";
 import { ServerSessionGrantRejected } from "@nteract/session";
-import { startLocalAuthsu } from "../scripts/fixtures/local-authsu.mjs";
+import { APP_CLIENT_SECRET, startLocalAuthsu } from "../scripts/fixtures/local-authsu.mjs";
 import { identityProvider } from "../identity-provider.mjs";
 import {
   authsuClientDocument,
@@ -1448,7 +1448,13 @@ function browserRoutes(f, w) {
 
 test("comment pictures are limited to readable Pages and their visible human authors", async (t) => {
   const second = { ...withOrg, id: "0190a0b0-0000-7000-8000-00000000a002" };
-  const f = await fixture(t);
+  const f = await fixture(
+    t,
+    { PAGES_AUTHSU_CLIENT_SECRET: APP_CLIENT_SECRET },
+    {
+      appClientSecret: APP_CLIENT_SECRET,
+    },
+  );
   const w = await world(t, { authsu: f.env });
   f.env.DB = w.env.DB;
   const picture = f.authsu.origin + "/api/pictures/owner";
@@ -1498,8 +1504,9 @@ test("comment pictures are limited to readable Pages and their visible human aut
   const add = { action: "add", node_id, body: "Hello" };
   // An agent acting for the owner holds an authsu token: its message carries a
   // verified actor, and is not the person's own.
-  const { token: agentToken } = f.authsu.mcpToken(withOrg, {
-    resource: `${f.origin}/mcp`,
+  const { token: agentToken } = f.authsu.appToken(withOrg, {
+    resource: f.origin,
+    scope: "mcp:read mcp:write",
     agentId: "agent-7",
   });
   const agentComment = await worker.fetch(

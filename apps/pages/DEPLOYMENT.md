@@ -1681,7 +1681,13 @@ wrangler secret put PAGES_AUTHSU_CLIENT_SECRET
 ```
 
 **Without a usable secret, Pages accepts no authsu token.** It sends nothing and
-answers 503 `sign_in_unavailable` (retryable). Browser sign-in is unaffected. The
+answers 503 `sign_in_unavailable` (retryable), and logs `oauth.token_refused`
+with `reason` `authsu_not_configured` (secret unset) or
+`authsu_client_secret_unusable` (set, but not 32 to 256 visible ASCII
+characters; the value is never logged). Browser sign-in is unaffected. A
+`PAGES_AUTHSU_URL` or `PAGES_AUTHSU_RESOURCE` that is itself unusable is a
+different failure: every request, health checks included, answers 500
+`server_misconfigured` before any token is read, as described above. The
 same 503 follows a rotated secret (authsu answers `invalid_client`), an issuer
 whose own secret is unset, any other non-200 answer, a redirect, an unreadable
 or oversized answer, and an `active: true` answer for another issuer or already

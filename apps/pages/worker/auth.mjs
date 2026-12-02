@@ -370,7 +370,14 @@ async function authenticateAuthsuToken(request, env, authsu, token) {
     void logAuthEvent({
       action: "oauth.token_refused",
       credential: "oauth",
-      reason: error instanceof AuthsuNotConfigured ? "authsu_not_configured" : "authsu_unavailable",
+      reason:
+        error instanceof AuthsuNotConfigured
+          ? // As for the directory exchange: an unset secret is a deployment
+            // without it, and one that is set and unusable is a mistake to name.
+            env?.PAGES_AUTHSU_CLIENT_SECRET
+            ? "authsu_client_secret_unusable"
+            : "authsu_not_configured"
+          : "authsu_unavailable",
     });
     throw withAdmissionReason(
       Object.assign(new Error("Susu sign-in is unavailable. Retry the request."), {

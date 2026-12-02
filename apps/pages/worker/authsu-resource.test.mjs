@@ -204,6 +204,8 @@ test("introspection is authenticated by HTTP Basic as the app client, for the ap
 test("without a usable client secret nothing is asked and no token is accepted", async (t) => {
   for (const secret of [undefined, "", "short", `${"a".repeat(31)}`, `${"a b".repeat(20)}`]) {
     const f = await fixture(t, { PAGES_AUTHSU_CLIENT_SECRET: secret });
+    const lines = [];
+    t.mock.method(console, "info", (line) => lines.push(String(line)));
     const { token } = f.authsu.appToken(ada, { agentId: "agent-7", scope: "mcp:read" });
     await assert.rejects(
       authenticate(mcp(token), f.env),
@@ -215,6 +217,13 @@ test("without a usable client secret nothing is asked and no token is accepted",
       return true;
     });
     assert.equal(f.authsu.introspections().length, 0, "authsu is never asked");
+    // The log names the cause without the value: an unset secret is a
+    // deployment that never configured it, a set one that authsu would never
+    // accept is a mistake (as for the directory exchange).
+    const reasons = lines.map((line) => JSON.parse(line).reason).filter(Boolean);
+    const expected = secret ? "authsu_client_secret_unusable" : "authsu_not_configured";
+    assert.ok(reasons.includes(expected), `${String(secret)}: ${reasons}`);
+    assert.ok(lines.every((line) => !secret || !line.includes(secret)));
   }
 });
 
@@ -704,50 +713,73 @@ const SHARE_TOOLS = [
   "manage_project_access",
 ];
 
-test("an authsu token never sees the share-gated tools: no mcp:* scope shares", async (t) => {
+test("tools/list shows the sharing tools only to an authsu token that holds pages:share", async (t) => {
   const f = await fixture(t);
-  // The scope authsu defines for /mcp stops at read and write, so canShare is
-  // false whichever of them a token holds, and tools/list omits sharing tools
-  // exactly as for a Pages OAuth token without pages:share.
+  // No mcp:* scope shares, so a token with only those never sees them. Sharing
+  // is the app's `pages:share`, and holding it beside mcp:* is what lists them.
   for (const scope of ["mcp:read", "mcp:read mcp:write"]) {
-    const { token } = f.authsu.mcpToken(ada, { resource, scope });
+    const { token } = f.authsu.appToken(ada, { agentId: "a", scope });
     const names = await listedToolNames(f, token);
     assert.ok(names.includes("read_page"), scope);
     for (const name of SHARE_TOOLS) assert.ok(!names.includes(name), `${scope} lists ${name}`);
     assert.equal((await authenticate(mcp(token), f.env)).canShare, false, scope);
   }
+  // pages:share alone is not an mcp scope: it neither reads nor lists on /mcp.
+  const shareOnly = f.authsu.appToken(ada, { agentId: "a", scope: "pages:share" });
+  await assert.rejects(authenticate(mcp(shareOnly.token), f.env), {
+    status: 403,
+    code: "oauth_insufficient_scope",
+  });
+  for (const scope of ["mcp:read pages:share", "mcp:read mcp:write pages:share"]) {
+    const { token } = f.authsu.appToken(ada, { agentId: "a", scope });
+    const names = await listedToolNames(f, token);
+    for (const name of SHARE_TOOLS) assert.ok(names.includes(name), `${scope} omits ${name}`);
+    assert.equal((await authenticate(mcp(token), f.env)).canShare, true, scope);
+  }
+  // A pages:* token is the REST family and never reaches /mcp, share or not.
+  const rest = f.authsu.appToken(ada, { agentId: "a", scope: "pages:read pages:share" });
+  assert.equal((await worker.fetch(mcp(rest.token), f.env)).status, 403);
 });
 
-test("calling a hidden sharing tool with an authsu token is refused with the authsu challenge", async (t) => {
+test("calling a hidden sharing tool without pages:share is challenged for pages:share, and a write-only grant can't share", async (t) => {
   const f = await fixture(t);
-  const { token } = f.authsu.mcpToken(ada, { resource, scope: "mcp:read mcp:write" });
-  const response = await worker.fetch(
-    mcp(token, {
-      body: {
-        jsonrpc: "2.0",
-        id: 2,
-        method: "tools/call",
-        params: {
-          name: "get_page_access",
-          arguments: { page_id: "33333333-3333-4333-8333-333333333333" },
-        },
-      },
-    }),
-    f.env,
-  );
-  const { result } = await response.json();
-  assert.equal(result.isError, true);
-  const challenge = result._meta["mcp/www_authenticate"][0];
+  const call = async (scope, name, args) => {
+    const { token } = f.authsu.appToken(ada, { agentId: "a", scope });
+    const response = await worker.fetch(
+      mcp(token, {
+        body: { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name, arguments: args } },
+      }),
+      f.env,
+    );
+    return (await response.json()).result;
+  };
+  const args = { page_id: "33333333-3333-4333-8333-333333333333" };
+  // Hidden from the list but still callable, so the refusal carries the
+  // challenge a client reconnects with: the mcp:* scopes it holds plus the
+  // pages:share it lacks.
+  const read = await call("mcp:read mcp:write", "get_page_access", args);
+  assert.equal(read.isError, true);
+  const challenge = read._meta["mcp/www_authenticate"][0];
   assert.match(challenge, /error="insufficient_scope"/);
-  // authsu defines no sharing scope here, so the challenge asks only for the
-  // mcp:* scopes it does define.
-  assert.match(challenge, /scope="mcp:read"/);
-  assert.doesNotMatch(challenge, /pages:share/);
+  assert.match(challenge, /scope="mcp:read pages:share"/);
+  assert.ok(
+    challenge.includes(`resource_metadata="${origin}/.well-known/oauth-protected-resource"`),
+  );
+  const manage = await call("mcp:read mcp:write", "manage_page_access", {
+    ...args,
+    action: "invite",
+    email: "a@example.com",
+    role: "viewer",
+    expected_revision: 1,
+    nonce: "n1",
+  });
+  assert.equal(manage.isError, true);
+  assert.match(manage._meta["mcp/www_authenticate"][0], /scope="mcp:read mcp:write pages:share"/);
 });
 
 test("an unusable authsu setting answers a named 500 before any token is read, not a retryable 503", async (t) => {
   const f = await fixture(t);
-  const { token } = f.authsu.mcpToken(ada, { resource });
+  const { token } = f.authsu.appToken(ada, { agentId: "a", scope: "mcp:read" });
   const logged = t.mock.method(console, "error", () => {});
   t.mock.method(globalThis, "fetch", () => assert.fail("a misconfigured deployment asks no one"));
   for (const bad of [
