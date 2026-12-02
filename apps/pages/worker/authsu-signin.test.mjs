@@ -1506,7 +1506,7 @@ test("comment pictures are limited to readable Pages and their visible human aut
   // verified actor, and is not the person's own.
   const { token: agentToken } = f.authsu.appToken(withOrg, {
     resource: f.origin,
-    scope: "mcp:read mcp:write",
+    scope: "pages:read pages:write",
     agentId: "agent-7",
   });
   const agentComment = await worker.fetch(

@@ -84,13 +84,13 @@ async function fixture(t) {
   const agentToken = (agentId, who = "owner") =>
     authsu.appToken(
       { id: people[who], name: who },
-      { resource: "https://pages.invalid", scope: "mcp:read mcp:write", agentId },
+      { resource: "https://pages.invalid", scope: "pages:read pages:write", agentId },
     ).token;
   // A grant the person holds themselves: authsu names no agent (no `act`).
   const userToken = (who = "owner") =>
     authsu.appToken(
       { id: people[who], name: who },
-      { resource: "https://pages.invalid", scope: "mcp:read mcp:write" },
+      { resource: "https://pages.invalid", scope: "pages:read pages:write" },
     ).token;
   const useAuthsu = () => {
     env.DB = sqliteD1(t).open();

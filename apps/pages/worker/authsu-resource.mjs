@@ -33,14 +33,11 @@
  * carried beside it as the actor, so what the request writes is attributed to
  * both.
  *
- * Scopes are the app resource's own. `scope` is what the token still carries
- * after authsu narrowed it by what the resource defines and, for an agent, by
- * what the agent allows. Pages reads three kinds of access from it: read, write
- * and share. `pages:read` and `mcp:read` are read, `pages:write` and
- * `mcp:write` are write, and `pages:share` is share (the one thing no MCP
- * scope grants). The families are not interchangeable across routes
- * (`scopesFor`): `/mcp` takes `mcp:*` and the REST routes take `pages:*`.
- * Scopes only narrow what the person may do; they never add to it.
+ * Scopes are Pages' own, the same three its OAuth server issues:
+ * `pages:read`, `pages:write` and `pages:share`. `scope` is what the token
+ * still carries after authsu narrowed it by what the resource defines and, for
+ * an agent, by what the agent allows. Write does not imply read. Scopes only
+ * narrow what the person may do; they never add to it.
  *
  * Everything that isn't a clear, well-formed `active: true` fails closed: an
  * inactive answer is a 401 so the client reconnects, and an authsu outage is a
@@ -55,60 +52,25 @@ import { authsuClientSecret, basicAuthorization } from "./authsu-http.mjs";
 export const AUTHSU_ACCESS_TOKEN = /^susu_at_[A-Za-z0-9_-]{43}$/;
 /** Where authsu answers introspection, under its issuer. */
 export const AUTHSU_INTROSPECT_PATH = "/oauth/introspect";
-/** The scopes authsu defines for the Pages app resource. The `mcp:` pair is
- * for `/mcp` and the `pages:` triple is for the REST routes; neither family
- * stands in for the other. */
-export const AUTHSU_MCP_READ_SCOPE = "mcp:read";
-export const AUTHSU_MCP_WRITE_SCOPE = "mcp:write";
+/** The scopes of the Pages app resource: the ones Pages' own OAuth server
+ * issues, so a token means the same on every route. */
 export const AUTHSU_PAGES_READ_SCOPE = "pages:read";
 export const AUTHSU_PAGES_WRITE_SCOPE = "pages:write";
 export const AUTHSU_PAGES_SHARE_SCOPE = "pages:share";
-export const AUTHSU_MCP_SCOPES = Object.freeze([AUTHSU_MCP_READ_SCOPE, AUTHSU_MCP_WRITE_SCOPE]);
 export const AUTHSU_APP_SCOPES = Object.freeze([
   AUTHSU_PAGES_READ_SCOPE,
   AUTHSU_PAGES_WRITE_SCOPE,
   AUTHSU_PAGES_SHARE_SCOPE,
-  ...AUTHSU_MCP_SCOPES,
 ]);
 
-/** Which scope family a route takes: `mcp` for `/mcp`, `pages` for the REST
- * routes, `any` for the hops the gateway forwards a request to and for
- * `/whoami`, where the outer route already applied its own family. */
-export const SCOPE_FAMILY = Object.freeze({ mcp: "mcp", pages: "pages", any: "any" });
-
-const FAMILY_SCOPES = Object.freeze({
-  mcp: Object.freeze({ read: [AUTHSU_MCP_READ_SCOPE], write: [AUTHSU_MCP_WRITE_SCOPE] }),
-  pages: Object.freeze({ read: [AUTHSU_PAGES_READ_SCOPE], write: [AUTHSU_PAGES_WRITE_SCOPE] }),
-});
-
-/** What a token may do on a route of `family`, from the scopes it carries:
- * `{ canRead, canWrite, canShare }`. Write does not imply read, as for a Pages
- * OAuth grant: a token with only a write scope reads nothing. Sharing is
- * `pages:share` on every family: no `mcp:` scope shares, so a token that
- * reaches sharing through `/mcp` needs it as well (it is the app's, not the
- * MCP endpoint's).
- *
- * `any` is for a request the gateway forwarded from a route that already
- * applied its own family, and whose forwarded path no longer says which. It
- * can't be more permissive than either route, or a token that is read-only at
- * `/mcp` could write on the hop. It takes a family only when the token is
- * consistent across both: the same level in `mcp:*` and `pages:*`, or a level
- * in the one family it holds a scope of. A token that holds a higher level in
- * one family than the other gets the lower. */
-export function scopesFor(scopes, family) {
-  const holds = (list) => list.some((name) => scopes.has(name));
-  const canShare = scopes.has(AUTHSU_PAGES_SHARE_SCOPE);
-  if (family !== SCOPE_FAMILY.any) {
-    const names = FAMILY_SCOPES[family];
-    return { canRead: holds(names.read), canWrite: holds(names.write), canShare };
-  }
-  const levels = Object.values(FAMILY_SCOPES).filter(
-    ({ read, write }) => holds(read) || holds(write),
-  );
+/** What a token may do, from the scopes it carries: `{ canRead, canWrite,
+ * canShare }`. Write does not imply read, as for a Pages OAuth grant: a token
+ * with only `pages:write` reads nothing. */
+export function scopesFor(scopes) {
   return {
-    canRead: levels.length > 0 && levels.every(({ read }) => holds(read)),
-    canWrite: levels.length > 0 && levels.every(({ write }) => holds(write)),
-    canShare,
+    canRead: scopes.has(AUTHSU_PAGES_READ_SCOPE),
+    canWrite: scopes.has(AUTHSU_PAGES_WRITE_SCOPE),
+    canShare: scopes.has(AUTHSU_PAGES_SHARE_SCOPE),
   };
 }
 

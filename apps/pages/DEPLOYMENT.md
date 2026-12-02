@@ -1613,7 +1613,7 @@ Configure the issuer and its passkey UI as well:
    (`internal/audience`), and the app resource is compared whole against the
    `resource` Pages sends. Update the table for your deployment and deploy
    that issuer. Pages requests `openid email profile offline_access`. The app
-   resource defines `pages:*` and `mcp:*` scopes of its own, and authsu's own
+   resource defines the `pages:*` scopes (`pages:read`, `pages:write`, `pages:share`), and authsu's own
    scopes (such as `directory:read`) are `invalid_scope` there. Pages reaches
    them only by the [token exchange](#authsu-directory-token-exchange) below.
 3. Check the issuer's `/.well-known/openid-configuration` returns its exact
@@ -1653,17 +1653,14 @@ for scopes of the app resource:
 
 | Scope | Meaning at Pages |
 | --- | --- |
-| `pages:read`, `pages:write` | Read, write, on the REST routes (`/api/tools`, `/api/pages`, a Page's tags) |
-| `mcp:read`, `mcp:write` | Read, write, on `/mcp` |
-| `pages:share` | Change who a Page or Project is shared with, on either surface |
+| `pages:read` | Read, on every agent route (`/mcp`, `/api/tools`, `/api/pages`, a Page's tags) |
+| `pages:write` | Write, on the same routes |
+| `pages:share` | Change who a Page or Project is shared with |
 
-The families are not interchangeable: `/mcp` takes `mcp:*`, and the REST routes
-take `pages:*`. A token with only `pages:*` is 403 `insufficient_scope` at
-`/mcp`, and the reverse. Write does not imply read. `pages:share` is the only
-scope that shares, and it must be on the token for a sharing tool even through
-`/mcp`. The forwarded internal hops accept either family but never grant more than the
-route the request came through. The OpenID Connect words and authsu's own scopes
-on a token are ignored.
+These are the scopes Pages' own OAuth server issues, and they mean the same on
+every route. Write does not imply read, and sharing needs `pages:share` on the
+token for a sharing tool. The OpenID Connect words and authsu's own scopes on a
+token are ignored.
 Pages' own `/oauth/authorize`, `/oauth/token`, `/oauth/revoke` and
 `/.well-known/oauth-authorization-server` answer 404, and its protected-resource
 metadata names authsu as the authorization server.

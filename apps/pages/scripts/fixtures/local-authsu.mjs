@@ -51,13 +51,7 @@ const b64 = (value) => Buffer.from(value).toString("base64url");
 /** The scopes each resource defines, and the OpenID Connect words both accept
  * (docs/oauth_design.md in authsu). They are disjoint. */
 export const OIDC_SCOPES = Object.freeze(["openid", "offline_access", "profile", "email"]);
-export const APP_SCOPES = Object.freeze([
-  "pages:read",
-  "pages:write",
-  "pages:share",
-  "mcp:read",
-  "mcp:write",
-]);
+export const APP_SCOPES = Object.freeze(["pages:read", "pages:write", "pages:share"]);
 export const AUTH_SCOPES = Object.freeze(["directory:read", "org:read"]);
 /** What a token exchange may issue, and the client id that may ask. */
 export const EXCHANGE_SCOPES = Object.freeze(["org:read", "directory:read"]);

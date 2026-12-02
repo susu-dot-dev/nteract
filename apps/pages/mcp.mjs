@@ -1,11 +1,6 @@
 import { pagePath, readPageRoute } from "./shared/routes.mjs";
 import { hasNonce } from "./model/nonce.mjs";
 import { pagesPublicOrigin } from "./shared/public-origin.mjs";
-import {
-  AUTHSU_MCP_READ_SCOPE,
-  AUTHSU_MCP_WRITE_SCOPE,
-  AUTHSU_PAGES_SHARE_SCOPE,
-} from "./worker/authsu-resource.mjs";
 import { PRODUCT_NAME } from "./shared/product.mjs";
 import { HIGHLIGHT_COLORS, MARK_NAMES, formatAddSchema } from "./model/marks.mjs";
 import { ALIGNMENTS, SETTABLE_ATTRS, retypeTargets } from "./model/node-registry.mjs";
@@ -684,17 +679,6 @@ const securityHeaders = (response) => {
  * Everything else, `initialize` first, is served under the negotiated legacy
  * revision with JSON responses.
  */
-/** The scopes authsu defines for the Pages app resource that satisfy a tool
- * whose Pages scopes are `scopes`, as `/mcp` takes them: `mcp:read` for a
- * read-only tool and `mcp:write` for any other, plus `pages:share` for a
- * sharing tool, which no `mcp:` scope grants. */
-const authsuScopesFor = (scopes) => [
-  ...(scopes.includes("pages:write")
-    ? [AUTHSU_MCP_READ_SCOPE, AUTHSU_MCP_WRITE_SCOPE]
-    : [AUTHSU_MCP_READ_SCOPE]),
-  ...(scopes.includes("pages:share") ? [AUTHSU_PAGES_SHARE_SCOPE] : []),
-];
-
 export async function handleMcp(request, invoke, env, { onInitialize, canShare } = {}) {
   if (request.method !== "POST")
     return new Response(null, { status: 405, headers: { Allow: "POST" } });
@@ -847,7 +831,7 @@ export async function handleMcp(request, invoke, env, { onInitialize, canShare }
         const authMeta = oauthError
           ? {
               "mcp/www_authenticate": [
-                `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource${authsuToken ? "" : "/mcp"}", error="${oauthError}", error_description="${oauthError === "invalid_token" ? "Reconnect your Pages account to continue" : "Allow the requested Pages permissions to continue"}", scope="${(authsuToken ? authsuScopesFor(descriptor.securitySchemes[0].scopes) : descriptor.securitySchemes[0].scopes).join(" ")}"`,
+                `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource${authsuToken ? "" : "/mcp"}", error="${oauthError}", error_description="${oauthError === "invalid_token" ? "Reconnect your Pages account to continue" : "Allow the requested Pages permissions to continue"}", scope="${descriptor.securitySchemes[0].scopes.join(" ")}"`,
               ],
             }
           : undefined;

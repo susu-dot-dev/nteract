@@ -13,7 +13,6 @@ import {
   AuthsuActorInvalid,
   AuthsuIntrospectionUnavailable,
   AuthsuNotConfigured,
-  SCOPE_FAMILY,
   authsuResource,
   introspectAccessToken,
   isAuthsuAccessToken,
@@ -98,7 +97,7 @@ const rest = (token, path = "/api/pages", extra = {}) =>
 const expectedMetadata = (f) => ({
   resource: origin,
   authorization_servers: [f.authsu.origin],
-  scopes_supported: ["pages:read", "pages:write", "pages:share", "mcp:read", "mcp:write"],
+  scopes_supported: ["pages:read", "pages:write", "pages:share"],
   bearer_methods_supported: ["header"],
   resource_name: "Pages",
   resource_documentation: `${origin}/connect`,
@@ -171,7 +170,7 @@ test("unauthenticated /mcp is challenged with the app resource's metadata", asyn
 
 test("introspection is authenticated by HTTP Basic as the app client, for the app resource", async (t) => {
   const f = await fixture(t);
-  const { token } = f.authsu.appToken(ada, { scope: "mcp:read mcp:write", agentId: "agent-7" });
+  const { token } = f.authsu.appToken(ada, { scope: "pages:read pages:write", agentId: "agent-7" });
   const identity = await authenticate(mcp(token), f.env);
   const asked = f.authsu.introspections();
   assert.equal(asked.length, 1);
@@ -206,7 +205,7 @@ test("without a usable client secret nothing is asked and no token is accepted",
     const f = await fixture(t, { PAGES_AUTHSU_CLIENT_SECRET: secret });
     const lines = [];
     t.mock.method(console, "info", (line) => lines.push(String(line)));
-    const { token } = f.authsu.appToken(ada, { agentId: "agent-7", scope: "mcp:read" });
+    const { token } = f.authsu.appToken(ada, { agentId: "agent-7", scope: "pages:read" });
     await assert.rejects(
       authenticate(mcp(token), f.env),
       { status: 503, code: "sign_in_unavailable", retryable: true },
@@ -229,7 +228,7 @@ test("without a usable client secret nothing is asked and no token is accepted",
 
 test("a wrong or rotated secret is authsu refusing Pages, a retryable 503, never a verdict", async (t) => {
   const f = await fixture(t, { PAGES_AUTHSU_CLIENT_SECRET: "x".repeat(40) });
-  const { token } = f.authsu.appToken(ada, { agentId: "agent-7", scope: "mcp:read" });
+  const { token } = f.authsu.appToken(ada, { agentId: "agent-7", scope: "pages:read" });
   await assert.rejects(authenticate(mcp(token), f.env), {
     status: 503,
     code: "sign_in_unavailable",
@@ -249,7 +248,7 @@ test("an issuer without its own secret answers 503 and the token is not accepted
     PAGES_AUTHSU_URL: authsu.origin,
     PAGES_AUTHSU_CLIENT_SECRET: APP_CLIENT_SECRET,
   };
-  const { token } = authsu.appToken(ada, { agentId: "agent-7", scope: "mcp:read" });
+  const { token } = authsu.appToken(ada, { agentId: "agent-7", scope: "pages:read" });
   await assert.rejects(authenticate(mcp(token), env), { status: 503, code: "sign_in_unavailable" });
   env.DB.sqlite.close();
 });
@@ -258,14 +257,14 @@ test("a token for another audience is invalid: authsu's own resource, the /mcp p
   const f = await fixture(t);
   // authsu answers inactive for a token it did not issue for the app.
   for (const resource of [f.authsu.origin, `${origin}/mcp`, "https://other.example"]) {
-    const other = f.authsu.appToken(ada, { resource, agentId: "a", scope: "mcp:read" });
+    const other = f.authsu.appToken(ada, { resource, agentId: "a", scope: "pages:read" });
     await assert.rejects(authenticate(mcp(other.token), f.env), {
       status: 401,
       code: "oauth_invalid_token",
     });
   }
   // And one authsu wrongly calls active for another audience is refused too.
-  const { token } = f.authsu.appToken(ada, { agentId: "a", scope: "mcp:read" });
+  const { token } = f.authsu.appToken(ada, { agentId: "a", scope: "pages:read" });
   for (const aud of [`${origin}/mcp`, "https://other.example", `${origin}/`, undefined]) {
     f.authsu.respondIntrospection((_req, res) =>
       res.writeHead(200, { "content-type": "application/json" }).end(
@@ -273,7 +272,7 @@ test("a token for another audience is invalid: authsu's own resource, the /mcp p
           active: true,
           sub: ada.id,
           act: { sub: "a" },
-          scope: "mcp:read",
+          scope: "pages:read",
           aud,
           iss: f.authsu.origin,
           exp: Math.floor(Date.now() / 1000) + 300,
@@ -290,24 +289,24 @@ test("a token for another audience is invalid: authsu's own resource, the /mcp p
 
 test("a revoked grant, a revoked account and an expired token are refused with 401", async (t) => {
   const f = await fixture(t);
-  const revoked = f.authsu.appToken(ada, { agentId: "a", scope: "mcp:read" });
+  const revoked = f.authsu.appToken(ada, { agentId: "a", scope: "pages:read" });
   await authenticate(mcp(revoked.token), f.env);
   revoked.revoke();
   await assert.rejects(authenticate(mcp(revoked.token), f.env), {
     status: 401,
     code: "oauth_invalid_token",
   });
-  const account = f.authsu.appToken({ ...ada, id: "gone" }, { agentId: "a", scope: "mcp:read" });
+  const account = f.authsu.appToken({ ...ada, id: "gone" }, { agentId: "a", scope: "pages:read" });
   await authenticate(mcp(account.token), f.env);
   f.authsu.revoke("gone");
   await assert.rejects(authenticate(mcp(account.token), f.env), { status: 401 });
-  const short = f.authsu.appToken(ada, { agentId: "a", scope: "mcp:read", seconds: -1 });
+  const short = f.authsu.appToken(ada, { agentId: "a", scope: "pages:read", seconds: -1 });
   await assert.rejects(authenticate(mcp(short.token), f.env), { status: 401 });
 });
 
 test("every request asks authsu again, so revoking takes effect at once", async (t) => {
   const f = await fixture(t);
-  const { token, revoke } = f.authsu.appToken(ada, { agentId: "a", scope: "mcp:read" });
+  const { token, revoke } = f.authsu.appToken(ada, { agentId: "a", scope: "pages:read" });
   await authenticate(mcp(token), f.env);
   await authenticate(mcp(token), f.env);
   assert.equal(f.authsu.introspections().length, 2);
@@ -324,101 +323,54 @@ test("a bearer that isn't shaped like an authsu token is never sent to authsu", 
   assert.equal(f.authsu.introspections().length, 0);
 });
 
-test("scopes map to read, write and share, per scope family", () => {
+test("scopes map to read, write and share", () => {
   const holds = (...names) => new Set(names);
-  assert.deepEqual(scopesFor(holds("mcp:read"), SCOPE_FAMILY.mcp), {
+  assert.deepEqual(scopesFor(holds("pages:read")), {
     canRead: true,
     canWrite: false,
     canShare: false,
   });
-  assert.deepEqual(scopesFor(holds("mcp:read", "mcp:write"), SCOPE_FAMILY.mcp), {
+  assert.deepEqual(scopesFor(holds("pages:read", "pages:write", "pages:share")), {
     canRead: true,
     canWrite: true,
-    canShare: false,
+    canShare: true,
   });
-  assert.deepEqual(
-    scopesFor(holds("pages:read", "pages:write", "pages:share"), SCOPE_FAMILY.pages),
-    {
-      canRead: true,
-      canWrite: true,
-      canShare: true,
-    },
-  );
   // Write does not imply read.
-  assert.equal(scopesFor(holds("pages:write"), SCOPE_FAMILY.pages).canRead, false);
-  assert.equal(scopesFor(holds("mcp:write"), SCOPE_FAMILY.mcp).canRead, false);
-  // The families are not interchangeable on the routes that name one.
-  assert.equal(scopesFor(holds("pages:read", "pages:write"), SCOPE_FAMILY.mcp).canRead, false);
-  assert.equal(scopesFor(holds("mcp:read", "mcp:write"), SCOPE_FAMILY.pages).canRead, false);
-  // The forwarded hops take either family, but never more than the route the
-  // request came through gave: a level counts only if every family the token
-  // holds a scope of has it.
-  assert.equal(scopesFor(holds("pages:read"), SCOPE_FAMILY.any).canRead, true);
-  assert.equal(scopesFor(holds("mcp:read", "mcp:write"), SCOPE_FAMILY.any).canWrite, true);
-  assert.deepEqual(scopesFor(holds("mcp:read", "pages:write"), SCOPE_FAMILY.any), {
+  assert.equal(scopesFor(holds("pages:write")).canRead, false);
+  // Names outside the app resource grant nothing, the retired `mcp:` pair included.
+  assert.deepEqual(scopesFor(holds("mcp:read", "mcp:write", "profile")), {
     canRead: false,
     canWrite: false,
     canShare: false,
   });
-  assert.equal(
-    scopesFor(holds("mcp:read", "pages:read", "pages:write"), SCOPE_FAMILY.any).canWrite,
-    false,
-    "read-only at /mcp stays read-only on the hop",
-  );
-  // Sharing is `pages:share` and nothing else grants it.
-  assert.equal(scopesFor(holds("mcp:read", "mcp:write"), SCOPE_FAMILY.any).canShare, false);
 });
 
-test("/mcp takes mcp:* and the REST routes take pages:*, each least-privilege", async (t) => {
+test("every agent route takes the same pages:* scopes", async (t) => {
   const f = await fixture(t);
-  const mcpOnly = f.authsu.appToken(ada, { agentId: "a", scope: "mcp:read mcp:write" });
-  const pagesOnly = f.authsu.appToken(ada, { agentId: "a", scope: "pages:read pages:write" });
-  // /mcp: mcp:* admitted, pages:* refused.
-  const viaMcp = await authenticate(mcp(mcpOnly.token), f.env);
-  assert.equal(viaMcp.canWrite, true);
-  await assert.rejects(authenticate(mcp(pagesOnly.token), f.env), {
-    status: 403,
-    code: "oauth_insufficient_scope",
-    reason: "credential_scope",
-  });
-  // REST: pages:* admitted, mcp:* refused.
-  for (const path of ["/api/pages", "/api/tools", `/api/pages/p/tags/t`]) {
-    const viaRest = await authenticate(call(pagesOnly.token, { path }), f.env);
-    assert.equal(viaRest.canWrite, true, path);
-    await assert.rejects(
-      authenticate(call(mcpOnly.token, { path }), f.env),
-      { status: 403, code: "oauth_insufficient_scope" },
-      path,
-    );
+  const writer = f.authsu.appToken(ada, { agentId: "a", scope: "pages:read pages:write" });
+  const reader = f.authsu.appToken(ada, { agentId: "a", scope: "pages:read" });
+  for (const path of [
+    "/mcp",
+    "/api/pages",
+    "/api/tools",
+    "/api/pages/p/tags/t",
+    "/internal/catalog",
+    "/internal/tool",
+    "/whoami",
+  ]) {
+    const method = path === "/whoami" ? "GET" : "POST";
+    assert.equal((await authenticate(call(writer.token, { path, method }), f.env)).canWrite, true);
+    assert.equal((await authenticate(call(reader.token, { path, method }), f.env)).canWrite, false);
   }
-  // A token whose families disagree gets the lower level on the hops, so it
-  // cannot write there what /mcp would refuse it.
-  const skewed = f.authsu.appToken(ada, { agentId: "a", scope: "mcp:read pages:read pages:write" });
-  assert.equal((await authenticate(mcp(skewed.token), f.env)).canWrite, false);
-  const hop = await authenticate(call(skewed.token, { path: "/internal/tool" }), f.env);
-  assert.equal(hop.canWrite, false);
-  // The forwarded hops accept either family: the gateway already checked.
-  for (const token of [mcpOnly.token, pagesOnly.token])
-    for (const path of ["/internal/catalog", "/internal/tool", "/whoami"])
-      assert.equal(
-        (
-          await authenticate(
-            call(token, { path, method: path === "/whoami" ? "GET" : "POST" }),
-            f.env,
-          )
-        ).credentialKind,
-        "oauth",
-        path,
-      );
 });
 
 test("read-only tokens cannot write, and a token with no Pages scope is refused", async (t) => {
   const f = await fixture(t);
-  const reader = f.authsu.appToken(ada, { agentId: "a", scope: "mcp:read" });
+  const reader = f.authsu.appToken(ada, { agentId: "a", scope: "pages:read" });
   assert.equal((await authenticate(mcp(reader.token), f.env)).canWrite, false);
   const readerRest = f.authsu.appToken(ada, { agentId: "a", scope: "pages:read" });
   assert.equal((await authenticate(rest(readerRest.token), f.env)).canWrite, false);
-  const writeOnly = f.authsu.appToken(ada, { agentId: "a", scope: "mcp:write" });
+  const writeOnly = f.authsu.appToken(ada, { agentId: "a", scope: "pages:write" });
   await assert.rejects(authenticate(mcp(writeOnly.token), f.env), {
     status: 403,
     code: "oauth_insufficient_scope",
@@ -430,26 +382,21 @@ test("read-only tokens cannot write, and a token with no Pages scope is refused"
   });
 });
 
-test("pages:share is canShare, and an mcp scope never shares", async (t) => {
+test("pages:share is canShare, and the sharing hops need it", async (t) => {
   const f = await fixture(t);
   const sharer = f.authsu.appToken(ada, {
     agentId: "a",
     scope: "pages:read pages:write pages:share",
   });
   assert.equal((await authenticate(rest(sharer.token), f.env)).canShare, true);
+  assert.equal((await authenticate(mcp(sharer.token), f.env)).canShare, true);
   const noShare = f.authsu.appToken(ada, { agentId: "a", scope: "pages:read pages:write" });
   assert.equal((await authenticate(rest(noShare.token), f.env)).canShare, false);
-  // `/mcp` takes mcp:* for read and write, and pages:share for sharing.
-  const mixed = f.authsu.appToken(ada, { agentId: "a", scope: "mcp:read mcp:write pages:share" });
-  const identity = await authenticate(mcp(mixed.token), f.env);
-  assert.equal(identity.canWrite, true);
-  assert.equal(identity.canShare, true);
-  const mcpOnly = f.authsu.appToken(ada, { agentId: "a", scope: "mcp:read mcp:write" });
-  assert.equal((await authenticate(mcp(mcpOnly.token), f.env)).canShare, false);
+  assert.equal((await authenticate(mcp(noShare.token), f.env)).canShare, false);
   // The sharing hops need the scope before anything else.
   for (const path of ["/internal/access", "/internal/space/access"]) {
     await assert.rejects(
-      authenticate(call(mcpOnly.token, { path }), f.env),
+      authenticate(call(noShare.token, { path }), f.env),
       { status: 403, code: "oauth_insufficient_scope", message: /sharing/ },
       path,
     );
@@ -459,7 +406,7 @@ test("pages:share is canShare, and an mcp scope never shares", async (t) => {
 
 test("an authsu token reaches the agent routes and nothing else", async (t) => {
   const f = await fixture(t);
-  const { token } = f.authsu.appToken(ada, { agentId: "a", scope: "mcp:read pages:read" });
+  const { token } = f.authsu.appToken(ada, { agentId: "a", scope: "pages:read pages:read" });
   for (const path of ["/api/sync", "/api/connect", "/api/auth/grants", "/api/pages/x/assets"]) {
     await assert.rejects(authenticate(call(token, { path }), f.env), {
       status: 403,
@@ -473,16 +420,15 @@ test("an authsu token reaches the agent routes and nothing else", async (t) => {
 
 test("an insufficient scope is a 403 with a WWW-Authenticate challenge on every route", async (t) => {
   const f = await fixture(t);
-  const wrongFamily = f.authsu.appToken(ada, { agentId: "a", scope: "pages:read" });
+  const noScope = f.authsu.appToken(ada, { agentId: "a", scope: "profile org:read" });
   const metadata = `resource_metadata="${origin}/.well-known/oauth-protected-resource"`;
-  const onMcp = await worker.fetch(mcp(wrongFamily.token), f.env);
+  const onMcp = await worker.fetch(mcp(noScope.token), f.env);
   assert.equal(onMcp.status, 403);
   assert.equal(
     onMcp.headers.get("www-authenticate"),
-    `Bearer ${metadata}, error="insufficient_scope", scope="mcp:read"`,
+    `Bearer ${metadata}, error="insufficient_scope", scope="pages:read"`,
   );
-  const mcpOnly = f.authsu.appToken(ada, { agentId: "a", scope: "mcp:read" });
-  const onRest = await worker.fetch(rest(mcpOnly.token, "/api/pages"), f.env);
+  const onRest = await worker.fetch(rest(noScope.token, "/api/pages"), f.env);
   assert.equal(onRest.status, 403);
   assert.equal(
     onRest.headers.get("www-authenticate"),
@@ -502,7 +448,7 @@ test("an insufficient scope is a 403 with a WWW-Authenticate challenge on every 
 
 test("an authsu outage is a retryable 503, never a verdict on the token", async (t) => {
   const f = await fixture(t);
-  const { token } = f.authsu.appToken(ada, { agentId: "a", scope: "mcp:read" });
+  const { token } = f.authsu.appToken(ada, { agentId: "a", scope: "pages:read" });
   for (const answer of [
     (_req, res) => res.writeHead(500).end("boom"),
     (_req, res) => res.writeHead(302, { location: "https://evil.example/" }).end(),
@@ -528,7 +474,7 @@ test("an active answer that doesn't match the question is not trusted", async (t
     active: true,
     sub: ada.id,
     act: { sub: "a" },
-    scope: "mcp:read",
+    scope: "pages:read",
     aud: origin,
     iss: f.authsu.origin,
     exp: Math.floor(Date.now() / 1000) + 300,
@@ -556,7 +502,7 @@ test("an active answer that doesn't match the question is not trusted", async (t
 const liveAnswer = (f, extra) => ({
   active: true,
   sub: ada.id,
-  scope: "mcp:read mcp:write",
+  scope: "pages:read pages:write",
   aud: origin,
   iss: f.authsu.origin,
   exp: Math.floor(Date.now() / 1000) + 300,
@@ -569,7 +515,7 @@ const answerWith = (f, body) =>
 
 test("a grant the user holds (no act) is the person alone: admitted, with no actor", async (t) => {
   const f = await fixture(t);
-  const { token } = f.authsu.appToken(ada, { scope: "mcp:read mcp:write" });
+  const { token } = f.authsu.appToken(ada, { scope: "pages:read pages:write" });
   const answer = await introspectAccessToken(f.config, token, { env: f.env });
   assert.equal(answer.active, true);
   assert.equal(answer.actorId, null);
@@ -586,7 +532,7 @@ test("a grant the user holds (no act) is the person alone: admitted, with no act
 
 test("an agent-held grant has an actor, and an act that names no agent is refused", async (t) => {
   const f = await fixture(t);
-  const { token } = f.authsu.appToken(ada, { scope: "mcp:read" });
+  const { token } = f.authsu.appToken(ada, { scope: "pages:read" });
   // `act` present but unusable is not the person alone, and a retry can't repair it.
   for (const act of [
     {},
@@ -632,7 +578,7 @@ test("a missing organization doesn't make a live token unusable, and the actor i
     act: { sub: "agent-7", act: { sub: "earlier-actor" } },
     // The old extension member is not read.
     agent_id: "agent-old",
-    scope: "mcp:read mcp:write pages:share openid profile org:read",
+    scope: "pages:read pages:write pages:share openid profile org:read",
     aud: origin,
     iss: f.authsu.origin,
     exp: Math.floor(Date.now() / 1000) + 300,
@@ -643,12 +589,12 @@ test("a missing organization doesn't make a live token unusable, and the actor i
   assert.equal("agentId" in answer, false);
   assert.equal(answer.organizationId, null);
   // Only the scopes the app resource defines are kept.
-  assert.deepEqual([...answer.scopes].sort(), ["mcp:read", "mcp:write", "pages:share"]);
+  assert.deepEqual([...answer.scopes].sort(), ["pages:read", "pages:share", "pages:write"]);
 });
 
 test("the agent authsu names is the identity's actor, and the person stays the principal", async (t) => {
   const f = await fixture(t);
-  const { token } = f.authsu.appToken(ada, { scope: "mcp:read mcp:write", agentId: "agent-7" });
+  const { token } = f.authsu.appToken(ada, { scope: "pages:read pages:write", agentId: "agent-7" });
   const identity = await authenticate(mcp(token), f.env);
   assert.deepEqual(identity.actor, { id: "agent-7" });
   assert.equal(identity.driver, "Agent");
@@ -657,12 +603,12 @@ test("the agent authsu names is the identity's actor, and the person stays the p
     authsuIdentity({ namespace: "user:authsu" }, { sub: ada.id }).principal,
   );
   // Two agents of one person are two actors under one principal.
-  const other = f.authsu.appToken(ada, { scope: "mcp:read mcp:write", agentId: "agent-8" });
+  const other = f.authsu.appToken(ada, { scope: "pages:read pages:write", agentId: "agent-8" });
   const second = await authenticate(mcp(other.token), f.env);
   assert.deepEqual(second.actor, { id: "agent-8" });
   assert.equal(second.principal, identity.principal);
   // The same person holding the grant themselves is the principal, no actor.
-  const own = f.authsu.appToken(ada, { scope: "mcp:read mcp:write" });
+  const own = f.authsu.appToken(ada, { scope: "pages:read pages:write" });
   const person = await authenticate(mcp(own.token), f.env);
   assert.equal(person.actor, undefined);
   assert.equal(person.principal, identity.principal);
@@ -675,7 +621,7 @@ test("what the client says about itself never sets or changes the actor", async 
     "x-pages-actor": "agent-99",
     "x-pages-driver": "Browser",
   };
-  const agent = f.authsu.appToken(ada, { scope: "mcp:read mcp:write", agentId: "agent-7" });
+  const agent = f.authsu.appToken(ada, { scope: "pages:read pages:write", agentId: "agent-7" });
   const spoofed = await authenticate(mcp(agent.token, { headers }), f.env);
   assert.deepEqual(spoofed.actor, { id: "agent-7" });
   // The header is the client's word: it is not read, not kept, and the driver
@@ -684,7 +630,7 @@ test("what the client says about itself never sets or changes the actor", async 
   assert.equal(spoofed.driver, "Agent");
   assert.equal(spoofed.clientProvenance, undefined);
   // Nor can it make a user-held grant an agent.
-  const own = f.authsu.appToken(ada, { scope: "mcp:read mcp:write" });
+  const own = f.authsu.appToken(ada, { scope: "pages:read pages:write" });
   const person = await authenticate(mcp(own.token, { headers }), f.env);
   assert.equal(person.actor, undefined);
   assert.equal(person.driver, "API");
@@ -692,7 +638,7 @@ test("what the client says about itself never sets or changes the actor", async 
 
 test("the gateway answers an invalid token with the reconnect challenge", async (t) => {
   const f = await fixture(t);
-  const { token, revoke } = f.authsu.appToken(ada, { agentId: "a", scope: "mcp:read" });
+  const { token, revoke } = f.authsu.appToken(ada, { agentId: "a", scope: "pages:read" });
   revoke();
   const response = await worker.fetch(mcp(token), f.env);
   assert.equal(response.status, 401);
@@ -715,30 +661,25 @@ const SHARE_TOOLS = [
 
 test("tools/list shows the sharing tools only to an authsu token that holds pages:share", async (t) => {
   const f = await fixture(t);
-  // No mcp:* scope shares, so a token with only those never sees them. Sharing
-  // is the app's `pages:share`, and holding it beside mcp:* is what lists them.
-  for (const scope of ["mcp:read", "mcp:read mcp:write"]) {
+  for (const scope of ["pages:read", "pages:read pages:write"]) {
     const { token } = f.authsu.appToken(ada, { agentId: "a", scope });
     const names = await listedToolNames(f, token);
     assert.ok(names.includes("read_page"), scope);
     for (const name of SHARE_TOOLS) assert.ok(!names.includes(name), `${scope} lists ${name}`);
     assert.equal((await authenticate(mcp(token), f.env)).canShare, false, scope);
   }
-  // pages:share alone is not an mcp scope: it neither reads nor lists on /mcp.
+  // pages:share alone neither reads nor lists: share does not imply read.
   const shareOnly = f.authsu.appToken(ada, { agentId: "a", scope: "pages:share" });
   await assert.rejects(authenticate(mcp(shareOnly.token), f.env), {
     status: 403,
     code: "oauth_insufficient_scope",
   });
-  for (const scope of ["mcp:read pages:share", "mcp:read mcp:write pages:share"]) {
+  for (const scope of ["pages:read pages:share", "pages:read pages:write pages:share"]) {
     const { token } = f.authsu.appToken(ada, { agentId: "a", scope });
     const names = await listedToolNames(f, token);
     for (const name of SHARE_TOOLS) assert.ok(names.includes(name), `${scope} omits ${name}`);
     assert.equal((await authenticate(mcp(token), f.env)).canShare, true, scope);
   }
-  // A pages:* token is the REST family and never reaches /mcp, share or not.
-  const rest = f.authsu.appToken(ada, { agentId: "a", scope: "pages:read pages:share" });
-  assert.equal((await worker.fetch(mcp(rest.token), f.env)).status, 403);
 });
 
 test("calling a hidden sharing tool without pages:share is challenged for pages:share, and a write-only grant can't share", async (t) => {
@@ -755,17 +696,17 @@ test("calling a hidden sharing tool without pages:share is challenged for pages:
   };
   const args = { page_id: "33333333-3333-4333-8333-333333333333" };
   // Hidden from the list but still callable, so the refusal carries the
-  // challenge a client reconnects with: the mcp:* scopes it holds plus the
-  // pages:share it lacks.
-  const read = await call("mcp:read mcp:write", "get_page_access", args);
+  // challenge a client reconnects with: the scopes the tool needs, pages:share
+  // among them.
+  const read = await call("pages:read pages:write", "get_page_access", args);
   assert.equal(read.isError, true);
   const challenge = read._meta["mcp/www_authenticate"][0];
   assert.match(challenge, /error="insufficient_scope"/);
-  assert.match(challenge, /scope="mcp:read pages:share"/);
+  assert.match(challenge, /scope="pages:read pages:share"/);
   assert.ok(
     challenge.includes(`resource_metadata="${origin}/.well-known/oauth-protected-resource"`),
   );
-  const manage = await call("mcp:read mcp:write", "manage_page_access", {
+  const manage = await call("pages:read pages:write", "manage_page_access", {
     ...args,
     action: "invite",
     email: "a@example.com",
@@ -774,12 +715,15 @@ test("calling a hidden sharing tool without pages:share is challenged for pages:
     nonce: "n1",
   });
   assert.equal(manage.isError, true);
-  assert.match(manage._meta["mcp/www_authenticate"][0], /scope="mcp:read mcp:write pages:share"/);
+  assert.match(
+    manage._meta["mcp/www_authenticate"][0],
+    /scope="pages:read pages:write pages:share"/,
+  );
 });
 
 test("an unusable authsu setting answers a named 500 before any token is read, not a retryable 503", async (t) => {
   const f = await fixture(t);
-  const { token } = f.authsu.appToken(ada, { agentId: "a", scope: "mcp:read" });
+  const { token } = f.authsu.appToken(ada, { agentId: "a", scope: "pages:read" });
   const logged = t.mock.method(console, "error", () => {});
   t.mock.method(globalThis, "fetch", () => assert.fail("a misconfigured deployment asks no one"));
   for (const bad of [

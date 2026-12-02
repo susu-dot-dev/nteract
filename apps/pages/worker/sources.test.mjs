@@ -128,7 +128,7 @@ async function sourcesHost(t, { profile, store = false } = {}) {
     env.PAGES_AUTHSU_CLIENT_SECRET = APP_CLIENT_SECRET;
     return authsu.appToken(
       { id: auth.subject, name: "Fixture Person" },
-      { resource: "https://pages.invalid", scope: "mcp:read mcp:write", agentId },
+      { resource: "https://pages.invalid", scope: "pages:read pages:write", agentId },
     ).token;
   };
   const hosts = [];

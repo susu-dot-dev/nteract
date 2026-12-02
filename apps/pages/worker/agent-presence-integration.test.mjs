@@ -75,7 +75,7 @@ async function fixture(t, { agent = "agent-1" } = {}) {
         auth.env.PAGES_AUTHSU_CLIENT_SECRET = APP_CLIENT_SECRET;
         return authsu.appToken(
           { id: auth.subject, name: "Fixture Person" },
-          { resource: "https://pages.invalid", scope: "mcp:read mcp:write", agentId: agent },
+          { resource: "https://pages.invalid", scope: "pages:read pages:write", agentId: agent },
         ).token;
       })()
     : apiKey;

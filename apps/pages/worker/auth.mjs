@@ -12,13 +12,11 @@ import { kiloToken, kiloTokenAccount } from "./kilo-token.mjs";
 import { authsuIdentity } from "./authsu-config.mjs";
 import { requireActor } from "../model/author.mjs";
 import {
-  AUTHSU_MCP_READ_SCOPE,
   AUTHSU_PAGES_READ_SCOPE,
   AUTHSU_PAGES_SHARE_SCOPE,
   AuthsuActorInvalid,
   AuthsuIntrospectionUnavailable,
   AuthsuNotConfigured,
-  SCOPE_FAMILY,
   authsuResource,
   introspectAccessToken,
   isAuthsuAccessToken,
@@ -181,37 +179,14 @@ function onAgentRoute(request, extra = []) {
   );
 }
 
-/** The JSON routes a Kilo agent token may reach beyond /mcp: /api/tools, the
- * page listing, and one tag of one Page (`PUT` or `DELETE`). Pages OAuth
- * grants stay MCP-only. */
+/** The JSON routes a Kilo agent token or an authsu token may reach beyond
+ * /mcp: /api/tools, the page listing, and one tag of one Page (`PUT` or
+ * `DELETE`). Pages OAuth grants stay MCP-only. */
 const KILO_ROUTES = Object.freeze([
   "/api/tools",
   "/api/pages",
   /^\/api\/pages\/[^/]+\/tags\/[^/]+$/,
 ]);
-
-/** The JSON routes an authsu app-audience token may reach beyond /mcp: the
- * same REST surface a Kilo agent token has, and nothing more. They take the
- * `pages:*` scopes, where `/mcp` takes `mcp:*`. */
-const AUTHSU_REST_ROUTES = KILO_ROUTES;
-
-/** The scope family an authsu token must hold on this request's route, or
- * undefined when no authsu token may reach it. The gateway checks the family
- * on the outer route, where the request's own path is known: `/mcp` takes
- * `mcp:*` and the REST routes take `pages:*`. The `/internal/*` hops and
- * `/whoami` are reached by a gateway forward that has already passed that
- * check, and carry only the forwarded path, so they accept either family. A
- * token that holds only `pages:*` therefore never reaches `/mcp`, and one that
- * holds only `mcp:*` never reaches the REST routes. */
-function authsuFamilyFor(request) {
-  const { pathname } = new URL(request.url);
-  if (pathname === "/mcp") return SCOPE_FAMILY.mcp;
-  if (onAgentRoute(request, AUTHSU_REST_ROUTES)) {
-    const forwardedHop = pathname.startsWith("/internal/") || pathname === "/whoami";
-    return forwardedHop ? SCOPE_FAMILY.any : SCOPE_FAMILY.pages;
-  }
-  return undefined;
-}
 
 /** Whether `request` carries a bearer shaped like an authsu access token on a
  * deployment that signs in with authsu, so a refusal of it takes the authsu
@@ -231,15 +206,12 @@ export function presentsAuthsuToken(request, env) {
 const SHARING_ROUTES = Object.freeze(["/internal/space/access", "/internal/access"]);
 
 /** The scopes an authsu token needs on this request's route, for the `scope`
- * of an `insufficient_scope` challenge: `pages:share` on the sharing hops,
- * `mcp:read` for `/mcp` (`mcp:write` for writing, which only the tool knows)
- * and `pages:read` for the REST routes. */
+ * of an `insufficient_scope` challenge: `pages:share` on the sharing hops and
+ * `pages:read` elsewhere (writing needs `pages:write`, which only the tool
+ * knows). */
 export function authsuScopesNeeded(request) {
   const { pathname } = new URL(request.url);
-  if (SHARING_ROUTES.includes(pathname)) return [AUTHSU_PAGES_SHARE_SCOPE];
-  return authsuFamilyFor(request) === SCOPE_FAMILY.mcp
-    ? [AUTHSU_MCP_READ_SCOPE]
-    : [AUTHSU_PAGES_READ_SCOPE];
+  return [SHARING_ROUTES.includes(pathname) ? AUTHSU_PAGES_SHARE_SCOPE : AUTHSU_PAGES_READ_SCOPE];
 }
 
 /** Kilo token answers whose membership evidence is in D1. The token lease
@@ -339,8 +311,7 @@ function insufficientScope(message) {
  * socket, no browser route and no raw asset read. */
 async function authenticateAuthsuToken(request, env, authsu, token) {
   const timing = timingFor(request);
-  const family = authsuFamilyFor(request);
-  if (!family)
+  if (!onAgentRoute(request, KILO_ROUTES))
     throw withAdmissionReason(
       new HttpError(403, "This credential is limited to Pages agent tools"),
       "credential_scope",
@@ -399,7 +370,7 @@ async function authenticateAuthsuToken(request, env, authsu, token) {
       "credential_invalid",
     );
   }
-  const { canRead, canWrite, canShare } = scopesFor(answer.scopes, family);
+  const { canRead, canWrite, canShare } = scopesFor(answer.scopes);
   // The sharing hops need `pages:share` before anything else is looked at, as
   // for a Pages OAuth token.
   if (SHARING_ROUTES.includes(new URL(request.url).pathname) && !canShare)

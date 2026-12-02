@@ -1347,8 +1347,7 @@ authsu, an OAuth 2.1 authorization server
   the REST routes are routes of that one resource.
   `/.well-known/oauth-protected-resource` (and the `/mcp` suffix some clients
   request) answer `resource` = the origin, `authorization_servers` = `[<authsu
-  issuer>]` and `scopes_supported` = `pages:read pages:write pages:share
-  mcp:read mcp:write`. A 401 from `/mcp` points `resource_metadata` at the bare
+  issuer>]` and `scopes_supported` = `pages:read pages:write pages:share`. A 401 from `/mcp` points `resource_metadata` at the bare
   path. Pages' own `/oauth/authorize`, `/oauth/token`, `/oauth/revoke` and
   `/.well-known/oauth-authorization-server` answer 404.
 - **Detection & introspection:** a bearer shaped `susu_at_<43 characters>` is
@@ -1364,19 +1363,14 @@ authsu, an OAuth 2.1 authorization server
   `/api/tools`, `GET /api/pages`, one tag of one Page, `GET /whoami` and the
   internal hops they forward to. Every other route is 403 before authsu is
   asked.
-- **Scopes:** `pages:read` and `mcp:read` are read, `pages:write` and
-  `mcp:write` are write, `pages:share` is sharing (no `mcp:` scope shares). The
-  route chooses the family: `/mcp` takes `mcp:*` and the REST routes take
-  `pages:*`, so a token holds the least it needs for the surface it uses; the
-  forwarded internal hops and `/whoami` accept either family but never grant
-  more than the outer route did (a level counts only if every family the token
-  holds a scope of has it, so a token read-only at `/mcp` is read-only on the
-  hops). Write does not imply read. A token without the scope its
-  route needs is 403 `oauth_insufficient_scope`, with `WWW-Authenticate:
-  Bearer resource_metadata="...", error="insufficient_scope", scope="..."`;
-  a refused token gets `error="invalid_token"` on every route. Scopes only
-  narrow what the person's own access allows. Other names in `scope` (OpenID
-  Connect words, authsu's own scopes) are ignored.
+- **Scopes:** `pages:read` is read, `pages:write` is write and `pages:share`
+  is sharing, on every route: the same three Pages' own OAuth server issues.
+  Write does not imply read. A token without the scope its route needs is 403
+  `oauth_insufficient_scope`, with `WWW-Authenticate: Bearer
+  resource_metadata="...", error="insufficient_scope", scope="..."`; a refused
+  token gets `error="invalid_token"` on every route. Scopes only narrow what the
+  person's own access allows. Other names in `scope` (OpenID Connect words,
+  authsu's own scopes) are ignored.
 - **Who acted:** see [Who acted](#who-acted). The introspection answer's
   `sub` is the person and `act.sub`, when an agent holds the grant, is the
   actor. A user-held grant has no `act` and is the person alone.
