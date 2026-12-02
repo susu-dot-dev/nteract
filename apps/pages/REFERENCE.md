@@ -1526,12 +1526,8 @@ telemetry ([worker/usage.mjs](worker/usage.mjs)).
 
 `driver` is the host's own label for how a request arrived, set in
 [worker/auth.mjs](worker/auth.mjs): `Browser` for a cookie session, `Agent` for
-an authsu token an agent holds, `API` for any other bearer credential
-(including an authsu token the user holds themselves). It is never read
-to decide whether a writer is an agent: that is true when the writer carries an
-`actor`. A credential with no agent (a browser session, or any other bearer
-Pages accepts) acts as the person alone and gets no agent presence, caret or
-byline.
+an authsu token an agent holds, `API` for any other bearer credential. It never
+decides whether a writer is an agent: the writer's `actor` does.
 
 A Page starts private. Its immutable owner manages access, Trash, and permanent
 deletion, editors write/comment, commenters read and comment, and viewers read.
@@ -2765,10 +2761,9 @@ the Page record's owner. A Project editor holds `read` and `create_items` on the
 Project itself. `decide()` already drops inherited paths when a project copy
 carries a `valid_until` in the past, but no built-in copy carries one.
 
-Built-in callers always pass `NO_ACTOR_CHAIN`. The verified agent (`actor`) is
-attribution only and does not yet enter the access check: it runs as the
-person, and the credential's scope is the ceiling. Caller-supplied labels
-(`x-operator` and the rest) never enter the chain.
+Built-in callers always pass `NO_ACTOR_CHAIN`. This build has no verified
+delegation: the verified agent (`actor`) is attribution only, and an agent's
+credential authenticates as the person, with its scope as the ceiling.
 
 Project read checks require an unexpired credential against a fresh clock after
 reading the request body and record, matching Page checks. A credential that

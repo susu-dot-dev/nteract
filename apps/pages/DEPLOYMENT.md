@@ -1539,8 +1539,7 @@ authsu is a standard OAuth 2.1 and OpenID Connect provider. For sign-in, Pages
 is a public client of [authsu](https://github.com/susu-dot-dev/authsu): it
 identifies itself by the URL of its client metadata document and holds no
 secret. The organization directory uses a second, confidential identity, the
-app client, through [token exchange](#authsu-directory-token-exchange) and
-[introspection](#authsu-resource-server) below.
+app client, through [token exchange](#authsu-passkey-sign-in) below.
 People register a passkey and sign in on the issuer's frontend. Pages opens its
 own browser session after the authorization code exchange. MCP and REST
 clients get their token from authsu itself, for the Pages app resource, and
@@ -1613,7 +1612,7 @@ Configure the issuer and its passkey UI as well:
    (`internal/audience`), and the app resource is compared whole against the
    `resource` Pages sends. Update the table for your deployment and deploy
    that issuer. Pages requests `openid email profile offline_access`. The app
-   resource defines the `pages:*` scopes (`pages:read`, `pages:write`, `pages:share`), and authsu's own
+   resource defines `pages:*` and `mcp:*` scopes of its own, and authsu's own
    scopes (such as `directory:read`) are `invalid_scope` there. Pages reaches
    them only by the [token exchange](#authsu-directory-token-exchange) below.
 3. Check the issuer's `/.well-known/openid-configuration` returns its exact
@@ -1733,10 +1732,10 @@ form-urlencoded and then base64 encoded. It sends no `client_secret` or
 no refresh token. Pages seals it for the account and organization and keeps
 neither the user's access token nor the exchanged one in the clear.
 
-The same secret authenticates [introspection](#authsu-resource-server) of the
-tokens clients present to Pages. Without the secret, or with one that is not 32
-to 256 visible ASCII characters, Pages sends no exchange and the directory is
-off, and it also accepts no authsu bearer token. A wrong or rotated secret is
+Without the secret, or with one that is not 32 to 256 visible ASCII characters,
+Pages sends no exchange and the directory is off. The same secret authenticates
+[introspection](#authsu-resource-server), so Pages also accepts no authsu bearer
+token. A wrong or rotated secret is
 answered `invalid_client`, and an issuer without the secret configured answers
 503. In every case people still sign in, sessions still renew and **Link
 access** by organization stays available; only the member search in the **Share**
