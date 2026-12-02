@@ -2,7 +2,7 @@
 // and the inbox's. It imports no editor code, so the inbox chunk, which
 // /inbox loads from the shell, stays free of it.
 import { useContext, useEffect, useState } from "react";
-import { ProfilePicture, ViewerProfile } from "./ProfilePicture.jsx";
+import { CommentAuthorPictures, ProfilePicture, ViewerProfile } from "./ProfilePicture.jsx";
 import { attribution } from "./comment-thread-display.mjs";
 
 /** The current time, refreshed each minute so relative times stay honest. */
@@ -23,6 +23,9 @@ function AvatarBadge({ who }) {
 
 export function Avatar({ author, size = 24 }) {
   const viewer = useContext(ViewerProfile);
+  const pictures = useContext(CommentAuthorPictures);
+  const picture =
+    author?.principal === viewer?.principal ? viewer?.picture : pictures?.get(author?.principal);
   const who = attribution(author);
   return (
     <span
@@ -35,12 +38,9 @@ export function Avatar({ author, size = 24 }) {
       title={who.label}
       aria-hidden="true"
     >
-      {!who.agent &&
-      author?.principal &&
-      author.principal === viewer?.principal &&
-      viewer.picture ? (
+      {!who.agent && author?.principal && picture ? (
         <ProfilePicture
-          imageUrl={viewer.picture}
+          imageUrl={picture}
           className="comment-avatar-picture"
           fallback={who.initials}
         />

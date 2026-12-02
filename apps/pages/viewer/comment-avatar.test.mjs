@@ -8,7 +8,7 @@ const require = createRequire(import.meta.url);
 const bundled = await build({
   stdin: {
     contents:
-      'export { Avatar, MessageAuthor } from "./CommentThreadParts.jsx"; export { ViewerProfile } from "./ProfilePicture.jsx";',
+      'export { Avatar, MessageAuthor } from "./CommentThreadParts.jsx"; export { ViewerProfile, CommentAuthorPictures } from "./ProfilePicture.jsx";',
     resolveDir: fileURLToPath(new URL(".", import.meta.url)),
   },
   bundle: true,
@@ -29,7 +29,7 @@ const bundled = await build({
     },
   ],
 });
-const { Avatar, MessageAuthor, ViewerProfile } = await import(
+const { Avatar, MessageAuthor, ViewerProfile, CommentAuthorPictures } = await import(
   `data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].contents).toString("base64")}`
 );
 const { createElement } = await import("react");
@@ -85,7 +85,7 @@ test("the byline names the verified agent once, and keeps 'for Kyle'", () => {
   assert.match(html, />for Kyle</);
 });
 
-test("only the signed-in person's own browser comments use their profile picture", () => {
+test("the viewer can use their own session picture without a Page lookup", () => {
   const viewer = { ...kyle, picture: "https://issuer.example/pictures/portrait" };
   const renderWithViewer = (author) =>
     renderToStaticMarkup(
@@ -103,4 +103,29 @@ test("only the signed-in person's own browser comments use their profile picture
   // the request arrived.
   assert.doesNotMatch(renderWithViewer(acting()), /pictures\/portrait/);
   assert.match(render({ ...kyle, driver: "Browser" }), />KK</);
+});
+
+test("a reader sees the verified picture for a different comment author", () => {
+  const url = "https://issuer.example/pictures/author";
+  const pictures = new Map([[kyle.principal, url]]);
+  const byline = (author) =>
+    renderToStaticMarkup(
+      createElement(
+        ViewerProfile.Provider,
+        { value: { principal: "reader" } },
+        createElement(
+          CommentAuthorPictures.Provider,
+          { value: pictures },
+          createElement(Avatar, { author }),
+        ),
+      ),
+    );
+  assert.match(
+    byline({ ...kyle, driver: "Browser" }),
+    /src="https:\/\/issuer.example\/pictures\/author"/,
+  );
+  // An agent acting for that person is not the person: no picture, whatever
+  // label the request carried.
+  assert.doesNotMatch(byline(acting()), /<img[^>]+pictures\/author/);
+  assert.match(byline({ ...kyle, principal: "other" }), />KK</);
 });

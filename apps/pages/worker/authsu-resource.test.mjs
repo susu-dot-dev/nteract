@@ -435,3 +435,80 @@ test("the gateway answers an invalid token with the reconnect challenge", async 
   assert.equal(response.status, 401);
   assert.match(response.headers.get("www-authenticate"), /^Bearer resource_metadata="/);
 });
+
+/** The tool names `tools/list` returned over the gateway for `token`. */
+async function listedToolNames(f, token) {
+  const response = await worker.fetch(mcp(token), f.env);
+  assert.equal(response.status, 200, await response.clone().text());
+  return (await response.json()).result.tools.map((tool) => tool.name);
+}
+
+const SHARE_TOOLS = [
+  "get_page_access",
+  "manage_page_access",
+  "get_project_access",
+  "manage_project_access",
+];
+
+test("an authsu token never sees the share-gated tools: no mcp:* scope shares", async (t) => {
+  const f = await fixture(t);
+  // The scope authsu defines for /mcp stops at read and write, so canShare is
+  // false whichever of them a token holds, and tools/list omits sharing tools
+  // exactly as for a Pages OAuth token without pages:share.
+  for (const scope of ["mcp:read", "mcp:read mcp:write"]) {
+    const { token } = f.authsu.mcpToken(ada, { resource, scope });
+    const names = await listedToolNames(f, token);
+    assert.ok(names.includes("read_page"), scope);
+    for (const name of SHARE_TOOLS) assert.ok(!names.includes(name), `${scope} lists ${name}`);
+    assert.equal((await authenticate(mcp(token), f.env)).canShare, false, scope);
+  }
+});
+
+test("calling a hidden sharing tool with an authsu token is refused with the authsu challenge", async (t) => {
+  const f = await fixture(t);
+  const { token } = f.authsu.mcpToken(ada, { resource, scope: "mcp:read mcp:write" });
+  const response = await worker.fetch(
+    mcp(token, {
+      body: {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "get_page_access",
+          arguments: { page_id: "33333333-3333-4333-8333-333333333333" },
+        },
+      },
+    }),
+    f.env,
+  );
+  const { result } = await response.json();
+  assert.equal(result.isError, true);
+  const challenge = result._meta["mcp/www_authenticate"][0];
+  assert.match(challenge, /error="insufficient_scope"/);
+  // authsu defines no sharing scope here, so the challenge asks only for the
+  // mcp:* scopes it does define.
+  assert.match(challenge, /scope="mcp:read"/);
+  assert.doesNotMatch(challenge, /pages:share/);
+});
+
+test("an unusable authsu setting answers a named 500 before any token is read, not a retryable 503", async (t) => {
+  const f = await fixture(t);
+  const { token } = f.authsu.mcpToken(ada, { resource });
+  const logged = t.mock.method(console, "error", () => {});
+  t.mock.method(globalThis, "fetch", () => assert.fail("a misconfigured deployment asks no one"));
+  for (const bad of [
+    { PAGES_AUTHSU_URL: "not a url" },
+    { PAGES_AUTHSU_URL: "http://auth.example" },
+    { PAGES_AUTHSU_RESOURCE: "https://elsewhere.example" },
+  ]) {
+    const response = await worker.fetch(mcp(token), { ...f.env, ...bad });
+    // A setting only the operator can repair is a 500 that names the setting
+    // in the log. A 503 `sign_in_unavailable` is for an authsu outage, which a
+    // client retries; retrying this one never helps.
+    assert.equal(response.status, 500, JSON.stringify(bad));
+    assert.equal((await response.json()).code, "server_misconfigured");
+  }
+  const events = logged.mock.calls.map((call) => call.arguments[1]?.event);
+  assert.deepEqual(events, Array(3).fill("config.authsu_invalid"));
+  assert.equal(f.authsu.introspections().length, 0);
+});

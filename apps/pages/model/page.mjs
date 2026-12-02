@@ -34,7 +34,14 @@ import {
 import { projectComments } from "./comments.mjs";
 import { COMMENTS_FEATURE } from "./comments-doc.mjs";
 import { orderedBlockIds, positionForInsertion } from "./order.mjs";
-import { anchorOccurrence, formatMatch, replaceMatch, withinNode } from "./replace-match.mjs";
+import {
+  anchorOccurrence,
+  formatMatch,
+  replaceMatch,
+  withinNode,
+  withinRow,
+} from "./replace-match.mjs";
+import { deleteTableRows, insertTableRows } from "./table-rows.mjs";
 import { REFUSED_FIELDS, setNode } from "./set-node.mjs";
 import { listStartWarning } from "./list-start-warning.mjs";
 import { insertOperation, insertedTypes, validAlignment } from "./node-registry.mjs";
@@ -136,7 +143,7 @@ export function validateImageChange(op) {
     );
 }
 const NODE_INSERTION_USAGE =
-  'insert_node requires node: {type: "dataframe", attrs: {asset_id or binding, title?, media_type?}} or {type: "view", attrs: {view_id}}, and optional after_node_id';
+  'insert_node requires type ("dataframe" or "view"), attrs ({asset_id or binding, title?, media_type?} or {view_id}), and optional after_node_id';
 const isPlainObject = (value) => !!value && typeof value === "object" && !Array.isArray(value);
 /** The first key of `value` outside `keys`, or undefined. */
 const extraKey = (value, keys) => Object.keys(value).find((key) => !keys.includes(key));
@@ -178,27 +185,24 @@ const NODE_INSERTIONS = Object.freeze({
  * shape, the node type and the attrs an agent may set. Null when it can. */
 function nodeInsertionProblem(op) {
   if (!isPlainObject(op)) return NODE_INSERTION_USAGE;
-  const extra = extraKey(op, ["op", "node", "after_node_id"]);
+  const extra = extraKey(op, ["op", "type", "attrs", "after_node_id"]);
   if (extra !== undefined)
-    return `insert_node does not take ${String(extra).slice(0, 64)}; it takes node and after_node_id`;
-  const node = op.node;
-  if (!isPlainObject(node)) return NODE_INSERTION_USAGE;
-  const extraNode = extraKey(node, ["type", "attrs"]);
-  if (extraNode !== undefined)
-    return `insert_node's node takes type and attrs, not ${quoted(extraNode)}`;
+    return `insert_node does not take ${String(extra).slice(0, 64)}; it takes type, attrs and after_node_id`;
+  if (op.type === undefined) return NODE_INSERTION_USAGE;
   const types = insertedTypes("insert_node");
-  if (!types.includes(node.type))
-    return `node.type must be ${types.join(" or ")}, not ${quoted(node.type)}`;
+  if (!types.includes(op.type))
+    return `insert_node type must be ${types.join(" or ")}, not ${quoted(op.type)}`;
   if (!afterAnchor(op.after_node_id))
     return "after_node_id must be a block's or a top-level node's id, or null to insert first";
-  return NODE_INSERTIONS[node.type].problem(node.attrs);
+  if (op.attrs === undefined) return "insert_node requires attrs";
+  return NODE_INSERTIONS[op.type].problem(op.attrs);
 }
 /** Check an insert_node operation without a Page: its shape, the node type and
  * the attrs an agent may set. Returns the agent's attrs. */
 export function validateNodeInsertion(op) {
   const problem = nodeInsertionProblem(op);
   if (problem) throw refused("field_invalid", problem);
-  return op.node.attrs;
+  return op.attrs;
 }
 /** The view ids a batch's insert_node operations name, each once, in order.
  * Each operation is validated first; an invalid one throws. The host checks
@@ -206,7 +210,7 @@ export function validateNodeInsertion(op) {
 export function insertedViews(operations) {
   const views = [];
   for (const op of operations) {
-    if (!insertOperation(op?.op)?.[op?.node?.type]?.view) continue;
+    if (!insertOperation(op?.op)?.[op?.type]?.view) continue;
     const { view_id } = validateNodeInsertion(op);
     if (!views.includes(view_id)) views.push(view_id);
   }
@@ -240,7 +244,7 @@ export function insertedAssets(operations, pageId) {
     const types = insertOperation(name);
     if (!types) continue;
     // insert_image creates one type; insert_node names its type.
-    const insert = name === "insert_node" ? types[op?.node?.type] : Object.values(types)[0];
+    const insert = name === "insert_node" ? types[op?.type] : Object.values(types)[0];
     if (!insert) {
       validateNodeInsertion(op);
       continue;
@@ -258,11 +262,12 @@ export function insertedAssets(operations, pageId) {
         assets.push({ asset: "image", assetId });
       }
     } else if (insert.asset === "dataset") {
-      const attrs = dataframeFor(pageId, validateNodeInsertion(op));
+      const input = validateNodeInsertion(op);
+      const attrs = dataframeFor(pageId, input);
       if (attrs.binding) continue;
       assets.push({
         asset: "dataset",
-        assetId: op.node.attrs.asset_id,
+        assetId: input.asset_id,
         mediaType: attrs.media_type,
       });
     } else throw Error(`No asset check for ${insert.asset}`);
@@ -284,8 +289,8 @@ const EDIT_FIELDS = new Map([
   ["delete_node", ["node_id", "through_node_id"]],
   ["replace_nodes", ["node_id", "through_node_id", "markdown"]],
   ["move_nodes", ["node_id", "through_node_id", "after_node_id"]],
-  ["replace_match", [...LOCATOR, "replacement", "replacement_markdown"]],
-  ["format_match", [...LOCATOR, "all", "add", "remove"]],
+  ["replace_match", [...LOCATOR, "column", "replacement", "replacement_markdown"]],
+  ["format_match", [...LOCATOR, "column", "all", "add", "remove"]],
   ["set_node", [...LOCATOR, "type", "attrs", "checked", "language", "heading_level", "align"]],
 ]);
 /** The fields a refusal names as the ones `name` takes: its EDIT_FIELDS
@@ -323,14 +328,14 @@ export function validateEditFields(op) {
 // (model/flow-placement.mjs).
 const PLACE = ["block", "node"];
 const ADDRESSES = new Map([
-  ["insert_markdown", [["after_node_id", PLACE]]],
+  ["insert_markdown", [["after_node_id", ["block", "node", "table-row"]]]],
   ["insert_image", [["after_node_id", PLACE]]],
   ["insert_node", [["after_node_id", PLACE]]],
   [
     "delete_node",
     [
-      ["node_id", ["node"]],
-      ["through_node_id", ["node"]],
+      ["node_id", ["node", "table-row"]],
+      ["through_node_id", ["node", "table-row"]],
     ],
   ],
   [
@@ -349,7 +354,9 @@ const ADDRESSES = new Map([
     ],
   ],
   ["set_image", [["node_id", ["image"]]]],
-  ...[...PASSAGE_OPS].map((name) => [name, [["node_id", ["block", "node"]]]]),
+  ["replace_match", [["node_id", ["block", "node", "table-row"]]]],
+  ["format_match", [["node_id", ["block", "node", "table-row"]]]],
+  ["set_node", [["node_id", ["block", "node"]]]],
 ]);
 const anchorField = (field, value) =>
   (field === "after_node_id" && (value ?? null) === null) ||
@@ -368,7 +375,20 @@ function resolveOperation(index, doc, op) {
 /** A passage operation's input for the matcher: scoped to its node when its
  * node_id names one, and to the whole block when it names a block. */
 const scoped = (op, target) =>
-  target.kind === "node" ? { ...op, [withinNode]: { start: target.start, end: target.end } } : op;
+  target.kind === "table-row"
+    ? {
+        ...op,
+        [withinNode]: { start: target.start, end: target.end },
+        [withinRow]: {
+          tableIndex: target.tableIndex,
+          rowIndex: target.rowIndex,
+          start: target.start,
+          end: target.end,
+        },
+      }
+    : target.kind === "node"
+      ? { ...op, [withinNode]: { start: target.start, end: target.end } }
+      : op;
 const afterKey = (anchor) => (anchor && typeof anchor === "object" ? anchor.key : anchor);
 /** Whether a resolved after_node_id names a top-level node, so the insert
  * writes into that node's block. */
@@ -442,6 +462,20 @@ function applyEdit(doc, op, at, { trace, touched, ...context }) {
     return;
   }
   if (op.op === "insert_markdown") {
+    if (at.after_node_id?.kind === "table-row") {
+      const { nodes } = insertTableRows(doc, at.after_node_id, op.markdown, {
+        trace,
+        touched,
+        budget: context.budget,
+        reads: context.reads,
+      });
+      return {
+        op: "insert_markdown",
+        block: blockAddress(doc, at.after_node_id.key),
+        ...(at.after_node_id.tableId && { table: at.after_node_id.tableId }),
+        nodes,
+      };
+    }
     const spans = markdownSpans(op.markdown);
     const anchor = insertAnchor(doc, op, at, spans, context);
     if (anchor?.blank) {
@@ -513,8 +547,9 @@ function applyEdit(doc, op, at, { trace, touched, ...context }) {
   }
   if (op.op === "insert_node") {
     const input = validateNodeInsertion(op);
-    const attrs = NODE_INSERTIONS[op.node.type].stored(doc.page_id, input);
-    const node = { type: op.node.type, attrs };
+    const nodeType = op.type;
+    const attrs = NODE_INSERTIONS[nodeType].stored(doc.page_id, input);
+    const node = { type: nodeType, attrs };
     let placed;
     const spans = nodeSpans(node);
     const anchor = insertAnchor(doc, op, at, spans, context);
@@ -542,7 +577,7 @@ function applyEdit(doc, op, at, { trace, touched, ...context }) {
     }
     return {
       ...placed,
-      type: op.node.type,
+      type: nodeType,
       attrs: { ...input, ...attrs },
     };
   }
@@ -649,14 +684,23 @@ function applyEdit(doc, op, at, { trace, touched, ...context }) {
     const { op: name, ...rest } = edit;
     return { op: name, node_id: op.node_id, ...rest };
   }
-  if (op.op === "delete_node")
-    return deleteNode(
-      doc,
-      op,
-      { first: target, last: at.through_node_id ?? target },
-      trace,
-      context.reads,
-    );
+  if (op.op === "delete_node") {
+    const last = at.through_node_id ?? target;
+    if (target.kind === "table-row" || last.kind === "table-row") {
+      const { count } = deleteTableRows(doc, op, { first: target, last }, trace, context.reads);
+      return {
+        op: "delete_node",
+        node_id: op.node_id,
+        ...(op.through_node_id !== undefined && {
+          through_node_id: op.through_node_id,
+          deleted: count,
+        }),
+        block: blockAddress(doc, target.key),
+        type: "table-row",
+      };
+    }
+    return deleteNode(doc, op, { first: target, last }, trace, context.reads);
+  }
   if (op.op === "replace_nodes")
     return replaceNodes(
       doc,
