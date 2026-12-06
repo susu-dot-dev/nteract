@@ -1220,7 +1220,7 @@ test("only verified OAuth credential failures produce tool reauthorization chall
     assert.equal(challenge.includes("127.0.0.1"), false);
   }
 });
-test("an authsu token's reauthorization challenge names the app resource and the tool's pages:* scopes", async () => {
+test("an authsu token's reauthorization challenge names the MCP resource's metadata and the tool's pages:* scopes", async () => {
   const token = `susu_at_${"A".repeat(43)}`;
   const challenge = async (name, status, code) => {
     const req = request("tools/call", { name, arguments: { page_id: pageId } });
@@ -1231,7 +1231,8 @@ test("an authsu token's reauthorization challenge names the app resource and the
     const result = (await response.json()).result;
     return result._meta["mcp/www_authenticate"][0];
   };
-  const metadata = 'resource_metadata="https://pages.example/.well-known/oauth-protected-resource"';
+  const metadata =
+    'resource_metadata="https://pages.example/.well-known/oauth-protected-resource/mcp"';
   // The challenge names the tool's own scopes, as for a Pages OAuth token.
   for (const [name, scope] of [
     ["read_page", "pages:read"],

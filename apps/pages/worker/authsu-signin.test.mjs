@@ -1041,7 +1041,8 @@ test("a sign-in for another audience is refused by authsu and starts no session"
     null,
     "https://other.example",
     `${f.origin}/`,
-    `${f.origin}/mcp`,
+    `${f.origin}/mcp/`,
+    `${f.origin}/api`,
     f.origin.replace("127.0.0.1", "localhost"),
   ]) {
     if (resource === null) url.searchParams.delete("resource");
