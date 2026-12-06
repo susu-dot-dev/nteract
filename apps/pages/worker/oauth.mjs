@@ -117,19 +117,20 @@ function methodResponse(allow) {
   return response(null, { status: 405, headers: { Allow: allow } });
 }
 
-/** RFC 9728 metadata. On a deployment that signs in with authsu the resource
- * is the Pages app itself, identified by its public origin, and the
- * authorization server is authsu: clients take their token from it for this
- * resource, and Pages only checks it (authsu-resource.mjs). `/mcp` and the REST
- * routes are routes of that one resource, so both well-known paths answer with
- * the same document. Elsewhere Pages is its own authorization server, and its
- * resource is `/mcp`. */
-export function oauthProtectedResourceMetadata(env) {
+/** RFC 9728 metadata. On a deployment that signs in with authsu, Pages is two
+ * resources of authsu and the authorization server is authsu: clients take
+ * their token from it, and Pages only checks it (authsu-resource.mjs). The
+ * app resource is the Pages public origin, which the bare well-known path
+ * names. The MCP resource is `<origin>/mcp`, which `mcp` selects: RFC 9728
+ * clients check `resource` against the URL they connect to, so the document
+ * for `/mcp` must name it. Elsewhere Pages is its own authorization server,
+ * and its resource is `/mcp` on both paths. */
+export function oauthProtectedResourceMetadata(env, { mcp = false } = {}) {
   const origin = pagesPublicOrigin(env);
   const authsu = authsuResource(env, { url: origin + "/" });
   if (authsu)
     return {
-      resource: authsu.resource,
+      resource: mcp ? authsu.mcpResource : authsu.resource,
       authorization_servers: [authsu.issuer],
       scopes_supported: [...AUTHSU_APP_SCOPES],
       bearer_methods_supported: ["header"],
@@ -164,13 +165,16 @@ export function oauthAuthorizationServerMetadata(env) {
     service_documentation: origin + "/connect",
   };
 }
-/** The document a 401 challenge points `resource_metadata` at. For an authsu
- * deployment the resource is the Pages origin, whose RFC 9728 document is at
- * the bare well-known path (`/.well-known/oauth-protected-resource`). Pages is
- * its own authorization server elsewhere, and its resource is `/mcp`. */
-export function protectedResourceMetadataUrl(env) {
+/** The document a 401 challenge points `resource_metadata` at. An MCP client
+ * checks the document's `resource` against the MCP URL, so `/mcp` points at the
+ * path-specific document (`/.well-known/oauth-protected-resource/mcp`), which
+ * names `<origin>/mcp` on an authsu deployment and on any other. The REST
+ * routes (`/api/tools`, `/api/pages`) are not MCP: on an authsu deployment they
+ * point at the bare document, which names the app resource (the origin). */
+export function protectedResourceMetadataUrl(env, { mcp = false } = {}) {
   const origin = pagesPublicOrigin(env);
   const base = `${origin}/.well-known/oauth-protected-resource`;
+  if (mcp) return `${base}/mcp`;
   return authsuResource(env, { url: origin + "/" }) ? base : `${base}/mcp`;
 }
 
@@ -181,7 +185,7 @@ export function mcpAuthChallenge(env, original) {
   // SDK. Advertise capabilities in metadata and let consent enforce the request.
   headers.set(
     "WWW-Authenticate",
-    `Bearer resource_metadata="${protectedResourceMetadataUrl(env)}"`,
+    `Bearer resource_metadata="${protectedResourceMetadataUrl(env, { mcp: true })}"`,
   );
   headers.set("Cache-Control", "no-store");
   return new Response(original.body, {
@@ -193,10 +197,11 @@ export function mcpAuthChallenge(env, original) {
 
 /** The RFC 6750 `WWW-Authenticate` value for a refused bearer token on the
  * authsu resource: `invalid_token` for a 401 and `insufficient_scope` for a
- * 403, each pointing `resource_metadata` at the app resource's document. A
- * 403 names the `scopes` the route would take. */
-export function authsuBearerChallenge(env, status, scopes = []) {
-  const metadata = `resource_metadata="${protectedResourceMetadataUrl(env)}"`;
+ * 403, each pointing `resource_metadata` at the document of the resource the
+ * request reached: the MCP resource's for `/mcp` (`mcp`), the app resource's
+ * for a REST route. A 403 names the `scopes` the route would take. */
+export function authsuBearerChallenge(env, status, scopes = [], { mcp = false } = {}) {
+  const metadata = `resource_metadata="${protectedResourceMetadataUrl(env, { mcp })}"`;
   if (status === 401) return `Bearer ${metadata}, error="invalid_token"`;
   return `Bearer ${metadata}, error="insufficient_scope", scope="${scopes.join(" ")}"`;
 }
@@ -204,7 +209,7 @@ export function authsuBearerChallenge(env, status, scopes = []) {
 /** `original` with the authsu challenge for its status, when it is a refusal
  * of an authsu bearer token: a 401, or a 403 the host coded
  * `oauth_insufficient_scope`. Any other response is returned as it is. */
-export async function withAuthsuChallenge(env, original, { scopes } = {}) {
+export async function withAuthsuChallenge(env, original, { scopes, mcp = false } = {}) {
   const insufficient =
     original.status === 403 &&
     (
@@ -215,7 +220,7 @@ export async function withAuthsuChallenge(env, original, { scopes } = {}) {
     )?.code === "oauth_insufficient_scope";
   if (original.status !== 401 && !insufficient) return original;
   const headers = new Headers(original.headers);
-  headers.set("WWW-Authenticate", authsuBearerChallenge(env, original.status, scopes));
+  headers.set("WWW-Authenticate", authsuBearerChallenge(env, original.status, scopes, { mcp }));
   headers.set("Cache-Control", "no-store");
   return new Response(original.body, {
     status: original.status,
@@ -582,7 +587,9 @@ export async function handleOAuth(request, env, ctx, sessionProvider) {
       const result = json(
         url.pathname === "/.well-known/oauth-authorization-server"
           ? oauthAuthorizationServerMetadata(env)
-          : oauthProtectedResourceMetadata(env),
+          : oauthProtectedResourceMetadata(env, {
+              mcp: url.pathname === "/.well-known/oauth-protected-resource/mcp",
+            }),
       );
       result.headers.set("Access-Control-Allow-Origin", "*");
       return request.method === "HEAD" ? new Response(null, result) : result;

@@ -22,6 +22,28 @@ AUTHSU_PORT   := 8787
 FRONTEND_PORT := 3000
 AUTHSU_URL    := http://localhost:$(AUTHSU_PORT)
 
+# Pages checks an MCP client's bearer token by asking authsu to introspect it,
+# authenticating as the app client with authsu's APP_CLIENT_SECRET. Without it
+# Pages answers 503 "Susu sign-in is unavailable" after the OAuth flow returns.
+# `make setup-local` creates the secret in authsu's .dev.vars (under AUTHSU_DIR).
+# An exported PAGES_AUTHSU_CLIENT_SECRET wins. The value is read by the recipe's
+# shell, so it is never echoed by make. `make dev` and `make full-stack` fail
+# early, with instructions, when neither source has it.
+AUTHSU_DEV_VARS := $(AUTHSU_DIR)/.dev.vars
+read_authsu_secret = if [ -z "$$PAGES_AUTHSU_CLIENT_SECRET" ] && [ -f "$(AUTHSU_DEV_VARS)" ]; then \
+	  PAGES_AUTHSU_CLIENT_SECRET="$$(sed -n 's/^APP_CLIENT_SECRET=//p' "$(AUTHSU_DEV_VARS)" | head -n1)"; \
+	  export PAGES_AUTHSU_CLIENT_SECRET; fi
+
+.PHONY: check-authsu-secret
+check-authsu-secret:
+	@$(read_authsu_secret); \
+	if [ -z "$$PAGES_AUTHSU_CLIENT_SECRET" ]; then \
+	  echo "PAGES_AUTHSU_CLIENT_SECRET is not set and no APP_CLIENT_SECRET was found in $(AUTHSU_DEV_VARS)."; \
+	  echo "Run 'make setup-local' (creates it in authsu's .dev.vars), point AUTHSU_DIR at your authsu checkout,"; \
+	  echo "or export PAGES_AUTHSU_CLIENT_SECRET=<authsu's APP_CLIENT_SECRET>."; \
+	  exit 1; \
+	fi
+
 # Local state. celld keeps documents under dist/.celld, and dist/.dev.vars is
 # rewritten by `npm run dev` on every start.
 PAGES_STATE := dist/.celld
@@ -62,8 +84,9 @@ build-if-stale:
 	else echo "dist/ is current"; fi
 
 .PHONY: dev
-dev: check-services build-if-stale ## Run Pages on :9894, signing in with the local authsu (:8787) and frontend (:3000)
-	PAGES_AUTHSU_URL=$(AUTHSU_URL) npm run dev
+dev: check-authsu-secret check-services build-if-stale ## Run Pages on :9894, signing in with the local authsu (:8787) and frontend (:3000). Needs authsu's APP_CLIENT_SECRET
+	@$(read_authsu_secret); \
+	PAGES_AUTHSU_URL=$(AUTHSU_URL) exec npm run dev
 
 .PHONY: setup-local
 setup-local: setup-authsu-local ## Prepare the full local stack: authsu secrets + D1 schema, then a Pages build
@@ -120,6 +143,8 @@ full-stack: check-tools setup-authsu-local build-if-stale ## Start authsu, the f
 	( cd $(FRONTEND_DIR) && pnpm dev ) & \
 	for i in $$(seq 1 60); do \
 	  curl -fsS -m2 $(AUTHSU_URL)/.well-known/openid-configuration >/dev/null 2>&1 && break; sleep 1; done; \
+	$(read_authsu_secret); \
+	[ -n "$$PAGES_AUTHSU_CLIENT_SECRET" ] || { echo "no APP_CLIENT_SECRET in $(AUTHSU_DEV_VARS) after setup; set PAGES_AUTHSU_CLIENT_SECRET"; exit 1; }; \
 	PAGES_AUTHSU_URL=$(AUTHSU_URL) npm run dev & \
 	wait
 

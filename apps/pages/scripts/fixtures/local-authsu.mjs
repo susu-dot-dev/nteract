@@ -11,8 +11,9 @@
 // fixture signs real RS256 ID tokens for Pages to verify against its key set.
 //
 // Resources are separate and so are their scopes. authorize requires an RFC
-// 8707 `resource` that is exactly the app's origin or authsu's own, and
-// answers anything else `invalid_target`. A scope outside the OpenID Connect
+// 8707 `resource` that is exactly the app's origin, the app's MCP URL
+// (`<origin>/mcp`, a second identifier with the app's scopes) or authsu's own,
+// and answers anything else `invalid_target`. A scope outside the OpenID Connect
 // words and the named resource's own vocabulary is `invalid_scope`, so
 // `directory:read` at the app resource fails as it does at authsu. The token
 // endpoint takes `resource` as optional, but when present it must be the
@@ -152,6 +153,7 @@ export async function startLocalAuthsu(options = {}) {
     appOrigin = app;
     return new Map([
       [app, { scopes: APP_SCOPES, defaults: APP_DEFAULT_SCOPES }],
+      [`${app}/mcp`, { scopes: APP_SCOPES, defaults: APP_DEFAULT_SCOPES }],
       [origin, { scopes: AUTH_SCOPES, defaults: [] }],
     ]);
   };
@@ -468,7 +470,7 @@ export async function startLocalAuthsu(options = {}) {
       const live = minted.get(token) ?? appAccess(token);
       if (
         !live ||
-        live.resource !== appOrigin ||
+        (live.resource !== appOrigin && live.resource !== `${appOrigin}/mcp`) ||
         live.revoked ||
         revoked.has(live.account.id) ||
         live.expiresAt <= Math.floor(now() / 1000)
@@ -515,7 +517,7 @@ export async function startLocalAuthsu(options = {}) {
      * holds the grant; leave it out for a grant the user holds, which has no
      * `act`. `resource` defaults to the app, and a token for any other
      * resource (authsu's own origin, say) is inactive when introspected, as at
-     * authsu. Returns the token; `revoke` on the result ends just this one. */
+     * authsu. `<origin>/mcp` is the app's MCP resource and is live. Returns the token; `revoke` on the result ends just this one. */
     appToken(
       who,
       {

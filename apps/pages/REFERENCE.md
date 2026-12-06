@@ -1342,14 +1342,20 @@ authsu, an OAuth 2.1 authorization server
 ([worker/authsu-resource.mjs](worker/authsu-resource.mjs); setup in
 [DEPLOYMENT.md](DEPLOYMENT.md#authsu-resource-server)):
 
-- **Resource and metadata:** the resource is the Pages app, identified by its
-  public origin (`https://pages.example.org`), not `<origin>/mcp`. `/mcp` and
-  the REST routes are routes of that one resource.
-  `/.well-known/oauth-protected-resource` (and the `/mcp` suffix some clients
-  request) answer `resource` = the origin, `authorization_servers` = `[<authsu
-  issuer>]` and `scopes_supported` = `pages:read pages:write pages:share`. A 401 from `/mcp` points `resource_metadata` at the bare
-  path. Pages' own `/oauth/authorize`, `/oauth/token`, `/oauth/revoke` and
-  `/.well-known/oauth-authorization-server` answer 404.
+- **Resources and metadata:** Pages is two resources of authsu. The app
+  resource is the Pages public origin (`https://pages.example.org`), for
+  browser sign-in and REST clients. The MCP resource is `<origin>/mcp`, for MCP
+  clients, which compare the metadata's `resource` with the URL they connect to
+  (RFC 9728) and send that URL as the RFC 8707 `resource`. Each has its own
+  document: `/.well-known/oauth-protected-resource` answers `resource` = the
+  origin and `/.well-known/oauth-protected-resource/mcp` answers `resource` =
+  `<origin>/mcp`. Both name `authorization_servers` = `[<authsu issuer>]` and
+  `scopes_supported` = `pages:read pages:write pages:share`. A 401 from `/mcp`
+  points `resource_metadata` at the `/mcp` document; a refused token on a REST
+  route points at the bare one. Pages accepts a token for either resource on
+  every agent route, with the same scopes. Pages' own `/oauth/authorize`,
+  `/oauth/token`, `/oauth/revoke` and `/.well-known/oauth-authorization-server`
+  answer 404.
 - **Detection & introspection:** a bearer shaped `susu_at_<43 characters>` is
   introspected at `POST <issuer>/oauth/introspect` on every request, with HTTP
   Basic as authsu's app client (`app.susu.dev` and `PAGES_AUTHSU_CLIENT_SECRET`)
@@ -1358,7 +1364,7 @@ authsu, an OAuth 2.1 authorization server
   authsu, a redirect, an unreadable or oversized body, or an `active: true`
   answer for another issuer, an expired `exp` or with no `sub` is the same 503,
   never a verdict on the token. An `active: false` answer, or one whose `aud` is
-  not the Pages origin, is `oauth_invalid_token` (401).
+  neither the Pages origin nor `<origin>/mcp`, is `oauth_invalid_token` (401).
 - **Routes:** the same agent routes as a Kilo agent token: `/mcp`,
   `/api/tools`, `GET /api/pages`, one tag of one Page, `GET /whoami` and the
   internal hops they forward to. Every other route is 403 before authsu is

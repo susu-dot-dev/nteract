@@ -831,7 +831,7 @@ export async function handleMcp(request, invoke, env, { onInitialize, canShare }
         const authMeta = oauthError
           ? {
               "mcp/www_authenticate": [
-                `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource${authsuToken ? "" : "/mcp"}", error="${oauthError}", error_description="${oauthError === "invalid_token" ? "Reconnect your Pages account to continue" : "Allow the requested Pages permissions to continue"}", scope="${descriptor.securitySchemes[0].scopes.join(" ")}"`,
+                `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp", error="${oauthError}", error_description="${oauthError === "invalid_token" ? "Reconnect your Pages account to continue" : "Allow the requested Pages permissions to continue"}", scope="${descriptor.securitySchemes[0].scopes.join(" ")}"`,
               ],
             }
           : undefined;

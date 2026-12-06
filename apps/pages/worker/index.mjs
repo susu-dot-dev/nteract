@@ -1821,12 +1821,17 @@ function toolUsage(request, surface, operation, args, kind = "tool", env, timing
 
 /** A refused authsu bearer token gets the RFC 6750 challenge on every route it
  * may reach (401 `invalid_token`, 403 `insufficient_scope`), pointing at the
- * app resource's metadata, so a REST client can recover as an MCP client does.
+ * metadata of the resource the route belongs to (the MCP resource's for
+ * `/mcp`, the app resource's for REST), so a REST client can recover as an MCP
+ * client does.
  * Routes catch their own refusals, so the challenge is added to the answer
  * here rather than where the error is thrown. */
 async function challengeAuthsuRefusal(request, env, response) {
   if (![401, 403].includes(response.status) || !presentsAuthsuToken(request, env)) return response;
-  return withAuthsuChallenge(env, response, { scopes: authsuScopesNeeded(request) });
+  return withAuthsuChallenge(env, response, {
+    scopes: authsuScopesNeeded(request),
+    mcp: new URL(request.url).pathname === "/mcp",
+  });
 }
 
 export default {

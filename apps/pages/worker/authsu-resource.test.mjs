@@ -108,15 +108,29 @@ test("protected resource metadata names the Pages origin and authsu as the autho
   const expected = expectedMetadata(f);
   assert.deepEqual(oauthProtectedResourceMetadata(f.env), expected);
   assert.deepEqual(AUTHSU_APP_SCOPES, expected.scopes_supported);
-  for (const path of [
-    "/.well-known/oauth-protected-resource",
-    "/.well-known/oauth-protected-resource/mcp",
-  ]) {
-    const response = await handleOAuth(new Request(origin + path), f.env);
-    assert.equal(response.status, 200);
-    assert.equal(response.headers.get("access-control-allow-origin"), "*");
-    assert.deepEqual(await response.json(), expected);
-  }
+  const response = await handleOAuth(
+    new Request(origin + "/.well-known/oauth-protected-resource"),
+    f.env,
+  );
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("access-control-allow-origin"), "*");
+  assert.deepEqual(await response.json(), expected);
+});
+
+test("the /mcp metadata document names the MCP URL as the resource", async (t) => {
+  const f = await fixture(t);
+  // RFC 9728: a client connecting to <origin>/mcp compares `resource` with
+  // that URL, so this document must not say the bare origin.
+  const expected = { ...expectedMetadata(f), resource: `${origin}/mcp` };
+  assert.deepEqual(oauthProtectedResourceMetadata(f.env, { mcp: true }), expected);
+  const response = await handleOAuth(
+    new Request(origin + "/.well-known/oauth-protected-resource/mcp"),
+    f.env,
+  );
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("access-control-allow-origin"), "*");
+  assert.deepEqual(await response.json(), expected);
+  assert.deepEqual(authsuResource(f.env, { url: origin + "/" }).mcpResource, `${origin}/mcp`);
 });
 
 test("a deployment without authsu keeps Pages as its own authorization server", async () => {
@@ -143,7 +157,7 @@ test("an authsu deployment serves no authorization server endpoints of its own",
   }
 });
 
-test("unauthenticated /mcp is challenged with the app resource's metadata", async (t) => {
+test("unauthenticated /mcp is challenged with the MCP resource's metadata", async (t) => {
   const f = await fixture(t);
   t.mock.method(globalThis, "fetch", () => assert.fail("a challenge must stay local"));
   const response = await worker.fetch(
@@ -164,7 +178,7 @@ test("unauthenticated /mcp is challenged with the app resource's metadata", asyn
   assert.equal(response.status, 401);
   assert.equal(
     response.headers.get("www-authenticate"),
-    `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"`,
+    `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`,
   );
 });
 
@@ -253,10 +267,10 @@ test("an issuer without its own secret answers 503 and the token is not accepted
   env.DB.sqlite.close();
 });
 
-test("a token for another audience is invalid: authsu's own resource, the /mcp path, a foreign origin", async (t) => {
+test("a token for another audience is invalid: authsu's own resource, a foreign origin", async (t) => {
   const f = await fixture(t);
   // authsu answers inactive for a token it did not issue for the app.
-  for (const resource of [f.authsu.origin, `${origin}/mcp`, "https://other.example"]) {
+  for (const resource of [f.authsu.origin, `${origin}/api`, "https://other.example"]) {
     const other = f.authsu.appToken(ada, { resource, agentId: "a", scope: "pages:read" });
     await assert.rejects(authenticate(mcp(other.token), f.env), {
       status: 401,
@@ -265,7 +279,14 @@ test("a token for another audience is invalid: authsu's own resource, the /mcp p
   }
   // And one authsu wrongly calls active for another audience is refused too.
   const { token } = f.authsu.appToken(ada, { agentId: "a", scope: "pages:read" });
-  for (const aud of [`${origin}/mcp`, "https://other.example", `${origin}/`, undefined]) {
+  for (const aud of [
+    `${origin}/mcp/`,
+    `${origin}/mcp/x`,
+    "https://other.example",
+    "https://other.example/mcp",
+    `${origin}/`,
+    undefined,
+  ]) {
     f.authsu.respondIntrospection((_req, res) =>
       res.writeHead(200, { "content-type": "application/json" }).end(
         JSON.stringify({
@@ -285,6 +306,30 @@ test("a token for another audience is invalid: authsu's own resource, the /mcp p
       String(aud),
     );
   }
+});
+
+test("a token for the MCP resource is accepted on every agent route like one for the app resource", async (t) => {
+  const f = await fixture(t);
+  const app = f.authsu.appToken(ada, { agentId: "a", scope: "pages:read pages:write" });
+  const forMcp = f.authsu.appToken(ada, {
+    resource: `${origin}/mcp`,
+    agentId: "a",
+    scope: "pages:read pages:write",
+  });
+  for (const path of ["/mcp", "/api/tools", "/api/pages"]) {
+    const viaApp = await authenticate(call(app.token, { path }), f.env);
+    const viaMcp = await authenticate(call(forMcp.token, { path }), f.env);
+    assert.equal(viaMcp.credentialKind, "oauth", path);
+    assert.equal(viaMcp.principal, viaApp.principal, path);
+    assert.equal(viaMcp.canRead, viaApp.canRead, path);
+    assert.equal(viaMcp.canWrite, viaApp.canWrite, path);
+  }
+  // Revoking it ends it, as for any authsu token.
+  forMcp.revoke();
+  await assert.rejects(authenticate(mcp(forMcp.token), f.env), {
+    status: 401,
+    code: "oauth_invalid_token",
+  });
 });
 
 test("a revoked grant, a revoked account and an expired token are refused with 401", async (t) => {
@@ -422,11 +467,12 @@ test("an insufficient scope is a 403 with a WWW-Authenticate challenge on every 
   const f = await fixture(t);
   const noScope = f.authsu.appToken(ada, { agentId: "a", scope: "profile org:read" });
   const metadata = `resource_metadata="${origin}/.well-known/oauth-protected-resource"`;
+  const mcpMetadata = `resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`;
   const onMcp = await worker.fetch(mcp(noScope.token), f.env);
   assert.equal(onMcp.status, 403);
   assert.equal(
     onMcp.headers.get("www-authenticate"),
-    `Bearer ${metadata}, error="insufficient_scope", scope="pages:read"`,
+    `Bearer ${mcpMetadata}, error="insufficient_scope", scope="pages:read"`,
   );
   const onRest = await worker.fetch(rest(noScope.token, "/api/pages"), f.env);
   assert.equal(onRest.status, 403);
@@ -704,7 +750,7 @@ test("calling a hidden sharing tool without pages:share is challenged for pages:
   assert.match(challenge, /error="insufficient_scope"/);
   assert.match(challenge, /scope="pages:read pages:share"/);
   assert.ok(
-    challenge.includes(`resource_metadata="${origin}/.well-known/oauth-protected-resource"`),
+    challenge.includes(`resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`),
   );
   const manage = await call("pages:read pages:write", "manage_page_access", {
     ...args,

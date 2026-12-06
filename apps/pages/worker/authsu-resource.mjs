@@ -3,8 +3,8 @@
  * Browser sign-in (authsu-signin.mjs) is one flow: Pages is the trusted public
  * client of authsu and receives a grant for the app resource, which is the
  * Pages public origin. This module is the other: an MCP or REST client gets
- * its token from authsu directly, for the same `resource=<origin>`, and
- * presents it here as `Authorization: Bearer susu_at_...`. Pages is then only a
+ * its token from authsu directly, for `resource=<origin>` or, for an MCP
+ * client, `resource=<origin>/mcp`, and presents it here as `Authorization: Bearer susu_at_...`. Pages is then only a
  * resource server. It runs no authorize, token or revoke endpoint of its own
  * and keeps no grant for these tokens.
  *
@@ -13,8 +13,8 @@
  * authenticating as the app client by HTTP Basic (client id `app.susu.dev`,
  * secret `PAGES_AUTHSU_CLIENT_SECRET`): the same credential, and the same
  * header, as the directory token exchange (authsu-http.mjs). authsu answers
- * for the app resource only and names no `resource` parameter; every token that
- * is not a live access token for it is `{"active": false}`. Revoking a grant,
+ * for the app and MCP resources and names no `resource` parameter; every token
+ * that is not a live access token for either is `{"active": false}`. Revoking a grant,
  * an agent or an account therefore ends access at the next request, and Pages
  * keeps no answer between requests. Without a usable secret Pages cannot ask,
  * and a token is never accepted: that is a 503, not a verdict on the token.
@@ -111,11 +111,23 @@ export class AuthsuActorInvalid extends Error {
   }
 }
 
-/** The resource authsu issues tokens for on this deployment: the Pages
- * public origin, which is the app resource. authsu's audience table holds the
- * same string and compares it whole. It is not `<origin>/mcp`: `/mcp` is a
- * route of the app resource, not a resource of its own. */
+/** The app resource authsu issues tokens for on this deployment: the Pages
+ * public origin. authsu's audience table holds the same string and compares it
+ * whole. Browser sign-in and REST clients use it. */
 export const authsuAppResource = (config) => config.origin;
+
+/** The MCP resource: `<origin>/mcp`, a second identifier in authsu's audience
+ * table. An MCP client names the URL it connects to as the RFC 8707 `resource`
+ * and checks it against the `resource` of the protected resource metadata
+ * (RFC 9728), so the `/mcp` document must name this string, not the origin.
+ * authsu issues the token with this audience, and Pages accepts it on every
+ * agent route, as it does a token for the app resource. */
+export const authsuMcpResource = (config) => `${config.origin}/mcp`;
+
+/** Whether `aud` is an audience authsu issues for this deployment's Pages: the
+ * app resource or the MCP resource, compared whole. */
+export const isPagesAudience = (config, aud) =>
+  aud === config.resource || aud === config.mcpResource;
 
 /** This deployment's authsu resource-server settings, or null when it doesn't
  * sign in with authsu. The same `PAGES_AUTHSU_URL` checks as sign-in apply,
@@ -127,6 +139,7 @@ export function authsuResource(env, request) {
     issuer: config.issuer,
     origin: config.origin,
     resource: authsuAppResource(config),
+    mcpResource: authsuMcpResource(config),
     introspectionEndpoint: `${config.issuer}${AUTHSU_INTROSPECT_PATH}`,
     namespace: authsuPrincipalNamespace(env),
   };
@@ -196,8 +209,9 @@ function appScopes(scope) {
  * something unusable.
  *
  * An answer that says `active: true` is checked against the question. One for
- * an audience other than the app resource (the Pages origin) is not a token
- * for Pages and comes back `{ active: false }`. Its issuer must be the
+ * an audience other than the app resource (the Pages origin) or the MCP
+ * resource (`<origin>/mcp`) is not a token for Pages and comes back
+ * `{ active: false }`. Its issuer must be the
  * configured one, its subject a usable id, and its expiry still ahead; one
  * that fails any of those is treated as authsu failing, never as the token
  * being good. Then an `act` that is present must name a usable agent, or
@@ -251,10 +265,10 @@ export async function introspectAccessToken(
   const subject = text(answer.sub, MAX_ID_LENGTH);
   const expiresAt = Number.isSafeInteger(answer.exp) ? answer.exp * 1000 : null;
   // A token for another audience is not a token for Pages, whoever issued it:
-  // it is refused as invalid so the client reconnects and asks for the app
-  // resource. authsu's own answer for this endpoint is always the app's, so
-  // this guards a misconfigured or foreign issuer, never a good token.
-  if (answer.aud !== config.resource) return { active: false };
+  // it is refused as invalid so the client reconnects and asks for the app or
+  // MCP resource. authsu's own answer for this endpoint is always one of the
+  // two, so this guards a misconfigured or foreign issuer, never a good token.
+  if (!isPagesAudience(config, answer.aud)) return { active: false };
   if (!subject || answer.iss !== config.issuer || expiresAt === null || expiresAt <= now())
     throw new AuthsuIntrospectionUnavailable("answer_mismatch");
   // Checked after the answer is known to be authsu's for this question: the
