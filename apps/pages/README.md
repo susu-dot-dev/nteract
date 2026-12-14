@@ -150,6 +150,15 @@ enable. State persists under `dist/.celld`. A Page records its storage
 mode at creation; changing a persistence flag doesn't migrate local documents.
 The notebook `cargo xtask dev` workflow doesn't start Pages.
 
+`make help` lists shortcuts for these steps. To sign in with a local authsu and
+the susu_landing frontend instead of the loopback issuer, run `make full-stack`
+(or `make dev` when both are already running). authsu trusts only
+`http://localhost:9894` as Pages, so leave `PAGES_PORT` unset. Pages introspects
+bearer tokens with authsu's `APP_CLIENT_SECRET`; the targets read it from
+`$AUTHSU_DIR/.dev.vars` (default `~/code/authsu`) or from an exported
+`PAGES_AUTHSU_CLIENT_SECRET`, and stop early when neither has it. Without it
+Pages answers 503 "Susu sign-in is unavailable" after the OAuth flow returns.
+
 For a deployment with a passkey issuer, see [authsu passkey sign-in](DEPLOYMENT.md#authsu-passkey-sign-in).
 It covers the Pages and issuer settings, the optional sign-in redirect on the
 home URL, and connecting an MCP client with the same Pages account.
