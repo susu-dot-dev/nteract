@@ -1,0 +1,25 @@
+// The output (user frame) Worker of the susu production deployment: the same
+// module the release package ships as output/worker.js, with no bindings,
+// vars, secrets or cookies, on its own registrable domain.
+//
+// main, no_bundle and compatibility_date mirror outputStructuralConfig() in
+// scripts/cloudflare-stage.mjs, and scripts/deploy-cloudflare.mjs refuses to
+// deploy when they differ. `main` is a path inside the staged package: the
+// script deploys the worker.js its build receipt certifies, never a file in
+// dist.
+//
+// No routes and no workers_dev: a deploy never touches DNS. Attach
+// pages.sususercontent.com to this Worker once, as a custom domain in the
+// dashboard or with Wrangler.
+{
+  // Structural: mirror outputStructuralConfig().
+  "main": "worker.js",
+  "no_bundle": true,
+  "compatibility_date": "2026-11-15",
+
+  // This deployment's own.
+  "name": "pages-outputs",
+  "account_id": "81eb4597e742b42f6342d1543d5cde1c",
+  "workers_dev": false,
+  "preview_urls": false,
+}

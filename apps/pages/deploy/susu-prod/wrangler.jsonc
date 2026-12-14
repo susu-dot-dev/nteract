@@ -1,0 +1,78 @@
+// The Pages Worker of the susu production deployment: the operator's own
+// Wrangler file for the release package (DEPLOYMENT.md, "The operator's
+// Wrangler file").
+//
+// Structural fields and the two structural vars mirror structuralConfig() in
+// scripts/cloudflare-stage.mjs; `main` and `assets.directory` are paths inside
+// the staged package. scripts/deploy-cloudflare.mjs compares every one of them
+// with the current build and refuses to deploy when this file has drifted, so a
+// change to worker-shape.mjs or structuralConfig() must be copied here in the
+// same commit. The script stages the package and deploys with these two paths
+// resolved to the staged copy.
+//
+// Everything below the structural block is this deployment's own.
+//
+// No routes and no workers_dev: a deploy never touches DNS. Attach
+// app.susu.dev to this Worker once, as a custom domain in the dashboard or
+// with Wrangler. No secret belongs here either: the session keyring is set
+// once by scripts/cloudflare-session-keys.mjs.
+//
+// A plain var here replaces what the dashboard holds on every deploy.
+{
+  // Structural: mirror structuralConfig().
+  "main": "worker/index.js",
+  "no_bundle": true,
+  "compatibility_date": "2026-10-01",
+  "compatibility_flags": ["global_fetch_strictly_public"],
+  "assets": {
+    "directory": "public",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": true,
+  },
+  "durable_objects": {
+    "bindings": [
+      { "name": "PAGES", "class_name": "Page" },
+      { "name": "CATALOGS", "class_name": "Catalog" },
+      { "name": "PAGE_RECORDS", "class_name": "PageRecords" },
+      { "name": "PROJECTS", "class_name": "Space" },
+    ],
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Page", "Catalog"] },
+    { "tag": "v2", "new_sqlite_classes": ["PageRecords"] },
+    { "tag": "v3", "new_sqlite_classes": ["Space"] },
+  ],
+  "triggers": { "crons": ["5 0 * * *", "35 * * * *"] },
+  "preview_urls": false,
+  "observability": { "enabled": true, "traces": { "enabled": false } },
+
+  // This deployment's own.
+  "name": "pages",
+  "account_id": "81eb4597e742b42f6342d1543d5cde1c",
+  "workers_dev": false,
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "pages-prod",
+      "database_id": "0bd117ea-0f7a-4c73-a5f6-eed41a701082",
+    },
+    {
+      "binding": "PAGES_USAGE",
+      "database_name": "pages-prod-usage",
+      "database_id": "94c9e361-598a-46db-8b3f-92c89163709b",
+    },
+  ],
+  "r2_buckets": [{ "binding": "PAGES_ASSETS", "bucket_name": "pages-prod-assets" }],
+  "vars": {
+    // Structural vars.
+    "NOTEBOOK_CLOUD_OIDC_FLOW": "server",
+    "PAGES_OAUTH_METADATA_EGRESS": "public-https",
+    // This deployment's.
+    "NOTEBOOK_CLOUD_PUBLIC_ORIGIN": "https://app.susu.dev",
+    "PAGES_AUTHSU_URL": "https://auth.susu.dev",
+    "PAGES_OUTPUT_FRAME_URL": "https://pages.sususercontent.com/frame/v2/",
+    "PAGES_CATALOG_INDEX": "1",
+    "PAGES_DEFAULT_PAGE_QUOTA": "250",
+  },
+}

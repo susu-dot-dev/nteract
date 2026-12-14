@@ -1960,6 +1960,84 @@ Check the file with a dry run before the first deploy:
 wrangler deploy --config WRANGLER_FILE --dry-run
 ```
 
+### Continuous deployment from Cloudflare Workers Builds
+
+[scripts/deploy-cloudflare.mjs](scripts/deploy-cloudflare.mjs) deploys one
+deployment from a repository checkout: the output Worker, then the Pages
+Worker. A deployment is a directory of the operator's own Wrangler files,
+[deploy/susu-prod](deploy/susu-prod): `wrangler.jsonc` for the Pages Worker and
+`wrangler.output.jsonc` for the output Worker. They are JSONC because Wrangler
+reads that natively and the script reads it with the TypeScript parser the app
+already has. The script stages the receipt-certified package
+([above](#deployment-neutral-release-package)) and deploys both Workers from
+it, with each file's `main` and `assets.directory` resolved to the stage.
+
+It refuses to deploy, and names the field, when a file has drifted from the
+build: every field in `structuralConfig()` and `outputStructuralConfig()` and
+every structural var must be mirrored, with the same value, and the D1 and R2
+bindings must carry the names the code expects. Copy a changed structural field
+into the files in the same commit that changes it. It also refuses a route, a
+`custom_domain`, or `workers_dev` that is not `false`, in any environment, and
+a frame URL that is not this build's `output_frame_path` on another origin.
+It never creates a DNS record or route and never reads or sets a secret.
+
+Connect the Pages Worker to the repository in the dashboard (Workers & Pages,
+the Worker, Settings, Build):
+
+| Setting | Value |
+| --- | --- |
+| Root directory | `apps/pages` |
+| Build command | `pnpm run setup && pnpm run build` |
+| Deploy command | `node scripts/deploy-cloudflare.mjs deploy/susu-prod` |
+| Non-production branch command | `node scripts/deploy-cloudflare.mjs deploy/susu-prod --dry-run` (or turn those builds off) |
+| Build variable | `NODE_VERSION=24` (the repository's `.nvmrc` is `22`; Pages needs 22.13 or later) |
+| Build watch paths | include `apps/pages/*`, `packages/*`, `src/components/ui/*`, `src/lib/utils.ts`, `src/styles/notebook-tokens.css`, `scripts/licenses/katex-fonts.txt`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`, `package.json` |
+
+Workers Builds installs dependencies itself from the repository's
+`pnpm-lock.yaml`, with the `packageManager` pnpm. Wrangler is the pinned one in
+`node_modules`. The build inputs are what `scripts/source-fingerprint.mjs`
+hashes: the Pages app, the workspace packages it imports, the shared UI
+components `shared/widget-imports.ts` lists, the notebook tokens, and the
+manifests. The deploy step requires a clean checkout whose build receipt
+matches `HEAD` and the source on disk, so build and deploy run on one commit.
+
+The build token must be able to edit the scripts of both Workers, `pages` and
+`pages-outputs`: Workers Builds creates a token with Workers Scripts, Workers
+KV and R2 edit permission, which covers both, but a narrower token of your own
+must name the second Worker too. Workers Builds also sets
+`WRANGLER_CI_OVERRIDE_NAME` and `WRANGLER_CI_MATCH_TAG` for the connected
+Worker, which would make Wrangler deploy the output Worker over it; the script
+removes both for the output deploy only.
+
+One-off setup, once per deployment and outside the deploy:
+
+1. **Resources.** Create the two D1 databases and the R2 bucket the file names
+   (`wrangler d1 create`, `wrangler r2 bucket create`).
+2. **First deploy.** Let the build run. The Pages Worker answers `500
+   server_misconfigured` until the keyring is set.
+3. **Domains.** Attach each Worker's domain as a custom domain in the
+   dashboard or with Wrangler, in the zone that holds it. The app's origin
+   must be `NOTEBOOK_CLOUD_PUBLIC_ORIGIN`.
+4. **Session keyring.** `node scripts/cloudflare-session-keys.mjs
+   deploy/susu-prod --file KEYRING.json --generate` writes a keyring, validates
+   it with [session-keys.mjs](scripts/session-keys.mjs) and sets it as the
+   Worker secret. Keep the file in the team secret store; later rotations use
+   [Session key rotation](#session-key-rotation). It refuses to replace a secret
+   that is already set unless `--replace` is given, because a new key signs
+   everyone out.
+5. **authsu client secret.** `wrangler secret put PAGES_AUTHSU_CLIENT_SECRET
+   --name pages` with authsu's `APP_CLIENT_SECRET`
+   ([authsu directory token exchange](#authsu-directory-token-exchange)). Pages
+   introspects every MCP and REST bearer token as that client; without the
+   secret each one is answered `503 sign_in_unavailable`.
+6. **Check.** `node scripts/deploy-cloudflare.mjs deploy/susu-prod --verify`
+   checks the live frame shell (`/health` build id and bootstrap hash) and the
+   app (`/health`, and a home page that names the frame URL).
+
+Later deploys are the build and deploy commands alone. A plain var in the
+Wrangler file replaces what the dashboard holds on every deploy, so change
+variables in the file, not the dashboard.
+
 ## Brand card
 
 A link to `/`, `/connect` or a Page with no published preview unfurls with the
