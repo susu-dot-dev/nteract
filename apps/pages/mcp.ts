@@ -19,6 +19,7 @@ import { DATAFRAME_MEDIA_TYPES } from "./shared/dataset-assets.ts";
 import { RENAMED_TOOLS, refusalCode, withBrowserLinks } from "./worker/project-api.ts";
 import { mcpSessionId, usageDropped } from "./worker/usage.ts";
 import { normalizeAgentAssertions } from "./shared/client-provenance.ts";
+import { clientProvenanceDisabled } from "./worker/authsu-config.ts";
 import { PROJECT_CONTENT_OPERATIONS } from "./worker/project-content.ts";
 import { fitActiveNodes } from "./worker/active-nodes-fit.ts";
 import { searchIndexEnabled } from "./worker/search-gate.ts";
@@ -1196,7 +1197,11 @@ export async function handleMcp(
 
       let agent: ReturnType<typeof normalizeAgentAssertions>;
       try {
-        agent = normalizeAgentAssertions(params._meta?.["agent"]);
+        // Where authsu verifies agents, `_meta.agent` is not read, so a
+        // malformed one cannot fail the call either (clientProvenanceDisabled).
+        agent = clientProvenanceDisabled(env)
+          ? undefined
+          : normalizeAgentAssertions(params._meta?.["agent"]);
       } catch (error) {
         const err = error as Error & { code?: string };
         return failed({ error: err.message, code: err.code });

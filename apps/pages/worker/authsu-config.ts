@@ -105,6 +105,66 @@ export function authsuOAuthMode(env: PagesEnv | null | undefined): AuthsuOAuthMo
   throw new AuthsuConfigError("PAGES_AUTHSU_OAUTH_MODE must be authsu, pages, or transition");
 }
 
+/**
+ * Whether what a client says about itself (X-Pages-Driver, X-Pages-Agent,
+ * X-Pages-Agent-Icon, X-Pages-Client, X-Pages-Model, `?driver=`, `?agent=` and
+ * MCP `_meta.agent`) is ignored, so that only the actor authsu verified
+ * (`act.sub`, authsu-resource.ts) can name an agent.
+ *
+ * It is true where authsu is the identity provider and verifies agents: authsu
+ * sign-in is on and agent OAuth is not left with Pages. With
+ * `PAGES_AUTHSU_OAUTH_MODE=pages` agents hold Pages-issued grants that carry no
+ * verified actor, so client labels are the only attribution they have, and
+ * dropping them would make every agent write look like the person's own. That
+ * mode keeps them, as does every deployment without authsu. `transition`
+ * ignores them too: its remaining Pages-issued grants name no verified agent
+ * either, and are admitted as the person alone until they expire.
+ *
+ * It is exactly `authsuResource(env, request) !== null`, read from `env`
+ * alone, so a gateway, Catalog or host hop that re-authenticates the original
+ * credential decides the same way.
+ */
+export function clientProvenanceDisabled(env: PagesEnv | null | undefined): boolean {
+  return authsuIssuer(env) !== null && authsuOAuthMode(env) !== "pages";
+}
+
+/** Everything a client can say about itself in a header. */
+const CLIENT_LABEL_HEADERS = [
+  "x-pages-driver",
+  "x-pages-agent",
+  "x-pages-agent-icon",
+  "x-pages-client",
+  "x-pages-model",
+  // Nothing reads this one; an agent id is the verified actor's alone.
+  "x-pages-actor",
+  // Only the gateway sets this one, on its forward to a host (`forwarded()`).
+  "x-pages-internal-request-agent",
+];
+/** ... and in the address. */
+const CLIENT_LABEL_PARAMETERS = ["driver", "agent"];
+
+/**
+ * `request` as the gateway reads it: where `clientProvenanceDisabled`, with the
+ * X-Pages-Driver, -Agent, -Agent-Icon, -Client and -Model headers and the
+ * `?driver=` and `?agent=` parameters removed, so nothing below the gateway's
+ * entry (the credential check, the forwards to a host, usage records,
+ * presence) can attribute a write to a claim. Elsewhere, and when the request
+ * carries none, the same request. A request body is not touched: it is moved
+ * to the new request, never read. `Mcp-Session-Id` stays; it only keeps one
+ * account's sessions apart and names nobody.
+ */
+export function withoutClientLabels(request: Request, env: PagesEnv | null | undefined): Request {
+  if (!clientProvenanceDisabled(env)) return request;
+  const url = new URL(request.url);
+  const params = CLIENT_LABEL_PARAMETERS.filter((name) => url.searchParams.has(name));
+  const named = CLIENT_LABEL_HEADERS.filter((name) => request.headers.has(name));
+  if (!params.length && !named.length) return request;
+  for (const name of params) url.searchParams.delete(name);
+  const headers = new Headers(request.headers);
+  for (const name of named) headers.delete(name);
+  return new Request(url, new Request(request, { headers }));
+}
+
 /** Allow a deployment switching to authsu to drain its existing Pages grants. */
 export function authsuLegacyGrantsEnabled(env: PagesEnv): boolean {
   return authsuIssuer(env) !== null && authsuOAuthMode(env) === "transition";

@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { openServerSecret, readServerAppSession, SERVER_SESSION_COOKIE } from "@nteract/session";
 import { world } from "./projects-fixture.mjs";
 import { nodeAddresses } from "../model/addresses.ts";
+import { commentThreads } from "../model/comments-doc.ts";
 import { newCommentsDoc } from "../model/comments-test-support.mjs";
 import worker from "./index.ts";
 import { ServerSessionGrantRejected } from "@nteract/session";
@@ -1494,7 +1495,11 @@ test("dashboard previews require the owner's browser session and hide unavailabl
 
 test("comment pictures are limited to readable Pages and their visible human authors", async (t) => {
   const second = { ...withOrg, id: "0190a0b0-0000-7000-8000-00000000a002" };
-  const f = await fixture(t);
+  const f = await fixture(
+    t,
+    { PAGES_AUTHSU_CLIENT_SECRET: CLIENT_SECRET },
+    { appClientSecret: CLIENT_SECRET },
+  );
   const w = await world(t, { authsu: f.env });
   f.env.DB = w.env.DB;
   const picture = f.authsu.origin + "/api/pictures/owner";
@@ -1542,8 +1547,114 @@ test("comment pictures are limited to readable Pages and their visible human aut
   const comment = (args, headers) =>
     tool(owner, "manage_page_comment", { page_id: page, nonce: w.key(), ...args }, headers);
   const add = { action: "add", node_id, body: "Hello" };
-  const agent = await comment(add, { "x-pages-driver": "Assistant" });
-  assert.equal(agent.status, 200, JSON.stringify(agent.data));
+  // Everything a client can say about itself, in a header, a query parameter
+  // and `_meta.agent`. On authsu none of it is read (clientProvenanceDisabled).
+  const claims = {
+    "x-pages-driver": "Assistant",
+    "x-pages-agent": "release agent",
+    "x-pages-agent-icon": "mic",
+    "x-pages-client": "kilo-cli/1.4.2",
+    "x-pages-model": "m-1",
+  };
+  const authorsStored = () =>
+    Object.values(commentThreads(comments)).flatMap((thread) =>
+      Object.values(thread.messages).map((message) => message.author),
+    );
+  const authorsStoredThreads = () => Object.keys(commentThreads(comments)).slice(-1);
+  const authorsStoredMessages = () =>
+    Object.keys(Object.values(commentThreads(comments)).at(-1).messages).slice(-1);
+  // A browser session that sends them is the person alone: not an agent (its
+  // picture still resolves) and carrying no client label.
+  const spoofed = await comment(add, claims);
+  assert.equal(spoofed.status, 200, JSON.stringify(spoofed.data));
+  assert.deepEqual((await pictures(reader, asked)).data, { pictures: { [who]: picture } });
+  assert.deepEqual(authorsStored().at(-1), {
+    principal: who,
+    displayName: authorsStored().at(-1).displayName,
+    driver: "Browser",
+  });
+  // The claims never reach a host or the usage log either: a gateway request
+  // that sends them is a request that sends none (withoutClientLabels).
+  const logged = [];
+  const quiet = (line) => logged.push(String(line));
+  const info = console.info;
+  console.info = quiet;
+  try {
+    await comment({ action: "add", node_id, body: "Logged" }, claims);
+  } finally {
+    console.info = info;
+  }
+  const usageLines = logged.map((line) => line.match(/^\{.*\}$/) && JSON.parse(line));
+  for (const line of usageLines.filter((entry) => entry?.event === "pages.usage.v1")) {
+    for (const field of ["client", "model", "agent", "mcp_client"])
+      assert.equal(field in line, false, `${field} in ${JSON.stringify(line)}`);
+    assert.notEqual(line.driver, "Assistant");
+  }
+  await comment({
+    action: "delete_message",
+    thread_id: authorsStoredThreads()[0],
+    message_id: authorsStoredMessages()[0],
+  });
+  const viaQuery = await call(
+    owner,
+    "/api/tools?agent=release&driver=Assistant",
+    {
+      operation: "manage_page_comment",
+      arguments: { page_id: page, nonce: w.key(), ...add },
+      _meta: { agent: { name: "release agent", model: "m-1", icon: "mic" } },
+    },
+    claims,
+  );
+  assert.equal(viaQuery.status, 200, JSON.stringify(viaQuery.data));
+  for (const author of authorsStored()) {
+    assert.equal(author.driver, "Browser");
+    assert.equal(Object.hasOwn(author, "agent"), false, JSON.stringify(author));
+    assert.equal(Object.hasOwn(author, "actor"), false, JSON.stringify(author));
+  }
+  for (const { data } of [spoofed, viaQuery])
+    await comment({
+      action: "delete_message",
+      thread_id: data.result.thread_id,
+      message_id: data.result.message_id,
+    });
+  assert.deepEqual((await pictures(reader, asked)).data, { pictures: {} });
+  // An agent acting for the owner holds an authsu token: its message carries a
+  // verified actor, and is not the person's own. The same client claims, in
+  // every place, change nothing about who it is.
+  const { token: agentToken } = f.authsu.appToken(withOrg, {
+    resource: f.origin,
+    scope: "pages:read pages:write",
+    agentId: "agent-7",
+  });
+  const agentComment = await worker.fetch(
+    new Request(new URL("/mcp?agent=other&driver=Assistant", f.origin), {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${agentToken}`,
+        origin: f.origin,
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        ...claims,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "manage_page_comment",
+          arguments: { page_id: page, nonce: w.key(), ...add },
+          _meta: { agent: { name: "release agent", model: "m-1", icon: "mic", id: "agent-99" } },
+        },
+      }),
+    }),
+    w.env,
+  );
+  const called = (await agentComment.json()).result;
+  assert.ok(agentComment.status === 200 && !called.isError, JSON.stringify(called));
+  const byAgent = authorsStored().find((author) => author.actor) ?? authorsStored().at(-1);
+  assert.deepEqual(byAgent.actor, { id: "agent-7" });
+  assert.equal(byAgent.driver, "Agent");
+  assert.equal(Object.hasOwn(byAgent, "agent"), false, "no client label is stored");
   assert.deepEqual((await pictures(reader, asked)).data, { pictures: {} });
   const human = await comment(add);
   assert.equal(human.status, 200, JSON.stringify(human.data));

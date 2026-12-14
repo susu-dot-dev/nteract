@@ -11,7 +11,7 @@ import { clientProvenance } from "./client-provenance.ts";
 import { REVISION_PATTERN } from "./revisions.ts";
 import { kiloIdentity } from "./kilo-config.ts";
 import { kiloToken, kiloTokenAccount } from "./kilo-token.ts";
-import { authsuIdentity } from "./authsu-config.ts";
+import { authsuIdentity, clientProvenanceDisabled } from "./authsu-config.ts";
 import { requireActor } from "../model/author.ts";
 import {
   AUTHSU_PAGES_READ_SCOPE,
@@ -541,9 +541,18 @@ async function authenticateRequest(
 ): Promise<AuthenticatedPagesIdentity> {
   const timing = timingFor(request);
   requireSameOrigin(request, env);
-  const driver = driverLabel(request);
-  const agent = agentLabel(request);
-  const provenance = clientProvenance(request, agent);
+  // Where authsu verifies agents, what the client says about itself is not
+  // read at all: a header, a query parameter or `_meta.agent` can neither set
+  // the driver or an agent label nor fail the request (clientProvenanceDisabled).
+  // Only the host's own driver label remains, and the verified actor.
+  const claims = !clientProvenanceDisabled(env);
+  const driver = claims
+    ? driverLabel(request)
+    : request.headers.has("authorization")
+      ? "API"
+      : "Browser";
+  const agent = claims ? agentLabel(request) : undefined;
+  const provenance = claims ? clientProvenance(request, agent) : undefined;
   const provenanceAssertion = provenance ? { clientProvenance: provenance } : {};
   const requestAssertions = {
     ...provenanceAssertion,
@@ -622,7 +631,9 @@ async function authenticateRequest(
               ? null
               : grant.identity.displayName || null,
           driver:
-            request.headers.has("x-pages-driver") || new URL(request.url).searchParams.has("driver")
+            claims &&
+            (request.headers.has("x-pages-driver") ||
+              new URL(request.url).searchParams.has("driver"))
               ? bearerDriver(driver)
               : oauthDriverName(grant.clientId),
           ...(agent && { agent }),

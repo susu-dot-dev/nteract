@@ -353,7 +353,7 @@ ${DOCUMENTS_AND_PERMISSIONS}
 `;
 }
 
-function errorsGuide({ origin, part }: GuideContext) {
+function errorsGuide({ origin, part, authsuOAuth }: GuideContext) {
   return `# ${PRODUCT_NAME}: Error codes
 
 A refusal's \`code\` is stable; its message is not. JSON puts \`code\` beside \`error\`; MCP puts it in the result with \`result.isError: true\` (check \`isError\` even when HTTP succeeds). Branch on code, not on the error message:
@@ -365,8 +365,7 @@ ${part.authErrorItems}
 - invalid_page_id, page_not_found: invalid UUID or no accessible Page (\`project_not_found\` when \`project_id\` is inaccessible).
 - invalid_cursor, invalid_list_arguments: restart without cursor or fix query/limit/project_id/parent_id/tags.
 - invalid_tag (400), tag_limit_exceeded (409, max 32/Page), tags_unavailable (503, retryable:true): tag format/limit/DB errors.
-- invalid_agent_label (400): \`X-Pages-Agent\` >80 chars or has control chars.
-- invalid_nonce: missing, >128 chars, or control chars; send a fresh UUID.
+${authsuOAuth ? "" : "- invalid_agent_label (400): `X-Pages-Agent` >80 chars or has control chars.\n"}- invalid_nonce: missing, >128 chars, or control chars; send a fresh UUID.
 - invalid_revision: missing or malformed handle (\`r…\` / \`c…\`); copy from a read or receipt.
 - stale_revision (409, MCP retryable:true): Page changed; refusal carries \`current_revision\` (and \`comment_revision\`). Reconsider against current content, then resend with \`current_revision\` and a new nonce (reread first for \`replace_nodes\`/\`delete_page\`).
 - invalid_edit_selector: zero/multiple matches, unknown op/mark, or invalid field value (message names it). Fix and resend.
@@ -413,7 +412,21 @@ retryable:true means a retry can succeed; the code says whether to read first.
 ${relatedGuides(origin, ["/llms/editing.txt", "/llms/reading.txt", "/llms/connect.txt"])}`;
 }
 
-function commentAttributionSection() {
+/** Where authsu verifies agents, a message names its agent by the actor authsu
+ * verified, not by anything the client says (worker/authsu-config.ts
+ * clientProvenanceDisabled). */
+const verifiedAgentSection = `### Say who wrote a comment
+
+Nothing you send names the agent. Pages names it from your credential: the agent
+that holds the OAuth grant (RFC 8693 \`act.sub\`) is recorded beside the person it
+acts for, on comments, sources, views and edits, and readers see it as that
+agent on behalf of the person. A grant a person holds themselves names the
+person alone. The X-Pages-Driver, X-Pages-Agent, X-Pages-Agent-Icon,
+X-Pages-Client and X-Pages-Model headers, the \`driver\` and \`agent\` query
+parameters and \`_meta.agent\` are ignored here, not stored and never an error.`;
+
+function commentAttributionSection(authsuOAuth = false) {
+  if (authsuOAuth) return verifiedAgentSection;
   return `### Say who wrote a comment
 
 When you add or reply to a comment, Pages stores the agent name, model and
@@ -445,7 +458,16 @@ does not change them. Retrying a write with the same nonce and different
 labels is a conflict.`;
 }
 
-function sessionHeadersSection(origin: string, part: GuideContext["part"]) {
+function sessionHeadersSection(origin: string, part: GuideContext["part"], authsuOAuth = false) {
+  if (authsuOAuth)
+    return `### Name each session
+
+Do not label sessions. This deployment names an agent only by the identity its
+OAuth grant carries, so X-Pages-Driver, X-Pages-Agent, X-Pages-Agent-Icon,
+X-Pages-Client and X-Pages-Model, and the \`driver\` and \`agent\` query parameters,
+are ignored: they change no caret, comment or edit, and are never an error. Each
+MCP session still gets its own caret through Mcp-Session-Id. To act as a distinct
+agent, connect it as its own authorization.`;
   return `### Name each session
 
 Three optional headers identify the agent in a Page:
@@ -620,7 +642,7 @@ ${part.oauthRouteParagraph}
 
 ## Session, client and model headers
 
-${sessionHeadersSection(origin, part)}
+${sessionHeadersSection(origin, part, authsuOAuth)}
 ${relatedGuides(origin, ["/llms/mcp.txt", "/llms/errors.txt"])}`;
 }
 
@@ -640,11 +662,15 @@ ${part.kiloApiKeySection}${kiloOAuthRecipe(ctx)}
 ## Session labels
 
 ${part.kiloLabelParagraph}
-
+${
+  ctx.authsuOAuth
+    ? ""
+    : `
 \`\`\`sh
 ${pagesAgentEnvrc}
 \`\`\`
-
+`
+}
 ${part.unlabeledSessionsParagraph}
 ${relatedGuides(origin, ["/llms/connect.txt", "/llms/mcp.txt"])}`;
 }
@@ -1379,7 +1405,7 @@ ${editingStructureSection()}
 ${relatedGuides(origin, ["/llms/reading.txt", "/llms/rich-content.txt", "/llms/errors.txt"])}`;
 }
 
-function commentsGuide({ origin }: GuideContext) {
+function commentsGuide({ origin, authsuOAuth }: GuideContext) {
   return `# ${PRODUCT_NAME}: Comments
 
 ## Reading comments and the comment queue
@@ -1451,11 +1477,11 @@ rich text, where each line break takes stored space of its own (a comment of
 roughly 700 short lines is refused with comment_too_many_lines); split larger
 discussions into replies or put the detailed table in the document.
 
-${commentAttributionSection()}
+${commentAttributionSection(authsuOAuth)}
 ${relatedGuides(origin, ["/llms/reading.txt", "/llms/editing.txt", "/llms/errors.txt"])}`;
 }
 
-function mcpGuide({ origin, part }: GuideContext) {
+function mcpGuide({ origin, part, authsuOAuth }: GuideContext) {
   return `# ${PRODUCT_NAME}: Hosted MCP, read_asset and JSON API
 
 ## Hosted MCP
@@ -1535,13 +1561,17 @@ it as your account and client, such as "Kyle's Kilo". If several sessions share 
 account and client, each MCP session already gets its own caret: Pages hands out
 an Mcp-Session-Id on initialize, and your client echoes it. Revision 2026-07-28
 has no sessions, so its requests share one caret per client name and version
-from the clientInfo in params._meta. An X-Pages-Agent label names the session ("Kyle's Kilo · release agent"), and
+from the clientInfo in params._meta. ${
+    authsuOAuth
+      ? `The agent is the one your OAuth grant names, shown beside the person it acts for; no label header changes it (${link(origin, "/llms/connect.txt", "Connect your agent")}).`
+      : `An X-Pages-Agent label names the session ("Kyle's Kilo · release agent"), and
 for custom agents or personas X-Pages-Agent-Icon (or \`_meta.agent.icon\`) picks
 a curated Lucide avatar glyph (such as \`mic\` or \`graduation-cap\`; built-in
 harnesses like Claude Code, Kilo, Codex, ChatGPT, and OpenCode already have
 brand marks and don't need it—see ${link(origin, "/llms/rich-content.txt", "Rich content")}
 for the icon list and ${link(origin, "/llms/connect.txt", "Connect your agent")}
-for headers). Use these tools for document work; /api/sync is a binary native client protocol,
+for headers).`
+  } Use these tools for document work; /api/sync is a binary native client protocol,
 not a JSON editing endpoint.
 ${relatedGuides(origin, ["/llms/connect.txt", "/llms/reading.txt", "/llms/editing.txt", "/llms/errors.txt"])}`;
 }
@@ -2183,6 +2213,30 @@ function authsuParts(options: GuideParts<IdentityProvider>) {
   return {
     ...oauthOnlyParts(options),
     ...restGuideParts(origin, "an OAuth access token"),
+    // The agent is named by the identity its grant carries; a label header is
+    // ignored (worker/authsu-config.ts clientProvenanceDisabled).
+    kiloConfigMigration: `If the config already has a Pages entry for this deployment, remove its
+Authorization header and replace its oauth setting with the object above. A
+request that still sends that header is refused with api_keys_unsupported. Keep
+any unrelated headers/settings. Leave any key file alone; entries for other
+deployments may still read it.`,
+    authenticationSection: `Browser: ${origin}/ — choose Sign in, or open ${origin}/api/auth/login.
+Agents connect over MCP by OAuth, with the same ${account} account as browser sign-in.
+This deployment has no API keys. The OAuth scopes are pages:read, pages:write
+and, approved separately, pages:share. A browser sign-in cookie and an OAuth
+access token are separate credentials.
+
+### Configure the client
+
+The OAuth client adds Authorization itself; send no other Pages header. Pages
+names the agent from the identity its OAuth grant carries, so X-Pages-Driver,
+X-Pages-Agent, X-Pages-Client and X-Pages-Model are ignored on this deployment,
+see "Session, client and model headers" below. The signed-in account supplies the
+account and author name.`,
+    kiloLabelParagraph: `Kilo needs no label: this deployment names an agent by the identity its OAuth grant
+carries, and ignores X-Pages-Agent and the other label headers. Do not add them.`,
+    unlabeledSessionsParagraph: `Each MCP session still gets its own caret through Mcp-Session-Id, so two sessions
+on one authorization show separately.`,
     humanAuthorizesParagraph: `The human follows the client's authorization link, signs in with a passkey on the
 sign-in page, checks the account and requested permissions, and approves.
 The client receives its credentials from the authorization server for this

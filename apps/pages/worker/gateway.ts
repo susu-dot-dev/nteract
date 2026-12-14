@@ -1,3 +1,4 @@
+import { requireActor } from "../model/author.ts";
 import { readAsset } from "./asset-reads.ts";
 import { DOWNLOAD_AUTHORIZE_PATH, downloadRefusal } from "./asset-downloads.ts";
 import { configuredStarters } from "../shared/starter-pages.ts";
@@ -43,7 +44,11 @@ import {
 import { sessionKeysFailure } from "./session-keys.ts";
 import { PagesSecretsError, withPagesSecrets } from "./sts-secrets.ts";
 import type { BundleBinding } from "./sts-secrets.ts";
-import { authsuConfigFailure } from "./authsu-config.ts";
+import {
+  authsuConfigFailure,
+  clientProvenanceDisabled,
+  withoutClientLabels,
+} from "./authsu-config.ts";
 import { httpsRedirect, withTransportSecurity } from "./transport-security.ts";
 import {
   browserAccountMenu,
@@ -315,10 +320,15 @@ export const locationRequest = (query: Args) =>
     method: "POST",
     body: JSON.stringify(query),
   });
-export const publicIdentity = ({ principal, displayName, driver }: Identity) => ({
+export const publicIdentity = ({ principal, displayName, driver, actor }: Identity) => ({
   principal,
   displayName,
   driver,
+  // The agent the identity provider verified, kept beside the person so the
+  // comment, source and view authors built from this carry it. A present actor
+  // that is not `{ id }` is refused (401), never dropped: the (person, agent)
+  // pair must not degrade to the person alone (model/author.ts requireActor).
+  ...(requireActor({ actor }) && { actor: requireActor({ actor }) }),
 });
 /** Catalog operations that apply the account's Page limit, or report it. */
 const QUOTA_OPERATIONS = new Set([
@@ -1431,7 +1441,9 @@ export default {
           await challengeAuthsuRefusal(
             request,
             secured,
-            await gateway.fetch(request, legibleEnv(secured), ctx),
+            // Where authsu verifies agents, what a client says about itself
+            // is removed here, once, before anything reads the request.
+            await gateway.fetch(withoutClientLabels(request, secured), legibleEnv(secured), ctx),
           ),
         ),
       );
@@ -1615,7 +1627,10 @@ const gateway = {
             const mcpRequest =
               client === undefined ? request : await withModernMcpClient(request, client);
             const timing = serverTimingEnabled(env) ? createTiming() : NO_TIMING;
-            const invocationRequest = attachTiming(withMcpAgent(mcpRequest, agent), timing);
+            const invocationRequest = attachTiming(
+              withMcpAgent(mcpRequest, clientProvenanceDisabled(env) ? undefined : agent),
+              timing,
+            );
             const usage = toolUsage(mcpRequest, "mcp", operation, args, kind, env, timing);
             // A refusal before invoke() authenticates still names the caller,
             // with the session the invocation request carries: for a
@@ -1726,7 +1741,10 @@ const gateway = {
             env,
             timing,
           );
-          const invocationRequest = attachTiming(withMcpAgent(request, bodyAgent(body)), timing);
+          const invocationRequest = attachTiming(
+            withMcpAgent(request, clientProvenanceDisabled(env) ? undefined : bodyAgent(body)),
+            timing,
+          );
           const operation = body.operation;
           if (typeof operation !== "string") throw unknownOperation(operation, operations);
           response = await invokeProjectApi(

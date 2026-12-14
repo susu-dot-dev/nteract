@@ -4,6 +4,9 @@ import * as A from "@automerge/automerge";
 import { deflateRawSync } from "node:zlib";
 import { generateAutomergeUrl, interpretAsDocumentId } from "../shared/automerge-url.ts";
 import { createAuthFixture } from "../auth-fixtures.mjs";
+import { startLocalAuthsu, APP_CLIENT_SECRET } from "../scripts/fixtures/local-authsu.mjs";
+import { sqliteD1 } from "../test/sqlite-d1.mjs";
+import { withoutClientLabels } from "./authsu-config.ts";
 import { nodeAddresses } from "../model/addresses.ts";
 import { createPageData, initializePage } from "../model/page.ts";
 import { BUILD_FEATURES } from "../model/schema-features.ts";
@@ -344,6 +347,102 @@ test("an agent edit reads back with its writer: name and model, name only, or no
   assert.deepEqual(writersOf(read, read.title_written_by), [writer({ name: "Rel" })]);
   // One record per distinct writer, under plain/ so a purge removes them.
   assert.equal((await f.storage.list({ prefix: WRITER_PREFIX })).size, 3);
+});
+
+// authsu deployments attribute an agent only by the actor authsu verified.
+// The person is the one the API-key fixture names, under its principal
+// namespace, so this Page's owner is reached by an authsu agent token.
+async function authsuHost(t, f) {
+  const origin = "https://pages.invalid";
+  const authsu = await startLocalAuthsu({ appOrigin: origin, appClientSecret: APP_CLIENT_SECRET });
+  t.after(() => authsu.close());
+  Object.assign(f.env, {
+    DB: sqliteD1(t).open(),
+    PAGES_AUTHSU_URL: authsu.origin,
+    PAGES_AUTHSU_CLIENT_SECRET: APP_CLIENT_SECRET,
+    NOTEBOOK_CLOUD_LOCAL_OIDC: "true",
+    NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
+    PAGES_AUTHSU_PRINCIPAL_NAMESPACE: "user:anaconda-fixture",
+  });
+  const token = (agentId) =>
+    authsu.appToken(
+      { id: "fixture-user", name: "Fixture Person" },
+      { resource: origin, scope: "pages:read pages:write", ...(agentId && { agentId }) },
+    ).token;
+  return { authsu, token };
+}
+
+// The runtime's own fetch, before any test replaces it.
+const realFetch = globalThis.fetch;
+
+const CLAIMS = {
+  "x-pages-driver": "Kilo",
+  "x-pages-agent": "release agent",
+  "x-pages-agent-icon": "mic",
+  "x-pages-client": "kilo-cli/1.4.2",
+  "x-pages-model": "m-1",
+  "x-pages-internal-request-agent": encodeURIComponent(
+    JSON.stringify({ name: "Rel", model: "m-1", id: "agent-99" }),
+  ),
+};
+
+test("on authsu an edit is attributed to the verified actor only, whatever the client claims", async (t) => {
+  const f = await fixture(t);
+  const a = await authsuHost(t, f);
+  // The fixture's fetch answers only its API-key lookup; authsu is a loopback
+  // server, so its calls go to the real network stack.
+  const loopback = a.authsu.origin;
+  t.mock.method(globalThis, "fetch", (url, init) =>
+    String(url?.url ?? url).startsWith(loopback) ? realFetch(url, init) : f.auth.fetch(url, init),
+  );
+  const r0 = await revision(f);
+  // What the gateway sends a host: the claims removed on authsu, so a host
+  // never sees them. Sent straight to the host here, they must still not
+  // attribute (the host re-authenticates and ignores them too).
+  const send = async (token, nonce, operations, request = {}) => {
+    const incoming = new Request(`https://pages.invalid/internal/tool${request.query ?? ""}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, ...CLAIMS },
+      body: JSON.stringify({
+        operation: "edit_page",
+        arguments: { page_id: pageId, revision: request.revision, nonce, operations },
+      }),
+    });
+    const response = await f.host.fetch(withoutClientLabels(incoming, f.env));
+    return { status: response.status, body: await response.json() };
+  };
+  const agentEdit = await send(
+    a.token("agent-7"),
+    "authsu-agent",
+    [replace(f.host, "Original", "By an agent")],
+    { revision: r0, query: "?agent=release&driver=Kilo" },
+  );
+  assert.equal(agentEdit.status, 200, JSON.stringify(agentEdit.body));
+  const r1 = agentEdit.body.revision;
+  const personEdit = await send(
+    a.token(),
+    "authsu-person",
+    [replace(f.host, "By an agent", "By the person")],
+    { revision: r1, query: "?agent=release&driver=Kilo" },
+  );
+  assert.equal(personEdit.status, 200, JSON.stringify(personEdit.body));
+  // Read back through the person's own key. The Page names each writer once.
+  delete f.env.PAGES_AUTHSU_URL;
+  const read = await changesSince(f, r0);
+  assert.equal(read.writers.length, 2);
+  const [byAgent, byPerson] = read.writers;
+  assert.equal(byAgent.principal, owner);
+  assert.deepEqual(byAgent.actor, { id: "agent-7" });
+  assert.equal(byAgent.driver, "Agent");
+  assert.equal(byPerson.principal, owner);
+  assert.equal(byPerson.driver, "API");
+  assert.equal("actor" in byPerson, false, "a grant the person holds is the person alone");
+  for (const writer of read.writers) {
+    // The writer record holds the person, the host's label and the verified
+    // actor, and none of what the client claimed.
+    assert.equal("agent" in writer, false, JSON.stringify(writer));
+    assert.ok(!JSON.stringify(writer).match(/release agent|Rel|kilo-cli|agent-99|m-1|mic|Kilo/));
+  }
 });
 
 test("a browser edit reads back with the principal its actor claim names", async (t) => {

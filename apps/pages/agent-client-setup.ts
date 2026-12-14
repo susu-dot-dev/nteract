@@ -110,7 +110,8 @@ export function kiloConfig(origin: string, metadataEnabled: boolean, authsuOAuth
           url: origin + "/mcp",
           oauth,
           enabled: true,
-          headers: { "X-Pages-Driver": "Kilo" },
+          // authsu names an agent by its grant, so there is no label to send.
+          ...(authsuOAuth ? {} : { headers: { "X-Pages-Driver": "Kilo" } }),
         },
       },
     },

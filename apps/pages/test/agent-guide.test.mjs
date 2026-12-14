@@ -645,6 +645,46 @@ test("the authsu guide sends a client to authsu through this resource's metadata
   );
 });
 
+test("an authsu guide tells an agent not to label itself, and no other guide does", () => {
+  const authsu = {
+    NOTEBOOK_CLOUD_PUBLIC_ORIGIN: "https://pages.example",
+    PAGES_AUTHSU_URL: "https://auth.example",
+  };
+  const guide = allGuideText(authsu);
+  const prose = guide.replace(/\s+/g, " ");
+  // What the client sends is ignored, and the guide says so.
+  assert.match(
+    prose,
+    /X-Pages-Driver, X-Pages-Agent, X-Pages-Agent-Icon, X-Pages-Client and X-Pages-Model, and the `driver` and `agent` query parameters, are ignored/,
+  );
+  assert.match(prose, /`_meta\.agent` are ignored here, not stored and never an error/);
+  // It never asks for one of those headers or describes a label as taking effect.
+  for (const stale of [
+    /^X-Pages-(Driver|Agent|Client|Model): /m,
+    /Use your application's name for X-Pages-Driver/,
+    /invalid_agent_label/,
+    /self-declared/,
+    /Register a custom agent avatar/,
+    /PAGES_AGENT/,
+    /X-Pages-Agent lowercased/,
+  ])
+    assert.doesNotMatch(guide, stale, String(stale));
+  // PAGES_AUTHSU_OAUTH_MODE=pages leaves agents on Pages-issued grants with no
+  // verified actor, so those guides keep describing the labels.
+  for (const env of [
+    { ...authsu, PAGES_AUTHSU_OAUTH_MODE: "pages" },
+    {
+      NOTEBOOK_CLOUD_PUBLIC_ORIGIN: "https://pages.example",
+      PAGES_KILO_APP_URL: "https://kilo.example",
+    },
+  ]) {
+    const other = allGuideText(env);
+    assert.match(other, /^X-Pages-Driver: Kilo$/m);
+    assert.match(other, /invalid_agent_label/);
+    assert.match(other, /Register a custom agent avatar/);
+  }
+});
+
 test("the Pages-issued OAuth guides still describe the Pages authorization server", () => {
   const origin = "https://pages.example";
   for (const env of [

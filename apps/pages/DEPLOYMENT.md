@@ -1083,6 +1083,15 @@ authsu rather than running its own `/oauth/*` authorization server:
 - When authsu includes an RFC 8693 `act.sub` claim, Pages records it as a
   verified `actor: { id }` on edits, comments, sources, and presence instead of
   client-asserted headers.
+- On such a deployment client-asserted attribution is switched off, not just
+  outranked: `X-Pages-Driver`, `X-Pages-Agent`, `X-Pages-Agent-Icon`,
+  `X-Pages-Client` and `X-Pages-Model`, the `driver` and `agent` query
+  parameters and MCP `_meta.agent` are removed at the gateway, so a browser
+  session or a token that names no agent stays the person alone, and no
+  client label reaches stored attribution, presence or usage telemetry. This
+  holds in `authsu` and `transition` modes. With
+  `PAGES_AUTHSU_OAUTH_MODE=pages`, agents hold Pages-issued grants that carry no
+  verified actor, so their labels remain the only attribution and are still read.
 
 ### Kilo sign-in
 

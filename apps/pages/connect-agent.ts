@@ -62,6 +62,13 @@ const CLIENT_MODEL_DETAILS = `<details class="setup-details" id="client-model"><
       <p>Pages records them in usage telemetry only. They never affect access. Send printable ASCII, at most 120 characters each; longer values are truncated. Without <code>X-Pages-Client</code>, Pages uses the MCP client's name and version from <code>initialize</code>. MCP has no model field, so send <code>X-Pages-Model</code> when you know it.</p>
     </details>`;
 
+// Where authsu verifies agents the label headers are ignored (worker/authsu-config.ts
+// clientProvenanceDisabled), so the page tells a person nothing to set.
+const VERIFIED_AGENT_DETAILS = `<details class="setup-details" id="session-labels"><summary>Who the agent is</summary>
+      <p>Pages names an agent by the identity its authorization carries, not by anything the client sends. Edits, comments and presence show it beside the person it acts for. <code>X-Pages-Driver</code>, <code>X-Pages-Agent</code>, <code>X-Pages-Agent-Icon</code>, <code>X-Pages-Client</code> and <code>X-Pages-Model</code> are ignored here, so there is nothing to label. To act as a separate agent, connect it with its own authorization.</p>
+      <p class="setup-note">Each MCP session still gets its own caret through <code>Mcp-Session-Id</code>.</p>
+    </details>`;
+
 const LIST_PAGES_NOTE = `<p class="setup-note"><code>quota.count</code> counts active owned Pages, excluding shared Pages; <code>quota.trash_count</code> counts your trashed Pages separately. Counts include pending creations and lifecycle reservations in owned catalog slots. These are account-wide counts, not the number of results shown. A null <code>content_updated_at</code> means no content edit time is recorded, including for new Pages and legacy Pages; don't invent an edit timestamp from other dates.</p>`;
 
 const GUIDE_NOTE = `<p class="setup-note">For CLI setup and troubleshooting, read the <a href="/llms/connect.txt">connection guide</a> (or the <a href="/llms.txt">agent guide index</a>).</p>`;
@@ -260,13 +267,17 @@ function oauthOnlyContent(setup: ConnectionSetup, metadataEnabled: boolean, susu
     <details class="setup-details" id="other-client"><summary>Other MCP clients</summary>
       ${otherClientsParagraph}
     </details>${clientDiscovery ? `\n    ${customHarnessCimdDetails(setup.origin, susu)}` : ""}
-    ${sessionLabelsDetails({
-      scopeParagraph: `<p>Both labels are self-declared. Pages always shows them under the account you signed in with. They don't change who made an edit or what the connection can access.</p>`,
-      kiloParagraph: `<p>Add <code>"X-Pages-Agent": "{env:PAGES_AGENT}"</code> to the <code>headers</code> object of the Kilo recipe above. Kilo fills in the variable when it loads config. Set it per worktree, for example in the worktree's <code>.envrc</code>:</p>`,
-      helperParagraph: "",
-      unlabeledParagraph: `<p class="setup-note">Labels are optional. Each MCP session already gets its own caret through <code>Mcp-Session-Id</code>, so two unlabeled sessions on one account still show separately.</p>`,
-    })}
-    ${CLIENT_MODEL_DETAILS}
+    ${
+      susu
+        ? VERIFIED_AGENT_DETAILS
+        : `${sessionLabelsDetails({
+            scopeParagraph: `<p>Both labels are self-declared. Pages always shows them under the account you signed in with. They don't change who made an edit or what the connection can access.</p>`,
+            kiloParagraph: `<p>Add <code>"X-Pages-Agent": "{env:PAGES_AGENT}"</code> to the <code>headers</code> object of the Kilo recipe above. Kilo fills in the variable when it loads config. Set it per worktree, for example in the worktree's <code>.envrc</code>:</p>`,
+            helperParagraph: "",
+            unlabeledParagraph: `<p class="setup-note">Labels are optional. Each MCP session already gets its own caret through <code>Mcp-Session-Id</code>, so two unlabeled sessions on one account still show separately.</p>`,
+          })}
+    ${CLIENT_MODEL_DETAILS}`
+    }
   </section>
   <section aria-labelledby="setup-authorize"><h2 id="setup-authorize"><span>2</span> Authorize in the browser</h2>
     <p>Follow the client's sign-in link. Kilo prints one when you run the login command. Sign in, review the Pages account and permissions shown, then approve access.</p>

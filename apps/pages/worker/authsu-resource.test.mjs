@@ -24,7 +24,11 @@ import {
   authsuIdentity,
   authsuLegacyGrantsEnabled,
   authsuOAuthMode,
+  clientProvenanceDisabled,
+  withoutClientLabels,
 } from "./authsu-config.ts";
+import { publicIdentity } from "./gateway.ts";
+import { authorOf } from "../model/author.ts";
 import { membershipRecord, resetMembershipCache } from "./organization-memberships.ts";
 import worker from "./index.ts";
 
@@ -697,6 +701,176 @@ test("what the client says about itself never sets or changes the actor", async 
   const person = await authenticate(mcp(own.token, { headers }), f.env);
   assert.equal(person.actor, undefined);
   assert.equal(person.driver, "API");
+});
+
+// Everything a client can say about itself, in every place Pages reads it.
+const CLIENT_CLAIMS = {
+  "x-pages-driver": "Kilo",
+  "x-pages-agent": "release agent",
+  "x-pages-agent-icon": "mic",
+  "x-pages-client": "kilo-cli/1.4.2",
+  "x-pages-model": "m-1",
+  "x-pages-actor": "agent-99",
+};
+const CLAIM_QUERY = "?agent=release&driver=Kilo";
+
+test("clientProvenanceDisabled: on wherever authsu verifies agents, off for pages mode and other providers", async (t) => {
+  const f = await fixture(t);
+  assert.equal(clientProvenanceDisabled(f.env), true);
+  assert.equal(clientProvenanceDisabled({ ...f.env, PAGES_AUTHSU_OAUTH_MODE: "authsu" }), true);
+  assert.equal(clientProvenanceDisabled({ ...f.env, PAGES_AUTHSU_OAUTH_MODE: "transition" }), true);
+  // Pages-issued agent grants carry no verified actor, so their labels stay.
+  assert.equal(clientProvenanceDisabled({ ...f.env, PAGES_AUTHSU_OAUTH_MODE: "pages" }), false);
+  // No authsu: Kilo, Tailscale, OIDC and Anaconda deployments are unchanged.
+  for (const env of [
+    {},
+    { NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin },
+    { PAGES_KILO_APP_URL: "https://kilo.example" },
+    { PAGES_TAILSCALE_LOGINS: "ada@example.test" },
+    { NOTEBOOK_CLOUD_OIDC_ISSUER: "https://issuer.example" },
+  ])
+    assert.equal(clientProvenanceDisabled(env), false, JSON.stringify(env));
+  assert.equal(clientProvenanceDisabled(null), false);
+  assert.equal(clientProvenanceDisabled(undefined), false);
+  // A bad mode fails loudly, as authsuResource does, never as "labels allowed".
+  assert.throws(
+    () => clientProvenanceDisabled({ ...f.env, PAGES_AUTHSU_OAUTH_MODE: "bad" }),
+    AuthsuConfigError,
+  );
+});
+
+test("on authsu, headers and query parameters change neither the identity of an agent token nor a user-held one", async (t) => {
+  const f = await fixture(t);
+  const agent = f.authsu.appToken(ada, { scope: "pages:read pages:write", agentId: "agent-7" });
+  const own = f.authsu.appToken(ada, { scope: "pages:read pages:write" });
+  for (const path of ["/mcp", "/api/tools", "/api/pages"]) {
+    const clean = await authenticate(call(agent.token, { path, method: "POST" }), f.env);
+    const dirty = await authenticate(
+      call(agent.token, { path: `${path}${CLAIM_QUERY}`, method: "POST", headers: CLIENT_CLAIMS }),
+      f.env,
+    );
+    assert.deepEqual(dirty, clean, path);
+    assert.deepEqual(dirty.actor, { id: "agent-7" });
+    assert.equal(dirty.driver, "Agent");
+    const person = await authenticate(
+      call(own.token, { path: `${path}${CLAIM_QUERY}`, method: "POST", headers: CLIENT_CLAIMS }),
+      f.env,
+    );
+    assert.equal(person.actor, undefined);
+    assert.equal(person.driver, "API");
+    for (const field of ["agent", "agentIcon", "agentAvatar", "clientProvenance"])
+      assert.equal(field in dirty || field in person, false, `${path} ${field}`);
+  }
+});
+
+test("on authsu, a label that would be refused elsewhere is not read, so it cannot fail a request", async (t) => {
+  const f = await fixture(t);
+  const { token } = f.authsu.appToken(ada, { scope: "pages:read", agentId: "agent-7" });
+  for (const headers of [
+    { "x-pages-agent": "x".repeat(81) },
+    { "x-pages-agent": "a\tb" },
+    { "x-pages-driver": "d".repeat(81) },
+    { "x-pages-driver": "" },
+    { "x-pages-agent-icon": "not-an-icon" },
+  ]) {
+    const identity = await authenticate(call(token, { path: "/mcp", headers }), f.env);
+    assert.deepEqual(identity.actor, { id: "agent-7" }, JSON.stringify(headers));
+    assert.equal(identity.driver, "Agent");
+  }
+});
+
+test("withoutClientLabels removes every claim on authsu, keeps the body, and is the same request elsewhere", async (t) => {
+  const f = await fixture(t);
+  const send = new Request(`${origin}/mcp?agent=a&driver=Kilo&keep=1`, {
+    method: "POST",
+    headers: {
+      ...CLIENT_CLAIMS,
+      "x-pages-internal-request-agent": encodeURIComponent(JSON.stringify({ name: "Rel" })),
+      authorization: "Bearer susu_at_x",
+      "mcp-session-id": "0".repeat(8),
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ hello: "world" }),
+  });
+  const clean = withoutClientLabels(send, f.env);
+  const url = new URL(clean.url);
+  assert.equal(url.search, "?keep=1");
+  for (const name of Object.keys(CLIENT_CLAIMS)) assert.equal(clean.headers.has(name), false, name);
+  assert.equal(clean.headers.has("x-pages-internal-request-agent"), false);
+  // What is not a claim is kept, and the body is moved, not read.
+  assert.equal(clean.method, "POST");
+  assert.equal(clean.headers.get("authorization"), "Bearer susu_at_x");
+  assert.equal(clean.headers.get("mcp-session-id"), "0".repeat(8));
+  assert.deepEqual(await clean.json(), { hello: "world" });
+  // No claim: the very same request. Not authsu, or pages mode: untouched too.
+  const bare = call("susu_at_x", { path: "/mcp?keep=1" });
+  assert.equal(withoutClientLabels(bare, f.env), bare);
+  const dirty = () => new Request(`${origin}/mcp?agent=a`, { headers: CLIENT_CLAIMS });
+  for (const env of [{}, { ...f.env, PAGES_AUTHSU_OAUTH_MODE: "pages" }]) {
+    const request = dirty();
+    assert.equal(withoutClientLabels(request, env), request);
+  }
+});
+
+test("on authsu, X-Pages-Client and X-Pages-Model never reach the usage log, even on initialize", async (t) => {
+  const f = await fixture(t);
+  const { token } = f.authsu.appToken(ada, { scope: "pages:read", agentId: "agent-7" });
+  const logged = [];
+  const info = t.mock.method(console, "info", (line) => logged.push(String(line)));
+  const initialize = {
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: {
+      protocolVersion: "2025-06-18",
+      capabilities: {},
+      clientInfo: { name: "client", version: "1" },
+    },
+  };
+  const response = await worker.fetch(
+    call(token, { headers: CLIENT_CLAIMS, body: initialize }),
+    f.env,
+  );
+  assert.equal(response.status, 200, await response.clone().text());
+  info.mock.restore();
+  const usage = logged
+    .filter((line) => line.includes("pages.usage.v1"))
+    .map((line) => JSON.parse(line));
+  assert.ok(usage.some((entry) => entry.action === "mcp.initialize"));
+  for (const entry of usage) {
+    for (const field of ["model", "agent"]) assert.equal(field in entry, false, field);
+    // What the MCP handshake itself said is protocol, not an X-Pages claim.
+    assert.notEqual(entry.client, CLIENT_CLAIMS["x-pages-client"]);
+    assert.equal(entry.driver, "Agent");
+  }
+});
+
+test("publicIdentity carries the verified actor, so an author built from it names the agent", () => {
+  const person = { principal: "user:authsu:a", displayName: "Ada", driver: "API" };
+  const agent = { ...person, driver: "Agent", actor: { id: "agent-7" } };
+  assert.deepEqual(publicIdentity(person), person);
+  assert.deepEqual(publicIdentity(agent), agent);
+  assert.deepEqual(authorOf(publicIdentity(agent), { name: "client says" }), agent);
+  // A present actor that is not { id } is refused, never dropped.
+  for (const actor of [{}, { id: "" }, null, "agent-7"])
+    assert.throws(() => publicIdentity({ ...person, actor }), {
+      status: 401,
+      code: "actor_invalid",
+    });
+});
+
+test("with PAGES_AUTHSU_OAUTH_MODE=pages a Pages-issued grant keeps its client labels, as before", async (t) => {
+  const f = await fixture(t, { PAGES_AUTHSU_OAUTH_MODE: "pages" });
+  const { createServerAppSession } = await import("@nteract/session");
+  void createServerAppSession;
+  // Pages-mode grants are Pages' own: no authsu introspection, no actor, so
+  // the labels are the only attribution they have (clientProvenanceDisabled).
+  assert.equal(clientProvenanceDisabled(f.env), false);
+  const dirty = new Request(`${origin}/api/tools?agent=rel`, {
+    headers: { ...CLIENT_CLAIMS, authorization: "Bearer susu_at_" + "a".repeat(43) },
+  });
+  assert.equal(withoutClientLabels(dirty, f.env), dirty);
+  assert.equal(f.authsu.introspections().length, 0);
 });
 
 test("the gateway answers an invalid token with the reconnect challenge", async (t) => {

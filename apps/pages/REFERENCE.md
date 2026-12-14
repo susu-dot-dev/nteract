@@ -1473,7 +1473,17 @@ agent to send a credential anywhere. None of these four carries user text. A Pag
 words or the owner's published preview reach its title and preview tags.
 
 Agent attribution headers and `_meta.agent` (all self-declared labels under the
-authenticated account, never verified identity or a permission grant):
+authenticated account, never verified identity or a permission grant).
+**Where authsu is the identity provider and agent OAuth is not left with Pages
+(`PAGES_AUTHSU_URL` set and `PAGES_AUTHSU_OAUTH_MODE` not `pages`), none of
+this is read:** the gateway drops `X-Pages-Driver`, `-Agent`, `-Agent-Icon`,
+`-Client` and `-Model` and the `?driver=` and `?agent=` parameters before
+anything else sees the request, and `_meta.agent` is not parsed, so a malformed
+one is not an error. An agent is named only by the `actor: { id }` authsu
+verified (`act.sub`), the driver is the host's own label (`Browser`, `Agent` or
+`API`), no `author.agent` is stored and no registered profile or icon applies.
+The rest of this list is what every other deployment, and
+`PAGES_AUTHSU_OAUTH_MODE=pages`, keeps:
 
 - **Headers:** API-key recipes send `X-Pages-Driver` (the harness, e.g., Kilo),
   an optional `X-Pages-Agent` session label (max 80 characters; blank means
@@ -1525,7 +1535,8 @@ authenticated account, never verified identity or a permission grant):
 
 `Browser` is the one driver a bearer credential can't claim: viewers show a
 browser session by the person's name alone, so on a request with an API key or
-OAuth token the server reads `X-Pages-Driver: Browser` (any case) as `API`.
+OAuth token the server reads `X-Pages-Driver: Browser` (any case) as `API`. On
+an authsu deployment (above) no request can choose its driver at all.
 
 A Page starts private. Its immutable owner manages access, Trash, and permanent
 deletion, editors write/comment, commenters read and comment, and viewers read.

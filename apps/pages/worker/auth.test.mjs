@@ -148,6 +148,37 @@ test("an API key can't present itself as a person in the browser", async (t) => 
   assert.equal(bearerDriver("Mobile"), "Mobile");
 });
 
+test("without authsu, client labels still attribute: an API key keeps its driver, agent and provenance", async (t) => {
+  const fixture = await createAuthFixture();
+  t.mock.method(globalThis, "fetch", fixture.fetch);
+  const identity = await authenticate(
+    new Request("https://pages.invalid/api/connect?page=test&agent=release", {
+      headers: {
+        authorization: `Bearer ${fixture.apiKey()}`,
+        "x-pages-driver": "Kilo",
+        "x-pages-client": "kilo-cli/1.4.2",
+        "x-pages-model": "m-1",
+        "x-pages-agent-icon": "mic",
+      },
+    }),
+    fixture.env,
+  );
+  // authsu turns every one of these off (clientProvenanceDisabled); a
+  // deployment on any other provider keeps them.
+  assert.equal(identity.driver, "Kilo");
+  assert.equal(identity.agent, "release");
+  assert.equal(identity.agentIcon, "mic");
+  assert.deepEqual(identity.clientProvenance, {
+    schema_version: 1,
+    assertions: {
+      harness: "kilo-cli/1.4.2",
+      agent: { name: "release", icon: "mic" },
+      model: "m-1",
+    },
+  });
+  assert.equal(identity.actor, undefined);
+});
+
 test("API-key invitation identity comes from provider whoami and configured namespace, never caller claims", async (t) => {
   const fixture = await createAuthFixture();
   const verified = fixture.apiKey({ claimedSubject: "spoofed-subject" });
