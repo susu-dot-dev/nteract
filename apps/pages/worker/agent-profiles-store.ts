@@ -5,6 +5,7 @@
 // from `agent-profiles.ts` HTTP handlers so `auth.ts` can resolve registered
 // agent profiles without a circular import.
 
+import { authsuOwnsAgentProfiles } from "./authsu-profiles.ts";
 import {
   agentAvatarPath,
   agentPictureKey,
@@ -118,7 +119,14 @@ export async function withRegisteredAgentProfile<
     agentAvatar?: string;
     clientProvenance?: { assertions: { agent?: { name?: string } } };
   },
->(identity: T, db: PagesD1Database | undefined): Promise<T> {
+>(
+  identity: T,
+  db: PagesD1Database | undefined,
+  env?: import("../types/pages.d.ts").PagesEnv,
+): Promise<T> {
+  // authsu owns an agent's name and picture, so a Pages-owned profile never
+  // overrides them.
+  if (authsuOwnsAgentProfiles(env)) return identity;
   if (
     !db ||
     identity.actor?.id ||

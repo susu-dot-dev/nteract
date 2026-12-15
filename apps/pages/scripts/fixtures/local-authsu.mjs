@@ -25,7 +25,7 @@
 // access token as `subject_token` (`invalid_grant` for anything else) and
 // `audience` (or `resource`) naming authsu's own origin (`invalid_target`),
 // and issues a five-minute access token with no refresh or ID token for scope
-// within `org:read directory:read` (`invalid_scope` otherwise). Only such a
+// within the seven `EXCHANGE_SCOPES` (`invalid_scope` otherwise). Only such a
 // token opens the directory route. A wrong or missing secret is a 401
 // `invalid_client` with `WWW-Authenticate: Basic`.
 //
@@ -47,9 +47,25 @@ export const APP_SCOPES = Object.freeze([
   "mcp:read",
   "mcp:write",
 ]);
-export const AUTH_SCOPES = Object.freeze(["directory:read", "org:read"]);
+export const AUTH_SCOPES = Object.freeze([
+  "directory:read",
+  "org:read",
+  "agent:read",
+  "agent:update",
+  "profile:read",
+  "profile:update",
+  "sandbox:revoke",
+]);
 /** What a token exchange may issue, and the client id that may ask. */
-export const EXCHANGE_SCOPES = Object.freeze(["org:read", "directory:read"]);
+export const EXCHANGE_SCOPES = Object.freeze([
+  "org:read",
+  "directory:read",
+  "agent:read",
+  "agent:update",
+  "profile:read",
+  "profile:update",
+  "sandbox:revoke",
+]);
 export const APP_CLIENT_ID = "app.susu.dev";
 export const APP_CLIENT_SECRET = "local-authsu-app-client-secret-for-tests";
 const EXCHANGE_GRANT = "urn:ietf:params:oauth:grant-type:token-exchange";
@@ -87,6 +103,8 @@ export async function startLocalAuthsu({
   directoryMembers,
   appClientSecret,
   appOrigin: initialAppOrigin = "",
+  agents: initialAgents = [],
+  organizations: initialOrganizations = [],
 } = {}) {
   const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const jwk = { ...publicKey.export({ format: "jwk" }), kid: "fake-1", use: "sig", alg: "RS256" };
@@ -114,6 +132,13 @@ export async function startLocalAuthsu({
   let override = null;
   let introspectOverride = null;
   const revoked = new Set();
+  // What `GET /api/agent/{id}` and `GET /api/org/{id}` answer, by id. An agent
+  // is `{ id, ownerId, name, picture?, labels?, status? }` and is visible only
+  // to its owner, as at authsu; an organization is `{ id, name, kind? }`.
+  const agents = new Map(initialAgents.map((agent) => [agent.id, { ...agent }]));
+  const organizations = new Map(initialOrganizations.map((org) => [org.id, { ...org }]));
+  const reads = [];
+  const writes = [];
 
   const grantKey = (grant) => JSON.stringify([grant.account.id, grant.clientId, grant.resource]);
   // The resources this issuer knows, by exact identifier. The app's is whatever
@@ -340,6 +365,90 @@ export async function startLocalAuthsu({
       back.searchParams.set("iss", origin);
       return res.writeHead(302, { location: back.href }).end();
     }
+    // authsu's reads and writes, which need an exchanged token holding the
+    // scope. A first-party token reaches only its own person's agents.
+    if (url.pathname === "/api/profile" && req.method === "PATCH") {
+      const exchanged = accessTokens.get(req.headers.authorization?.split(" ")[1]);
+      if (
+        !exchanged ||
+        exchanged.expiresAt <= now() ||
+        revoked.has(exchanged.grant.account.id) ||
+        !exchanged.scope.includes("profile:update")
+      )
+        return send(res, 401, {});
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const body = JSON.parse(Buffer.concat(chunks).toString() || "{}");
+      writes.push({ method: "PATCH", path: url.pathname, body });
+      const mine = exchanged.grant.account;
+      if (typeof body.name === "string") mine.name = body.name;
+      if ("picture" in body) mine.picture = body.picture;
+      const listed = directoryMembers?.find((m) => m.id === mine.id);
+      if (listed) Object.assign(listed, { name: mine.name, picture: mine.picture });
+      return send(res, 200, { id: mine.id, name: mine.name, picture: mine.picture ?? null });
+    }
+    const apiMatch = /^\/api\/(agent|org)\/([^/]+)$/.exec(url.pathname);
+    if (apiMatch) {
+      const exchanged = accessTokens.get(req.headers.authorization?.split(" ")[1]);
+      const grant = exchanged?.grant;
+      const [, family, id] = apiMatch;
+      const need = {
+        agent: { GET: "agent:read", PATCH: "agent:update" },
+        org: { GET: "org:read", DELETE: "sandbox:revoke" },
+      }[family][req.method];
+      if (!need) return send(res, 405, {});
+      if (
+        !exchanged ||
+        exchanged.expiresAt <= now() ||
+        revoked.has(grant.account.id) ||
+        !exchanged.scope.includes(need)
+      )
+        return send(res, 401, {});
+      let body = null;
+      if (req.method === "PATCH") {
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        body = JSON.parse(Buffer.concat(chunks).toString() || "{}");
+      }
+      (req.method === "GET" ? reads : writes).push({
+        method: req.method,
+        path: url.pathname,
+        ...(body && { body }),
+      });
+      if (family === "agent") {
+        const agent = agents.get(id);
+        if (!agent || agent.ownerId !== grant.account.id) return send(res, 404, {});
+        if (req.method === "PATCH") {
+          if (typeof body.name === "string") agent.name = body.name;
+          if ("picture" in body) agent.picture = body.picture;
+          // authsu's patch adds and removes labels; it never replaces the set.
+          const labels = new Set(agent.labels ?? []);
+          for (const label of body.removeLabels ?? []) labels.delete(label);
+          for (const label of body.addLabels ?? []) labels.add(label);
+          agent.labels = [...labels];
+        }
+        return send(res, 200, {
+          id: agent.id,
+          name: agent.name,
+          picture: agent.picture ?? null,
+          status: agent.status ?? "active",
+          labels: agent.labels ?? [],
+        });
+      }
+      const org = organizations.get(id);
+      if (!org || (req.method === "GET" && id !== grant.account.orgId && org.kind !== "sandbox"))
+        return send(res, 404, {});
+      if (req.method === "DELETE") {
+        organizations.delete(id);
+        return res.writeHead(204).end();
+      }
+      return send(res, 200, {
+        id: org.id,
+        kind: org.kind ?? "standard",
+        name: org.name,
+        status: "active",
+      });
+    }
     if (directoryMembers && req.method === "POST" && url.pathname.endsWith("/directory")) {
       const exchanged = accessTokens.get(req.headers.authorization?.split(" ")[1]);
       const grant = exchanged?.grant;
@@ -360,7 +469,13 @@ export async function startLocalAuthsu({
           !revoked.has(m.id) &&
           (selector.memberId ? m.id === selector.memberId : m.name.includes(selector.query)),
       );
-      return send(res, 200, { members: members.map(({ id, name }) => ({ id, name })) });
+      return send(res, 200, {
+        members: members.map(({ id, name, picture }) => ({
+          id,
+          name,
+          ...(picture && { picture }),
+        })),
+      });
     }
     if (req.method === "POST" && url.pathname === "/oauth/token") {
       const chunks = [];
@@ -531,6 +646,23 @@ export async function startLocalAuthsu({
     },
     introspections: () => introspections.slice(),
     exchanges: () => exchanges.slice(),
+    /** The agents and organizations `GET /api/agent/{id}` and
+     * `GET /api/org/{id}` answer for. Changing one here is a change made at
+     * authsu, outside Pages. */
+    agent: (id) => agents.get(id),
+    setAgent(agent) {
+      agents.set(agent.id, { ...agents.get(agent.id), ...agent });
+    },
+    /** Replaces who the directory lists, as colleagues joining or leaving. */
+    setDirectoryMembers(next) {
+      directoryMembers.splice(0, directoryMembers.length, ...next);
+    },
+    setOrganization(org) {
+      organizations.set(org.id, { ...organizations.get(org.id), ...org });
+    },
+    /** What Pages read and wrote through the API, in order. */
+    reads: () => reads.slice(),
+    writes: () => writes.slice(),
     authorizations: () => authorizations.slice(),
     jwk,
     sign,

@@ -9,8 +9,10 @@
  * is keyed by principal, so a browser cookie and a Pages OAuth token (an
  * agent) read the same organization.
  *
- * authsu gives the organization no name in the token, so Pages names it
- * `AUTHSU_ORGANIZATION_NAME`. Searching and re-resolving colleagues needs a
+ * authsu gives the organization no name in the token, so the evidence holds
+ * `AUTHSU_ORGANIZATION_NAME` as a placeholder, and every display reads the real
+ * name from `GET /api/org/{id}` (authsu-reader.ts), keeping the placeholder
+ * only as the fallback. Searching and re-resolving colleagues needs a
  * directory credential for authsu's own API. The access token Pages holds is
  * for the Pages app resource and is no good there, so Pages trades it for one
  * by RFC 8693 token exchange (`exchangeForDirectoryToken`), as the app client
@@ -59,18 +61,28 @@ export type DirectoryTokenAnswer = { access_token?: string; expires_in: number; 
 
 export const DIRECTORY_SCOPE = "directory:read";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
-/** What Pages calls an authsu organization: the token carries only its id,
- * which a person wouldn't recognise. */
+/** What the membership evidence calls an authsu organization: the token
+ * carries only its id, which a person wouldn't recognise. Only a fallback: the
+ * name shown is authsu's, read through authsu-profiles.ts. */
 export const AUTHSU_ORGANIZATION_NAME = "Your organization";
 
 /** The claim authsu puts the account's organization id in, and the one name
  * `verifyOidcIdToken` is asked to pass through. */
 export const AUTHSU_ORGANIZATION_CLAIM = "oid";
 
-/** How long, from the exchange that reported it, Pages trusts the
- * organization authsu named: the same 8 hours as a Kilo session. A lease ends
- * with the credential it rides on anyway. */
-export const AUTHSU_MEMBERSHIP_SECONDS = 8 * 60 * 60;
+/** How long, from the exchange or introspection that reported it, Pages trusts
+ * the organization authsu named: the 5-minute read path (`FRESH_MS` in
+ * authsu-profiles.ts) plus a 15-minute grace.
+ *
+ * Membership is re-checked with authsu on every browser renewal and on every
+ * agent call (an introspection), so evidence normally never nears this end. The
+ * grace covers authsu being unreachable: Pages keeps trusting an organization
+ * member for up to 15 more minutes, then fails closed. The grace is Pages' own
+ * choice, the same order as the 15-minute proof authsu gives a session; it is
+ * not a figure the product owner set. A lease ends with the credential it
+ * rides on anyway. */
+export const AUTHSU_MEMBERSHIP_GRACE_SECONDS = 15 * 60;
+export const AUTHSU_MEMBERSHIP_SECONDS = 5 * 60 + AUTHSU_MEMBERSHIP_GRACE_SECONDS;
 
 const MAX_ORGANIZATION_ID_LENGTH = 128;
 
@@ -233,6 +245,43 @@ export async function exchangeDirectoryCredential(
     directoryScope: hasDirectoryScope(issued),
     expiresIn: issued.expires_in,
   };
+}
+
+/**
+ * The exchanged token inside a sealed directory credential, or null when it
+ * is not one for this issuer, account and organization, or is over. The token
+ * is for the caller of this one function: it is never logged, stored or
+ * returned past the request.
+ */
+export async function openDirectoryToken(
+  env: PagesEnv,
+  {
+    principal,
+    organizationId,
+    credential,
+  }: { principal: string; organizationId: string; credential: string },
+): Promise<string | null> {
+  if (!credential) return null;
+  let issuer: string;
+  try {
+    issuer = configuredIssuer(env);
+  } catch {
+    return null;
+  }
+  try {
+    const grant = (await openServerSecret(
+      env as unknown as SessionKeyringEnvironment,
+      credential,
+      credentialBinding(issuer, principal, organizationId),
+    )) as { token?: unknown; expiresAt?: unknown };
+    return typeof grant.token === "string" &&
+      typeof grant.expiresAt === "number" &&
+      grant.expiresAt > Date.now()
+      ? grant.token
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 function configuredIssuer(env: PagesEnv): string {

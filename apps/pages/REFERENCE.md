@@ -1531,7 +1531,14 @@ The rest of this list is what every other deployment, and
   publish (matching `X-Pages-Agent` / `_meta.agent.name` folded to a canonical
   slug; never during auth or tag writes); persisted comments store no avatar URL
   in Automerge and resolve visible agent avatars through
-  `POST /api/pages/:id/comment-author-pictures`.
+  `POST /api/pages/:id/comment-author-pictures`. **Off where authsu is the
+  identity provider** (`PAGES_AUTHSU_URL` set): `/api/agents` answers 404, the
+  registered profile never enriches presence, and authsu owns an agent's name
+  and picture. A verified agent's current name and picture URL come from
+  `GET /api/agent/{id}` through the 5-minute read path
+  (`worker/authsu-profiles.ts`), by the same route, as `actors` in its answer
+  (`{ [actorId]: { name, picture } }`, ids limited to authors of a visible
+  message in that Page).
 
 `Browser` is the one driver a bearer credential can't claim: viewers show a
 browser session by the person's name alone, so on a request with an API key or

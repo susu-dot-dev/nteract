@@ -374,7 +374,7 @@ test("per-account quota enforces 20 profiles and rejects cross-site cookies and 
   assert.equal(crossSite.status, 403);
 });
 
-test("verified authsu actors cannot manage their owner's agent profiles", async (t) => {
+test("on an authsu deployment Pages' own agent profiles are off: authsu owns an agent's name and picture", async (t) => {
   const authsu = await startLocalAuthsu({
     appOrigin: publicOrigin,
     appClientSecret: APP_CLIENT_SECRET,
@@ -421,29 +421,27 @@ test("verified authsu actors cannot manage their owner's agent profiles", async 
     }),
     env,
   );
-  assert.equal(actorRes.status, 403);
-
-  // A read-only user-held authsu token can list /api/agents (200) but cannot mutate (403).
+  // Nobody manages a Pages-owned agent profile here, an agent or a person.
+  assert.equal(actorRes.status, 404);
   const readOnly = authsu.appToken(ada, { scope: "pages:read" });
-  const listRes = await worker.fetch(
-    new Request(`${publicOrigin}/api/agents`, {
-      headers: { authorization: `Bearer ${readOnly.token}` },
-    }),
-    env,
-  );
-  assert.equal(listRes.status, 200);
-  const writeRes = await worker.fetch(
-    new Request(`${publicOrigin}/api/agents/chalkie`, {
-      method: "PUT",
-      headers: {
-        authorization: `Bearer ${readOnly.token}`,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({ display_name: "Chalkie" }),
-    }),
-    env,
-  );
-  assert.equal(writeRes.status, 403);
+  for (const [method, path] of [
+    ["GET", "/api/agents"],
+    ["PUT", "/api/agents/chalkie"],
+    ["DELETE", "/api/agents/chalkie"],
+  ]) {
+    const res = await worker.fetch(
+      new Request(`${publicOrigin}${path}`, {
+        method,
+        headers: {
+          authorization: `Bearer ${readOnly.token}`,
+          "content-type": "application/json",
+        },
+        ...(method === "PUT" && { body: JSON.stringify({ display_name: "Chalkie" }) }),
+      }),
+      env,
+    );
+    assert.equal(res.status, 404, `${method} ${path}`);
+  }
 });
 
 test("concurrent avatar uploads use CAS so the loser cleans up its R2 object and returns 409", async (t) => {
@@ -640,4 +638,40 @@ test("authenticate resolves registered agentAvatar and fallback icon, and commen
   assert.deepEqual(picsBody.agentPictures, {
     [agentPictureKey(f.principal, "Voice Scribe")]: avatarUrl,
   });
+});
+
+test("a registered profile never overrides authsu's name and picture for an agent", async () => {
+  const identity = {
+    principal: "user:t:ada",
+    credentialKind: "oauth",
+    driver: "Kilo",
+    agent: "Voice Scribe",
+  };
+  let asked = 0;
+  const db = {
+    prepare() {
+      asked++;
+      return {
+        bind: () => ({
+          first: async () => ({
+            slug: "voice-scribe",
+            display_name: "Voice Scribe",
+            icon: "mic",
+            avatar_id: null,
+          }),
+        }),
+      };
+    },
+  };
+  const { withRegisteredAgentProfile } = await import("./agent-profiles-store.ts");
+  const authsuEnv = {
+    PAGES_AUTHSU_URL: "https://auth.example",
+    NOTEBOOK_CLOUD_LOCAL_OIDC: "false",
+  };
+  assert.equal(await withRegisteredAgentProfile(identity, db, authsuEnv), identity);
+  assert.equal(asked, 0, "no profile lookup at all");
+  // Without authsu the registered icon still applies, as before.
+  const enriched = await withRegisteredAgentProfile(identity, db, {});
+  assert.equal(enriched.agentIcon, "mic");
+  assert.equal(asked, 1);
 });

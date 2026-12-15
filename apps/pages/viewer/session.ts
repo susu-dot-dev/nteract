@@ -57,7 +57,8 @@ import { isTransientFailure, isUnansweredFailure, request } from "./request.ts";
 import { connectUrl, requestConnect } from "./early-session.ts";
 import { PAGE_RECONNECTING, SAVE_UNCONFIRMED } from "./alerts.ts";
 import { monotonicNow } from "./monotonic.ts";
-import { activitySnapshot, actorIdOf, agentDisplayName, presenceLabel } from "./activity.ts";
+import { activitySnapshot, actorIdOf, presenceLabel } from "./activity.ts";
+import { actorName } from "./agent-identity.ts";
 import { COMMENT_ACTIVITY, validatePeerCommentTyping } from "../model/comment-activity.ts";
 import { Store } from "./store.ts";
 import { OutboundSync } from "./outbound-sync.ts";
@@ -3723,7 +3724,7 @@ export class PageSession {
           ? message.identity.actor || null
           : actorIdOf(message.identity);
       const display = actor
-        ? `${agentDisplayName(actor)} · ${message.identity?.displayName || "Collaborator"}`
+        ? `${actorName(actor)} · ${message.identity?.displayName || "Collaborator"}`
         : [message.identity?.displayName, message.identity?.driver].filter(Boolean).join(" · ");
       for (const head of message.heads) {
         try {

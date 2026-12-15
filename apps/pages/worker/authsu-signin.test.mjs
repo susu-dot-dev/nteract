@@ -29,6 +29,9 @@ import { browserSessionProvider, handleProviderDocument } from "./custom-provide
 import { handleOAuth } from "./oauth.ts";
 import { authenticate } from "./auth.ts";
 import { authsuProfilePictures } from "./authsu-profile-pictures.ts";
+import { profiles } from "./authsu-profiles.ts";
+import { authsuActorProfiles } from "./authsu-reader.ts";
+import { deleteSandbox, updateAgent, updateProfile } from "./authsu-writes.ts";
 import { AUTHSU_ORGANIZATION_NAME, authsuDirectory } from "./authsu-directory.ts";
 import {
   organizationDirectory,
@@ -1408,6 +1411,37 @@ test("a person's evidence ends with the evidence window, and a lease never outli
   assert.deepEqual(await organizationProof(f.env, stale, [orgId], clock), { [orgId]: "expired" });
 });
 
+test("organization membership is trusted for five minutes plus a fifteen-minute grace, then fails closed", async (t) => {
+  const f = await fixture(t);
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock);
+  const cookie = await signInWithOrg(f);
+  const identity = await authenticate(f.request("/", { cookie }), f.env);
+  const seconds = organizationDirectory(f.env).evidenceSeconds;
+  assert.equal(seconds, 20 * 60, "5 minutes of cache and 15 of grace");
+  const alive = (at) => ({ ...identity, expiresAt: at + 60_000 });
+  const lease = async (at) => organizationLeases(f.env, alive(at), at);
+
+  // Inside the window an authsu outage changes nothing.
+  clock += 19 * 60_000;
+  resetMembershipCache();
+  assert.equal((await lease(clock)).length, 1);
+  // Past it with no renewal (authsu unreachable) the membership is not proof.
+  clock += 2 * 60_000;
+  resetMembershipCache();
+  assert.deepEqual(await lease(clock), []);
+  assert.deepEqual(await organizationProof(f.env, alive(clock), [orgId], clock), {
+    [orgId]: "expired",
+  });
+
+  // A renewal that reaches authsu writes fresh evidence and restores it.
+  const renewed = await renew(f, cookie);
+  assert.ok(renewed.identity);
+  clock += 1000;
+  resetMembershipCache();
+  assert.equal((await lease(clock)).length, 1);
+});
+
 test("private home starts sign-in for guests and opens Pages for a returning session", async (t) => {
   const f = await fixture(t);
   const env = {
@@ -1665,6 +1699,291 @@ test("comment pictures are limited to readable Pages and their visible human aut
   assert.deepEqual((await pictures(reader, asked)).data, { pictures: {} });
 });
 
+test("a verified agent's name and picture come from authsu through the read path, not from Pages", async (t) => {
+  const second = { ...withOrg, id: "0190a0b0-0000-7000-8000-00000000a002" };
+  const agentId = "0190a0b0-0000-7000-8000-0000000000b1";
+  const f = await directoryFixture(
+    t,
+    {},
+    {
+      agents: [{ id: agentId, ownerId: withOrg.id, name: "Release Bot" }],
+    },
+  );
+  const w = await world(t, { authsu: f.env });
+  f.env.DB = w.env.DB;
+  profiles.clear();
+  const owner = await signInWithOrg(f);
+  const reader = await signInWithOrg(f, second);
+  const { call, tool } = browserRoutes(f, w);
+  const created = await tool(owner, "create_page", {
+    title: "Discussion",
+    markdown: "Hello",
+    nonce: w.key(),
+  });
+  const page = created.data.page_id;
+  const access = `/api/access?page=${page}`;
+  await call(owner, access, {
+    action: "set_role",
+    principal: principalFor(second),
+    role: "viewer",
+    expected_revision: (await call(owner, access)).data.access.revision,
+    nonce: w.key(),
+  });
+  const host = w.page(page);
+  host.commentsUuid = crypto.randomUUID();
+  let comments = newCommentsDoc(host.commentsUuid);
+  host.commentsHandle = {
+    doc: () => comments,
+    async update(fn) {
+      comments = fn(comments);
+    },
+    broadcast() {},
+  };
+  const doc = host.handle.doc();
+  const node_id = nodeAddresses(doc, Object.keys(doc.blocks)[0])[0];
+  const { token: agentToken } = f.authsu.appToken(withOrg, {
+    resource: f.origin,
+    scope: "pages:read pages:write",
+    agentId,
+  });
+  const agentSays = async () => {
+    const response = await worker.fetch(
+      new Request(new URL("/mcp", f.origin), {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${agentToken}`,
+          origin: f.origin,
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "manage_page_comment",
+            arguments: { page_id: page, nonce: w.key(), action: "add", node_id, body: "Looks off" },
+          },
+        }),
+      }),
+      w.env,
+    );
+    assert.equal(response.status, 200);
+  };
+  await agentSays();
+  const actors = (cookie, ids) =>
+    call(cookie, `/api/pages/${page}/comment-author-pictures`, { actors: ids });
+
+  // authsu names the agent; Pages stores only the id (`actor.id`).
+  const stored = Object.values(commentThreads(comments)).flatMap((thread) =>
+    Object.values(thread.messages).map((message) => message.author),
+  );
+  assert.deepEqual(stored.at(-1).actor, { id: agentId });
+  assert.equal(JSON.stringify(stored).includes("Release Bot"), false);
+
+  // The agent belongs to the owner, who reads it with their own token.
+  const first = await actors(owner, [agentId]);
+  assert.equal(first.status, 200, JSON.stringify(first.data));
+  assert.deepEqual(first.data.actors, { [agentId]: { name: "Release Bot", picture: null } });
+  // A second read inside the five minutes costs authsu nothing.
+  const before = f.authsu.reads().length;
+  assert.deepEqual((await actors(owner, [agentId])).data.actors, first.data.actors);
+  assert.equal(f.authsu.reads().length, before);
+
+  // A reader who does not own the agent is never answered from the owner's
+  // cache: authsu does not show them the agent, so there is no name to give.
+  const other = await actors(reader, [agentId]);
+  assert.equal(other.status, 200, JSON.stringify(other.data));
+  assert.equal("actors" in other.data, false);
+
+  // An id that no visible message names is never looked up.
+  const reads = f.authsu.reads().length;
+  const unrelated = await actors(owner, ["0190a0b0-0000-7000-8000-0000000000ff"]);
+  assert.equal("actors" in unrelated.data, false);
+  assert.equal(f.authsu.reads().length, reads);
+
+  // authsu renames and re-pictures the agent. Once the cached answer is over,
+  // Pages shows the new one without any change of its own.
+  const picture = `${f.authsu.origin}/picture/new/256`;
+  f.authsu.setAgent({ id: agentId, name: "Renamed Bot", picture });
+  profiles.drop(f.authsu.origin, "agent", agentId, principalFor(withOrg));
+  assert.deepEqual((await actors(owner, [agentId])).data.actors, {
+    [agentId]: { name: "Renamed Bot", picture },
+  });
+});
+
+test("an organization is shown by the name authsu gives it now, and a share stores none", async (t) => {
+  const f = await directoryFixture(t, {}, { organizations: [{ id: orgId, name: "Acme Labs" }] });
+  const w = await world(t, { authsu: f.env });
+  f.env.DB = w.env.DB;
+  profiles.clear();
+  const owner = await signInWithOrg(f);
+  const { call, tool } = browserRoutes(f, w);
+  const created = await tool(owner, "create_page", {
+    title: "Plan",
+    markdown: "x",
+    nonce: w.key(),
+  });
+  const page = created.data.page_id;
+  const access = `/api/access?page=${page}`;
+  const view = async () => (await call(owner, access)).data;
+
+  // The picker offers the real name, not "Your organization".
+  const first = await view();
+  assert.deepEqual(first.organizationOptions, [{ id: orgId, name: "Acme Labs" }]);
+
+  const shared = await call(owner, access, {
+    action: "set_organization_access",
+    organization_id: orgId,
+    role: "viewer",
+    expected_revision: first.access.revision,
+    nonce: w.key(),
+  });
+  assert.equal(shared.status, 200, JSON.stringify(shared.data));
+  // Nothing about the name is copied into the Page's access list.
+  const record = w.page(page).metadata.acl.organizationAccess;
+  assert.equal(record.name, "", "the grant stores no name");
+  assert.equal(record.id, orgId);
+  assert.equal((await view()).organizationAccess.name, "Acme Labs");
+
+  // authsu renames the organization. Pages changes nothing; once its cached
+  // answer is over, the share shows the new name.
+  f.authsu.setOrganization({ id: orgId, name: "Acme Robotics" });
+  profiles.drop(f.authsu.origin, "org", orgId);
+  const after = await view();
+  assert.equal(after.organizationAccess.name, "Acme Robotics");
+  assert.deepEqual(after.organizationOptions, [{ id: orgId, name: "Acme Robotics" }]);
+
+  // A share made before this change holds the old placeholder text. The live
+  // name wins; when authsu can't answer, the stored text is the fallback.
+  w.page(page).metadata.acl.organizationAccess.name = "Your organization";
+  assert.equal((await view()).organizationAccess.name, "Acme Robotics");
+  assert.ok(f.authsu.reads().some(({ path }) => path === `/api/org/${orgId}`));
+});
+
+test("the share list shows each colleague's current authsu name and picture, never a copy", async (t) => {
+  const dana = { ...colleague, picture: undefined };
+  const f = await directoryFixture(t, {}, { directoryMembers: [dana] });
+  const w = await world(t, { authsu: f.env });
+  f.env.DB = w.env.DB;
+  profiles.clear();
+  const owner = await signInWithOrg(f);
+  const { call, tool } = browserRoutes(f, w);
+  const created = await tool(owner, "create_page", {
+    title: "Plan",
+    markdown: "x",
+    nonce: w.key(),
+  });
+  const page = created.data.page_id;
+  const access = `/api/access?page=${page}`;
+  const view = async () => (await call(owner, access)).data;
+  const danaPrincipal = principalFor(dana);
+  const granted = await call(owner, access, {
+    action: "set_role",
+    principal: danaPrincipal,
+    role: "viewer",
+    expected_revision: (await view()).access.revision,
+    nonce: w.key(),
+  });
+  assert.equal(granted.status, 200, JSON.stringify(granted.data));
+  // The ACL holds a name written when she was picked, as before this change.
+  w.page(page).metadata.acl.members[danaPrincipal].displayName = "Dana (old)";
+
+  const row = async () => (await view()).members.find((m) => m.principal === danaPrincipal);
+  assert.equal((await row()).displayName, "Dana Cruz", "authsu's name wins over the copy");
+
+  // authsu renames her and gives her a picture; Pages changed nothing.
+  const url = f.authsu.origin + "/picture/new/256";
+  dana.name = "Dana Cruz-Ortiz";
+  dana.picture = url;
+  profiles.drop(f.authsu.origin, "user", dana.id);
+  const renamed = await row();
+  assert.equal(renamed.displayName, "Dana Cruz-Ortiz");
+  assert.equal(renamed.imageUrl, url);
+  // The stored copy is untouched: it is only the fallback.
+  assert.equal(w.page(page).metadata.acl.members[danaPrincipal].displayName, "Dana (old)");
+
+  // She leaves the organization: authsu no longer shows her, and the list
+  // falls back to the name stored with the grant, without an error.
+  f.authsu.setDirectoryMembers([]);
+  profiles.clear();
+  const left = await row();
+  assert.equal(left.displayName, "Dana (old)");
+  assert.equal("imageUrl" in left, false);
+});
+
+test("an edit goes to authsu first, then the cached entry is dropped and the next read is authsu's answer", async (t) => {
+  const agentId = "0190a0b0-0000-7000-8000-0000000000b1";
+  const sandboxId = "0190a0b0-0000-7000-8000-0000000000c1";
+  const f = await directoryFixture(
+    t,
+    {},
+    {
+      agents: [{ id: agentId, ownerId: withOrg.id, name: "Release Bot" }],
+      organizations: [{ id: sandboxId, name: "Scratch", kind: "sandbox" }],
+    },
+  );
+  profiles.clear();
+  const cookie = await signInWithOrg(f);
+  const identity = await authenticate(f.request("/", { cookie }), f.env);
+  const owner = principalFor(withOrg);
+  const read = () =>
+    authsuActorProfiles(f.env, identity, [agentId]).then((found) => found[agentId]?.name);
+
+  assert.equal(await read(), "Release Bot");
+  const cached = f.authsu.reads().length;
+  assert.equal(await read(), "Release Bot");
+  assert.equal(f.authsu.reads().length, cached, "served from the cache");
+
+  const renamed = await updateAgent(f.env, identity, agentId, {
+    name: "Renamed Bot",
+    addLabels: ["ci"],
+  });
+  assert.equal(renamed.ok, true, JSON.stringify(renamed));
+  assert.equal(renamed.profile.name, "Renamed Bot");
+  // authsu took the write, with only the fields asked for.
+  assert.deepEqual(f.authsu.writes().at(-1), {
+    method: "PATCH",
+    path: `/api/agent/${agentId}`,
+    body: { name: "Renamed Bot", addLabels: ["ci"] },
+  });
+  assert.deepEqual(f.authsu.agent(agentId).labels, ["ci"]);
+  // The entry was dropped, so the very next read asks authsu again.
+  assert.equal(profiles.state(f.authsu.origin, "agent", agentId, owner).name, "absent");
+  assert.equal(await read(), "Renamed Bot");
+  assert.ok(f.authsu.reads().length > cached);
+
+  // authsu says no: nothing is dropped, and nothing is invented.
+  const stranger = await updateAgent(f.env, identity, "0190a0b0-0000-7000-8000-0000000000ee", {
+    name: "x",
+  });
+  assert.deepEqual(stranger, { ok: false, reason: "not_found" });
+  assert.equal(profiles.state(f.authsu.origin, "agent", agentId, owner).name, "fresh");
+
+  // The person's own profile.
+  const me = await updateProfile(f.env, identity, { name: "Ada Lovelace" });
+  assert.equal(me.ok, true, JSON.stringify(me));
+  assert.deepEqual(f.authsu.writes().at(-1).body, { name: "Ada Lovelace" });
+
+  // A sandbox the person owns is deleted; a standard organization is refused
+  // by authsu and the entry stays.
+  assert.deepEqual(await deleteSandbox(f.env, identity, sandboxId), { ok: true });
+  assert.equal((await deleteSandbox(f.env, identity, sandboxId)).reason, "not_found");
+
+  // Once the token lapses, writes are refused locally and never sent.
+  const before = f.authsu.writes().length;
+  const lapsed = { ...identity };
+  f.env.DB.sqlite
+    .prepare("UPDATE pages_organization_memberships SET directory_credential = NULL")
+    .run();
+  resetMembershipCache();
+  assert.deepEqual(await updateAgent(f.env, lapsed, agentId, { name: "Late" }), {
+    ok: false,
+    reason: "unauthorized",
+  });
+  assert.equal(f.authsu.writes().length, before);
+});
+
 test("failed authsu callbacks clear their per-state login cookie once observed or consumed", async (t) => {
   const f = await fixture(t);
   const clearsCookie = (response, cookie) => {
@@ -1780,7 +2099,10 @@ test("sign-in trades its access token for a directory credential and member sear
   assert.equal(exchangesOf(f).length, 1);
   assert.equal(asked.subject_token_type, "urn:ietf:params:oauth:token-type:access_token");
   assert.equal(asked.audience, f.authsu.origin);
-  assert.equal(asked.scope, "org:read directory:read");
+  assert.equal(
+    asked.scope,
+    "org:read directory:read agent:read agent:update profile:read profile:update sandbox:revoke",
+  );
   assert.ok(asked.subject_token.startsWith("susu_at_"));
   // HTTP Basic alone: no secret, client id or assertion in the body.
   for (const name of ["client_secret", "client_id", "client_assertion", "client_assertion_type"])
@@ -1936,7 +2258,8 @@ test("an exchange the issuer refuses or answers wrongly leaves no credential", a
     issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
     token_type: "Bearer",
     expires_in: 300,
-    scope: "org:read directory:read",
+    scope:
+      "org:read directory:read agent:read agent:update profile:read profile:update sandbox:revoke",
   };
   const cases = {
     invalid_client: body({ error: "invalid_client" }, 401),

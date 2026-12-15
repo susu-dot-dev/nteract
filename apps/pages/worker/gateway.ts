@@ -57,6 +57,8 @@ import {
 } from "./browser-account.ts";
 import { logAuthEvent, sessionRowPrincipal } from "./auth-events.ts";
 import { authsuProfilePictures } from "./authsu-profile-pictures.ts";
+import { authsuOwnsAgentProfiles } from "./authsu-profiles.ts";
+import { authsuActorProfiles, withLiveMemberProfiles } from "./authsu-reader.ts";
 import { checkInlineBatchSize } from "../model/sources-doc.ts";
 import { handleMcp } from "../mcp.ts";
 import { withMcpAgent } from "./client-provenance.ts";
@@ -456,13 +458,19 @@ async function invoke(
       const response = await env.CATALOGS.getByName(identity.principal).fetch(
         forwarded(request, "/internal/catalog", { operation, arguments: { ...args, read } }),
       );
-      return enrichAccessProfilePictures(env.DB, response);
+      return enrichAccessProfilePictures(
+        env.DB,
+        await withLiveMemberProfiles(env, identity, response),
+      );
     }
     const pageId = requirePageIdArgument(args.page_id);
     const response = await env.PAGES.getByName(pageId).fetch(
       forwarded(request, "/internal/access", { ...args, read }),
     );
-    return enrichAccessProfilePictures(env.DB, response);
+    return enrichAccessProfilePictures(
+      env.DB,
+      await withLiveMemberProfiles(env, identity, response),
+    );
   }
   if (!READ_OPERATIONS.includes(operation)) requireWrite(identity);
   if (call) checkArguments(call, identity);
@@ -1922,11 +1930,17 @@ const gateway = {
         const body = await readJson(request);
         const rawPrincipals = isMap(body) ? body.principals : undefined;
         const rawAgents = isMap(body) ? body.agents : undefined;
+        const rawActors = isMap(body) ? body.actors : undefined;
         const hasPrincipals = rawPrincipals !== undefined;
         const hasAgents = rawAgents !== undefined;
+        const hasActors = rawActors !== undefined;
         if (
           !isMap(body) ||
-          (!hasPrincipals && !hasAgents) ||
+          (!hasPrincipals && !hasAgents && !hasActors) ||
+          (hasActors &&
+            (!Array.isArray(rawActors) ||
+              rawActors.length > 50 ||
+              rawActors.some((id) => typeof id !== "string" || !id.length || id.length > 256))) ||
           (hasPrincipals &&
             (!Array.isArray(rawPrincipals) ||
               rawPrincipals.length > 50 ||
@@ -1954,13 +1968,18 @@ const gateway = {
           forwarded(request, "/internal/comment-authors", {
             principals: hasPrincipals ? rawPrincipals : [],
             ...(hasAgents && { agents: rawAgents }),
+            ...(hasActors && { actors: rawActors }),
           }),
         );
         if (!admitted.ok) return admitted;
         const admittedBody = responseRecord(await admitted.json());
         const principals = admittedBody.principals;
         const admittedAgents = admittedBody.agents;
+        const admittedActors = admittedBody.actors;
         if (
+          (admittedActors !== undefined &&
+            (!Array.isArray(admittedActors) ||
+              !admittedActors.every((id): id is string => typeof id === "string"))) ||
           !Array.isArray(principals) ||
           !principals.every((id): id is string => typeof id === "string") ||
           (admittedAgents !== undefined &&
@@ -1978,12 +1997,19 @@ const gateway = {
           : env.PAGES_KILO_APP_URL
             ? await lookupProfilePictures(env.DB, principals)
             : new Map<string, string>();
-        const agentPictures = admittedAgents?.length
-          ? await lookupAgentAvatars(env.DB, admittedAgents)
-          : new Map<string, string>();
+        const agentPictures =
+          admittedAgents?.length && !authsuOwnsAgentProfiles(env)
+            ? await lookupAgentAvatars(env.DB, admittedAgents)
+            : new Map<string, string>();
+        // A verified actor is an authsu agent. authsu owns its current name
+        // and picture, so they are read through the cache, never stored.
+        const actors = admittedActors?.length
+          ? await authsuActorProfiles(env, identity, admittedActors as string[])
+          : null;
         return json({
           pictures: Object.fromEntries(pictures),
           ...(agentPictures.size && { agentPictures: Object.fromEntries(agentPictures) }),
+          ...(actors && Object.keys(actors).length && { actors }),
         });
       }
       const previewRoute = url.pathname.match(/^\/api\/pages\/([^/]+)\/open-preview$/);
@@ -2042,7 +2068,11 @@ const gateway = {
         endTotal();
         return authenticated ? withServerTiming(answer, timing) : answer;
       }
-      if (url.pathname === "/api/agents" || url.pathname.startsWith("/api/agents/")) {
+      if (
+        (url.pathname === "/api/agents" || url.pathname.startsWith("/api/agents/")) &&
+        // authsu owns an agent's name and picture here: nothing to manage.
+        !authsuOwnsAgentProfiles(env)
+      ) {
         const response = await handleAgentProfileRoutes(request, env, url.pathname);
         if (response) return response;
       }
@@ -2066,7 +2096,7 @@ const gateway = {
       if (url.pathname === ORGANIZATION_MEMBERS_PATH)
         return await organizationMembersRoute(request, env, await authenticate(request, env));
       if (url.pathname === "/api/access") {
-        await authenticate(request, env);
+        const accessIdentity = await authenticate(request, env);
         const pageId = url.searchParams.get("page");
         if (!validPageId(pageId)) throw new HttpError(400, "Invalid page_id", "invalid_page_id");
         if (!["GET", "POST"].includes(request.method)) throw new HttpError(405, "Use GET or POST");
@@ -2086,7 +2116,10 @@ const gateway = {
             new URL(env.NOTEBOOK_CLOUD_PUBLIC_ORIGIN || request.url).origin,
           );
         const response = await env.PAGES.getByName(pageId).fetch(internal);
-        return enrichAccessProfilePictures(env.DB, response);
+        return enrichAccessProfilePictures(
+          env.DB,
+          await withLiveMemberProfiles(env, accessIdentity, response),
+        );
       }
       if (ADMISSION_ROUTES.includes(url.pathname)) {
         let identity;

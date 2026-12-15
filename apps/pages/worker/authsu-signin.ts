@@ -542,17 +542,15 @@ export async function recordAuthsuOrganization(
 ): Promise<void> {
   const directory = organizationDirectory(env);
   if (!directory) return;
-  const { organizations, credential, capabilities } = directory.memberships({
+  const { organizations } = directory.memberships({
     organizationId: organizationId ?? undefined,
   });
-  await recordOrganizationMemberships(
-    env,
-    principal,
-    organizations,
-    sentAt,
-    credential,
-    capabilities,
-  );
+  // An introspection exchanges nothing, so it says nothing about the person's
+  // sealed credential: it must not replace the one their browser session
+  // holds, or an agent's call would end the person's own reads.
+  await recordOrganizationMemberships(env, principal, organizations, sentAt, null, [], {
+    keepCredential: true,
+  });
 }
 
 /**

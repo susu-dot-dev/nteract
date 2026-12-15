@@ -752,8 +752,11 @@ export async function run(
     if (!unqueued && host.metadata?.memberListing === 1 && host.hasTitleDrift())
       await host.withdrawListing();
     if (url.pathname === "/internal/comment-authors") {
-      const { principals = [], agents = [] } = await pageArguments(request);
+      const { principals = [], agents = [], actors = [] } = await pageArguments(request);
       if (
+        !Array.isArray(actors) ||
+        actors.length > 50 ||
+        !actors.every((value: unknown) => typeof value === "string" && value.length <= 256) ||
         !Array.isArray(principals) ||
         !principals.every((value: unknown) => typeof value === "string") ||
         !Array.isArray(agents) ||
@@ -773,11 +776,17 @@ export async function run(
       }
       const authors: string[] = [];
       const agentAuthors: Array<{ principal: string; agent: string }> = [];
+      // A verified actor is named by the id the host recorded. Only an id
+      // that wrote a visible message in this Page's discussion is admitted,
+      // so a caller can't use this to look up any agent id they know.
+      const wantedActors = new Set<string>(actors as string[]);
+      const actorAuthors: string[] = [];
       const needHumans =
         wantedPrincipals.size > 0 &&
         Boolean(host.env.PAGES_AUTHSU_URL || host.env.PAGES_KILO_APP_URL);
       const needAgents = wantedAgents.size > 0;
-      if (needHumans || needAgents) {
+      const needActors = wantedActors.size > 0 && Boolean(host.env.PAGES_AUTHSU_URL);
+      if (needHumans || needAgents || needActors) {
         await host.loadComments();
         // The caller can name any account or agent. Only visible messages in
         // this Page's persisted discussion admit a picture lookup.
@@ -786,6 +795,9 @@ export async function run(
             if (message.deletedAt) continue;
             const author = message.author;
             if (typeof author.principal !== "string") continue;
+            const actorId = author.actor?.id;
+            if (needActors && typeof actorId === "string" && wantedActors.delete(actorId))
+              actorAuthors.push(actorId);
             if (!isAgentAuthor(author)) {
               if (needHumans && wantedPrincipals.delete(author.principal))
                 authors.push(author.principal);
@@ -801,7 +813,11 @@ export async function run(
                 wantedAgents.delete(key);
               }
             }
-            if ((!needHumans || !wantedPrincipals.size) && (!needAgents || !wantedAgents.size))
+            if (
+              (!needHumans || !wantedPrincipals.size) &&
+              (!needAgents || !wantedAgents.size) &&
+              (!needActors || !wantedActors.size)
+            )
               break threads;
           }
         }
@@ -809,6 +825,7 @@ export async function run(
       return json({
         principals: authors,
         ...(agentAuthors.length && { agents: agentAuthors }),
+        ...(actorAuthors.length && { actors: actorAuthors }),
       });
     }
     if (url.pathname === DOWNLOAD_AUTHORIZE_PATH) {
@@ -1214,7 +1231,11 @@ export async function run(
           // Browser edits can land while the revision is named. Capture the
           // targets on the revision the agent read; cursors carry them forward.
           const heads = result.heads;
-          const presenceIdentity = await withRegisteredAgentProfile(identity, host.env.DB);
+          const presenceIdentity = await withRegisteredAgentProfile(
+            identity,
+            host.env.DB,
+            host.env,
+          );
           host.publishAgentPresence(
             presenceIdentity,
             "read",
@@ -1236,7 +1257,7 @@ export async function run(
       if (body.operation === "report_comment_activity") {
         loadedPageValue(host.policy, "access policy").account(identity, "comment");
         const commentsDoc = host.commentsView();
-        const presenceIdentity = await withRegisteredAgentProfile(identity, host.env.DB);
+        const presenceIdentity = await withRegisteredAgentProfile(identity, host.env.DB, host.env);
         return json(
           host
             .activityState()
@@ -1273,7 +1294,7 @@ export async function run(
         // The targets' revision resolves before the snapshot it is checked in.
         const heads =
           revision === undefined ? undefined : await headsFor(host.ctx.storage, PAGE_DOC, revision);
-        const presenceIdentity = await withRegisteredAgentProfile(identity, host.env.DB);
+        const presenceIdentity = await withRegisteredAgentProfile(identity, host.env.DB, host.env);
         return json(
           host
             .activityState()
@@ -1524,7 +1545,7 @@ export async function run(
       });
       const caret = presence.caret;
       if (caret) {
-        const presenceIdentity = await withRegisteredAgentProfile(identity, host.env.DB);
+        const presenceIdentity = await withRegisteredAgentProfile(identity, host.env.DB, host.env);
         host.publishAgentPresence(
           presenceIdentity,
           "write",

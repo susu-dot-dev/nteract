@@ -204,7 +204,8 @@ const response = (overrides = {}) => ({
   issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
   token_type: "Bearer",
   expires_in: 300,
-  scope: "org:read directory:read",
+  scope:
+    "org:read directory:read agent:read agent:update profile:read profile:update sandbox:revoke",
   ...overrides,
 });
 
@@ -219,7 +220,8 @@ test("the exchange is an RFC 8693 request with HTTP Basic client authentication 
   assert.deepEqual(issued, {
     access_token: "exchanged-token",
     expires_in: 300,
-    scope: "org:read directory:read",
+    scope:
+      "org:read directory:read agent:read agent:update profile:read profile:update sandbox:revoke",
   });
   const [{ url, init }] = calls;
   assert.equal(url, `${issuer}/oauth/token`);
@@ -236,7 +238,8 @@ test("the exchange is an RFC 8693 request with HTTP Basic client authentication 
     subject_token: "user-app-token",
     subject_token_type: "urn:ietf:params:oauth:token-type:access_token",
     audience: issuer,
-    scope: "org:read directory:read",
+    scope:
+      "org:read directory:read agent:read agent:update profile:read profile:update sandbox:revoke",
   });
   assert.ok(!init.body.toString().includes(SECRET));
 });
@@ -284,7 +287,10 @@ test("an exchange answer is accepted only if it is entirely what was asked for",
       SECRET,
       "t",
     );
-  assert.equal((await ask(response())).scope, "org:read directory:read");
+  assert.equal(
+    (await ask(response())).scope,
+    "org:read directory:read agent:read agent:update profile:read profile:update sandbox:revoke",
+  );
   assert.equal((await ask(response({ scope: "directory:read" }))).scope, "directory:read");
   assert.equal((await ask(response({ token_type: "bearer" }))).expires_in, 300);
   for (const bad of [

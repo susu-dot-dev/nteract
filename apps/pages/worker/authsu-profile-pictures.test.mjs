@@ -76,3 +76,28 @@ test("a verified removal fences delayed older tokens, and a cross-origin claim c
   await observe("https://elsewhere.test/image", 11, 140);
   assert.equal(await picture(), undefined);
 });
+
+test("only a URL on the issuer's origin is ever a picture: sprite, monogram and foreign values are none", async (t) => {
+  const db = sqliteD1(t).open();
+  const issuer = "https://auth.example.test";
+  const env = {
+    DB: db,
+    PAGES_AUTHSU_URL: issuer,
+    PAGES_AUTHSU_PRINCIPAL_NAMESPACE: "user:fixture",
+  };
+  const values = {
+    url: `${issuer}/picture/abc/256`,
+    sprite: "sprite:fox",
+    monogram: "monogram:blue:AB",
+    foreign: "https://elsewhere.example/p.png",
+    script: "javascript:alert(1)",
+    data: "data:image/png;base64,AAAA",
+  };
+  for (const [name, value] of Object.entries(values))
+    await recordAuthsuProfilePicture(db, issuer, `user:fixture:${name}`, value, 10, 100);
+  const found = await authsuProfilePictures(
+    env,
+    Object.keys(values).map((name) => `user:fixture:${name}`),
+  );
+  assert.deepEqual([...found.keys()], ["user:fixture:url"]);
+});

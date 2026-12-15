@@ -353,6 +353,11 @@ export async function membershipRecord(
  * one in the same millisecond keeps whichever is set. Two credentials that
  * close name the same person on the same deployment, so either serves.
  *
+ * `keepCredential` is for a report that came without an exchange, such as an
+ * agent's introspected token: it says nothing about the credential, so the row
+ * keeps the credential and capabilities it holds, whatever the time. Only an
+ * exchange (`credential` null or not, without `keepCredential`) replaces them.
+ *
  * `capabilities` is what the directory advertised with the exchange. It
  * follows the organizations' rule: a later exchange replaces it, and one in
  * the same millisecond that advertised something else leaves nothing
@@ -365,6 +370,7 @@ export async function recordOrganizationMemberships(
   sentAt: number,
   credential: string | null = null,
   capabilities: readonly string[] = [],
+  { keepCredential = false }: { keepCredential?: boolean } = {},
 ): Promise<void> {
   const directory = organizationDirectory(env);
   if (!directory) throw new Error("This deployment's sign-in reports no organizations");
@@ -373,6 +379,7 @@ export async function recordOrganizationMemberships(
     await write(env, principal, directory.provider, organizations, sentAt, {
       credential,
       capabilities: JSON.stringify(knownCapabilities(capabilities)),
+      keepCredential,
     });
   } finally {
     writes++;
@@ -399,7 +406,11 @@ async function write(
   provider: string,
   organizations: readonly { id: string; name: string }[],
   sentAt: number,
-  { credential, capabilities }: { credential: string | null; capabilities: string },
+  {
+    credential,
+    capabilities,
+    keepCredential,
+  }: { credential: string | null; capabilities: string; keepCredential: boolean },
 ) {
   const db = env.DB as PagesD1Database;
   await ready(db);
@@ -417,11 +428,13 @@ async function write(
         ELSE '[]'
       END,
       directory_credential = CASE
+        WHEN ? = 1 THEN ${table}.directory_credential
         WHEN excluded.verified_at_ms > ${table}.verified_at_ms
           THEN excluded.directory_credential
         ELSE COALESCE(excluded.directory_credential, ${table}.directory_credential)
       END,
       capabilities = CASE
+        WHEN ? = 1 THEN ${table}.capabilities
         WHEN excluded.verified_at_ms > ${table}.verified_at_ms THEN excluded.capabilities
         WHEN excluded.capabilities = ${table}.capabilities THEN ${table}.capabilities
         ELSE '[]'
@@ -436,6 +449,8 @@ async function write(
       Math.floor(sentAt),
       typeof credential === "string" && credential ? credential : null,
       capabilities,
+      keepCredential ? 1 : 0,
+      keepCredential ? 1 : 0,
     )
     .run();
   if (provider === "kilo") await writeLegacy(env, principal, stored, sentAt);
