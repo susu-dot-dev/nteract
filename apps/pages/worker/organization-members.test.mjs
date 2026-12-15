@@ -423,6 +423,37 @@ test("the newest exchange's credential is kept, a newer exchange without one cle
   );
 });
 
+test("a report that came without an exchange keeps the credential the person's session holds", async (t) => {
+  const env = kiloEnv(t);
+  resetMembershipCache();
+  const principal = "user:kilo:agent-owner";
+  const at = Date.now();
+  const who = kiloIdentity(principal, at);
+  await recordOrganizationMemberships(env, principal, [acme], at, PROOF, ["member_search"]);
+  // An agent's introspected token names the organization but exchanges
+  // nothing: it must not clear what the browser session sealed.
+  await recordOrganizationMemberships(env, principal, [acme], at + 10, null, [], {
+    keepCredential: true,
+  });
+  assert.deepEqual(await directoryAccess(env, who, at + 10), {
+    credential: PROOF,
+    capabilities: ["member_search"],
+  });
+  // It still carries the organization and its time forward.
+  assert.deepEqual(await membershipRecord(env, principal, at + 10), {
+    organizations: [acme],
+    verifiedAtMs: at + 10,
+  });
+  // And membership it reports still wins: removal from the organization holds.
+  await recordOrganizationMemberships(env, principal, [], at + 20, null, [], {
+    keepCredential: true,
+  });
+  assert.deepEqual((await membershipRecord(env, principal, at + 20)).organizations, []);
+  // A real exchange without one still clears it.
+  await recordOrganizationMemberships(env, principal, [acme], at + 30, null);
+  assert.equal(await directoryCredential(env, who, at + 30), null);
+});
+
 // --- Browser sign-in and the search route ----------------------------------
 
 const origin = "http://127.0.0.1:9479";

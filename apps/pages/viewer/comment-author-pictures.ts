@@ -8,6 +8,7 @@ import {
   normalizeAgentAvatarPath,
 } from "../shared/agent-avatars.ts";
 import { isUnansweredFailure, request } from "./request.ts";
+import { actorPictureKey, setActorProfiles, type ActorProfile } from "./agent-identity.ts";
 
 type CommentAuthorLike = {
   principal?: string;
@@ -20,12 +21,31 @@ type CommentThreadLike = {
   messages?: Array<{ deletedAt?: unknown; author?: CommentAuthorLike | null }>;
 };
 
+/** The most actor ids one request carries; the route takes no more. */
+const MAX_ACTORS = 50;
+
+/** An actor profile from a response, or null. The host has already limited the
+ * picture to an `https:` URL on authsu's origin. */
+const actorProfile = (value: unknown): ActorProfile | null =>
+  isMap(value) && typeof value.name === "string" && value.name
+    ? {
+        name: value.name,
+        picture:
+          typeof value.picture === "string" && /^https?:\/\//u.test(value.picture)
+            ? value.picture
+            : null,
+      }
+    : null;
+
 function visibleTargets(threads: CommentThreadLike[], reader: string | undefined) {
   const principals = new Set<string>();
+  const actors = new Set<string>();
   const agents = new Map<string, { principal: string; agent: string }>();
   for (const thread of threads) {
     for (const { author, deletedAt } of thread.messages ?? []) {
       if (deletedAt || !author?.principal) continue;
+      const actorId = author.actor?.id;
+      if (typeof actorId === "string" && actorId && actorId.length <= 256) actors.add(actorId);
       if (!isAgentAuthor(author)) {
         if (author.principal !== reader) principals.add(author.principal);
       } else if (!author.actor?.id) {
@@ -44,8 +64,14 @@ function visibleTargets(threads: CommentThreadLike[], reader: string | undefined
   const sortedAgents = [...agents.entries()]
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([, pair]) => pair);
-  return JSON.stringify({ principals: sortedPrincipals, agents: sortedAgents });
+  return JSON.stringify({
+    principals: sortedPrincipals,
+    agents: sortedAgents,
+    actors: [...actors].sort(),
+  });
 }
+
+const NO_TARGETS = '{"principals":[],"agents":[],"actors":[]}';
 
 /**
  * The open Page and this reader own the lookup. Nothing is stored in the replica.
@@ -56,7 +82,7 @@ export function useCommentAuthorPictures(
   threads: CommentThreadLike[],
 ) {
   const targets = useMemo(
-    () => (pageId && reader ? visibleTargets(threads, reader) : '{"principals":[],"agents":[]}'),
+    () => (pageId && reader ? visibleTargets(threads, reader) : NO_TARGETS),
     [pageId, reader, threads],
   );
   const [result, setResult] = useState(
@@ -64,29 +90,32 @@ export function useCommentAuthorPictures(
   );
   useEffect(() => {
     setResult(null);
-    if (!pageId || !reader || targets === '{"principals":[],"agents":[]}') return;
+    if (!pageId || !reader || targets === NO_TARGETS) return;
     const endpoint = `/api/pages/${encodeURIComponent(pageId)}/comment-author-pictures`;
     const scope = { pageId, reader };
     const controller = new AbortController();
-    const { principals, agents } = JSON.parse(targets) as {
+    const { principals, agents, actors } = JSON.parse(targets) as {
       principals: string[];
       agents: Array<{ principal: string; agent: string }>;
+      actors: string[];
     };
     const pictures = new Map<string, string>();
     let offset = 0;
-    const total = Math.max(principals.length, agents.length);
+    const total = Math.max(principals.length, agents.length, actors.length);
     async function load() {
       window.removeEventListener("online", resume);
       window.removeEventListener("focus", resume);
       while (offset < total && !controller.signal.aborted) {
         const pBatch = principals.slice(offset, offset + 50);
         const aBatch = agents.slice(offset, offset + 50);
+        const actorBatch = actors.slice(offset, offset + MAX_ACTORS);
         const response = await request(endpoint, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             principals: pBatch,
             ...(aBatch.length && { agents: aBatch }),
+            ...(actorBatch.length && { actors: actorBatch }),
           }),
           signal: controller.signal,
         });
@@ -101,6 +130,17 @@ export function useCommentAuthorPictures(
             const url = key ? normalizeAgentAvatarPath(response.agentPictures[key]) : null;
             if (key && url) pictures.set(key, url);
           }
+        }
+        if (isMap(response) && isMap(response.actors)) {
+          const next = new Map<string, ActorProfile>();
+          for (const id of actorBatch) {
+            const profile = actorProfile(response.actors[id]);
+            if (profile) {
+              next.set(id, profile);
+              if (profile.picture) pictures.set(actorPictureKey(id), profile.picture);
+            }
+          }
+          if (!controller.signal.aborted) setActorProfiles(next);
         }
         offset += 50;
         if (!controller.signal.aborted) setResult({ ...scope, pictures: new Map(pictures) });

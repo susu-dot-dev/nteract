@@ -2,6 +2,7 @@ import { readServerAccountEmail } from "@nteract/session";
 import { type AccountLink, accountLinks } from "../shared/account-links.ts";
 import { identityProvider } from "../identity-provider.ts";
 import { authsuIssuer } from "./authsu-config.ts";
+import { withLiveOrganizationNames } from "./authsu-reader.ts";
 import { recordOidcEvent } from "./auth-events.ts";
 import { rememberedServerAppSession } from "./session-memo.ts";
 
@@ -69,8 +70,14 @@ export async function browserAccountMenu(
   identity: BrowserAccountIdentity,
 ): Promise<BrowserAccountMenuResult> {
   if (identity.credentialKind !== "oidc") return {};
-  // The exchange uses the id as a placeholder for an unnamed organization.
-  const names = (identity.organizations ?? [])
+  // The exchange uses the id as a placeholder for an unnamed organization. On
+  // authsu the name is read live; the stored text is only the fallback.
+  const named = await withLiveOrganizationNames(
+    env,
+    identity as PagesIdentity,
+    [...(identity.organizations ?? [])] as Array<PagesOrganizationLease & { name: string }>,
+  );
+  const names = named
     .filter(
       (org): org is PagesOrganizationLease & { name: string } =>
         typeof org.name === "string" && org.name !== org.id && !org.name.includes("@"),

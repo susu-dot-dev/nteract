@@ -81,8 +81,12 @@ export const AUTHSU_APP_CLIENT_ID = "app.susu.dev";
 
 const GRANT_TOKEN_EXCHANGE = "urn:ietf:params:oauth:grant-type:token-exchange";
 const TOKEN_TYPE_ACCESS = "urn:ietf:params:oauth:token-type:access_token";
-/** What the one exchange Pages makes asks for, and all authsu will issue. */
-export const EXCHANGE_SCOPE = "org:read directory:read";
+/** What the one exchange Pages makes asks for, and all authsu will issue
+ * (`internal/oauth/exchange.go` in authsu): the reads Pages shows (`org:read`,
+ * `directory:read`, `agent:read`, `profile:read`) and the writes it forwards
+ * (`agent:update`, `profile:update`, `sandbox:revoke`). */
+export const EXCHANGE_SCOPE =
+  "org:read directory:read agent:read agent:update profile:read profile:update sandbox:revoke";
 const EXCHANGE_SCOPES = new Set(EXCHANGE_SCOPE.split(" "));
 const MIN_CLIENT_SECRET_LENGTH = 32;
 const MAX_CLIENT_SECRET_LENGTH = 256;

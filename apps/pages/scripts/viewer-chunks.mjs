@@ -217,8 +217,12 @@ const BODY_SEARCH_ENTRY_INPUT = /(?:^|\/)viewer\/body-search-chunk\.ts$/;
  * search, Inbox, NextWaiting, StarterCards, TrashView, AccountDialogs,
  * PagePicker, and off-happy-path StateScreens all load dynamically. Raise the
  * ceiling only in a change that says why.
+ *
+ * Raised from 584,000 to 585,000 for authsu agent names: the comment author
+ * lookup (comment-author-pictures.ts) now also asks for verified agents' ids,
+ * and bylines read their names from one small table (agent-identity.ts).
  */
-export const CRITICAL_PATH_CEILING = 584_000;
+export const CRITICAL_PATH_CEILING = 585_000;
 
 /**
  * The home route's critical path, checked: the files (app.js and its static

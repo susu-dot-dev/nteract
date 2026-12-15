@@ -1021,8 +1021,11 @@ wrangler secret put PAGES_AUTHSU_CLIENT_SECRET
 At each sign-in and each session renewal Pages posts to `<issuer>/oauth/token`
 with `grant_type=urn:ietf:params:oauth:grant-type:token-exchange`, the access
 token that code or refresh response just returned as the `subject_token`, the
-issuer origin as the `audience`, and `scope=org:read directory:read`. It
-authenticates with HTTP Basic only: the client id `app.susu.dev` (authsu's name
+issuer origin as the `audience`, and the seven scopes `org:read
+directory:read agent:read agent:update profile:read profile:update
+sandbox:revoke`. Pages reads people, agents and the organization with the first
+four (and `profile:read`), and forwards edits with the three write scopes; it
+uses none of them for anything else. It authenticates with HTTP Basic only: the client id `app.susu.dev` (authsu's name
 for the app, not the Pages client document URL) and the secret, each
 form-urlencoded and then base64 encoded. It sends no `client_secret` or
 `client_assertion` parameter. The token authsu issues lasts five minutes and has
@@ -1052,6 +1055,42 @@ A session without one keeps authsu's 15-minute proof. If the exchange fails
 at a renewal, the session and the organization evidence still renew; only the
 credential is missing, and member search is unavailable until the next
 renewal obtains one.
+
+#### authsu names, pictures and membership
+
+authsu owns a person's, an agent's and an organization's name and picture.
+Pages stores none of them as a source of truth. Every display reads them through
+one path in the Worker (`worker/authsu-profiles.ts`) that asks authsu by id with
+the exchanged token, keeps the answer in memory for 5 minutes, retries once on
+a transient failure, and then shows the last known value or the plain fallback
+(initials, "Agent 019e2a", or the name stored with a grant). A write goes to
+authsu first (`worker/authsu-writes.ts`) and then drops the cached entry; Pages
+never writes its own copy first. The table is per isolate, bounded to 1,000
+entries and six fetches at once, and holds names and picture URLs, never a
+token. An agent's entry is keyed to its owner, because authsu shows an agent
+only to its owner.
+
+- **Pictures** are used only as an `https://` URL on the issuer's origin. A
+  `sprite:` or `monogram:` value is no picture, and the viewer draws initials.
+- **Comments** name a verified agent by the id the Page host recorded. The
+  comment-pictures route resolves only ids that wrote a visible message in that
+  Page, through the reader's own token.
+- **Organization name** comes from `GET /api/org/{id}`. A Page or Project share
+  stores no name for an authsu organization; a share made earlier holds the old
+  placeholder, which is shown only when authsu cannot answer.
+- **Share lists** overlay each colleague's current name and picture from the
+  directory. The name stored when someone was picked is the fallback for a
+  person authsu no longer shows the reader.
+- **Membership** is re-checked on every browser renewal and every agent call.
+  Pages trusts what authsu last said for 5 minutes plus a 15-minute grace for
+  authsu being unreachable, then stops (previously 8 hours). The grace is
+  Pages' own bound, not one set by the product owner; change
+  `AUTHSU_MEMBERSHIP_GRACE_SECONDS` to tune it. This changes link access by
+  organization: a person removed in authsu loses it within the renewal
+  interval, not hours later.
+- **Agent profiles.** On an authsu deployment Pages' own agent profile system
+  (`worker/agent-profiles.ts`) is off; authsu owns an agent's name and picture.
+  Kilo and local deployments keep it.
 
 #### authsu OAuth resource server
 

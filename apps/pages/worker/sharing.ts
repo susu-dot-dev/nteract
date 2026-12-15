@@ -6,7 +6,12 @@ import { domainViewRole } from "./authz.ts";
 import { inviteEmail } from "./invite-email.ts";
 import { fingerprint, operationKey } from "./mutations.ts";
 import { companyDomainProof, companyViewDomains, configuredDomainView } from "./domain-access.ts";
-import { organizationLeases, organizationProof } from "./organization-memberships.ts";
+import { authsuOrganizationName, withLiveOrganizationNames } from "./authsu-reader.ts";
+import {
+  organizationDirectory,
+  organizationLeases,
+  organizationProof,
+} from "./organization-memberships.ts";
 import { configuredOrganizationAccess } from "./organization-access.ts";
 import { memberSearchAvailable } from "./organization-members.ts";
 
@@ -75,10 +80,28 @@ export async function organizationSharing(
   env: PagesEnv,
   now: number = Date.now(),
 ) {
-  const organizationOptions = (await organizationLeases(env, identity, now)).map(
-    ({ id, name }: { id: string; name: string }) => ({ id, name }),
+  const organizationOptions = await withLiveOrganizationNames(
+    env,
+    identity,
+    (await organizationLeases(env, identity, now)).map(
+      ({ id, name }: { id: string; name: string }) => ({
+        id,
+        name,
+      }),
+    ),
   );
-  const organization = configuredOrganizationAccess(metadata, env);
+  const stored = configuredOrganizationAccess(metadata, env);
+  // The name on the grant is only a fallback: authsu's current one wins, so a
+  // renamed organization shows its new name on shares made before the rename.
+  const organization = stored
+    ? {
+        ...stored,
+        name:
+          organizationOptions.find(({ id }: { id: string }) => id === stored.id)?.name ??
+          (await authsuOrganizationName(env, identity, stored.id)) ??
+          stored.name,
+      }
+    : null;
   const proof = (await organizationProof(
     env,
     identity,
@@ -386,7 +409,12 @@ async function organizationGrant(
       "organization_proof_required",
     );
   }
-  return { id, name: lease.name, namespace: lease.namespace, role: args.role };
+  // authsu owns an organization's name and changes it without telling Pages,
+  // so a grant for one keeps none: it is read live at display time
+  // (`organizationSharing`). Other directories name no live source, so their
+  // grant keeps the name the owner chose.
+  const name = organizationDirectory(env)?.provider === "authsu" ? "" : lease.name;
+  return { id, name, namespace: lease.namespace, role: args.role };
 }
 
 /**

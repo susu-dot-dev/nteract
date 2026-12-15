@@ -5,7 +5,7 @@ import * as A from "@automerge/automerge/slim";
 import { isAgentAuthor } from "../model/comment-actor.ts";
 import { orderedBlockIds } from "../model/order.ts";
 import { markerParents } from "../model/richtext-format.ts";
-import { actorIdOf, agentDisplayName } from "./agent-identity.ts";
+import { actorIdOf, actorName } from "./agent-identity.ts";
 import { presenceColor } from "./presence-color.ts";
 
 export type CommentAuthor =
@@ -157,7 +157,7 @@ export function attribution(author: CommentAuthor): CommentAttribution {
   const actor = actorIdOf(author);
   const driver = actor ? "" : author?.driver?.trim() || "";
   const agent = Boolean(actor) || isAgentAuthor(author);
-  const agentName = actor ? agentDisplayName(actor) : agent ? label(author?.agent?.name) : null;
+  const agentName = actor ? actorName(actor) : agent ? label(author?.agent?.name) : null;
   const model = actor || !agent ? null : label(author?.agent?.model);
   const icon = actor || !agent ? null : label(author?.agent?.icon);
   const name = agentName ?? (agent ? driver : person);

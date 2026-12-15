@@ -1,7 +1,7 @@
 // The avatar and the ticking clock every comment byline shares, the panel's
 // and the inbox's. It imports no editor code, so the inbox chunk, which
 // /inbox loads from the shell, stays free of it.
-import { useContext, useEffect, useState } from "react";
+import { useContext, useEffect, useState, useSyncExternalStore } from "react";
 import {
   agentPictureKey,
   agentProfileLabel,
@@ -17,6 +17,11 @@ import {
 } from "./AgentMark.tsx";
 import { CommentAuthorPictures, ProfilePicture, ViewerProfile } from "./ProfilePicture.tsx";
 import { attribution, modelNote } from "./comment-thread-display.ts";
+import {
+  actorPictureKey,
+  actorProfilesSnapshot,
+  subscribeActorProfiles,
+} from "./agent-identity.ts";
 
 export type CommentAuthor = {
   principal?: string;
@@ -97,6 +102,8 @@ export function Avatar({ author, size = 24 }: { author?: CommentAuthor | null; s
         : undefined;
 
   const [failedAgentAvatar, setFailedAgentAvatar] = useState<string | null>(null);
+  // `attribution` reads authsu's name for a verified agent: redraw when it arrives.
+  useSyncExternalStore(subscribeActorProfiles, actorProfilesSnapshot, actorProfilesSnapshot);
   const who: CommentAttribution = attribution(author);
   const agentLookupLabel =
     who.agent && !author?.actor?.id && author?.principal
@@ -106,7 +113,18 @@ export function Avatar({ author, size = 24 }: { author?: CommentAuthor | null; s
     agentLookupLabel && author?.principal
       ? agentPictureKey(author.principal, agentLookupLabel)
       : null;
-  const rawAgentAvatar = agentKey ? normalizeAgentAvatarPath(pictures?.get(agentKey)) : null;
+  // A verified agent's picture is the URL authsu gave, never a Pages-owned
+  // avatar path: authsu owns its name and picture.
+  const verifiedActor = author?.actor?.id;
+  const actorPicture =
+    typeof verifiedActor === "string"
+      ? (pictures?.get(actorPictureKey(verifiedActor)) ?? null)
+      : null;
+  const rawAgentAvatar = actorPicture
+    ? actorPicture
+    : agentKey
+      ? normalizeAgentAvatarPath(pictures?.get(agentKey))
+      : null;
   const agentAvatar =
     rawAgentAvatar && rawAgentAvatar !== failedAgentAvatar ? rawAgentAvatar : null;
   const fallbackIcon = who.agent ? agentIconFor(who.icon) : null;

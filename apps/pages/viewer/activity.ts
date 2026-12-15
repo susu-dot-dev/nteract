@@ -14,7 +14,7 @@ import { AGENT_PRESENCE, STATES } from "../model/agent-presence.ts";
 import { normalizeIconName } from "../model/icon-catalog.ts";
 import { normalizeAgentAvatarPath } from "../shared/agent-avatars.ts";
 import { monotonicNow } from "./monotonic.ts";
-import { actorIdOf, agentDisplayName } from "./agent-identity.ts";
+import { actorIdOf, actorName, agentDisplayName } from "./agent-identity.ts";
 
 export { actorIdOf, agentDisplayName } from "./agent-identity.ts";
 
@@ -437,7 +437,7 @@ export function activityIdentity(
   const driver = identity?.driver?.trim();
   const actor = typeof identity?.actor === "string" ? identity.actor || null : actorIdOf(identity);
   if (actor) {
-    const agentName = agentDisplayName(actor);
+    const agentName = actorName(actor);
     return {
       name,
       driver,
@@ -600,7 +600,7 @@ function commentActorLabel(item: ActivityThreadItem): string {
   // Always derive the displayed principal from host-verified actor or
   // authenticated account displayName, paired with the delegated driver when
   // distinct from the generic API label.
-  if (item.actor) return agentDisplayName(item.actor);
+  if (item.actor) return actorName(item.actor);
   const info = activityIdentity(item);
   if (info.delegated && info.driver && info.driver !== "API")
     return `${info.name} · ${info.driver}`;
