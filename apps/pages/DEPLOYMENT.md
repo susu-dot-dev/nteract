@@ -37,6 +37,7 @@ state, find out which kind it is.
 | Normative, in a Durable Object | `comment_inbox_pages`, `comment_inbox_reads` and `comment_inbox_state` in a Catalog object's SQLite; `host/comment-inbox-push` in a Page host | The revisions and tombstones each inbox fences on, the read marks, the arrival counter, and each Page host's push revision and record of whose inbox holds its threads. Written while the inbox is on, the default | Backup only. Read marks have no other copy, and an inbox refuses a lower revision |
 | Normative, in a Durable Object | `host/render-link/<jti>` in a Page host | The render links spent on the Page that have not expired, so each opens once. Written only while `PAGES_RENDER_LINKS` is `true` | Backup only. Losing a record lets its link open again until it expires, ten minutes at most |
 | Normative, in D1 only | `pages_quota_rules`, `pages_organization_memberships`, `pages_project_invitations`, and the session and `pages_oauth_*` tables | Quota overrides, organization evidence, invitations, sign-in sessions and OAuth grants | Backup. Sessions, grants and memberships also renew when the person signs in again; deleting session or grant rows signs people out or revokes agents |
+| Normative, in D1 only | `authsu_user_grants` | Each authsu person's one grant: the sealed refresh and access tokens, a generation counter, the refresh lease and the cached authsu API token. Only on authsu deployments | Backup. Nothing can rebuild a row. Deleting one ends that person's sessions at their next renewal and member search until they sign in again |
 
 For the first two rows the Durable Object is the source of truth and D1 is kept
 in sync with it as a projection; D1 chooses listing candidates and never grants
@@ -904,7 +905,7 @@ authsu is a standard OAuth 2.1 and OpenID Connect provider. For sign-in, Pages
 is a public client of [authsu](https://github.com/susu-dot-dev/authsu): it
 identifies itself by the URL of its client metadata document and holds no
 secret. The organization directory uses a second, confidential identity, the
-app client, through [token exchange](#authsu-passkey-sign-in) below.
+app client, through [token exchange](#authsu-directory-token-exchange) below.
 People register a passkey and sign in on the issuer's frontend. Pages opens its
 own browser session after the authorization code exchange. MCP clients connect
 to the Pages OAuth server at the Pages origin and receive a Pages token for
@@ -962,6 +963,38 @@ live grant for the same account, client, and resource. If the newer grant is
 exchanged first, the older tab can show **Sign-in didn't finish**. That
 response does not sign the newer tab out.
 
+#### authsu grants and sessions
+
+Pages keeps two separate relationships with authsu:
+
+- **One grant per person.** The authorization code exchange stores the
+  person's refresh token, and the access token it came with, in the D1 table
+  `authsu_user_grants`, sealed with the [session key](#session-key-rotation).
+  The table is normative in D1: it is the only copy, no Durable Object stands
+  behind it, and nothing can rebuild a row. Signing in again replaces the
+  person's row, because authsu has already superseded the older grant for the
+  same account, client and resource. Lose a row and that person signs in
+  again; their other data is untouched.
+- **Many sessions per person.** A browser session is Pages' own cookie and
+  holds no authsu token. Renewing it (about every 15 minutes) asks the
+  person's grant for a live access token and ends the session if authsu has
+  ended the grant. Any number of browsers renew from the same grant, so
+  signing in on a second browser does not sign out the first.
+
+authsu rotates the refresh token every time it is used and accepts it once, so
+Pages refreshes the grant under a 30-second lease kept in the row. A request
+that finds the lease held waits up to five seconds for the holder's result
+instead of spending the token again; a holder that dies is taken over when its
+lease lapses. If authsu answers `invalid_grant` (a revoked agent or account),
+Pages deletes the row and every session of that person ends at its next
+renewal. If authsu is only unreachable, the row stays and the request retries.
+
+Signing out, or **Sign out everywhere**, ends Pages sessions only. The grant
+stays, because it belongs to the person and not to a browser: member search for
+their agents keeps working, and the next sign-in replaces it. Sessions created
+before this change still carry their own refresh token. The first renewal adopts
+it as the person's grant if none exists, and the renewed session drops it.
+
 Configure the issuer and its passkey UI as well:
 
 1. In authsu, set `API_ORIGIN` to the issuer URL and `UI_ORIGIN` to the origin
@@ -1018,40 +1051,37 @@ config-set-app-client-secret` generates one and prints it once):
 wrangler secret put PAGES_AUTHSU_CLIENT_SECRET
 ```
 
-At each sign-in and each session renewal Pages posts to `<issuer>/oauth/token`
-with `grant_type=urn:ietf:params:oauth:grant-type:token-exchange`, the access
-token that code or refresh response just returned as the `subject_token`, the
-issuer origin as the `audience`, and `scope=org:read directory:read`. It
-authenticates with HTTP Basic only: the client id `app.susu.dev` (authsu's name
-for the app, not the Pages client document URL) and the secret, each
-form-urlencoded and then base64 encoded. It sends no `client_secret` or
-`client_assertion` parameter. The token authsu issues lasts five minutes and has
-no refresh token. Pages seals it for the account and organization and keeps
-neither the user's access token nor the exchanged one in the clear.
+When a search needs it, Pages posts to `<issuer>/oauth/token`
+with `grant_type=urn:ietf:params:oauth:grant-type:token-exchange`, the person's
+grant access token (refreshed first if it is stale, see
+[authsu grants and sessions](#authsu-grants-and-sessions)) as the
+`subject_token`, the issuer origin as the `audience`, and
+`scope=org:read directory:read`. It authenticates with HTTP Basic only: the
+client id `app.susu.dev` (authsu's name for the app, not the Pages client
+document URL) and the secret, each form-urlencoded and then base64 encoded. It
+sends no `client_secret` or `client_assertion` parameter. The token authsu
+issues lasts five minutes and has no refresh token. Pages caches it sealed in
+the person's grant row for as long as it has more than 30 seconds left, and
+discards it when the grant is refreshed or replaced, or when the directory
+answers 401 or 403. Sign-in makes no exchange.
+
+Because the exchange starts from the stored grant, member search does not
+depend on a browser session renewing: an agent's request an hour after the last
+browser renewal can still search. The credential kept in the organization
+evidence is only the constant marker `authsu-grant:v1`, meaning "member search
+is available for this person"; it is not a secret and no token is kept there.
 
 Without the secret, or with one that is not 32 to 256 visible ASCII characters,
-Pages sends no exchange and the directory is off. A wrong or rotated secret is
-answered `invalid_client`, and an issuer without the secret configured answers
-503. In every case people still sign in, sessions still renew and **Link
-access** by organization stays available; only the member search in the **Share**
-menu is unavailable, until the next renewal after the secret is right. After
-rotating `APP_CLIENT_SECRET` in authsu, set the same value here; until then
-the exchange is refused and member search is unavailable. Each time Pages
-ends up with no credential it logs a `pages.authsu.directory_credential` line
-naming the state and nothing else: `refused`, `unavailable`, or `disabled`
-with `reason: "client_secret_unusable"` for a secret that is set but
-malformed. An unset or empty secret logs nothing.
-
-The exchanged token is the only directory credential, it lasts five minutes,
-and Pages does not keep the user's access token to exchange it again. The
-session's renewal is the only point where a fresh access token exists, so that
-is where Pages exchanges again. To keep a credential from lapsing before that,
-a session that holds one has a proof of at most five minutes, and the browser
-renews it a couple of minutes before it ends, which replaces the credential.
-A session without one keeps authsu's 15-minute proof. If the exchange fails
-at a renewal, the session and the organization evidence still renew; only the
-credential is missing, and member search is unavailable until the next
-renewal obtains one.
+Pages makes no exchange and the record offers no member search. A wrong or
+rotated secret is answered `invalid_client`, and an issuer without the secret
+configured answers 503. In every case people still sign in, sessions still
+renew and **Link access** by organization stays available; only the member
+search in the **Share** menu fails until the secret is right. After rotating
+`APP_CLIENT_SECRET` in authsu, set the same value here. A set but malformed
+secret logs a `pages.authsu.directory_credential` line with `state: "disabled"`
+and `reason: "client_secret_unusable"` each time an organization is recorded
+(sign-in, renewal, agent request), and nothing else. An unset or empty secret
+logs nothing.
 
 #### authsu OAuth resource server
 
@@ -1704,7 +1734,8 @@ deployment setting, not a structural field of the release package.
 
 ## Session key rotation
 
-One session key signs server session ids, seals refresh tokens and login
+One session key signs server session ids, seals refresh tokens (an authsu
+person's grant included) and login
 transactions, signs email and domain proofs, and seals listing cursors. It
 lives in one of two Worker variables:
 
@@ -1745,6 +1776,11 @@ use:
   row keeps the id its key derived until it expires, so the Worker looks a
   cookie up under every key and doesn't move rows to the new key. Refresh
   reseals a row's refresh token under the active key.
+- **30 days** on authsu deployments, for `authsu_user_grants`: each refresh of
+  a person's grant reseals it under the active key, and authsu's refresh token
+  is good for 30 days from its last use. A grant sealed under a retired key
+  can't be opened and reads as no grant: that person's sessions end at their
+  next renewal and they sign in again.
 
 Cookies, proofs and cursors signed by the active key are all shorter-lived.
 A rotation also changes notebook-cloud's `account_key` once, which only resets

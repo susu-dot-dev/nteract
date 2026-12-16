@@ -16,16 +16,22 @@
  * Pages names its own origin as the RFC 8707 `resource` on the authorize
  * request and on the code and refresh exchanges, and asks only for scopes the
  * app resource defines (authsu-config.ts). authsu binds the grant to that
- * resource, so a token for it is of no use at authsu's own API. For the
- * organization directory, Pages trades the access token each code or refresh
- * response brings for a five-minute token for authsu's API (RFC 8693, as the
- * app client with `PAGES_AUTHSU_CLIENT_SECRET`; authsu-directory.ts) and seals
- * that. The user's access token is used once and not kept.
+ * resource, so a token for it is of no use at authsu's own API.
  *
- * Pages seals the refresh token in the session row. The session renews by
- * exchanging the refresh token; authsu rotates it on every exchange, so a
- * renewal whose answer was lost can't be repeated, and authsu ending the grant
- * (a revoked Pages agent or account) ends the session here at its next renewal.
+ * The grant is the person's, not the browser session's. At the code exchange
+ * the callback stores the refresh token in `authsu_user_grants`
+ * (authsu-grant.ts), replacing any earlier grant: authsu has already
+ * superseded it. The Pages session bundle holds no authsu token. Renewing a
+ * session asks the grant for a live access token, which refreshes it under a
+ * lease when it is stale, so any number of browsers renew from one grant and
+ * the refresh token, which authsu rotates on every use, is spent once.
+ * Signing out of Pages ends only the Pages session. authsu ending the grant (a
+ * revoked Pages agent or account) ends every session of that person at its
+ * next renewal.
+ *
+ * For the organization directory, member search takes the five-minute token
+ * for authsu's API from the same grant when it needs one (RFC 8693;
+ * authsu-directory.ts), not at sign-in.
  *
  * authsu reports an address but doesn't verify it, so the identity carries
  * the address without a verification proof (authsu-config.ts). */
@@ -33,9 +39,7 @@ import {
   assertOidcSigningAlgorithmsSupported,
   createServerSession,
   issuerProfilePicture,
-  evictOidcMetadata,
   parseOidcSigningAlgorithms,
-  loadOidcMetadata,
   ServerSessionGrantRejected,
   verifyOidcIdTokenClaims,
   cookieValue,
@@ -55,22 +59,27 @@ import {
   AUTHSU_SCOPE,
   authsuClientDocument,
   authsuIdentity,
+  authsuPrincipal,
   authsuSignIn,
 } from "./authsu-config.ts";
 import {
-  authsuFetch,
-  discardBody,
-  readLimited,
+  authsuEndpoints,
+  tokenExchange,
+  AuthsuGrantRefused,
   AuthsuUnavailable,
   AuthsuProtocolError,
 } from "./authsu-http.ts";
+import {
+  AuthsuGrantMissing,
+  AuthsuGrantRevoked,
+  clientBindingOf,
+  grantAccessToken,
+  adoptGrant,
+  storeGrant,
+} from "./authsu-grant.ts";
 import { html } from "./oauth.ts";
 import { safeReturnTo } from "./http-safety.ts";
-import {
-  AUTHSU_ORGANIZATION_CLAIM,
-  authsuOrganizationId,
-  exchangeDirectoryCredential,
-} from "./authsu-directory.ts";
+import { AUTHSU_ORGANIZATION_CLAIM, authsuOrganizationId } from "./authsu-directory.ts";
 import {
   organizationDirectory,
   recordOrganizationMemberships,
@@ -86,7 +95,7 @@ export type ServerSessionProvider = import("@nteract/session").ServerSessionProv
 export type AuthsuSignInConfig = import("./authsu-config.ts").AuthsuSignInConfig;
 export type AuthsuClaims = import("./authsu-config.ts").AuthsuClaims;
 export type BatchD1Database = PagesD1Database & { batch: NonNullable<PagesD1Database["batch"]> };
-export type ClientBinding = { clientId: string; resource: string; namespace: string };
+export type ClientBinding = import("./authsu-grant.ts").ClientBinding;
 export type AuthsuLoginTransaction = {
   issuer: string;
   client: ClientBinding;
@@ -94,14 +103,7 @@ export type AuthsuLoginTransaction = {
   nonce: string;
   returnTo: string;
 };
-export type AuthsuTokenResponse = {
-  access_token: string;
-  token_type: string;
-  expires_in: number;
-  refresh_token: string;
-  id_token?: string;
-  scope?: string;
-};
+export type AuthsuTokenResponse = import("./authsu-http.ts").AuthsuTokenResponse;
 export type LoginTransactionRow = {
   binding_hash: string;
   sealed: string;
@@ -170,9 +172,6 @@ export async function deleteExpiredAuthsuLoginTransactions(
   return typeof changes === "number" ? changes : 0;
 }
 
-/** authsu refused the code or the refresh token: the grant is over. */
-class AuthsuGrantRefused extends Error {}
-
 const noStore = (response: Response): Response => {
   response.headers.set("Cache-Control", "no-store");
   return response;
@@ -181,9 +180,7 @@ const noStore = (response: Response): Response => {
 // The public client, resource, and principal namespace together determine which
 // Pages account a grant may renew. Store them inside the sealed record.
 
-function clientBinding(config: AuthsuSignInConfig): ClientBinding {
-  return { clientId: config.clientId, resource: config.resource, namespace: config.namespace };
-}
+const clientBinding = clientBindingOf;
 
 function sameClient(binding: unknown, config: AuthsuSignInConfig): boolean {
   if (!binding || typeof binding !== "object") return false;
@@ -212,141 +209,6 @@ const bindingCookie = (name: string, value: string, maxAge: number): string =>
   `${name}=${value}; Path=/; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Lax`;
 
 const transactionCookie = (stateHash: string): string => `${LEGACY_BINDING_COOKIE}_${stateHash}`;
-
-/**
- * authsu's authorize and token endpoints, from its discovery document. Both
- * must be on the issuer's own origin. Uses `@nteract/session`'s isolate-wide
- * settled discovery cache when fetching with the default `fetch`.
- */
-export async function authsuEndpoints(
-  config: Pick<AuthsuSignInConfig, "issuer">,
-  fetcher: typeof fetch = fetch,
-): Promise<{ authorization: string; token: string }> {
-  let document: Record<string, unknown> | null;
-  let cached = false;
-  if (fetcher === fetch) {
-    try {
-      document = (await loadOidcMetadata(config.issuer)) as unknown as Record<string, unknown>;
-      cached = true;
-    } catch (error) {
-      // Matches the AuthError message contract thrown by `@nteract/session`'s loadOidcMetadata.
-      const message = error instanceof Error ? error.message : "";
-      const status = /^OIDC discovery fetch failed: (\d+)$/.exec(message)?.[1];
-      if (status) {
-        const code = Number(status);
-        if (code === 429 || code >= 500) throw new AuthsuUnavailable(code);
-        throw new AuthsuProtocolError();
-      }
-      if (
-        /^OIDC discovery document is invalid$/.test(message) ||
-        /^OIDC discovery issuer is invalid$/.test(message)
-      )
-        throw new AuthsuProtocolError();
-      throw new AuthsuUnavailable();
-    }
-  } else {
-    const response = await authsuFetch(
-      fetcher,
-      `${config.issuer}/.well-known/openid-configuration`,
-    );
-    if (response.status === 429 || response.status >= 500) {
-      await discardBody(response);
-      throw new AuthsuUnavailable(response.status);
-    }
-    if (!response.ok) {
-      await discardBody(response);
-      throw new AuthsuProtocolError();
-    }
-    try {
-      const parsed = JSON.parse(await readLimited(response));
-      document = parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
-    } catch (error) {
-      if (error instanceof AuthsuUnavailable) throw error;
-      throw new AuthsuProtocolError();
-    }
-  }
-
-  const fail = (): never => {
-    if (cached)
-      evictOidcMetadata(
-        config.issuer,
-        document as unknown as Parameters<typeof evictOidcMetadata>[1],
-      );
-    throw new AuthsuProtocolError();
-  };
-
-  const endpoint = (name: string): string => {
-    const raw = document?.[name];
-    if (typeof raw !== "string") return fail();
-    let url;
-    try {
-      url = new URL(raw);
-    } catch {
-      return fail();
-    }
-    if (url.origin !== config.issuer || url.username || url.password || url.hash) return fail();
-    return url.href;
-  };
-  if (document?.issuer !== config.issuer) fail();
-  return {
-    authorization: endpoint("authorization_endpoint"),
-    token: endpoint("token_endpoint"),
-  };
-}
-
-/**
- * Posts a grant to authsu's token endpoint and returns its answer, or throws
- * what the failure means: `AuthsuGrantRefused` for `invalid_grant` (the code
- * or refresh token is over), `AuthsuUnavailable` for a failure signing in
- * again may clear, and `AuthsuProtocolError` for anything else.
- */
-async function exchange(
-  fetcher: typeof fetch,
-  endpoint: string,
-  params: URLSearchParams,
-): Promise<AuthsuTokenResponse> {
-  const response = await authsuFetch(fetcher, endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: params,
-  });
-  if (response.status === 429 || response.status >= 500) {
-    await discardBody(response);
-    throw new AuthsuUnavailable(response.status);
-  }
-
-  let value: Record<string, unknown> | null;
-  try {
-    const parsed = JSON.parse(await readLimited(response));
-    value = parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
-  } catch (error) {
-    if (error instanceof AuthsuUnavailable) throw error;
-    throw new AuthsuProtocolError();
-  }
-  if (!response.ok) {
-    if (value?.error === "invalid_grant") throw new AuthsuGrantRefused();
-    // invalid_target and invalid_scope mean Pages asked for the wrong audience
-    // or scope: a deployment fault that signing in again cannot clear.
-    throw new AuthsuProtocolError();
-  }
-  if (
-    !value ||
-    typeof value.access_token !== "string" ||
-    String(value.token_type).toLowerCase() !== "bearer" ||
-    typeof value.expires_in !== "number" ||
-    !Number.isSafeInteger(value.expires_in) ||
-    value.expires_in <= 0 ||
-    (value.id_token !== undefined && (typeof value.id_token !== "string" || !value.id_token.trim()))
-  )
-    throw new AuthsuProtocolError();
-  // authsu rotates on every successful exchange. After a refresh the old
-  // credential is spent, even if a malformed success omits its replacement.
-  if (typeof value.refresh_token !== "string" || !value.refresh_token.trim()) {
-    if (params.get("grant_type") === "refresh_token") throw new AuthsuGrantRefused();
-    throw new AuthsuProtocolError();
-  }
-  return value as AuthsuTokenResponse;
-}
 
 /**
  * `GET /api/auth/login`: stores the transaction under a new `state` and sends
@@ -531,8 +393,8 @@ async function rememberPicture(
 
 /**
  * Records the organization authsu named for an introspected access token
- * (without exchanging for a directory credential, which only browser sign-in
- * holds).
+ * (an agent's request), with the same directory marker a sign-in writes, so an
+ * agent call never clears the person's member search.
  */
 export async function recordAuthsuOrganization(
   env: PagesEnv,
@@ -540,11 +402,25 @@ export async function recordAuthsuOrganization(
   organizationId: string | null | undefined,
   sentAt: number,
 ): Promise<void> {
+  await recordMemberships(env, principal, organizationId ?? undefined, sentAt);
+}
+
+/**
+ * Records the organization authsu named for an account as membership
+ * evidence, so the person and any Pages agent they connect hold a lease for
+ * it (organization-memberships.ts). An account authsu named no organization
+ * for records none. A failed write is the caller's to handle: a session over
+ * a missing record would read an older listing.
+ */
+async function recordMemberships(
+  env: PagesEnv,
+  principal: string,
+  organizationId: string | undefined,
+  sentAt: number,
+): Promise<void> {
   const directory = organizationDirectory(env);
   if (!directory) return;
-  const { organizations, credential, capabilities } = directory.memberships({
-    organizationId: organizationId ?? undefined,
-  });
+  const { organizations, credential, capabilities } = directory.memberships({ organizationId });
   await recordOrganizationMemberships(
     env,
     principal,
@@ -555,75 +431,16 @@ export async function recordAuthsuOrganization(
   );
 }
 
-/**
- * Records the organization authsu named for `identity`'s account as
- * membership evidence, so the person and any Pages agent they connect hold a
- * lease for it (organization-memberships.ts). An account authsu named no
- * organization for records none. Resolves to `{ directoryScope,
- * credentialSeconds }`: whether the directory credential Pages exchanged for
- * carries `directory:read`, and how long it lasts (null when there is none).
- * A failed write is the caller's to handle: a session over a missing record
- * would read an older listing.
- */
-async function recordOrganization(
-  env: PagesEnv,
-  identity: AuthenticatedConnection,
-  organizationId: string | undefined,
-  sentAt: number,
-  tokens: AuthsuTokenResponse,
-  config: AuthsuSignInConfig,
-  fetcher: typeof fetch,
-): Promise<{ directoryScope: boolean; credentialSeconds: number | null }> {
-  const directory = organizationDirectory(env);
-  if (!directory) return { directoryScope: false, credentialSeconds: null };
-  // The exchange never fails the sign-in or renewal: without a credential
-  // the organization is still recorded, and only member search is off.
-  const exchanged = await exchangeDirectoryCredential(
-    env,
-    config,
-    identity.principal,
-    organizationId,
-    tokens.access_token,
-    fetcher,
-  );
-  const { organizations, credential, capabilities } = directory.memberships({
-    organizationId,
-    directoryCredential: exchanged.credential,
-  });
-  await recordOrganizationMemberships(
-    env,
-    identity.principal,
-    organizations,
-    sentAt,
-    credential,
-    capabilities,
-  );
-  return {
-    directoryScope: exchanged.directoryScope,
-    credentialSeconds: credential ? exchanged.expiresIn : null,
-  };
-}
-
-// A session's proof is renewed this often. authsu's access token lives 15
-// minutes; the session's own proof is bounded by it too.
+// A session's proof is renewed this often at most. authsu's access token
+// lives 15 minutes; the session's own proof is bounded by it too.
 const PROOF_CAP_SECONDS = 15 * 60;
-
-/**
- * How long the session's proof lasts after a sign-in or renewal. Pages keeps
- * no access token to exchange again, so a directory credential is replaced
- * only when the session renews, and it lives `credentialSeconds` (authsu's
- * exchanged token, five minutes). Renewal starts a couple of minutes before
- * the proof ends, so a proof no longer than the credential keeps member
- * search working until the next renewal replaces it. A session without a
- * credential is bounded only by authsu's access token.
- */
-function proofSeconds(tokens: { expires_in: number }, credentialSeconds: number | null): number {
-  return Math.min(
-    tokens.expires_in,
-    PROOF_CAP_SECONDS,
-    credentialSeconds === null ? Infinity : credentialSeconds,
-  );
-}
+// A renewal asks the grant for an access token with at least this much life
+// left. @nteract/session renews a session once its proof is within 120 s
+// (REFRESH_WINDOW_SECONDS) of ending, and the proof is the token's remaining
+// life; a token with 60 to 120 s left would give a proof still inside that
+// window and every request would renew again. Five minutes puts the proof
+// well outside it.
+const SESSION_MIN_TOKEN_MS = 5 * 60 * 1000;
 
 /**
  * `GET` on the callback: finishes the sign-in authsu sent back.
@@ -747,7 +564,7 @@ async function completeLogin(
     const sentAt = Date.now();
     try {
       endpoints = await authsuEndpoints(config, fetcher);
-      tokens = await exchange(
+      tokens = await tokenExchange(
         fetcher,
         endpoints.token,
         new URLSearchParams({
@@ -792,21 +609,18 @@ async function completeLogin(
       throw error;
     }
     // A session is created only over a stored answer, as for Kilo.
-    let recorded;
     try {
-      recorded = await recordOrganization(
-        env,
-        grant.identity,
-        grant.organizationId,
-        sentAt,
-        tokens,
-        config,
-        fetcher,
-      );
+      await recordMemberships(env, grant.identity.principal, grant.organizationId, sentAt);
     } catch {
       return finish(signInFailed(503, "membership_unrecorded", returnTo));
     }
-    const { directoryScope, credentialSeconds } = recorded;
+    // The person's grant is stored before any session exists for it. If it
+    // can't be, the tokens authsu just issued are dropped and nobody signs in.
+    try {
+      await storeGrant(env, config, grant.identity.principal, grant.subject, tokens, sentAt);
+    } catch {
+      return finish(signInFailed(503, "grant_unrecorded", returnTo));
+    }
     const pictureDb = db as unknown as import("./catalog-index.ts").D1Database;
     await rememberPicture(pictureDb, config.issuer, grant.identity, grant.issuedAt, sentAt);
     let sessionCookie;
@@ -816,21 +630,16 @@ async function completeLogin(
         providerEnv,
         {
           identity: grant.identity,
-          expiresAt: Math.min(
-            grant.expiresAt,
-            Math.floor(Date.now() / 1000) + proofSeconds(tokens, credentialSeconds),
-          ),
+          expiresAt: grant.expiresAt,
           bundle: {
             kind: "authsu",
             issuer: config.issuer,
             client: clientBinding(config),
             subject: grant.subject,
             nonce: transaction.nonce,
-            refreshToken: tokens.refresh_token,
             // authsu issues an ID token only at the code exchange, so a renewal has
             // no name or address of its own: it reuses these.
             profile: grant.profile,
-            ...(directoryScope && { directoryScope: true }),
           },
         },
         browserSessionOptions(env),
@@ -847,9 +656,14 @@ async function completeLogin(
 
 /**
  * The provider `serverOidcSessionStatus` needs for a deployment that signs in
- * with authsu, or undefined when this one doesn't. It exchanges the sealed
- * refresh token, checks the ID token still names the same person, and returns
- * the next grant. authsu answering `invalid_grant` ends the session.
+ * with authsu, or undefined when this one doesn't. A session holds no authsu
+ * token: renewing it asks the person's grant (authsu-grant.ts) for a live
+ * access token, which refreshes the grant under a lease when it is stale.
+ * authsu ending the grant ends the session.
+ *
+ * A bundle from before grants were per person carries its own refresh token.
+ * If the person has no grant yet it is adopted as theirs (its access token is
+ * unknown, so the first use refreshes); either way the renewed bundle drops it.
  */
 export function authsuSessionProvider(
   env: PagesEnv,
@@ -864,113 +678,53 @@ export function authsuSessionProvider(
         bundle?.kind !== "authsu" ||
         bundle.issuer !== config.issuer ||
         !sameClient(bundle.client, config) ||
-        typeof bundle.refreshToken !== "string" ||
-        !bundle.refreshToken.trim() ||
-        typeof bundle.subject !== "string"
+        typeof bundle.subject !== "string" ||
+        !bundle.subject
       )
         throw new ServerSessionGrantRejected();
+      const legacyToken =
+        typeof bundle.refreshToken === "string" && bundle.refreshToken.trim()
+          ? bundle.refreshToken
+          : null;
+      // The bundle names the person by the subject authsu gave at sign-in.
+      const principal = authsuPrincipal(config.namespace, bundle.subject);
       const sentAt = Date.now();
-      let tokens;
+      let access;
       try {
-        await assertOidcSigningAlgorithmsSupported(
-          parseOidcSigningAlgorithms(config.signingAlgorithms),
-        );
-        const endpoints = await authsuEndpoints(config, fetcher);
-        tokens = await exchange(
-          fetcher,
-          endpoints.token,
-          new URLSearchParams({
-            grant_type: "refresh_token",
-            client_id: config.clientId,
-            refresh_token: bundle.refreshToken,
-            resource: config.resource,
-          }),
-        );
+        if (legacyToken) await adoptGrant(env, config, principal, bundle.subject, legacyToken);
+        access = await grantAccessToken(env, config, principal, fetcher, {
+          nonce: typeof bundle.nonce === "string" ? bundle.nonce : undefined,
+          minRemainingMs: SESSION_MIN_TOKEN_MS,
+        });
       } catch (error) {
-        if (error instanceof AuthsuGrantRefused) throw new ServerSessionGrantRejected();
+        if (error instanceof AuthsuGrantMissing || error instanceof AuthsuGrantRevoked)
+          throw new ServerSessionGrantRejected();
         throw error;
       }
-      // authsu issues an ID token only at the code exchange, so a refresh
-      // names the person by the one the session already holds. A new refresh
-      // token replaces the old: authsu rotates it once only.
-      const bundleNonce = typeof bundle.nonce === "string" ? bundle.nonce : undefined;
+      // authsu issues an ID token only at the code exchange, so a renewal
+      // names the person by the one the session already holds.
       const bundleProfile =
         bundle.profile && typeof bundle.profile === "object"
           ? (bundle.profile as Record<string, unknown>)
           : {};
-
-      const claims: AuthsuClaims = tokens.id_token
-        ? ((await verifyOidcIdTokenClaims(config, tokens.id_token, {
-            extensionClaims: [AUTHSU_ORGANIZATION_CLAIM],
-            subject: bundle.subject,
-            nonce: bundleNonce,
-            allowMissingNonce: true,
-          }).catch((error) => {
-            // Only a token that fails identity/claim checks names someone else.
-            // Runtime capability is checked before the token exchange; if a
-            // signing-policy mismatch still surfaces here, treat it as
-            // retryable rather than immediately ending non-rotating sessions.
-            const authErr =
-              error && typeof error === "object"
-                ? (error as { name?: unknown; status?: unknown; message?: unknown })
-                : null;
-            const policyRolloutError =
-              authErr?.message === "OIDC token signing algorithm is not allowed" ||
-              authErr?.message === "OIDC signing key identifier is required" ||
-              authErr?.message === "OIDC token exceeds maximum length";
-            if (
-              authErr?.name === "AuthError" &&
-              typeof authErr.status === "number" &&
-              authErr.status < 500 &&
-              !policyRolloutError
-            )
-              throw new ServerSessionGrantRejected();
-            throw new AuthsuUnavailable();
-          })) as unknown as AuthsuClaims)
-        : { ...profileOf(config, bundleProfile), sub: bundle.subject };
-      const identity = authsuIdentity(config, claims);
+      const identity = authsuIdentity(config, {
+        ...profileOf(config, bundleProfile),
+        sub: bundle.subject,
+      });
       // A failed evidence write leaves the previous lease and its expiry in
-      // place. When the organization is unchanged, save the rotated token so
-      // the next renewal can write fresh evidence. If a new ID token changed
-      // or removed the organization, the old lease cannot authorize this session.
-      const organizationId = authsuOrganizationId(claims);
-
-      let recorded: { directoryScope: boolean; credentialSeconds: number | null } = {
-        directoryScope: false,
-        credentialSeconds: null,
-      };
+      // place. The organization is the one fixed at sign-in, so the session
+      // survives it and the next renewal writes fresh evidence.
+      const organizationId = authsuOrganizationId(bundleProfile);
       try {
-        recorded = await recordOrganization(
-          env,
-          identity,
-          organizationId,
-          sentAt,
-          tokens,
-          config,
-          fetcher,
-        );
-      } catch {
-        if (organizationId !== authsuOrganizationId(bundleProfile))
-          throw new ServerSessionGrantRejected();
-      }
-      if (tokens.id_token && typeof claims.iat === "number") {
-        const pictureDb = env.DB as unknown as import("./catalog-index.ts").D1Database;
-        await rememberPicture(pictureDb, config.issuer, identity, claims.iat, sentAt);
-      }
+        await recordMemberships(env, identity.principal, organizationId, sentAt);
+      } catch {}
 
-      const nextBundle: Record<string, unknown> = {
-        ...bundle,
-        client: clientBinding(config),
-        refreshToken: tokens.refresh_token,
-        // A renewal that does carry an ID token updates what is kept.
-        ...(tokens.id_token && { profile: profileOf(config, claims) }),
-      };
-      if (recorded.directoryScope) nextBundle.directoryScope = true;
-      else delete nextBundle.directoryScope;
+      const { refreshToken: _dropped, ...kept } = bundle;
+      const secondsLeft = Math.floor((access.expiresAtMs - Date.now()) / 1000);
       return {
         identity,
-        expiresAt: Math.floor(Date.now() / 1000) + proofSeconds(tokens, recorded.credentialSeconds),
-        bundle: nextBundle,
+        expiresAt: Math.floor(Date.now() / 1000) + Math.min(secondsLeft, PROOF_CAP_SECONDS),
+        bundle: { ...kept, client: clientBinding(config) },
       };
     },
   };

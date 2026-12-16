@@ -3,7 +3,12 @@ import { CookieJar } from "jsdom";
 import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { openServerSecret, readServerAppSession, SERVER_SESSION_COOKIE } from "@nteract/session";
+import {
+  openServerSecret,
+  readServerAppSession,
+  sealServerSecret,
+  SERVER_SESSION_COOKIE,
+} from "@nteract/session";
 import { world } from "./projects-fixture.mjs";
 import { nodeAddresses } from "../model/addresses.ts";
 import { commentThreads } from "../model/comments-doc.ts";
@@ -26,10 +31,16 @@ import {
   handleAuthsuSignIn,
 } from "./authsu-signin.ts";
 import { browserSessionProvider, handleProviderDocument } from "./custom-providers.ts";
+import { storeGrant } from "./authsu-grant.ts";
+import { memberSearchAvailable, searchOrganizationMembers } from "./organization-members.ts";
 import { handleOAuth } from "./oauth.ts";
 import { authenticate } from "./auth.ts";
 import { authsuProfilePictures } from "./authsu-profile-pictures.ts";
-import { AUTHSU_ORGANIZATION_NAME, authsuDirectory } from "./authsu-directory.ts";
+import {
+  AUTHSU_GRANT_CREDENTIAL,
+  AUTHSU_ORGANIZATION_NAME,
+  authsuDirectory,
+} from "./authsu-directory.ts";
 import {
   organizationDirectory,
   organizationLeases,
@@ -129,6 +140,27 @@ const setCookie = (response, name) =>
 const reasons = (lines) =>
   lines.map((line) => JSON.parse(line)).filter((event) => event.action === "sign_in.failed");
 const rows = (env) => env.DB.sqlite.prepare("SELECT * FROM authsu_login_transactions").all();
+const grantRows = (env) => env.DB.sqlite.prepare("SELECT * FROM authsu_user_grants").all();
+const refreshesOf = (f) => f.authsu.exchanges().filter((e) => e.grant_type === "refresh_token");
+/** Makes the stored access token look spent, so the next use refreshes. */
+const expireAccessToken = async (f, principal = `user:authsu:${person.id}`) => {
+  const row = f.env.DB.sqlite
+    .prepare("SELECT sealed FROM authsu_user_grants WHERE principal = ?")
+    .get(principal);
+  const grant = await openServerSecret(
+    f.env,
+    row.sealed,
+    JSON.stringify(["authsu-grant", f.authsu.origin, principal]),
+  );
+  const sealed = await sealServerSecret(
+    f.env,
+    { ...grant, accessExpiresAtMs: Date.now() - 1000 },
+    JSON.stringify(["authsu-grant", f.authsu.origin, principal]),
+  );
+  f.env.DB.sqlite
+    .prepare("UPDATE authsu_user_grants SET sealed = ? WHERE principal = ?")
+    .run(sealed, principal);
+};
 
 test("a cold login holds both schema attempts on the gateway request, a warm login holds neither", async (t) => {
   const f = await fixture(t);
@@ -474,15 +506,25 @@ test("an authsu that refuses, fails or answers badly ends the sign-in without a 
   }
 });
 
+/** A session bundle as the callback seals it now: no authsu token in it. */
 function refreshBundle(f) {
   const { clientId, resource, namespace } = authsuSignIn(f.env, f.request("/"));
   return {
     kind: "authsu",
     issuer: f.authsu.origin,
     subject: person.id,
-    refreshToken: "r",
     client: { clientId, resource, namespace },
   };
+}
+/** Stores a grant for the person the way the callback does, with fake tokens. */
+async function storeFakeGrant(f, tokens = {}) {
+  const config = authsuSignIn(f.env, f.request("/"));
+  await storeGrant(f.env, config, `user:authsu:${person.id}`, person.id, {
+    refresh_token: "susu_rt_stored",
+    access_token: "susu_at_stored",
+    expires_in: 900,
+    ...tokens,
+  });
 }
 
 test("the issuer must return a positive integer lifetime in seconds", async (t) => {
@@ -490,6 +532,7 @@ test("the issuer must return a positive integer lifetime in seconds", async (t) 
   const provider = authsuSessionProvider(f.env, f.request("/"));
   const bundle = refreshBundle(f);
   for (const expires_in of [1, 1.5, 0, -1, "900", Number.MAX_SAFE_INTEGER + 1]) {
+    await storeFakeGrant(f, { access_token: "", expires_in: undefined });
     f.authsu.respond((_request, response) =>
       response.writeHead(200, { "content-type": "application/json" }).end(
         JSON.stringify({
@@ -500,9 +543,11 @@ test("the issuer must return a positive integer lifetime in seconds", async (t) 
         }),
       ),
     );
-    if (expires_in === 1)
-      assert.equal((await provider.refresh(bundle)).bundle.refreshToken, "next");
-    else await assert.rejects(provider.refresh(bundle), { name: "AuthsuProtocolError" });
+    if (expires_in === 1) {
+      const grant = await provider.refresh(bundle);
+      assert.ok(grant.expiresAt <= Math.floor(Date.now() / 1000) + 2);
+      assert.equal("refreshToken" in grant.bundle, false);
+    } else await assert.rejects(provider.refresh(bundle), { name: "AuthsuProtocolError" });
   }
 });
 
@@ -543,7 +588,7 @@ test("an ID token that fails any check signs nobody in", async (t) => {
   assert.equal((await callback(f, address, started.cookie)).status, 403);
 });
 
-test("the session renews with the refresh token, which rotates once only", async (t) => {
+test("the session renews from the person's grant, whose refresh token rotates once only", async (t) => {
   const f = await fixture(t);
   const started = await begin(f);
   const done = await callback(f, await throughAuthsu(started.authorize), started.cookie);
@@ -552,14 +597,17 @@ test("the session renews with the refresh token, which rotates once only", async
   f.env.DB.sqlite
     .prepare("UPDATE oidc_server_sessions SET access_expires_at = ?")
     .run(Math.floor(Date.now() / 1000) + 5);
+  // The access token the callback stored is still good for 15 minutes, so a
+  // renewal needs no refresh. One that finds it spent refreshes the grant.
+  await expireAccessToken(f);
   const status = await worker.fetch(f.request("/api/auth/session", { cookie }), f.env);
   assert.equal(status.status, 200);
   const body = await status.json();
   assert.ok(body.identity);
-  const refreshes = f.authsu.exchanges().filter((e) => e.grant_type === "refresh_token");
+  const refreshes = refreshesOf(f);
   assert.equal(refreshes.length, 1);
   assert.equal(refreshes[0].client_id, `${f.origin}${AUTHSU_CLIENT_PATH}`);
-  // The spent token is gone from the row: its replacement is sealed in.
+  // The spent token is gone from the grant: its replacement is sealed in.
   const after = f.env.DB.sqlite.prepare("SELECT access_expires_at FROM oidc_server_sessions").get();
   assert.ok(after.access_expires_at > Math.floor(Date.now() / 1000) + 600);
 });
@@ -575,13 +623,14 @@ test("each renewal spends the token the last one returned", async (t) => {
       .run(Math.floor(Date.now() / 1000) + 5);
   const renew = async () => {
     due();
+    await expireAccessToken(f);
     const status = await worker.fetch(f.request("/api/auth/session", { cookie }), f.env);
     return (await status.json()).identity;
   };
   assert.ok(await renew());
   assert.ok(await renew(), "the second renewal presents the token the first one returned");
   assert.ok(await renew());
-  const spent = f.authsu.exchanges().filter((e) => e.grant_type === "refresh_token");
+  const spent = refreshesOf(f);
   assert.equal(spent.length, 3);
   assert.equal(new Set(spent.map((e) => e.refresh_token)).size, 3, "no token is presented twice");
 });
@@ -592,12 +641,15 @@ test("a session ends at its next renewal once authsu ends the grant", async (t) 
   const done = await callback(f, await throughAuthsu(started.authorize), started.cookie);
   const cookie = setCookie(done, SERVER_SESSION_COOKIE);
   f.authsu.revoke(person.id);
+  await expireAccessToken(f);
   f.env.DB.sqlite
     .prepare("UPDATE oidc_server_sessions SET access_expires_at = ?")
     .run(Math.floor(Date.now() / 1000) + 5);
   const status = await worker.fetch(f.request("/api/auth/session", { cookie }), f.env);
   assert.equal((await status.json()).identity, null);
   assert.equal(f.env.DB.sqlite.prepare("SELECT * FROM oidc_server_sessions").all().length, 0);
+  // authsu ended the grant, so Pages drops its copy.
+  assert.deepEqual(grantRows(f.env), []);
 });
 
 test("a session the provider didn't issue is not renewed", async (t) => {
@@ -610,7 +662,7 @@ test("a session the provider didn't issue is not renewed", async (t) => {
     { kind: "authsu", issuer: f.authsu.origin, subject: "s" },
     { kind: "authsu", issuer: f.authsu.origin, refreshToken: "r" },
   ])
-    await assert.rejects(provider.refresh(bundle), { name: "Error" });
+    await assert.rejects(provider.refresh(bundle), ServerSessionGrantRejected);
   assert.equal(f.authsu.exchanges().length, 0);
 });
 
@@ -636,6 +688,7 @@ test("a renewal keeps the name and profile picture authsu gave at sign-in", asyn
   const principal = principalFor(person);
   assert.equal((await authsuProfilePictures(f.env, [principal])).get(principal), picture);
   const cookie = setCookie(done, SERVER_SESSION_COOKIE);
+  await expireAccessToken(f);
   f.env.DB.sqlite
     .prepare("UPDATE oidc_server_sessions SET access_expires_at = ?, retry_after = 0")
     .run(Math.floor(Date.now() / 1000) + 5);
@@ -646,7 +699,7 @@ test("a renewal keeps the name and profile picture authsu gave at sign-in", asyn
   assert.deepEqual(body.accountMenu.links, links);
   assert.equal(body.identity.picture, undefined);
   assert.equal((await authsuProfilePictures(f.env, [principal])).get(principal), picture);
-  assert.equal(f.authsu.exchanges().filter((e) => e.grant_type === "refresh_token").length, 1);
+  assert.equal(refreshesOf(f).length, 1);
   // The renewed session still names the person, not their principal.
   const renewed = await sessionOf(f, {
     headers: { getSetCookie: () => status.headers.getSetCookie() },
@@ -659,7 +712,7 @@ test("a renewal keeps the name and profile picture authsu gave at sign-in", asyn
   assert.equal((await authsuProfilePictures(f.env, [principal])).has(principal), false);
 });
 
-test("a renewal whose ID token names another person ends the session", async (t) => {
+test("a renewal whose ID token names another person ends the session and the grant", async (t) => {
   const f = await fixture(t);
   const provider = authsuSessionProvider(f.env, f.request("/"));
   const clientId = `${f.origin}${AUTHSU_CLIENT_PATH}`;
@@ -682,17 +735,16 @@ test("a renewal whose ID token names another person ends the session", async (t)
       }),
     );
   const bundle = refreshBundle(f);
-  // The same person: the grant carries the rotated token.
-  const picture = f.authsu.origin + "/api/pictures/renewed";
-  f.authsu.respond(answer(token({ sub: person.id, name: "Ada", picture })));
+  const principal = `user:authsu:${encodeURIComponent(person.id)}`;
+  // The same person: the grant takes the rotated token and the session renews.
+  await storeFakeGrant(f, { access_token: "", expires_in: undefined });
+  f.authsu.respond(answer(token({ sub: person.id, name: "Ada" })));
   const grant = await provider.refresh(bundle);
-  assert.equal(grant.bundle.refreshToken, "susu_rt_next");
-  assert.equal(grant.identity.principal, `user:authsu:${encodeURIComponent(person.id)}`);
-  assert.equal(
-    (await authsuProfilePictures(f.env, [grant.identity.principal])).get(grant.identity.principal),
-    picture,
-  );
-  // A refresh may repeat the stored nonce or omit it. A nonce without a match is refused.
+  assert.equal(grant.identity.principal, principal);
+  assert.equal("refreshToken" in grant.bundle, false);
+  assert.equal(grantRows(f.env)[0].generation, 2);
+  // A refresh may repeat the session's nonce or omit it. A nonce without a
+  // match is refused.
   const nonce = "n".repeat(43);
   for (const [held, returned, accepts] of [
     [nonce, nonce, true],
@@ -700,24 +752,22 @@ test("a renewal whose ID token names another person ends the session", async (t)
     [nonce, "other", false],
     [undefined, nonce, false],
   ]) {
+    await storeFakeGrant(f, { access_token: "", expires_in: undefined });
     f.authsu.respond(answer(token({ sub: person.id, nonce: returned })));
     const result = provider.refresh({ ...bundle, nonce: held });
     if (accepts) assert.equal((await result).bundle.nonce, held);
     else await assert.rejects(result, ServerSessionGrantRejected);
   }
-  // Another person's token is refused as an identity, not retried as an outage.
+  // Another person's token is refused as an identity, not retried as an outage,
+  // and the grant that produced it is over.
+  await storeFakeGrant(f, { access_token: "", expires_in: undefined });
   f.authsu.respond(answer(token({ sub: "someone-else" })));
   await assert.rejects(provider.refresh(bundle), ServerSessionGrantRejected);
+  assert.deepEqual(grantRows(f.env), []);
   // A refresh with no ID token names the person the session already holds.
+  await storeFakeGrant(f, { access_token: "", expires_in: undefined });
   f.authsu.respond(answer(undefined));
-  assert.equal(
-    (await provider.refresh({ ...bundle, profile: { picture } })).identity.principal,
-    grant.identity.principal,
-  );
-  assert.equal(
-    (await authsuProfilePictures(f.env, [grant.identity.principal])).has(grant.identity.principal),
-    false,
-  );
+  assert.equal((await provider.refresh(bundle)).identity.principal, principal);
 });
 
 test("authsu sign-in is off unless the deployment names authsu", async (t) => {
@@ -912,6 +962,7 @@ test("the OAuth authorize route is disabled under authsu while session status re
   const started = await begin(f);
   const done = await callback(f, await throughAuthsu(started.authorize), started.cookie);
   const cookie = setCookie(done, SERVER_SESSION_COOKIE);
+  await expireAccessToken(f);
   f.env.DB.sqlite
     .prepare("UPDATE oidc_server_sessions SET access_expires_at = ?, retry_after = 0")
     .run(Math.floor(Date.now() / 1000) + 5);
@@ -936,7 +987,7 @@ test("the OAuth authorize route is disabled under authsu while session status re
   assert.equal(oauthResponse.status, 404);
   const sessionResponse = await worker.fetch(f.request("/api/auth/session", { cookie }), f.env);
   assert.equal(sessionResponse.status, 200);
-  assert.equal(f.authsu.exchanges().filter((e) => e.grant_type === "refresh_token").length, 1);
+  assert.equal(refreshesOf(f).length, 1);
 });
 
 test("an unavailable token endpoint during a renewal doesn't end the session", async (t) => {
@@ -944,6 +995,7 @@ test("an unavailable token endpoint during a renewal doesn't end the session", a
   const started = await begin(f);
   const done = await callback(f, await throughAuthsu(started.authorize), started.cookie);
   const cookie = setCookie(done, SERVER_SESSION_COOKIE);
+  await expireAccessToken(f);
   f.env.DB.sqlite
     .prepare("UPDATE oidc_server_sessions SET access_expires_at = ?, retry_after = 0")
     .run(Math.floor(Date.now() / 1000) - 1);
@@ -954,6 +1006,10 @@ test("an unavailable token endpoint during a renewal doesn't end the session", a
     f.env.DB.sqlite.prepare("SELECT count(*) AS n FROM oidc_server_sessions").get().n,
     1,
   );
+  // The outage released the lease and spent nothing: the grant is intact.
+  const [grant] = grantRows(f.env);
+  assert.equal(grant.generation, 1);
+  assert.equal(grant.lease, null);
 });
 
 test("the client document hook answers only GET on its path, and only for authsu", async (t) => {
@@ -1028,6 +1084,7 @@ test("the code and refresh exchanges name the same resource as the authorize req
   const [code] = f.authsu.exchanges();
   assert.equal(code.grant_type, "authorization_code");
   assert.equal(code.resource, f.origin);
+  await expireAccessToken(f, principalFor(withOrg));
   assert.ok((await renew(f, cookie)).identity);
   const refresh = f.authsu.exchanges().at(-1);
   assert.equal(refresh.grant_type, "refresh_token");
@@ -1130,16 +1187,16 @@ test("the token endpoint refuses a resource that isn't the grant's, and spends n
 
   // A refresh with the wrong resource leaves the token good.
   const cookie = await signInWithOrg(f);
-  const bundleRow = f.env.DB.sqlite.prepare("SELECT * FROM oidc_server_sessions").get();
-  const bundle = await openServerSecret(
+  const principal = principalFor(withOrg);
+  const stored = await openServerSecret(
     f.env,
-    bundleRow.sealed,
-    `session:${bundleRow.id}:${bundleRow.context}`,
+    f.env.DB.sqlite.prepare("SELECT sealed FROM authsu_user_grants").get().sealed,
+    JSON.stringify(["authsu-grant", f.authsu.origin, principal]),
   );
   const refresh = {
     grant_type: "refresh_token",
     client_id: config.clientId,
-    refresh_token: bundle.refreshToken,
+    refresh_token: stored.refreshToken,
   };
   const refused = await post({ ...refresh, resource: "https://other.example" });
   assert.equal(refused.status, 400);
@@ -1169,11 +1226,24 @@ test("authsu reports organizations, through its own directory", async (t) => {
   const directory = organizationDirectory(f.env);
   assert.equal(directory.provider, "authsu");
   assert.equal(directory.namespace, "user:authsu");
+  // Without a usable client secret the record offers no member search.
   assert.deepEqual(directory.memberships({ organizationId: orgId }), {
     organizations: [{ id: orgId, name: AUTHSU_ORGANIZATION_NAME }],
     credential: null,
     capabilities: [],
   });
+  // With one, the credential is the constant marker, never a token.
+  assert.deepEqual(
+    authsuDirectory({ ...f.env, PAGES_AUTHSU_CLIENT_SECRET: CLIENT_SECRET }).memberships({
+      organizationId: orgId,
+      directoryCredential: "ignored",
+    }),
+    {
+      organizations: [{ id: orgId, name: AUTHSU_ORGANIZATION_NAME }],
+      credential: AUTHSU_GRANT_CREDENTIAL,
+      capabilities: ["member_search"],
+    },
+  );
   // A name is never taken from the account: evidence holds the placeholder.
   assert.equal(
     directory.memberships({ organizationId: orgId, organizationName: "Acme" }).organizations[0]
@@ -1183,8 +1253,11 @@ test("authsu reports organizations, through its own directory", async (t) => {
   // An account authsu named no usable organization for holds none.
   for (const organizationId of [undefined, "", "  ", 7, "x".repeat(200)])
     assert.deepEqual(directory.memberships({ organizationId }).organizations, []);
-  // A sign-in without a directory credential offers no picker.
-  assert.deepEqual(authsuDirectory(f.env).memberships({}).capabilities, []);
+  // An account in no organization has nothing to search, secret or not.
+  assert.deepEqual(
+    authsuDirectory({ ...f.env, PAGES_AUTHSU_CLIENT_SECRET: CLIENT_SECRET }).memberships({}),
+    { organizations: [], credential: null, capabilities: [] },
+  );
   await assert.rejects(directory.search({}), { name: "DirectoryUnavailable" });
   await assert.rejects(directory.resolve({}), { name: "DirectoryUnavailable" });
 });
@@ -1215,6 +1288,8 @@ test("the organization id is kept in the sealed session bundle and never in the 
   // No name is kept either: authsu's token carries only the id.
   assert.equal("orgName" in bundle.profile, false);
   assert.equal("accessToken" in bundle, false, "the session bundle contains no access token");
+  assert.equal("refreshToken" in bundle, false, "the session bundle holds no refresh token");
+  assert.equal("directoryScope" in bundle, false);
   assert.doesNotMatch(
     JSON.stringify(f.env.DB.sqlite.prepare("SELECT * FROM pages_organization_memberships").all()),
     /Ada/,
@@ -1238,12 +1313,14 @@ test("a renewal, which brings no ID token, keeps the organization and renews its
   assert.ok(after.verified_at_ms > before.verified_at_ms, "the renewal wrote fresh evidence");
   const identity = await authenticate(f.request("/", { cookie }), f.env);
   assert.deepEqual(leaseNames(identity), [{ id: orgId, name: AUTHSU_ORGANIZATION_NAME }]);
-  assert.equal(f.authsu.exchanges().filter((e) => e.grant_type === "refresh_token").length, 1);
+  // Twenty minutes on, the stored access token had lapsed: one refresh.
+  assert.equal(refreshesOf(f).length, 1);
 });
 
 test("a membership write outage preserves the rotated grant and the previous evidence expiry", async (t) => {
   const f = await fixture(t);
   const cookie = await signInWithOrg(f);
+  await expireAccessToken(f, principalFor(withOrg));
   const sql = f.env.DB.sqlite;
   const evidence = () =>
     sql.prepare("SELECT verified_at_ms FROM pages_organization_memberships").get().verified_at_ms;
@@ -1256,54 +1333,54 @@ test("a membership write outage preserves the rotated grant and the previous evi
   assert.deepEqual(leaseNames(await authenticate(f.request("/", { cookie }), f.env)), []);
 
   sql.exec("DROP TRIGGER unavailable");
+  await expireAccessToken(f, principalFor(withOrg));
   assert.equal((await renew(f, cookie)).identity.principal, principalFor(person));
   assert.ok(evidence() > expired);
   assert.deepEqual(leaseNames(await authenticate(f.request("/", { cookie }), f.env)), [
     { id: orgId, name: AUTHSU_ORGANIZATION_NAME },
   ]);
-  const spent = f.authsu.exchanges().filter((exchange) => exchange.grant_type === "refresh_token");
+  const spent = refreshesOf(f);
   assert.equal(spent.length, 2);
   assert.notEqual(spent[0].refresh_token, spent[1].refresh_token);
 });
 
-test("a changed or removed membership that cannot be stored ends the renewing session", async (t) => {
+test("a renewal ignores an ID token's organization: the one fixed at sign-in stands", async (t) => {
   const f = await fixture(t);
-  for (const next of ["different", undefined]) {
-    const cookie = await signInWithOrg(f);
-    const now = Math.floor(Date.now() / 1000);
-    f.authsu.respond((_req, res) =>
-      res.writeHead(200, { "content-type": "application/json" }).end(
-        JSON.stringify({
-          token_type: "Bearer",
-          access_token: "a",
-          refresh_token: "rotated",
-          expires_in: 900,
-          id_token: f.authsu.sign({
-            iss: f.authsu.origin,
-            aud: f.origin + AUTHSU_CLIENT_PATH,
-            sub: person.id,
-            iat: now,
-            exp: now + 300,
-            oid: next,
-          }),
+  const cookie = await signInWithOrg(f);
+  // A renewal that does carry an ID token (a refresh response may) naming
+  // another organization doesn't move the person: the bundle's profile does.
+  await expireAccessToken(f, principalFor(withOrg));
+  const now = Math.floor(Date.now() / 1000);
+  f.authsu.respond((_req, res) =>
+    res.writeHead(200, { "content-type": "application/json" }).end(
+      JSON.stringify({
+        token_type: "Bearer",
+        access_token: "a",
+        refresh_token: "rotated",
+        expires_in: 900,
+        id_token: f.authsu.sign({
+          iss: f.authsu.origin,
+          aud: f.origin + AUTHSU_CLIENT_PATH,
+          sub: person.id,
+          iat: now,
+          exp: now + 300,
+          oid: "0190a0b0-0000-7000-8000-00000000ffff",
         }),
-      ),
-    );
-    f.env.DB.sqlite.exec(`CREATE TRIGGER unavailable BEFORE INSERT ON pages_organization_memberships
-      BEGIN SELECT RAISE(FAIL, 'membership write unavailable'); END`);
-    assert.equal((await renew(f, cookie)).identity, null);
-    assert.equal(
-      f.env.DB.sqlite.prepare("SELECT count(*) AS n FROM oidc_server_sessions").get().n,
-      0,
-    );
-    f.env.DB.sqlite.exec("DROP TRIGGER unavailable");
-  }
+      }),
+    ),
+  );
+  resetMembershipCache();
+  assert.ok((await renew(f, cookie)).identity);
+  assert.deepEqual(leaseNames(await authenticate(f.request("/", { cookie }), f.env)), [
+    { id: orgId, name: AUTHSU_ORGANIZATION_NAME },
+  ]);
 });
 
 test("a successful rotation with no usable replacement ends the spent grant", async (t) => {
   const f = await fixture(t);
   for (const refresh_token of [undefined, "", "  "]) {
     const cookie = await signInWithOrg(f);
+    await expireAccessToken(f, principalFor(withOrg));
     f.authsu.respond((_req, res) =>
       res.writeHead(200, { "content-type": "application/json" }).end(
         JSON.stringify({
@@ -1319,6 +1396,7 @@ test("a successful rotation with no usable replacement ends the spent grant", as
       f.env.DB.sqlite.prepare("SELECT count(*) AS n FROM oidc_server_sessions").get().n,
       0,
     );
+    assert.deepEqual(grantRows(f.env), [], "the spent grant is not kept");
   }
 });
 
@@ -1771,17 +1849,63 @@ const searchAs = (f, cookie, query = "Dana") =>
     f.env,
   );
 
-test("sign-in trades its access token for a directory credential and member search works", async (t) => {
+/** A real exchange at the fixture, as the grant makes it, for tests that probe
+ * the fixture's contract directly. */
+async function exchangedSubject(f) {
+  const principal = principalFor(withOrg);
+  const stored = await openServerSecret(
+    f.env,
+    f.env.DB.sqlite.prepare("SELECT sealed FROM authsu_user_grants").get().sealed,
+    JSON.stringify(["authsu-grant", f.authsu.origin, principal]),
+  );
+  return stored.accessToken;
+}
+
+test("sign-in stores one grant for the person and exchanges nothing", async (t) => {
   const f = await directoryFixture(t);
   const cookie = await signInWithOrg(f);
-  // One exchange, as the app client, for authsu's own API, from the access
-  // token the code exchange just returned.
+  // The token exchange waits for a first search: sign-in makes none.
+  assert.equal(exchangesOf(f).length, 0);
+  const [grant] = grantRows(f.env);
+  assert.equal(grant.principal, principalFor(withOrg));
+  assert.equal(grant.generation, 1);
+  assert.equal(grant.lease, null);
+  assert.equal(grant.api_sealed, null);
+  // The grant is sealed; neither authsu token is in the clear anywhere.
+  const everything = JSON.stringify([
+    grantRows(f.env),
+    f.env.DB.sqlite.prepare("SELECT * FROM oidc_server_sessions").all(),
+    f.env.DB.sqlite.prepare("SELECT * FROM pages_organization_memberships").all(),
+  ]);
+  assert.equal(everything.includes("susu_at_"), false);
+  assert.equal(everything.includes("susu_rt_"), false);
+  // The membership record carries the marker, never a token.
+  const stored = storedMembership(f);
+  assert.equal(stored.directory_credential, AUTHSU_GRANT_CREDENTIAL);
+  assert.deepEqual(JSON.parse(stored.capabilities), ["member_search"]);
+  const bundle = await sessionBundle(f);
+  assert.deepEqual(Object.keys(bundle).sort(), [
+    "client",
+    "issuer",
+    "kind",
+    "nonce",
+    "profile",
+    "subject",
+  ]);
+  // The first search makes the one exchange, as the app client, from the
+  // grant's access token, and the answer is cached in the row.
+  const answer = await searchAs(f, cookie);
+  assert.equal(answer.status, 200);
+  assert.deepEqual(
+    (await answer.json()).members.map((m) => m.name),
+    ["Dana Cruz"],
+  );
   const [asked] = exchangesOf(f);
   assert.equal(exchangesOf(f).length, 1);
   assert.equal(asked.subject_token_type, "urn:ietf:params:oauth:token-type:access_token");
   assert.equal(asked.audience, f.authsu.origin);
   assert.equal(asked.scope, "org:read directory:read");
-  assert.ok(asked.subject_token.startsWith("susu_at_"));
+  assert.equal(asked.subject_token, await exchangedSubject(f));
   // HTTP Basic alone: no secret, client id or assertion in the body.
   for (const name of ["client_secret", "client_id", "client_assertion", "client_assertion_type"])
     assert.equal(name in asked, false, name);
@@ -1789,41 +1913,16 @@ test("sign-in trades its access token for a directory credential and member sear
     asked.authorization,
     `Basic ${Buffer.from(`app.susu.dev:${CLIENT_SECRET}`).toString("base64")}`,
   );
-  const stored = storedMembership(f);
-  assert.deepEqual(JSON.parse(stored.capabilities), ["member_search"]);
-  assert.ok(stored.directory_credential);
-  // Neither access token is persisted: the credential is sealed and opaque.
-  assert.ok(!stored.directory_credential.includes(asked.subject_token));
-  const bundle = await sessionBundle(f);
-  assert.equal(bundle.directoryScope, true);
-  assert.ok(!JSON.stringify(bundle).includes(asked.subject_token));
-  assert.ok(!JSON.stringify(bundle).includes("access"));
-  const answer = await searchAs(f, cookie);
-  assert.equal(answer.status, 200);
-  assert.deepEqual(
-    (await answer.json()).members.map((m) => m.name),
-    ["Dana Cruz"],
-  );
-});
-
-test("the exchange needs the client secret: a wrong one leaves the directory off and sign-in intact", async (t) => {
-  const f = await directoryFixture(t, { PAGES_AUTHSU_CLIENT_SECRET: "x".repeat(40) });
-  const cookie = await signInWithOrg(f);
+  assert.ok(grantRows(f.env)[0].api_sealed);
+  assert.equal(grantRows(f.env)[0].api_sealed.includes(asked.subject_token), false);
+  // A second search inside the token's five minutes reuses it.
+  assert.equal((await searchAs(f, cookie)).status, 200);
   assert.equal(exchangesOf(f).length, 1);
-  const stored = storedMembership(f);
-  // The organization is recorded; there is no credential and so no search.
-  assert.deepEqual(
-    JSON.parse(stored.organizations).map((o) => o.id),
-    [orgId],
-  );
-  assert.equal(stored.directory_credential, null);
-  assert.deepEqual(JSON.parse(stored.capabilities), []);
-  assert.equal("directoryScope" in (await sessionBundle(f)), false);
-  assert.notEqual((await searchAs(f, cookie)).status, 200);
-  assert.ok((await renew(f, cookie)).identity, "the session still renews");
 });
 
-test("without PAGES_AUTHSU_CLIENT_SECRET the directory is off and nothing is exchanged", async (t) => {
+test("the directory is off without a usable client secret: sign-in and renewal are intact", async (t) => {
+  const warnings = [];
+  t.mock.method(console, "warn", (line) => warnings.push(String(line)));
   for (const secret of [
     undefined,
     "",
@@ -1833,165 +1932,270 @@ test("without PAGES_AUTHSU_CLIENT_SECRET the directory is off and nothing is exc
     `${"a".repeat(31)} `,
     `${"a".repeat(31)}\u00e9`,
   ]) {
+    warnings.length = 0;
     const f = await directoryFixture(t, { PAGES_AUTHSU_CLIENT_SECRET: secret });
     const cookie = await signInWithOrg(f);
-    assert.equal(exchangesOf(f).length, 0, JSON.stringify(secret));
     const stored = storedMembership(f);
-    assert.equal(stored.directory_credential, null);
+    assert.equal(stored.directory_credential, null, JSON.stringify(secret));
     assert.deepEqual(JSON.parse(stored.capabilities), []);
-    assert.equal("directoryScope" in (await sessionBundle(f)), false);
-    assert.ok((await renew(f, cookie)).identity);
-    assert.equal(exchangesOf(f).length, 0);
-  }
-});
-
-test("a renewal exchanges the fresh access token again, and the old credential is replaced", async (t) => {
-  const f = await directoryFixture(t);
-  let clock = Date.now();
-  t.mock.method(Date, "now", () => clock);
-  const cookie = await signInWithOrg(f);
-  const first = storedMembership(f).directory_credential;
-  clock += 20 * 60 * 1000;
-  resetMembershipCache();
-  assert.ok((await renew(f, cookie)).identity);
-  const [signIn, renewal] = exchangesOf(f);
-  assert.equal(exchangesOf(f).length, 2);
-  // The subject is the access token the refresh response brought.
-  assert.notEqual(renewal.subject_token, signIn.subject_token);
-  assert.ok(renewal.subject_token.startsWith("susu_at_"));
-  const second = storedMembership(f).directory_credential;
-  assert.ok(second);
-  assert.notEqual(second, first);
-  assert.equal((await sessionBundle(f)).directoryScope, true);
-  assert.equal((await searchAs(f, cookie)).status, 200);
-});
-
-test("a renewal whose exchange fails keeps the session, renews the evidence and leaves no credential until the next", async (t) => {
-  const f = await directoryFixture(t);
-  let clock = Date.now();
-  t.mock.method(Date, "now", () => clock);
-  await signInWithOrg(f);
-  const evidence = () =>
-    f.env.DB.sqlite.prepare("SELECT verified_at_ms FROM pages_organization_memberships").get()
-      .verified_at_ms;
-  const signedInAt = evidence();
-  assert.ok(storedMembership(f).directory_credential);
-  // authsu is briefly down for the exchange only: the refresh itself works.
-  let down = true;
-  const hooked = (url, init) =>
-    down && String(init?.body).includes("token-exchange")
-      ? Promise.resolve(new Response(null, { status: 503 }))
-      : fetch(url, init);
-  const provider = authsuSessionProvider(f.env, f.request("/"), hooked);
-  const bundle = await sessionBundle(f);
-  clock += 10 * 60 * 1000;
-  const first = await provider.refresh(bundle);
-  assert.ok(first.identity);
-  assert.ok(evidence() > signedInAt, "the organization evidence was renewed");
-  assert.equal(storedMembership(f).directory_credential, null);
-  assert.deepEqual(JSON.parse(storedMembership(f).capabilities), []);
-  assert.equal("directoryScope" in first.bundle, false);
-  assert.ok(first.bundle.refreshToken !== bundle.refreshToken, "the rotated token is kept");
-  // With no credential the proof is bounded by authsu's access token alone.
-  assert.equal(first.expiresAt, Math.floor(clock / 1000) + 900);
-  down = false;
-  clock += 10 * 60 * 1000;
-  const second = await provider.refresh(first.bundle);
-  assert.equal(second.bundle.directoryScope, true);
-  assert.ok(storedMembership(f).directory_credential);
-});
-
-test("a session with a directory credential is renewed before the credential ends", async (t) => {
-  const f = await directoryFixture(t);
-  let clock = Date.now();
-  t.mock.method(Date, "now", () => clock);
-  const cookie = await signInWithOrg(f);
-  const row = () =>
-    f.env.DB.sqlite.prepare("SELECT access_expires_at FROM oidc_server_sessions").get();
-  // The exchanged token lives five minutes and nothing re-exchanges it between
-  // renewals, so the session's proof is no longer than that. Renewal starts two
-  // minutes before the proof ends, so the credential is replaced before it lapses.
-  assert.equal(row().access_expires_at, Math.floor(clock / 1000) + 300);
-  assert.equal((await searchAs(f, cookie)).status, 200);
-  clock += 4 * 60 * 1000;
-  assert.equal((await searchAs(f, cookie)).status, 200);
-  // A request near the end of the proof renews it and the credential with it.
-  resetMembershipCache();
-  const before = storedMembership(f).directory_credential;
-  const status = await worker.fetch(f.request("/api/auth/session", { cookie }), f.env);
-  assert.ok((await status.json()).identity);
-  assert.notEqual(storedMembership(f).directory_credential, before);
-  assert.equal(row().access_expires_at, Math.floor(clock / 1000) + 300);
-  clock += 4 * 60 * 1000;
-  assert.equal((await searchAs(f, cookie)).status, 200);
-});
-
-test("an exchange the issuer refuses or answers wrongly leaves no credential", async (t) => {
-  const body =
-    (value, status = 200) =>
-    (_req, res) =>
-      res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value));
-  const good = {
-    access_token: "susu_at_x",
-    issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
-    token_type: "Bearer",
-    expires_in: 300,
-    scope: "org:read directory:read",
-  };
-  const cases = {
-    invalid_client: body({ error: "invalid_client" }, 401),
-    invalid_target: body({ error: "invalid_target" }, 400),
-    invalid_scope: body({ error: "invalid_scope" }, 400),
-    invalid_grant: body({ error: "invalid_grant" }, 400),
-    "a 5xx": body({}, 503),
-    "no access_token": body({ ...good, access_token: undefined }),
-    "an empty access_token": body({ ...good, access_token: "" }),
-    "the wrong issued_token_type": body({
-      ...good,
-      issued_token_type: "urn:ietf:params:oauth:token-type:jwt",
-    }),
-    "a missing issued_token_type": body({ ...good, issued_token_type: undefined }),
-    "a non-bearer token_type": body({ ...good, token_type: "mac" }),
-    "a zero lifetime": body({ ...good, expires_in: 0 }),
-    "a fractional lifetime": body({ ...good, expires_in: 1.5 }),
-    "a string lifetime": body({ ...good, expires_in: "300" }),
-    "a scope outside the allow-list": body({ ...good, scope: "org:read directory:read admin" }),
-    "a scope without directory:read": body({ ...good, scope: "org:read" }),
-    "a repeated scope": body({ ...good, scope: "org:read org:read" }),
-    "an empty scope": body({ ...good, scope: "" }),
-    "no scope": body({ ...good, scope: undefined }),
-    "a refresh token": body({ ...good, refresh_token: "susu_rt_x" }),
-    "an ID token": body({ ...good, id_token: "a.b.c" }),
-    "not JSON": (_req, res) => res.writeHead(200).end("nope"),
-  };
-  for (const [name, answer] of Object.entries(cases)) {
-    const f = await directoryFixture(t);
-    f.authsu.signIn(withOrg);
-    const started = await begin(f);
-    const address = await throughAuthsu(started.authorize);
-    // The code exchange reaches the fixture; the token exchange is answered as
-    // the case describes, by the next token request's override.
-    const fetcher = (url, init) => {
-      if (String(init?.body).includes("token-exchange")) f.authsu.respond(answer);
-      return fetch(url, init);
-    };
-    const done = await handleAuthsuSignIn(
-      f.request(address, { cookie: started.cookie }),
-      f.env,
-      fetcher,
+    assert.deepEqual(
+      JSON.parse(stored.organizations).map((o) => o.id),
+      [orgId],
     );
-    assert.equal(done.status, 303, name);
-    const stored = storedMembership(f);
-    assert.equal(stored.directory_credential, null, name);
-    assert.deepEqual(JSON.parse(stored.capabilities), [], name);
-    assert.equal("directoryScope" in (await sessionBundle(f)), false, name);
+    assert.notEqual((await searchAs(f, cookie)).status, 200);
+    await expireAccessToken(f, principalFor(withOrg));
+    assert.ok((await renew(f, cookie)).identity, "the session still renews");
+    assert.equal(exchangesOf(f).length, 0);
+    // Only a set secret authsu would never take is a mistake worth a log line.
+    const expected = secret ? 1 : 0;
+    const lines = warnings.map((line) => JSON.parse(line));
+    assert.ok(lines.length >= expected && (expected === 0 ? lines.length === 0 : true));
+    for (const line of lines)
+      assert.deepEqual(line, {
+        event: "pages.authsu.directory_credential",
+        state: "disabled",
+        reason: "client_secret_unusable",
+      });
+    assert.ok(
+      warnings.every((line) => !String(secret ?? "-").trim() || !line.includes(String(secret))),
+    );
   }
+});
+
+test("a wrong client secret leaves member search refused and sign-in intact", async (t) => {
+  const f = await directoryFixture(t, { PAGES_AUTHSU_CLIENT_SECRET: "x".repeat(40) });
+  const cookie = await signInWithOrg(f);
+  // The marker is on (the secret is well-formed) but authsu refuses the exchange.
+  assert.equal(storedMembership(f).directory_credential, AUTHSU_GRANT_CREDENTIAL);
+  const answer = await searchAs(f, cookie);
+  assert.notEqual(answer.status, 200);
+  // One retry from a re-read row, as for any refused exchange.
+  assert.equal(exchangesOf(f).length, 2);
+  assert.equal(grantRows(f.env)[0].api_sealed, null, "nothing is cached from a refusal");
+  await expireAccessToken(f, principalFor(withOrg));
+  assert.ok((await renew(f, cookie)).identity);
+});
+
+test("member search works from an agent request with no browser renewal for hours", async (t) => {
+  const f = await directoryFixture(t);
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock);
+  const cookie = await signInWithOrg(f);
+  assert.equal((await searchAs(f, cookie)).status, 200);
+  // Nobody renews the browser session. An agent connects by its own bearer
+  // token and searches an hour on: the grant refreshes under it, and the
+  // exchanged token is made again from the refreshed access token.
+  clock += 60 * 60 * 1000;
+  resetMembershipCache();
+  const agent = f.authsu.appToken(withOrg, {
+    agentId: "agent-7",
+    scope: "pages:read pages:write pages:share",
+    seconds: 24 * 60 * 60,
+  });
+  const identity = await authenticate(
+    new Request(`${f.origin}/mcp`, { headers: { authorization: `Bearer ${agent.token}` } }),
+    f.env,
+  );
+  assert.equal(identity.credentialKind, "oauth");
+  const before = exchangesOf(f).length;
+  const found = await searchOrganizationMembers(f.env, identity, {
+    organization_id: orgId,
+    query: "Dana",
+  });
+  assert.deepEqual(
+    found.members.map((m) => m.name),
+    ["Dana Cruz"],
+  );
+  assert.equal(refreshesOf(f).length, 1, "one refresh of the person's grant");
+  assert.equal(exchangesOf(f).length, before + 1);
+  // The agent call recorded the organization with the same marker, so it did
+  // not clear the person's member search.
+  assert.equal(storedMembership(f).directory_credential, AUTHSU_GRANT_CREDENTIAL);
+  assert.deepEqual(JSON.parse(storedMembership(f).capabilities), ["member_search"]);
+  assert.equal(await memberSearchAvailable(f.env, identity, clock), true);
+});
+
+test("two browsers signed in as the same person both keep renewing", async (t) => {
+  const f = await fixture(t);
+  const first = await signInWithOrg(f);
+  const second = await signInWithOrg(f);
+  assert.notEqual(first, second);
+  assert.equal(
+    f.env.DB.sqlite.prepare("SELECT count(*) AS n FROM oidc_server_sessions").get().n,
+    2,
+  );
+  // authsu superseded the first sign-in's grant at the second code exchange.
+  // Pages kept only the newer one, so both browsers renew from it.
+  assert.equal(grantRows(f.env).length, 1);
+  assert.equal(grantRows(f.env)[0].generation, 2);
+  for (const round of [1, 2, 3]) {
+    for (const cookie of [first, second]) {
+      await expireAccessToken(f, principalFor(withOrg));
+      assert.equal(
+        (await renew(f, cookie)).identity?.principal,
+        principalFor(withOrg),
+        `round ${round}`,
+      );
+    }
+  }
+  assert.equal(
+    f.env.DB.sqlite.prepare("SELECT count(*) AS n FROM oidc_server_sessions").get().n,
+    2,
+  );
+  assert.equal(refreshesOf(f).length, 6);
+  assert.equal(new Set(refreshesOf(f).map((e) => e.refresh_token)).size, 6);
+});
+
+test("two browsers whose renewals overlap spend the refresh token once", async (t) => {
+  const f = await fixture(t);
+  const first = await signInWithOrg(f);
+  const second = await signInWithOrg(f);
+  await expireAccessToken(f, principalFor(withOrg));
+  dueForRenewal(f);
+  const [a, b] = await Promise.all(
+    [first, second].map(async (cookie) =>
+      (await worker.fetch(f.request("/api/auth/session", { cookie }), f.env)).json(),
+    ),
+  );
+  assert.ok(a.identity && b.identity, "neither browser is signed out");
+  assert.equal(refreshesOf(f).length, 1);
+});
+
+test("signing out leaves the person's grant", async (t) => {
+  const f = await fixture(t);
+  const cookie = await signInWithOrg(f);
+  const before = grantRows(f.env);
+  assert.equal(before.length, 1);
+  const out = await worker.fetch(
+    new Request(new URL("/api/auth/logout", f.origin), {
+      method: "POST",
+      headers: { cookie, origin: f.origin },
+    }),
+    f.env,
+  );
+  assert.ok(out.status < 400, String(out.status));
+  assert.equal(
+    f.env.DB.sqlite.prepare("SELECT count(*) AS n FROM oidc_server_sessions").get().n,
+    0,
+  );
+  assert.deepEqual(grantRows(f.env), before);
+});
+
+test("an account revoked at authsu ends every session of that person and member search refuses", async (t) => {
+  const f = await directoryFixture(t);
+  const first = await signInWithOrg(f);
+  const second = await signInWithOrg(f);
+  assert.equal((await searchAs(f, first)).status, 200);
+  f.authsu.revoke(withOrg.id);
+  // The cached exchanged token is dropped with the grant: search refuses even
+  // before any session renews, once authsu has ended the grant.
+  await expireAccessToken(f, principalFor(withOrg));
+  f.env.DB.sqlite.prepare("UPDATE authsu_user_grants SET api_sealed = NULL").run();
+  const refused = await searchAs(f, first);
+  assert.equal(refused.status, 403);
+  assert.deepEqual(grantRows(f.env), [], "authsu ended the grant, so Pages drops its copy");
+  // Each browser's session ends at its own next renewal.
+  for (const cookie of [first, second]) assert.equal((await renew(f, cookie)).identity, null);
+  assert.equal(
+    f.env.DB.sqlite.prepare("SELECT count(*) AS n FROM oidc_server_sessions").get().n,
+    0,
+  );
+});
+
+test("a legacy session bundle with its own refresh token is adopted as the person's grant", async (t) => {
+  const f = await fixture(t);
+  // A session as the previous build sealed it: it carries the refresh token
+  // authsu issued at that sign-in. Make that token real at the fixture.
+  const started = await begin(f);
+  const done = await callback(f, await throughAuthsu(started.authorize), started.cookie);
+  const stored = await openServerSecret(
+    f.env,
+    grantRows(f.env)[0].sealed,
+    JSON.stringify(["authsu-grant", f.authsu.origin, principalFor(person)]),
+  );
+  const cookie = setCookie(done, SERVER_SESSION_COOKIE);
+  // Re-seal the session row as the old build did, and delete the new grant row.
+  const row = f.env.DB.sqlite.prepare("SELECT * FROM oidc_server_sessions").get();
+  const bundle = await openServerSecret(f.env, row.sealed, `session:${row.id}:${row.context}`);
+  const legacy = { ...bundle, refreshToken: stored.refreshToken };
+  f.env.DB.sqlite
+    .prepare("UPDATE oidc_server_sessions SET sealed = ?, access_expires_at = ?, retry_after = 0")
+    .run(
+      await sealServerSecret(f.env, legacy, `session:${row.id}:${row.context}`),
+      Math.floor(Date.now() / 1000) + 5,
+    );
+  f.env.DB.sqlite.prepare("DELETE FROM authsu_user_grants").run();
+  const answer = await (
+    await worker.fetch(f.request("/api/auth/session", { cookie }), f.env)
+  ).json();
+  assert.equal(answer.identity.principal, principalFor(person));
+  // The token was adopted, spent once, and replaced: the grant is the person's now.
+  assert.equal(refreshesOf(f).length, 1);
+  assert.equal(refreshesOf(f)[0].refresh_token, stored.refreshToken);
+  assert.equal(grantRows(f.env).length, 1);
+  // The renewed session no longer carries the token.
+  const after = await sessionBundle(f);
+  assert.equal("refreshToken" in after, false);
+  // With a grant in place, a second legacy bundle does not replace it.
+  const adopted = grantRows(f.env)[0].generation;
+  const provider = authsuSessionProvider(f.env, f.request("/"));
+  await provider.refresh({ ...after, refreshToken: "susu_rt_stale" });
+  assert.equal(grantRows(f.env)[0].generation, adopted);
+  assert.equal(refreshesOf(f).length, 1, "the fresh grant needed no refresh");
+});
+
+test("a renewal that finds the grant gone ends the session", async (t) => {
+  const f = await fixture(t);
+  const cookie = await signInWithOrg(f);
+  f.env.DB.sqlite.prepare("DELETE FROM authsu_user_grants").run();
+  assert.equal((await renew(f, cookie)).identity, null);
+  assert.equal(
+    f.env.DB.sqlite.prepare("SELECT count(*) AS n FROM oidc_server_sessions").get().n,
+    0,
+  );
+  // A grant for another issuer or client is no grant for this one.
+  const g = await fixture(t);
+  const other = await signInWithOrg(g);
+  g.env.DB.sqlite.prepare("UPDATE authsu_user_grants SET client = ?").run('{"clientId":"x"}');
+  assert.equal((await renew(g, other)).identity, null);
+  assert.equal(refreshesOf(g).length, 0);
+});
+
+test("the proof lasts as long as the stored access token, at most 15 minutes", async (t) => {
+  const f = await directoryFixture(t);
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock);
+  const cookie = await signInWithOrg(f);
+  const proof = () =>
+    f.env.DB.sqlite.prepare("SELECT access_expires_at FROM oidc_server_sessions").get()
+      .access_expires_at;
+  // No directory credential shortens it any more: a session holds none.
+  assert.equal(proof(), Math.floor(clock / 1000) + 900);
+  clock += 14 * 60 * 1000;
+  assert.ok((await renew(f, cookie)).identity);
+  // The token had a minute left, under the grant's 60 second reuse floor...
+  assert.ok(proof() <= Math.floor(clock / 1000) + 900);
+  assert.ok(proof() > Math.floor(clock / 1000) + 30);
+});
+
+test("a directory call authsu refuses drops the cached token, and the next search exchanges again", async (t) => {
+  const f = await directoryFixture(t);
+  const cookie = await signInWithOrg(f);
+  assert.equal((await searchAs(f, cookie)).status, 200);
+  const cached = grantRows(f.env)[0].api_sealed;
+  assert.ok(cached);
+  // authsu stops honouring the exchanged token (here: the account is revoked
+  // after the cache was filled), so the directory answers 401.
+  f.authsu.revoke(withOrg.id);
+  const refused = await searchAs(f, cookie);
+  assert.equal(refused.status, 403);
+  assert.equal(grantRows(f.env)[0]?.api_sealed ?? null, null);
 });
 
 test("the fixture issues exchanged tokens only to the app client, for a live app token", async (t) => {
   const f = await directoryFixture(t);
   await signInWithOrg(f);
-  const subject = exchangesOf(f)[0].subject_token;
+  const subject = await exchangedSubject(f);
   const basic = (id, secret) =>
     `Basic ${Buffer.from(`${encodeURIComponent(id)}:${encodeURIComponent(secret)}`).toString("base64")}`;
   const post = (params, authorization = basic("app.susu.dev", CLIENT_SECRET)) =>
@@ -2062,23 +2266,19 @@ test("the fixture issues exchanged tokens only to the app client, for a live app
 
 test("an issuer whose app client secret is unusable answers 503, not invalid_client", async (t) => {
   const f = await directoryFixture(t, {}, { appClientSecret: "too short" });
-  await signInWithOrg(f);
-  const answer = await fetch(`${f.authsu.origin}/oauth/token`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/x-www-form-urlencoded",
-      authorization: exchangesOf(f)[0].authorization,
-    },
-    body: new URLSearchParams(exchangesOf(f)[0]),
-  });
+  const cookie = await signInWithOrg(f);
+  // The issuer has no usable secret: every exchange is a 503, so search is
+  // unavailable (retryable), never a verdict on the person.
+  const answer = await searchAs(f, cookie);
   assert.equal(answer.status, 503);
-  assert.equal(storedMembership(f).directory_credential, null);
+  assert.equal(exchangesOf(f).length, 1, "a 503 is unavailable, not retried as a refusal");
+  assert.equal(grantRows(f.env)[0].api_sealed, null);
 });
 
 test("the directory route takes exchanged tokens only, never the app token", async (t) => {
   const f = await directoryFixture(t);
   await signInWithOrg(f);
-  const subject = exchangesOf(f)[0].subject_token;
+  const subject = await exchangedSubject(f);
   const ask = (token) =>
     fetch(`${f.authsu.origin}/api/org/${orgId}/directory`, {
       method: "POST",
@@ -2222,4 +2422,29 @@ test("cancellation refuses unreadable or changed-deployment transactions", async
     assert.equal(rows(f.env).length, 0);
   }
   assert.equal(f.authsu.exchanges().length, 0);
+});
+
+test("a renewal with the grant's token near its end refreshes once and returns a proof outside the renewal window", async (t) => {
+  const f = await fixture(t);
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock);
+  const cookie = await signInWithOrg(f);
+  // The stored access token has 90 s left: usable on its own, but a proof made
+  // from it would sit inside the session package's 120 s renewal window.
+  clock += 15 * 60 * 1000 - 90 * 1000;
+  const proof = () =>
+    f.env.DB.sqlite.prepare("SELECT access_expires_at FROM oidc_server_sessions").get()
+      .access_expires_at;
+  // The stored proof is the token's own 15 minutes, so the session is due too.
+  f.env.DB.sqlite
+    .prepare("UPDATE oidc_server_sessions SET access_expires_at = ?, retry_after = 0")
+    .run(Math.floor(clock / 1000) + 90);
+  const first = await worker.fetch(f.request("/api/auth/session", { cookie }), f.env);
+  assert.ok((await first.json()).identity);
+  assert.equal(refreshesOf(f).length, 1);
+  assert.ok(proof() > Math.floor(clock / 1000) + 120, "the proof is outside the 120 s window");
+  // The next request, with no pause, finds the session current: no renewal.
+  const status = await worker.fetch(f.request("/api/auth/session", { cookie }), f.env);
+  assert.ok((await status.json()).identity);
+  assert.equal(refreshesOf(f).length, 1);
 });
