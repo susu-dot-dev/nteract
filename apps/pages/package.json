@@ -11,6 +11,7 @@
   "scripts": {
     "setup": "node setup.mjs",
     "build": "node scripts/build.mjs",
+    "build:cloudflare": "pnpm run setup && pnpm run build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "dev": "node scripts/dev.mjs",
     "e2e": "node scripts/e2e.mjs",
