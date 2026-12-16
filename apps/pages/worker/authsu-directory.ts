@@ -11,15 +11,17 @@
  *
  * authsu gives the organization no name in the token, so Pages names it
  * `AUTHSU_ORGANIZATION_NAME`. Searching and re-resolving colleagues needs a
- * directory credential for authsu's own API. The access token Pages holds is
- * for the Pages app resource and is no good there, so Pages trades it for one
- * by RFC 8693 token exchange (`exchangeForDirectoryToken`), as the app client
- * with `PAGES_AUTHSU_CLIENT_SECRET`. The exchanged token lives five minutes and
- * is never refreshed: it is exchanged again at each sign-in and renewal, from
- * the access token that code or refresh response brought, and sealed here.
- * Without the secret, or when authsu refuses or can't be reached, Pages holds
- * no credential and offers no search; signing in is unaffected. */
-import { issuerProfilePicture, openServerSecret, sealServerSecret } from "@nteract/session";
+ * credential for authsu's own API. Pages keeps one grant per person
+ * (authsu-grant.ts) and, for each search, asks it for the exchanged token
+ * (RFC 8693, as the app client with `PAGES_AUTHSU_CLIENT_SECRET`), so a search
+ * works whenever the person's grant is live, with no browser session renewing.
+ *
+ * The `credential` core stores in the membership record is therefore not a
+ * secret: it is the constant `AUTHSU_GRANT_CREDENTIAL`, meaning "this
+ * deployment can reach authsu's directory for this person". Without a usable
+ * client secret, or an organization, the record carries none and offers no
+ * search; signing in is unaffected. */
+import { issuerProfilePicture } from "@nteract/session";
 import {
   DirectoryUnavailable,
   DirectoryProtocolError,
@@ -27,37 +29,24 @@ import {
   MEMBER_SEARCH,
   retryAfterMs,
 } from "./organization-directory.ts";
-import { authsuIssuer, authsuPrincipal, authsuPrincipalNamespace } from "./authsu-config.ts";
+import { authsuPrincipal, authsuPrincipalNamespace, authsuSignIn } from "./authsu-config.ts";
+import { authsuClientSecret, authsuFetch, discardBody, readLimited } from "./authsu-http.ts";
 import {
-  authsuClientSecret,
-  authsuFetch,
-  discardBody,
-  exchangeForDirectoryToken,
-  readLimited,
-  AuthsuProtocolError,
-  AuthsuUnavailable,
-} from "./authsu-http.ts";
+  authsuApiToken,
+  dropApiToken,
+  AuthsuGrantMissing,
+  AuthsuGrantRevoked,
+} from "./authsu-grant.ts";
 
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
-export type SessionKeyringEnvironment = import("@nteract/session").SessionKeyringEnvironment;
 export type AuthsuSignInConfig = import("./authsu-config.ts").AuthsuSignInConfig;
 export type OrganizationDirectoryAdapter =
   import("./organization-directory.ts").OrganizationDirectoryAdapter;
 export type DirectorySearchResult = import("./organization-directory.ts").DirectorySearchResult;
-export type DirectoryCredentialState =
-  | "disabled"
-  | "exchanging"
-  | "sealed"
-  | "unavailable"
-  | "refused";
-export type DirectoryCredentialEvent =
-  | { type: "start"; enabled: boolean }
-  | { type: "issued" }
-  | { type: "unreachable" }
-  | { type: "rejected" };
-export type DirectoryTokenAnswer = { access_token?: string; expires_in: number; scope?: unknown };
-
-export const DIRECTORY_SCOPE = "directory:read";
+/** What `memberships` hands core as the person's directory credential. It is
+ * not a secret and opens nothing: it says that the person's grant at Pages
+ * may be used for the directory. The real token is resolved at each call. */
+export const AUTHSU_GRANT_CREDENTIAL = "authsu-grant:v1";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 /** What Pages calls an authsu organization: the token carries only its id,
  * which a person wouldn't recognise. */
@@ -88,162 +77,43 @@ export function authsuOrganizationId(
   return id && id.length <= MAX_ORGANIZATION_ID_LENGTH ? id : undefined;
 }
 
-const credentialBinding = (issuer: string, principal: string, organizationId: string): string =>
-  JSON.stringify(["authsu-directory", issuer, principal, organizationId]);
-
 /**
- * Whether a token answer grants `directory:read`: the `scope` of an exchange
- * response (`exchangeForDirectoryToken`). Only an explicit `scope` naming it
- * counts. A sign-in or refresh answer is for the app resource, which doesn't
- * define it, so its `scope` never does.
+ * Warns once per sign-in or renewal that member search is off because the
+ * client secret is set but authsu would never accept it. An unset secret is a
+ * deployment without member search and stays quiet. No token, secret,
+ * principal or organization reaches the line.
  */
-export function hasDirectoryScope(tokens: { scope?: unknown } | null | undefined): boolean {
-  return typeof tokens?.scope === "string" && tokens.scope.split(" ").includes(DIRECTORY_SCOPE);
-}
-
-// Only the short-lived exchanged token is needed by the directory. Neither the
-// user's access token nor the refresh token is kept: the refresh token stays
-// with the browser session that owns its rotation.
-
-export async function sealDirectoryAccess(
-  env: PagesEnv,
-  config: Pick<AuthsuSignInConfig, "issuer">,
-  principal: string,
-  organizationId: string | undefined,
-  tokens: DirectoryTokenAnswer | null | undefined,
-  sentAt: number,
-): Promise<string | null> {
-  if (!organizationId || !tokens?.access_token || !hasDirectoryScope(tokens)) return null;
-  const keyringEnv = env as unknown as SessionKeyringEnvironment;
-  return sealServerSecret(
-    keyringEnv,
-    { token: tokens.access_token, expiresAt: sentAt + tokens.expires_in * 1000 },
-    credentialBinding(config.issuer, principal, organizationId),
-  );
-}
-
-/** What a directory credential is at one sign-in or renewal. The state
- * decides whether anything is sent, and the event says what came back:
- *
- *   disabled    no usable secret, no organization, or no access token to
- *               trade: nothing is sent
- *   exchanging  the exchange is in flight
- *   sealed      authsu issued a credential with `directory:read`
- *   unavailable authsu could not be reached: retried at the next renewal
- *   refused     authsu answered with a refusal or a response that did not
- *               validate: also retried at the next renewal, and a fault to fix
- *
- * `disabled`, `sealed`, `unavailable` and `refused` are all final for one
- * sign-in or renewal, and none stops it: the directory is optional, so every
- * outcome but `sealed` leaves the session without a credential. A credential
- * is not carried over, because the exchanged token's five minutes end before
- * the next renewal. */
-export const DIRECTORY_CREDENTIAL = Object.freeze({
-  disabled: "disabled" as const,
-  exchanging: "exchanging" as const,
-  sealed: "sealed" as const,
-  unavailable: "unavailable" as const,
-  refused: "refused" as const,
-});
-
-/**
- * The pure transition of a credential's state: `start` says whether an
- * exchange can be tried, and `issued`, `unreachable` and `rejected` are what
- * the exchange answered. An event that doesn't apply to the state is ignored.
- */
-export function directoryCredentialStep(
-  state: DirectoryCredentialState | undefined,
-  event: DirectoryCredentialEvent,
-): DirectoryCredentialState | undefined {
-  if (state === undefined) {
-    if (event.type !== "start") return state;
-    return event.enabled ? DIRECTORY_CREDENTIAL.exchanging : DIRECTORY_CREDENTIAL.disabled;
-  }
-  if (state !== DIRECTORY_CREDENTIAL.exchanging) return state;
-  if (event.type === "issued") return DIRECTORY_CREDENTIAL.sealed;
-  if (event.type === "unreachable") return DIRECTORY_CREDENTIAL.unavailable;
-  if (event.type === "rejected") return DIRECTORY_CREDENTIAL.refused;
-  return state;
+export function warnUnusableClientSecret(env: PagesEnv): void {
+  if (authsuClientSecret(env) === null && env?.PAGES_AUTHSU_CLIENT_SECRET)
+    console.warn(
+      JSON.stringify({
+        event: "pages.authsu.directory_credential",
+        state: "disabled",
+        reason: "client_secret_unusable",
+      }),
+    );
 }
 
 /**
- * Trades the user's access token (`subjectToken`, from the code or refresh
- * response just received) for a directory credential and seals it for
- * `principal` and `organizationId`. Resolves to `{ credential, directoryScope,
- * expiresIn }`: the sealed credential (null when there is none to hold, see
- * `DIRECTORY_CREDENTIAL`), whether the exchange response's `scope` named
- * `directory:read`, and the credential's lifetime in seconds. It never throws
- * for what authsu does, so a directory outage cannot end a sign-in or a
- * renewal; a sealing failure still throws, as any use of the session key
- * would.
+ * The sign-in settings a grant is bound to, read from `env` alone: the
+ * directory is reached from requests that never passed through the sign-in
+ * routes (an agent's, say), so there is no request to take the origin from.
+ * A deployment that takes its origin from each request has no single origin
+ * to bind a grant to and so offers no member search from here.
  */
-export async function exchangeDirectoryCredential(
-  env: PagesEnv,
-  config: Pick<AuthsuSignInConfig, "issuer">,
-  principal: string,
-  organizationId: string | undefined,
-  subjectToken: string | undefined,
-  fetcher: typeof fetch = fetch,
-): Promise<{ credential: string | null; directoryScope: boolean; expiresIn: number | null }> {
-  const secret = authsuClientSecret(env);
-  let state = directoryCredentialStep(undefined, {
-    type: "start",
-    enabled: Boolean(secret && organizationId && subjectToken),
-  });
-  const none = { credential: null, directoryScope: false, expiresIn: null };
-  if (state !== DIRECTORY_CREDENTIAL.exchanging || !secret || !organizationId || !subjectToken) {
-    // An unset secret is a deployment without member search and stays quiet.
-    // A set one that authsu would never accept is a mistake to surface.
-    if (secret === null && env?.PAGES_AUTHSU_CLIENT_SECRET)
-      console.warn(
-        JSON.stringify({
-          event: "pages.authsu.directory_credential",
-          state,
-          reason: "client_secret_unusable",
-        }),
-      );
-    return none;
-  }
-  const sentAt = Date.now();
-
-  let issued: import("./authsu-http.ts").AuthsuDirectoryToken | null = null;
+function grantConfig(env: PagesEnv): AuthsuSignInConfig {
+  const origin =
+    typeof env.NOTEBOOK_CLOUD_PUBLIC_ORIGIN === "string"
+      ? env.NOTEBOOK_CLOUD_PUBLIC_ORIGIN.trim()
+      : "";
+  let config: AuthsuSignInConfig | null;
   try {
-    issued = await exchangeForDirectoryToken(fetcher, config.issuer, secret, subjectToken);
-    // A credential without `directory:read` opens nothing: it is a refusal, and
-    // is logged as one.
-    state = directoryCredentialStep(state, {
-      type: hasDirectoryScope(issued) ? "issued" : "rejected",
-    });
-  } catch (error) {
-    if (error instanceof AuthsuUnavailable)
-      state = directoryCredentialStep(state, { type: "unreachable" });
-    else if (error instanceof AuthsuProtocolError)
-      state = directoryCredentialStep(state, { type: "rejected" });
-    else throw error;
-  }
-  if (state !== DIRECTORY_CREDENTIAL.sealed || !issued) {
-    // Without this an operator can't tell a rotated secret from a quiet
-    // issuer. The line names the state and nothing else: no token, secret,
-    // principal or organization.
-    console.warn(JSON.stringify({ event: "pages.authsu.directory_credential", state }));
-    return none;
-  }
-  return {
-    credential: await sealDirectoryAccess(env, config, principal, organizationId, issued, sentAt),
-    directoryScope: hasDirectoryScope(issued),
-    expiresIn: issued.expires_in,
-  };
-}
-
-function configuredIssuer(env: PagesEnv): string {
-  let issuer;
-  try {
-    issuer = authsuIssuer(env);
+    config = origin ? authsuSignIn(env, { url: origin }) : null;
   } catch {
-    throw new DirectoryUnavailable();
+    config = null;
   }
-  if (!issuer) throw new DirectoryUnavailable();
-  return issuer;
+  if (!config) throw new DirectoryUnavailable();
+  return config;
 }
 
 async function lookup(
@@ -258,26 +128,26 @@ async function lookup(
 ): Promise<DirectorySearchResult> {
   if (!credential) throw new DirectoryUnavailable();
   if (!UUID.test(organizationId)) return { refused: "request" };
-  // A credential can only be opened for the issuer that signed the session.
-  const issuer = configuredIssuer(env);
-  const keyringEnv = env as unknown as SessionKeyringEnvironment;
+  // The stored credential is only a marker; anything else is not ours.
+  if (credential !== AUTHSU_GRANT_CREDENTIAL) return { refused: "credential" };
+  const config = grantConfig(env);
+  const issuer = config.issuer;
 
-  let grant: { token: string; expiresAt: number };
+  let api: Awaited<ReturnType<typeof authsuApiToken>>;
   try {
-    grant = (await openServerSecret(
-      keyringEnv,
-      credential,
-      credentialBinding(issuer, principal, organizationId),
-    )) as { token: string; expiresAt: number };
-  } catch {
-    return { refused: "credential" };
+    api = await authsuApiToken(env, config, principal, fetcher);
+  } catch (error) {
+    if (error instanceof AuthsuGrantMissing || error instanceof AuthsuGrantRevoked)
+      return { refused: "credential" };
+    // An exchange authsu refused, or one that did not validate, is a
+    // deployment fault member search cannot get past; so is an outage.
+    throw new DirectoryUnavailable();
   }
-  if (grant.expiresAt <= Date.now()) return { refused: "credential" };
   let response;
   try {
     response = await authsuFetch(fetcher, `${issuer}/api/org/${organizationId}/directory`, {
       method: "POST",
-      headers: { authorization: `Bearer ${grant.token}`, "content-type": "application/json" },
+      headers: { authorization: `Bearer ${api.token}`, "content-type": "application/json" },
       body: JSON.stringify(selector),
     });
   } catch {
@@ -285,6 +155,9 @@ async function lookup(
   }
   if (response.status === 401 || response.status === 403) {
     await discardBody(response);
+    // The cached token is no good: drop it so the next search exchanges again.
+    // A failure to drop it leaves it to expire by itself.
+    await dropApiToken(env, principal, api.generation).catch(() => {});
     return { refused: "credential" };
   }
   if (response.status === 400) {
@@ -347,16 +220,19 @@ export function authsuDirectory(
     evidenceSeconds: AUTHSU_MEMBERSHIP_SECONDS,
     memberships(account) {
       const record =
-        account && typeof account === "object"
-          ? (account as { organizationId?: unknown; directoryCredential?: unknown })
-          : null;
+        account && typeof account === "object" ? (account as { organizationId?: unknown }) : null;
       const id = authsuOrganizationId({ [AUTHSU_ORGANIZATION_CLAIM]: record?.organizationId });
-      const credential =
-        typeof record?.directoryCredential === "string" ? record.directoryCredential : null;
+      // Whether search is on does not depend on a session or a token: it is
+      // on while the client secret is usable. Each call resolves the person's
+      // grant itself (authsu-grant.ts).
+      const searchable = id !== undefined && authsuClientSecret(env) !== null;
+      // A set secret authsu would never accept is a mistake to surface, once
+      // per report of an organization (a sign-in, a renewal, an agent call).
+      if (id !== undefined && !searchable) warnUnusableClientSecret(env);
       return {
         organizations: id ? [{ id, name: AUTHSU_ORGANIZATION_NAME }] : [],
-        credential: id ? credential : null,
-        capabilities: id && credential ? [MEMBER_SEARCH] : [],
+        credential: searchable ? AUTHSU_GRANT_CREDENTIAL : null,
+        capabilities: searchable ? [MEMBER_SEARCH] : [],
       };
     },
     memberPrincipal: (id) => authsuPrincipal(namespace, id),

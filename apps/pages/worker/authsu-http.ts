@@ -1,3 +1,4 @@
+import { evictOidcMetadata, loadOidcMetadata } from "@nteract/session";
 import { BodyTooLargeError, readBoundedText } from "./http-safety.ts";
 
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
@@ -185,4 +186,151 @@ export async function exchangeForDirectoryToken(
   )
     throw new AuthsuProtocolError();
   return { access_token: value.access_token, expires_in: value.expires_in, scope };
+}
+
+/** authsu refused the code or the refresh token: the grant is over. */
+export class AuthsuGrantRefused extends Error {}
+
+export type AuthsuTokenResponse = {
+  access_token: string;
+  token_type: string;
+  expires_in: number;
+  refresh_token: string;
+  id_token?: string;
+  scope?: string;
+};
+
+/**
+ * authsu's authorize and token endpoints, from its discovery document. Both
+ * must be on the issuer's own origin. Uses `@nteract/session`'s isolate-wide
+ * settled discovery cache when fetching with the default `fetch`.
+ */
+export async function authsuEndpoints(
+  config: { issuer: string },
+  fetcher: typeof fetch = fetch,
+): Promise<{ authorization: string; token: string }> {
+  let document: Record<string, unknown> | null;
+  let cached = false;
+  if (fetcher === fetch) {
+    try {
+      document = (await loadOidcMetadata(config.issuer)) as unknown as Record<string, unknown>;
+      cached = true;
+    } catch (error) {
+      // Matches the AuthError message contract thrown by `@nteract/session`'s loadOidcMetadata.
+      const message = error instanceof Error ? error.message : "";
+      const status = /^OIDC discovery fetch failed: (\d+)$/.exec(message)?.[1];
+      if (status) {
+        const code = Number(status);
+        if (code === 429 || code >= 500) throw new AuthsuUnavailable(code);
+        throw new AuthsuProtocolError();
+      }
+      if (
+        /^OIDC discovery document is invalid$/.test(message) ||
+        /^OIDC discovery issuer is invalid$/.test(message)
+      )
+        throw new AuthsuProtocolError();
+      throw new AuthsuUnavailable();
+    }
+  } else {
+    const response = await authsuFetch(
+      fetcher,
+      `${config.issuer}/.well-known/openid-configuration`,
+    );
+    if (response.status === 429 || response.status >= 500) {
+      await discardBody(response);
+      throw new AuthsuUnavailable(response.status);
+    }
+    if (!response.ok) {
+      await discardBody(response);
+      throw new AuthsuProtocolError();
+    }
+    try {
+      const parsed = JSON.parse(await readLimited(response));
+      document = parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+    } catch (error) {
+      if (error instanceof AuthsuUnavailable) throw error;
+      throw new AuthsuProtocolError();
+    }
+  }
+
+  const fail = (): never => {
+    if (cached)
+      evictOidcMetadata(
+        config.issuer,
+        document as unknown as Parameters<typeof evictOidcMetadata>[1],
+      );
+    throw new AuthsuProtocolError();
+  };
+
+  const endpoint = (name: string): string => {
+    const raw = document?.[name];
+    if (typeof raw !== "string") return fail();
+    let url;
+    try {
+      url = new URL(raw);
+    } catch {
+      return fail();
+    }
+    if (url.origin !== config.issuer || url.username || url.password || url.hash) return fail();
+    return url.href;
+  };
+  if (document?.issuer !== config.issuer) fail();
+  return {
+    authorization: endpoint("authorization_endpoint"),
+    token: endpoint("token_endpoint"),
+  };
+}
+
+/**
+ * Posts a grant to authsu's token endpoint and returns its answer, or throws
+ * what the failure means: `AuthsuGrantRefused` for `invalid_grant` (the code
+ * or refresh token is over), `AuthsuUnavailable` for a failure signing in
+ * again may clear, and `AuthsuProtocolError` for anything else.
+ */
+export async function tokenExchange(
+  fetcher: typeof fetch,
+  endpoint: string,
+  params: URLSearchParams,
+): Promise<AuthsuTokenResponse> {
+  const response = await authsuFetch(fetcher, endpoint, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: params,
+  });
+  if (response.status === 429 || response.status >= 500) {
+    await discardBody(response);
+    throw new AuthsuUnavailable(response.status);
+  }
+
+  let value: Record<string, unknown> | null;
+  try {
+    const parsed = JSON.parse(await readLimited(response));
+    value = parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+  } catch (error) {
+    if (error instanceof AuthsuUnavailable) throw error;
+    throw new AuthsuProtocolError();
+  }
+  if (!response.ok) {
+    if (value?.error === "invalid_grant") throw new AuthsuGrantRefused();
+    // invalid_target and invalid_scope mean Pages asked for the wrong audience
+    // or scope: a deployment fault that signing in again cannot clear.
+    throw new AuthsuProtocolError();
+  }
+  if (
+    !value ||
+    typeof value.access_token !== "string" ||
+    String(value.token_type).toLowerCase() !== "bearer" ||
+    typeof value.expires_in !== "number" ||
+    !Number.isSafeInteger(value.expires_in) ||
+    value.expires_in <= 0 ||
+    (value.id_token !== undefined && (typeof value.id_token !== "string" || !value.id_token.trim()))
+  )
+    throw new AuthsuProtocolError();
+  // authsu rotates on every successful exchange. After a refresh the old
+  // credential is spent, even if a malformed success omits its replacement.
+  if (typeof value.refresh_token !== "string" || !value.refresh_token.trim()) {
+    if (params.get("grant_type") === "refresh_token") throw new AuthsuGrantRefused();
+    throw new AuthsuProtocolError();
+  }
+  return value as AuthsuTokenResponse;
 }
