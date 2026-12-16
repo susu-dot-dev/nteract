@@ -159,24 +159,26 @@ export type Observed = {
 };
 export type RefreshState =
   | { name: "reading"; waitedMs: number; baseline: number | null }
-  | { name: "fresh"; generation: number }
-  | { name: "claiming"; generation: number }
-  | { name: "refreshing"; generation: number }
+  | { name: "claiming"; generation: number; grant: SealedGrant }
+  | { name: "refreshing"; generation: number; grant: SealedGrant }
   | { name: "waiting"; waitedMs: number; baseline: number }
-  | { name: "done" }
+  | { name: "ready"; generation: number; grant: SealedGrant }
+  | { name: "missing" }
   | { name: "revoked" }
-  | { name: "unavailable" };
+  | { name: "unavailable"; error?: unknown };
 export type RefreshEvent =
-  /** A read of the row: null for none, else what it says. */
-  | { type: "read"; row: Observed | null }
+  /** A read of the row: null for none, else what it says and the grant it opened. */
+  | { type: "read"; row: Observed | null; grant?: SealedGrant }
   /** The lease claim: whether this caller's update changed the row. */
   | { type: "claim"; won: boolean }
-  /** authsu answered and the new tokens were written under the fence. */
-  | { type: "refreshed"; stored: boolean }
+  /** authsu answered and the new tokens were written under the fence (`grant`
+   * is what was written), or the fence failed. */
+  | { type: "refreshed"; stored: true; grant: SealedGrant }
+  | { type: "refreshed"; stored: false }
   /** authsu said `invalid_grant`, or named another person. */
   | { type: "refused" }
-  /** authsu could not be reached or answered badly. */
-  | { type: "failed" }
+  /** authsu could not be reached or answered badly; `error` is what to rethrow. */
+  | { type: "failed"; error?: unknown }
   /** The waiter slept `ms`. */
   | { type: "slept"; ms: number };
 export type RefreshResult = { state: RefreshState; rejected?: string };
@@ -186,37 +188,35 @@ export type RefreshResult = { state: RefreshState; rejected?: string };
  *
  *   reading      about to read, or just read, the row. `baseline` is the
  *                generation a waiter started from, null before any read.
- *   fresh        the stored access token has enough life left: terminal
- *                success with no refresh.
  *   claiming     the row is stale and its lease is free: trying to take it.
  *   refreshing   this caller holds the lease and is spending the refresh token.
- *   waiting      another caller holds the lease: re-read until the generation
- *                moves past `baseline`, for at most `WAIT_MS`.
- *   done         refreshed by this caller or a waiter saw the holder's result:
- *                terminal success.
- *   revoked      no grant, or authsu ended it: terminal.
- *   unavailable  retryable failure or the wait ran out: terminal.
+ *   waiting      another caller holds the lease, and the only state that
+ *                sleeps: re-read until the generation moves past `baseline`,
+ *                for at most `WAIT_MS`.
+ *   ready        terminal success: the grant (read, refreshed by this caller,
+ *                or the holder's write seen by a waiter) and its generation.
+ *   missing      terminal: no readable grant.
+ *   revoked      terminal: authsu ended the grant.
+ *   unavailable  terminal: retryable failure, with the `error` to rethrow, or
+ *                the wait ran out (no error).
  *
- * A row with no readable grant is `revoked` for the caller (the driver tells
- * `AuthsuGrantMissing` and `AuthsuGrantRevoked` apart by whether a refusal
- * came from authsu). An event that does not apply to the state is rejected
- * and changes nothing.
+ * An event that does not apply to the state is rejected and changes nothing.
  */
 export function refreshStep(state: RefreshState, event: RefreshEvent): RefreshResult {
   const reject = (rejected: string): RefreshResult => ({ state, rejected });
   switch (state.name) {
     case "reading": {
       if (event.type !== "read") return reject("a row must be read first");
-      if (!event.row) return { state: { name: "revoked" } };
-      const row = event.row;
+      const { row, grant } = event;
+      if (!row || !grant) return { state: { name: "missing" } };
+      const claim: RefreshState = { name: "claiming", generation: row.generation, grant };
+      const ready: RefreshState = { name: "ready", generation: row.generation, grant };
       if (state.baseline !== null && row.generation !== state.baseline)
         // A waiter sees the holder's write. Its token may still be short
         // (a long-lived waiter), so only a fresh one ends the wait.
-        return row.accessFresh
-          ? { state: { name: "done" } }
-          : { state: { name: "claiming", generation: row.generation } };
-      if (row.accessFresh) return { state: { name: "fresh", generation: row.generation } };
-      if (row.leaseFree) return { state: { name: "claiming", generation: row.generation } };
+        return { state: row.accessFresh ? ready : claim };
+      if (row.accessFresh) return { state: ready };
+      if (row.leaseFree) return { state: claim };
       return {
         state: { name: "waiting", waitedMs: state.waitedMs, baseline: row.generation },
       };
@@ -224,7 +224,7 @@ export function refreshStep(state: RefreshState, event: RefreshEvent): RefreshRe
     case "claiming":
       if (event.type !== "claim") return reject("a claim answers a claim");
       return event.won
-        ? { state: { name: "refreshing", generation: state.generation } }
+        ? { state: { name: "refreshing", generation: state.generation, grant: state.grant } }
         : // Lost the race: someone else holds the lease or moved the row.
           { state: { name: "reading", waitedMs: 0, baseline: state.generation } };
     case "refreshing":
@@ -232,10 +232,10 @@ export function refreshStep(state: RefreshState, event: RefreshEvent): RefreshRe
         // `stored` false means the fence failed: the row moved under us, so
         // read it again and take what the new owner wrote.
         return event.stored
-          ? { state: { name: "done" } }
+          ? { state: { name: "ready", generation: state.generation + 1, grant: event.grant } }
           : { state: { name: "reading", waitedMs: 0, baseline: state.generation } };
       if (event.type === "refused") return { state: { name: "revoked" } };
-      if (event.type === "failed") return { state: { name: "unavailable" } };
+      if (event.type === "failed") return { state: { name: "unavailable", error: event.error } };
       return reject("the refresh is in flight");
     case "waiting":
       if (event.type !== "slept") return reject("a waiter sleeps");
@@ -243,8 +243,8 @@ export function refreshStep(state: RefreshState, event: RefreshEvent): RefreshRe
       return {
         state: { name: "reading", waitedMs: state.waitedMs + event.ms, baseline: state.baseline },
       };
-    case "fresh":
-    case "done":
+    case "ready":
+    case "missing":
     case "revoked":
     case "unavailable":
       return reject(`${state.name} is final`);
@@ -509,27 +509,22 @@ export async function grantAccessToken(
   const db = database(env);
   await ready(db);
   let state = { name: "reading", waitedMs: 0, baseline: null } as RefreshState;
-  let grant: SealedGrant | null = null;
-  let heldGeneration = 0;
   let leaseId = "";
-  let refused = false;
-  let failure: unknown;
 
   const apply = (event: RefreshEvent) => {
     const result = refreshStep(state, event);
     if (result.rejected) throw new Error(`authsu grant: ${result.rejected}`);
     state = result.state;
   };
-  const fresh = (g: SealedGrant | null): boolean =>
-    !!g && !!g.accessToken && g.accessExpiresAtMs - runtime.now() > minRemainingMs;
+  const fresh = (g: SealedGrant): boolean =>
+    !!g.accessToken && g.accessExpiresAtMs - runtime.now() > minRemainingMs;
 
   for (;;) {
     const current: RefreshState = state;
     switch (current.name) {
       case "reading": {
         const row = await readRow(db, principal);
-        grant = row ? await openGrant(env, config, row) : null;
-        heldGeneration = row?.generation ?? 0;
+        const grant = row ? await openGrant(env, config, row) : null;
         apply({
           type: "read",
           row:
@@ -540,6 +535,7 @@ export async function grantAccessToken(
                   leaseFree: row.lease === null || row.lease_until_ms < runtime.now(),
                 }
               : null,
+          grant: grant ?? undefined,
         });
         break;
       }
@@ -557,10 +553,9 @@ export async function grantAccessToken(
         break;
       }
       case "refreshing": {
-        const generation = current.generation;
-        // The row was read in `reading` at this generation, and the claim
-        // fenced on it, so `grant` is the one this lease owns.
-        const held = grant as SealedGrant;
+        // The claim fenced on the generation the grant was read at, so
+        // `held` is the one this lease owns.
+        const { generation, grant: held } = current;
         try {
           const answer = await spendRefreshToken(config, held, fetcher, nonce);
           const next: SealedGrant = {
@@ -583,21 +578,18 @@ export async function grantAccessToken(
               leaseId,
             )
             .run();
-          const stored = (await changes(result)) === 1;
-          if (stored) {
-            grant = next;
-            heldGeneration = generation + 1;
-          }
-          apply({ type: "refreshed", stored });
+          apply(
+            (await changes(result)) === 1
+              ? { type: "refreshed", stored: true, grant: next }
+              : { type: "refreshed", stored: false },
+          );
         } catch (error) {
           if (error instanceof AuthsuRefreshRefused) {
-            refused = true;
             await deleteRow(db, principal, generation);
             apply({ type: "refused" });
           } else {
             await releaseLease(db, principal, generation, leaseId);
-            failure = error;
-            apply({ type: "failed" });
+            apply({ type: "failed", error });
           }
         }
         break;
@@ -607,24 +599,21 @@ export async function grantAccessToken(
         apply({ type: "slept", ms: POLL_MS });
         break;
       }
-      case "fresh":
-      case "done": {
-        // `grant` and `heldGeneration` are what this caller read, or wrote under
-        // its lease; a waiter's last read is the holder's write.
-        if (!grant) throw new AuthsuGrantMissing();
+      case "ready":
         return {
-          accessToken: grant.accessToken,
-          expiresAtMs: grant.accessExpiresAtMs,
-          subject: grant.subject,
-          generation: heldGeneration,
+          accessToken: current.grant.accessToken,
+          expiresAtMs: current.grant.accessExpiresAtMs,
+          subject: current.grant.subject,
+          generation: current.generation,
         };
-      }
+      case "missing":
+        throw new AuthsuGrantMissing();
       case "revoked":
-        throw refused ? new AuthsuGrantRevoked() : new AuthsuGrantMissing();
+        throw new AuthsuGrantRevoked();
       case "unavailable":
         // A failure that is not authsu's (a sealing error, say) is rethrown
         // as it is; only a spent wait has none to name.
-        throw failure ?? new AuthsuUnavailable();
+        throw current.error ?? new AuthsuUnavailable();
     }
   }
 }

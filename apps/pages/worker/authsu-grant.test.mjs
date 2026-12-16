@@ -62,30 +62,34 @@ const reading = (overrides = {}) => ({
   baseline: null,
   ...overrides,
 });
+const GRANT = { refreshToken: "r", accessToken: "a", accessExpiresAtMs: 1, subject: "s" };
+const NEXT = { ...GRANT, accessToken: "a2" };
 const STATES = {
   reading: reading(),
   readingAfterWait: reading({ waitedMs: 300, baseline: 3 }),
-  fresh: { name: "fresh", generation: 3 },
-  claiming: { name: "claiming", generation: 3 },
-  refreshing: { name: "refreshing", generation: 3 },
+  claiming: { name: "claiming", generation: 3, grant: GRANT },
+  refreshing: { name: "refreshing", generation: 3, grant: GRANT },
   waiting: { name: "waiting", waitedMs: 0, baseline: 3 },
-  done: { name: "done" },
+  ready: { name: "ready", generation: 3, grant: GRANT },
+  missing: { name: "missing" },
   revoked: { name: "revoked" },
   unavailable: { name: "unavailable" },
 };
+const BOOM = new Error("boom");
+const read = (overrides) => ({ type: "read", row: row(overrides), grant: GRANT });
 const EVENTS = {
   readNone: { type: "read", row: null },
-  readStale: { type: "read", row: row() },
-  readFresh: { type: "read", row: row({ accessFresh: true }) },
-  readHeld: { type: "read", row: row({ leaseFree: false }) },
-  readMoved: { type: "read", row: row({ generation: 4, accessFresh: true }) },
-  readMovedStale: { type: "read", row: row({ generation: 4 }) },
+  readStale: read(),
+  readFresh: read({ accessFresh: true }),
+  readHeld: read({ leaseFree: false }),
+  readMoved: read({ generation: 4, accessFresh: true }),
+  readMovedStale: read({ generation: 4 }),
   claimWon: { type: "claim", won: true },
   claimLost: { type: "claim", won: false },
-  refreshedStored: { type: "refreshed", stored: true },
+  refreshedStored: { type: "refreshed", stored: true, grant: NEXT },
   refreshedFenced: { type: "refreshed", stored: false },
   refused: { type: "refused" },
-  failed: { type: "failed" },
+  failed: { type: "failed", error: BOOM },
   slept: { type: "slept", ms: POLL_MS },
   sleptLast: { type: "slept", ms: WAIT_MS },
 };
@@ -94,37 +98,37 @@ const EVENTS = {
  * an event that does not apply and leaves the state as it is. */
 const TABLE = {
   reading: {
-    readNone: "revoked",
-    readStale: { name: "claiming", generation: 3 },
-    readFresh: { name: "fresh", generation: 3 },
+    readNone: { name: "missing" },
+    readStale: { name: "claiming", generation: 3, grant: GRANT },
+    readFresh: { name: "ready", generation: 3, grant: GRANT },
     readHeld: { name: "waiting", waitedMs: 0, baseline: 3 },
     // A first read has no baseline to have moved from: fresh is simply fresh.
-    readMoved: { name: "fresh", generation: 4 },
-    readMovedStale: { name: "claiming", generation: 4 },
+    readMoved: { name: "ready", generation: 4, grant: GRANT },
+    readMovedStale: { name: "claiming", generation: 4, grant: GRANT },
   },
   readingAfterWait: {
-    readNone: "revoked",
+    readNone: { name: "missing" },
     // The holder let go without writing (it failed, or its lease ran out):
     // the waiter takes over instead of waiting out its five seconds.
-    readStale: { name: "claiming", generation: 3 },
-    readFresh: { name: "fresh", generation: 3 },
+    readStale: { name: "claiming", generation: 3, grant: GRANT },
+    readFresh: { name: "ready", generation: 3, grant: GRANT },
     readHeld: { name: "waiting", waitedMs: 300, baseline: 3 },
-    readMoved: "done",
-    readMovedStale: { name: "claiming", generation: 4 },
+    readMoved: { name: "ready", generation: 4, grant: GRANT },
+    readMovedStale: { name: "claiming", generation: 4, grant: GRANT },
   },
   claiming: {
-    claimWon: { name: "refreshing", generation: 3 },
+    claimWon: { name: "refreshing", generation: 3, grant: GRANT },
     claimLost: { name: "reading", waitedMs: 0, baseline: 3 },
   },
   refreshing: {
-    refreshedStored: "done",
+    refreshedStored: { name: "ready", generation: 4, grant: NEXT },
     refreshedFenced: { name: "reading", waitedMs: 0, baseline: 3 },
-    refused: "revoked",
-    failed: "unavailable",
+    refused: { name: "revoked" },
+    failed: { name: "unavailable", error: BOOM },
   },
   waiting: {
     slept: { name: "reading", waitedMs: POLL_MS, baseline: 3 },
-    sleptLast: "unavailable",
+    sleptLast: { name: "unavailable" },
   },
 };
 
@@ -143,16 +147,12 @@ test("the refresh machine: every state against every event", () => {
         assert.deepEqual(result.state, state, key);
       } else {
         assert.equal(result.rejected, undefined, key);
-        assert.deepEqual(
-          result.state,
-          typeof expected === "string" ? { name: expected } : expected,
-          key,
-        );
+        assert.deepEqual(result.state, expected, key);
       }
     }
   }
   assert.equal(seen.size, Object.keys(STATES).length * Object.keys(EVENTS).length);
-  for (const final of ["fresh", "done", "revoked", "unavailable"])
+  for (const final of ["ready", "missing", "revoked", "unavailable"])
     for (const event of Object.values(EVENTS))
       assert.ok(refreshStep(STATES[final], event).rejected, final);
 });
@@ -164,7 +164,7 @@ test("a waiter's budget is five seconds of 100 ms polls", () => {
     state = refreshStep(state, { type: "slept", ms: POLL_MS }).state;
     polls++;
     if (state.name === "unavailable") break;
-    state = refreshStep(state, { type: "read", row: row({ leaseFree: false }) }).state;
+    state = refreshStep(state, read({ leaseFree: false })).state;
     assert.equal(state.name, "waiting");
     assert.ok(polls < 1000);
   }
