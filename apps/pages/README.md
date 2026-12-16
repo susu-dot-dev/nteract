@@ -151,8 +151,8 @@ mode at creation; changing a persistence flag doesn't migrate local documents.
 The notebook `cargo xtask dev` workflow doesn't start Pages.
 
 `make help` lists shortcuts for these steps. To sign in with a local authsu and
-the susu_landing frontend instead of the loopback issuer, run `make full-stack`
-(or `make dev` when both are already running). authsu trusts only
+the susu_landing frontend instead of the loopback issuer, start authsu (`make authsu-dev`) and the
+frontend (`make frontend-dev`) in their own terminals, then run `make dev`. authsu trusts only
 `http://localhost:9894` as Pages, so leave `PAGES_PORT` unset. Pages introspects
 bearer tokens with authsu's `APP_CLIENT_SECRET`; the targets read it from
 `$AUTHSU_DIR/.dev.vars` (default `~/code/authsu`) or from an exported

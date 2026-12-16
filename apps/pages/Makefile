@@ -4,13 +4,13 @@
 # the repository root with `pnpm install --filter @nteract/pages...`. It builds
 # with esbuild and runs under `celld`. See README.md ("Run locally") and
 # AGENTS.md. This Makefile is a thin front for the pnpm scripts, plus the
-# full-stack sign-in loop against a local authsu and the susu_landing frontend.
+# sign-in loop against a local authsu and the susu_landing frontend.
 
 SHELL := /bin/bash
 .DEFAULT_GOAL := help
 
 # Sibling checkouts of the other two halves of the stack. Override on the
-# command line: `make full-stack AUTHSU_DIR=~/src/authsu`.
+# command line: `make dev AUTHSU_DIR=~/src/authsu`.
 AUTHSU_DIR   ?= $(HOME)/code/authsu
 FRONTEND_DIR ?= $(HOME)/code/susu_landing
 
@@ -29,8 +29,8 @@ AUTHSU_URL    := http://localhost:$(AUTHSU_PORT)
 # Pages answers 503 "Susu sign-in is unavailable" after the OAuth flow returns.
 # `make setup-local` creates the secret in authsu's .dev.vars (under AUTHSU_DIR).
 # An exported PAGES_AUTHSU_CLIENT_SECRET wins. The value is read by the recipe's
-# shell, so it is never echoed by make. `make dev` and `make full-stack` fail
-# early, with instructions, when neither source has it. scripts/dev.mjs copies
+# shell, so it is never echoed by make. `make dev` fails early,
+# with instructions, when neither source has it. scripts/dev.mjs copies
 # PAGES_AUTHSU_CLIENT_SECRET from the environment into dist/.dev.vars.
 #
 # authsu writes `APP_CLIENT_SECRET=<base64url>` unquoted; the sed also accepts a
@@ -112,7 +112,7 @@ db-reset: ## Delete local Pages state (documents and sessions under dist/.celld)
 # ---- the other two halves ---------------------------------------------------
 # These run authsu's own make targets so there is one definition of how each
 # is brought up. authsu's `dev` and the frontend's `dev` block, so they are
-# meant for their own terminals; `full-stack` below starts them for you.
+# meant for their own terminals.
 
 .PHONY: setup-authsu-local
 setup-authsu-local: ## One-time authsu setup: .dev.vars secrets and the local D1 schema
@@ -130,7 +130,7 @@ authsu-dev: ## Run authsu on :8787 (blocks; own terminal)
 frontend-dev: ## Run the susu_landing frontend on :3000 (blocks; own terminal)
 	cd $(FRONTEND_DIR) && pnpm dev
 
-# ---- full stack -------------------------------------------------------------
+# ---- local stack ------------------------------------------------------------
 
 .PHONY: status
 status: ## Show what is listening on the three ports
@@ -143,24 +143,10 @@ status: ## Show what is listening on the three ports
 check-services: ## Fail unless authsu (:8787) and the frontend (:3000) answer
 	@fail=0; \
 	curl -fsS -m5 $(AUTHSU_URL)/.well-known/openid-configuration >/dev/null \
-	  || { echo "authsu is not answering on $(AUTHSU_URL): run 'make authsu-dev' (or 'make full-stack')"; fail=1; }; \
+	  || { echo "authsu is not answering on $(AUTHSU_URL): run 'make authsu-dev'"; fail=1; }; \
 	curl -fsS -m5 -o /dev/null http://localhost:$(FRONTEND_PORT)/ \
-	  || { echo "frontend is not answering on :$(FRONTEND_PORT): run 'make frontend-dev' (or 'make full-stack')"; fail=1; }; \
+	  || { echo "frontend is not answering on :$(FRONTEND_PORT): run 'make frontend-dev'"; fail=1; }; \
 	exit $$fail
-
-# authsu and the frontend each start their own children (wrangler, workerd,
-# rsbuild), so each half runs in its own session (setsid) and is stopped by
-# process group. Pages runs in the foreground, so Ctrl-C reaches it directly.
-.PHONY: full-stack
-full-stack: check-tools setup-authsu-local check-authsu-secret build-if-stale ## Start authsu, the frontend and Pages together (Ctrl-C stops all three)
-	@command -v setsid >/dev/null || { echo "setsid (util-linux) is required; use 'make authsu-dev' and 'make frontend-dev' in their own terminals"; exit 1; }; \
-	pids=""; trap 'trap - INT TERM EXIT; for p in $$pids; do kill -- -$$p 2>/dev/null; done' INT TERM EXIT; \
-	setsid $(MAKE) -C $(AUTHSU_DIR) dev DEV_UI_PORT=$(FRONTEND_PORT) & pids="$$pids $$!"; \
-	setsid bash -c 'cd "$$1" && exec pnpm dev' _ $(FRONTEND_DIR) & pids="$$pids $$!"; \
-	for i in $$(seq 1 60); do \
-	  curl -fsS -m2 $(AUTHSU_URL)/.well-known/openid-configuration >/dev/null 2>&1 && break; sleep 1; done; \
-	$(read_authsu_secret); \
-	PAGES_AUTHSU_URL=$(AUTHSU_URL) pnpm run dev
 
 # ---- verification -----------------------------------------------------------
 
