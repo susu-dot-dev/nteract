@@ -1482,8 +1482,10 @@ anything else sees the request, and `_meta.agent` is not parsed, so a malformed
 one is not an error. An agent is named only by the `actor: { id }` authsu
 verified (`act.sub`), the driver is the host's own label (`Browser`, `Agent` or
 `API`), no `author.agent` is stored and no registered profile or icon applies.
-The rest of this list is what every other deployment, and
-`PAGES_AUTHSU_OAUTH_MODE=pages`, keeps:
+authsu's introspection names no person, so authentication uses available live
+profile data for the account's real name and leaves `identity.displayName`
+unset when no name is available. The rest of this list describes other
+deployments and `PAGES_AUTHSU_OAUTH_MODE=pages`:
 
 - **Headers:** API-key recipes send `X-Pages-Driver` (the harness, e.g., Kilo),
   an optional `X-Pages-Agent` session label (max 80 characters; blank means
@@ -1531,7 +1533,21 @@ The rest of this list is what every other deployment, and
   publish (matching `X-Pages-Agent` / `_meta.agent.name` folded to a canonical
   slug; never during auth or tag writes); persisted comments store no avatar URL
   in Automerge and resolve visible agent avatars through
-  `POST /api/pages/:id/comment-author-pictures`.
+  `POST /api/pages/:id/comment-author-pictures`. The route accepts optional
+  `actors: [{principal, actor}]` for host-verified agent actor ids (from
+  presence), admitting only those with a non-deleted comment in the Page's
+  discussion. Its optional `agentPictures` field contains registered,
+  unverified agent avatars; `profiles` contains available person and verified
+  agent profile data for admitted subjects. Empty fields are omitted, and Kilo
+  pictures are returned through `profiles` as well. When a profile lookup is
+  incomplete, `profilesPending.retryAfterMs` suggests when to retry; an empty
+  result without this field is final for that request.
+- **Account menu:** available profile data may update the signed-in person's
+  picture and organization names shown in the menu. Missing or unusable values
+  leave the session snapshot in place.
+- **Sharing:** organization names shown in sharing controls may use live
+  profile data read with the viewing account's membership. Stored grant data
+  is unchanged and remains the fallback when no usable live name is available.
 
 `Browser` is the one driver a bearer credential can't claim: viewers show a
 browser session by the person's name alone, so on a request with an API key or
@@ -1790,6 +1806,7 @@ receipts retain the latest 256 results; older retries must still pass the revisi
 guard, and receipt capacity never prevents revocation. Comment `displayName` and
 `driver` labels are editable data, not an audit log; `author.principal` is
 checked against the sending account (see [Comments document](#comments-document)).
+Access decisions never read a stored `displayName`.
 
 ## Comments document
 
@@ -1804,7 +1821,12 @@ Trash, restore, permanent deletion and the purge preview cover both documents.
 
 Shape ([model/comments-doc.ts](model/comments-doc.ts)):
 `{ threads: { [id]: { target, author, createdAt, status, messages } } }`.
-A message's `author` is `{ principal, displayName, driver, agent? }`; `agent` is `{ name?, model? }`
+A message's `author` is `{ principal, displayName?, driver, agent? }`. The
+optional `displayName` is a name snapshot; older records or credentials may
+contain other values, including the principal, which are displayed as stored
+when no live profile is available. At display time, a live profile takes
+precedence over the stored value; "Collaborator" is used only when neither
+provides a usable name. `agent` is `{ name?, model? }`
 in the `_meta.agent` bounds, set when the message is created and admitted on any message.
 `target` is a cursor anchor into the Page document, `{ kind: "block", blockId }`
 or `{ kind: "selection", anchor, head, quote? }`, resolved against the Page on read.
@@ -1948,8 +1970,12 @@ mints, `"1"` and then one more per accepted write; `media_type` comes from the
 stored asset's record; `producer.kind` is `upload`. `producer.at` is the
 host's ISO 8601 time for the write, read once per batch, and `producer.by`
 the writer in a comment author's shape ([model/author.ts](model/author.ts)):
-the account `principal`, `displayName`, `driver`, and `agent` `{ name?,
-model? }` when the client asserted one. The asserted agent is part of the
+the account `principal`, optional `displayName` name snapshot, `driver`, and
+`agent` `{ name?, model? }` when the client asserted one. A stored `by` always
+holds `displayName` as a string, because source readers deployed earlier refuse
+an entry whose `producer.by` or any history state's `by` lacks one: a writer
+with no name is stored as `""`, never as the principal, and a read returns it
+with no `displayName`. The asserted agent is part of the
 write's retry fingerprint, so a retry that changes it is `409
 nonce_conflict`. `current` and `producer` are each replaced as one map. A
 Page holds up to 64 sources. Placed dataframes bind to sources directly; views
@@ -3484,8 +3510,9 @@ through the Page host.
 A journaled mutation a caller asked for (`edit_page`, including a title or
 source write, and comment writes) records its writer
 ([worker/host-writers.ts](worker/host-writers.ts)). The writer is the
-`authorOf` shape comments and sources store: `{ principal, displayName,
-driver, agent? }`, its display name cut to `WRITER_LIMITS` as a source's is
+`authorOf` shape comments and sources store: `{ principal, displayName?,
+driver, agent? }`; `displayName` is omitted when the identity has no nonblank
+name snapshot, and bounded to `WRITER_LIMITS` when present
 ([model/author.ts](model/author.ts)). `agent` is the request's resolved
 `{ name?, model? }`. A comment or source write fingerprints it, as before; an
 `edit_page` request's fingerprint leaves it out, so a retry under the same
@@ -4699,6 +4726,10 @@ fills each hit. Whole-page and outline reads show nothing.
   `Mcp-Session-Id` and builds the tag from `clientInfo` in `_meta`
   (`withModernMcpClient` in [usage.ts](worker/usage.ts)) so requests sharing
   client name and version share one caret.
+- **Live profile overlay:** verified agent entries may carry an optional live
+  name or picture when profile data is available. This is best-effort metadata;
+  missing profile data does not prevent presence updates, and viewers use the
+  usual fallback when no live name is available.
 
 Comment and progress anchors are native cursors, so they skip the exact-revision
 guard. Comments are written to the comments document, so a comment never
@@ -6329,7 +6360,10 @@ and nothing else; the one-Page form takes none of the three. Either mix is
 The person's fields (each row's `unread` and `participating`, the `unread`
 counts, and the answer's own `principal`) and the storage fields (`source`,
 `page_truncated`) are left out. Each writer in `actors` and `last.author`
-keeps its `principal`, as a one-Page read gives it. With the inbox off the
+keeps its `principal`, as a one-Page read gives it. An inbox push and a stored
+row always hold an author's `displayName` as a string, because a Catalog
+deployed earlier refuses an author without one: an author with no name is `""`,
+never the principal. With the inbox off the
 queue form is 404 `comment_inbox_unavailable`;
 the one-Page form is unaffected. A call to the retired
 `list_comment_activity`, over MCP or `/api/tools`, is 400 `tool_renamed`

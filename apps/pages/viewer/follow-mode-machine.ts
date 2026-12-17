@@ -125,6 +125,10 @@ export type PresenceParticipant = Readonly<{
   blockId: string | null;
   caretOffset: number | null;
   principal: string | null;
+  /** The verified actor id (a host-confirmed agent), when this is one. Lets
+   * the render layer look up its live picture (profile-names.ts) without
+   * reaching into presence shapes again. */
+  actorId: string | null;
   progress: ReadonlyArray<{ progress_id: string; message: string }>;
 }>;
 
@@ -342,6 +346,7 @@ export function presenceParticipants({
         blockId,
         caretOffset,
         principal,
+        actorId: idInfo.actor,
         progress: [],
       }),
     );
@@ -391,6 +396,7 @@ export function presenceParticipants({
         blockId,
         caretOffset,
         principal: agent.principal ?? null,
+        actorId: idInfo.actor,
         progress: agent.progress.map((item) => ({
           progress_id: item.progress_id,
           message: item.message,

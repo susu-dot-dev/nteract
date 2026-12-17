@@ -49,7 +49,7 @@ import {
   sealServerSecret,
   secretHash,
 } from "@nteract/session";
-import { recordAuthsuProfilePicture } from "./authsu-profile-pictures.ts";
+
 import { browserSessionOptions } from "./browser-account.ts";
 import { recordOidcEvent } from "./auth-events.ts";
 import { migrateSchema } from "./catalog-index.ts";
@@ -367,30 +367,6 @@ async function grantFrom(
   };
 }
 
-// Profile decoration is optional. A storage failure must not interrupt sign-in
-// or discard a rotated refresh token. Only verified ID-token observations enter D1.
-
-async function rememberPicture(
-  db: import("./catalog-index.ts").D1Database,
-  issuer: string,
-  identity: AuthenticatedConnection,
-  issuedAt: number,
-  sentAt: number,
-) {
-  try {
-    await recordAuthsuProfilePicture(
-      db,
-      issuer,
-      identity.principal,
-      identity.metadata.avatarUrl,
-      issuedAt,
-      sentAt,
-    );
-  } catch {
-    console.warn("Authsu profile picture could not be recorded");
-  }
-}
-
 /**
  * Records the organization authsu named for an introspected access token
  * (an agent's request), with the same directory marker a sign-in writes, so an
@@ -621,8 +597,6 @@ async function completeLogin(
     } catch {
       return finish(signInFailed(503, "grant_unrecorded", returnTo));
     }
-    const pictureDb = db as unknown as import("./catalog-index.ts").D1Database;
-    await rememberPicture(pictureDb, config.issuer, grant.identity, grant.issuedAt, sentAt);
     let sessionCookie;
     try {
       sessionCookie = await createServerSession(

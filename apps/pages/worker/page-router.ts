@@ -127,6 +127,7 @@ import {
   type PendingLifecycle,
   type PreparedAccess,
   type SocketTerms,
+  identityDisplayName,
   loadedPageValue,
   pageArguments,
   trashedMetadata,
@@ -553,11 +554,16 @@ export async function run(
             owner: delegated ? owner : identity.principal,
             ...(delegated
               ? typeof creation?.owner_name === "string" && { ownerName: creation.owner_name }
-              : { ownerName: identity.displayName }),
+              : identityDisplayName(identity) && { ownerName: identityDisplayName(identity) }),
             // Who asked for the Page when that isn't its owner: a Project
             // member adding a Page the Project owner owns.
             ...(delegated && {
-              creator: { principal: identity.principal, displayName: identity.displayName },
+              creator: {
+                principal: identity.principal,
+                ...(identityDisplayName(identity) && {
+                  displayName: identityDisplayName(identity),
+                }),
+              },
             }),
             documentId,
             // The Page's comments document, by its deployment-relative id.
@@ -752,7 +758,7 @@ export async function run(
     if (!unqueued && host.metadata?.memberListing === 1 && host.hasTitleDrift())
       await host.withdrawListing();
     if (url.pathname === "/internal/comment-authors") {
-      const { principals = [], agents = [] } = await pageArguments(request);
+      const { principals = [], agents = [], actors: rawActors } = await pageArguments(request);
       if (
         !Array.isArray(principals) ||
         !principals.every((value: unknown) => typeof value === "string") ||
@@ -760,7 +766,15 @@ export async function run(
         !agents.every(
           (value: unknown) =>
             isMap(value) && typeof value.principal === "string" && typeof value.agent === "string",
-        )
+        ) ||
+        (rawActors !== undefined &&
+          (!Array.isArray(rawActors) ||
+            !rawActors.every(
+              (value: unknown) =>
+                isMap(value) &&
+                typeof value.principal === "string" &&
+                typeof value.actor === "string",
+            )))
       )
         throw new HttpError(400, "Invalid principals");
       const wantedPrincipals = new Set(principals);
@@ -771,13 +785,26 @@ export async function run(
         if (slug && key && !wantedAgents.has(key))
           wantedAgents.set(key, { principal: pair.principal, agent: slug });
       }
+      // Verified actor ids from presence: admitted only if visible (non-deleted
+      // comment author with a matching actor.id in this Page's discussion).
+      const wantedActors = new Map<string, { principal: string; actor: string }>();
+      if (Array.isArray(rawActors)) {
+        for (const pair of rawActors as Array<{ principal: string; actor: string }>) {
+          if (typeof pair.actor === "string" && pair.actor.length > 0 && pair.actor.length <= 128) {
+            const key = `${pair.principal}\0${pair.actor}`;
+            if (!wantedActors.has(key)) wantedActors.set(key, pair);
+          }
+        }
+      }
       const authors: string[] = [];
       const agentAuthors: Array<{ principal: string; agent: string }> = [];
+      const actorAuthors: Array<{ principal: string; actor: string }> = [];
       const needHumans =
         wantedPrincipals.size > 0 &&
         Boolean(host.env.PAGES_AUTHSU_URL || host.env.PAGES_KILO_APP_URL);
       const needAgents = wantedAgents.size > 0;
-      if (needHumans || needAgents) {
+      const needActors = wantedActors.size > 0;
+      if (needHumans || needAgents || needActors) {
         await host.loadComments();
         // The caller can name any account or agent. Only visible messages in
         // this Page's persisted discussion admit a picture lookup.
@@ -786,22 +813,40 @@ export async function run(
             if (message.deletedAt) continue;
             const author = message.author;
             if (typeof author.principal !== "string") continue;
-            if (!isAgentAuthor(author)) {
-              if (needHumans && wantedPrincipals.delete(author.principal))
-                authors.push(author.principal);
-            } else if (needAgents && !author.actor?.id) {
-              const label = agentProfileLabel({
-                agentName: author.agent?.name,
-                driver: author.driver,
-              });
-              const slug = agentProfileSlug(label);
-              const key = slug ? agentPictureKey(author.principal, slug) : null;
-              if (key && wantedAgents.has(key)) {
-                agentAuthors.push(wantedAgents.get(key)!);
-                wantedAgents.delete(key);
+            const isAgent = isAgentAuthor(author);
+            // An agent's owner (author.principal) is a person too, admitted
+            // the same way a non-agent author's principal is: the byline's
+            // "for <name>" names that owner whether or not the agent itself
+            // is verified. Checked for every author, agent or not, so an
+            // agent comment admits its owner's principal alongside whatever
+            // agent/actor lookup it also satisfies below.
+            if (needHumans && wantedPrincipals.delete(author.principal))
+              authors.push(author.principal);
+            if (isAgent && !author.actor?.id) {
+              if (needAgents) {
+                const label = agentProfileLabel({
+                  agentName: author.agent?.name,
+                  driver: author.driver,
+                });
+                const slug = agentProfileSlug(label);
+                const key = slug ? agentPictureKey(author.principal, slug) : null;
+                if (key && wantedAgents.has(key)) {
+                  agentAuthors.push(wantedAgents.get(key)!);
+                  wantedAgents.delete(key);
+                }
+              }
+            } else if (isAgent && needActors && typeof author.actor?.id === "string") {
+              const key = `${author.principal}\0${author.actor.id}`;
+              if (wantedActors.has(key)) {
+                actorAuthors.push(wantedActors.get(key)!);
+                wantedActors.delete(key);
               }
             }
-            if ((!needHumans || !wantedPrincipals.size) && (!needAgents || !wantedAgents.size))
+            if (
+              (!needHumans || !wantedPrincipals.size) &&
+              (!needAgents || !wantedAgents.size) &&
+              (!needActors || !wantedActors.size)
+            )
               break threads;
           }
         }
@@ -809,6 +854,7 @@ export async function run(
       return json({
         principals: authors,
         ...(agentAuthors.length && { agents: agentAuthors }),
+        ...(actorAuthors.length && { actors: actorAuthors }),
       });
     }
     if (url.pathname === DOWNLOAD_AUTHORIZE_PATH) {

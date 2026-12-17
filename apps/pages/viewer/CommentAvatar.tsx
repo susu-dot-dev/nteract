@@ -17,6 +17,7 @@ import {
 } from "./AgentMark.tsx";
 import { CommentAuthorPictures, ProfilePicture, ViewerProfile } from "./ProfilePicture.tsx";
 import { attribution, modelNote } from "./comment-thread-display.ts";
+import { useLivePicture } from "./profile-picture.ts";
 
 export type CommentAuthor = {
   principal?: string;
@@ -89,24 +90,41 @@ function AvatarBadge({
 export function Avatar({ author, size = 24 }: { author?: CommentAuthor | null; size?: number }) {
   const viewer = useContext(ViewerProfile);
   const pictures = useContext(CommentAuthorPictures);
-  const picture =
-    author?.principal === viewer?.principal
-      ? viewer?.picture
-      : author?.principal
-        ? pictures?.get(author.principal)
-        : undefined;
+  // A person's live picture (profile-names.ts, the one port for identity-
+  // provider pictures), except the viewer's own, which the session context
+  // already carries.
+  const livePersonPicture = useLivePicture(
+    author?.principal && author.principal !== viewer?.principal
+      ? { kind: "person", principal: author.principal }
+      : null,
+  );
+  const picture = author?.principal === viewer?.principal ? viewer?.picture : livePersonPicture;
 
   const [failedAgentAvatar, setFailedAgentAvatar] = useState<string | null>(null);
   const who: CommentAttribution = attribution(author);
+  const verifiedActorId = author?.actor?.id ?? null;
+  // A verified agent (a host-confirmed actor id): its live picture, read the
+  // same way a person's is, keyed by its owner and actor id.
+  const liveAgentPicture = useLivePicture(
+    verifiedActorId && author?.principal
+      ? { kind: "agent", principal: author.principal, actorId: verifiedActorId }
+      : null,
+  );
   const agentLookupLabel =
-    who.agent && !author?.actor?.id && author?.principal
+    who.agent && !verifiedActorId && author?.principal
       ? agentProfileLabel({ agentName: author.agent?.name, driver: author.driver })
       : null;
   const agentKey =
     agentLookupLabel && author?.principal
       ? agentPictureKey(author.principal, agentLookupLabel)
       : null;
-  const rawAgentAvatar = agentKey ? normalizeAgentAvatarPath(pictures?.get(agentKey)) : null;
+  // An unverified agent's registered avatar is Pages' own D1 data
+  // (agent-profiles.ts), read through the comment-author-pictures map.
+  const rawAgentAvatar = verifiedActorId
+    ? liveAgentPicture
+    : agentKey
+      ? normalizeAgentAvatarPath(pictures?.get(agentKey))
+      : null;
   const agentAvatar =
     rawAgentAvatar && rawAgentAvatar !== failedAgentAvatar ? rawAgentAvatar : null;
   const fallbackIcon = who.agent ? agentIconFor(who.icon) : null;

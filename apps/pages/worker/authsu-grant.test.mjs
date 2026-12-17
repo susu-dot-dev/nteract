@@ -573,7 +573,7 @@ test("the API token is exchanged once, cached, and replaced inside its last 30 s
   const w = await world(t);
   await w.signIn();
   const first = await w.api();
-  assert.equal(first.scope, "org:read directory:read");
+  assert.equal(first.scope, "org:read directory:read profile:read agent:read");
   assert.equal(w.exchanges().length, 1);
   assert.equal(w.exchanges()[0].subject_token, (await w.stored()).accessToken);
   const again = await w.api();
@@ -664,7 +664,7 @@ test("the API token needs the client secret, and an unavailable authsu is retrya
   w.authsu.respond((_req, res) => res.writeHead(503).end());
   await assert.rejects(w.api(), { name: "AuthsuUnavailable" });
   assert.equal(w.rows()[0].api_sealed, null);
-  assert.equal((await w.api()).scope, "org:read directory:read");
+  assert.equal((await w.api()).scope, "org:read directory:read profile:read agent:read");
 });
 
 test("an account revoked at authsu leaves no API token", async (t) => {

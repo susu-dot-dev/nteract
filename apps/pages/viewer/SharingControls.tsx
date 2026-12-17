@@ -140,7 +140,7 @@ function projection(value: PageSharingAccessValue | null, manage: boolean): Page
         id: "owner",
         kind: "acl",
         imageUrl: value.owner.imageUrl ?? null,
-        label: value.owner.displayName || "Owner",
+        label: value.owner.displayName?.trim() || "Owner",
         badge: "Owner",
         removable: false,
       }),

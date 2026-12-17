@@ -316,8 +316,6 @@ export function renderIdentity(claims: RenderClaims) {
         expiresAt: claims.domain_exp as number,
       }),
     }),
-    displayName: claims.principal,
-    accountDisplayName: null,
     driver: "API",
     canWrite: false,
     credentialKind: RENDER_CREDENTIAL,

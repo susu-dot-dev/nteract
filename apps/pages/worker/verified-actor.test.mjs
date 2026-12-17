@@ -52,6 +52,22 @@ test("authorOf prefers verified actor over client-asserted agent, and keeps agen
   assert.equal("actor" in asserted, false);
 });
 
+test("authorOf omits displayName when the identity has none, never storing the principal", () => {
+  for (const identity of [
+    { principal: "user:authsu:ada", driver: "Agent", actor: { id: "agent-1" } },
+    { principal: "user:authsu:ada", driver: "API", displayName: undefined },
+    { principal: "user:authsu:ada", driver: "API", displayName: null },
+    { principal: "user:authsu:ada", driver: "API", displayName: "   " },
+  ]) {
+    const author = authorOf(identity);
+    assert.equal("displayName" in author, false, JSON.stringify(identity));
+  }
+  assert.deepEqual(authorOf({ principal: "user:authsu:ada", driver: "API" }), {
+    principal: "user:authsu:ada",
+    driver: "API",
+  });
+});
+
 test("actorOf and requireActor reject malformed actor values with 401 actor_invalid", () => {
   assert.equal(actorOf(null), undefined);
   assert.equal(actorOf({}), undefined);

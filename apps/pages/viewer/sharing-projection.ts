@@ -55,21 +55,24 @@ export type LinkAccessProjection = {
 
 const MAX_DISPLAY_NAME_LENGTH = 128;
 
-function usableDisplayName(displayName: string | null | undefined, principal?: string): string {
-  const trimmed = typeof displayName === "string" ? displayName.trim() : "";
-  if (!trimmed || (principal !== undefined && trimmed === principal)) return "";
-  return trimmed.slice(0, MAX_DISPLAY_NAME_LENGTH);
+/**
+ * A stored `displayName`, as this module's callers want it: bounded, and
+ * `""` (not `null`/`undefined`) when there is none to show.
+ */
+function usableDisplayName(displayName: string | null | undefined): string {
+  const name = displayName?.trim() ?? "";
+  return name.slice(0, MAX_DISPLAY_NAME_LENGTH);
 }
 
 /**
  * Normalized display names that appear more than once across a Current access
- * list (owner plus direct members), ignoring blank and principal-equal names.
+ * list (owner plus direct members), ignoring blank names.
  */
 export function duplicateDirectMemberNames(entries: Iterable<DirectMemberNameEntry>): Set<string> {
   const seen = new Set<string>();
   const duplicates = new Set<string>();
   for (const entry of entries) {
-    const name = usableDisplayName(entry.displayName, entry.principal);
+    const name = usableDisplayName(entry.displayName);
     if (!name) continue;
     const normalized = name.toLowerCase();
     if (seen.has(normalized)) duplicates.add(normalized);
@@ -91,7 +94,7 @@ export function directMemberLabel(
 ): { label: string; actionLabel?: string; title?: string; detail: string } {
   const uuid = /:([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/iu.exec(principal)?.[1];
   const reference = `Account ${uuid ?? fnv1a(principal).toString(16).padStart(8, "0")}`;
-  const name = usableDisplayName(member.displayName, principal);
+  const name = usableDisplayName(member.displayName);
   const email = typeof member.email === "string" ? member.email.trim() : "";
   if (!name) {
     return {

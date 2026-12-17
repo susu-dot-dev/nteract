@@ -6,6 +6,7 @@ import { isAgentAuthor } from "../model/comment-actor.ts";
 import { orderedBlockIds } from "../model/order.ts";
 import { markerParents } from "../model/richtext-format.ts";
 import { actorIdOf, agentDisplayName } from "./agent-identity.ts";
+import { liveAgentName, livePersonName } from "./profile-names.ts";
 import { presenceColor } from "./presence-color.ts";
 
 export type CommentAuthor =
@@ -153,11 +154,20 @@ const label = (value: unknown): string | null =>
  * Kilo" says nothing twice. The model is shown as reported by the client.
  */
 export function attribution(author: CommentAuthor): CommentAttribution {
-  const person = author?.displayName?.trim() || "Collaborator";
+  const principal = typeof author?.principal === "string" ? author.principal : "";
+  const livePerson = principal ? livePersonName(principal) : null;
+  // Legacy snapshots can hold the principal as the name; display the stored
+  // value as-is when no live profile is available.
+  const stored = typeof author?.displayName === "string" ? author.displayName.trim() : "";
+  const person = livePerson?.trim() || stored || "Collaborator";
   const actor = actorIdOf(author);
   const driver = actor ? "" : author?.driver?.trim() || "";
   const agent = Boolean(actor) || isAgentAuthor(author);
-  const agentName = actor ? agentDisplayName(actor) : agent ? label(author?.agent?.name) : null;
+  const agentName = actor
+    ? agentDisplayName(actor, principal ? liveAgentName(principal, actor) : null)
+    : agent
+      ? label(author?.agent?.name)
+      : null;
   const model = actor || !agent ? null : label(author?.agent?.model);
   const icon = actor || !agent ? null : label(author?.agent?.icon);
   const name = agentName ?? (agent ? driver : person);

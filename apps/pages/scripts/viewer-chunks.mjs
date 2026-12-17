@@ -217,8 +217,40 @@ const BODY_SEARCH_ENTRY_INPUT = /(?:^|\/)viewer\/body-search-chunk\.ts$/;
  * search, Inbox, NextWaiting, StarterCards, TrashView, AccountDialogs,
  * PagePicker, and off-happy-path StateScreens all load dynamically. Raise the
  * ceiling only in a change that says why.
+ *
+ * Raised from 584,000 for live-profiles PageSession bookkeeping
+ * (viewer/session.ts): clearing the module-level profile-names.ts store when
+ * a PageSession opens a different pageId, or when it closes, so a prior
+ * Page's live agent/person names and pictures never show briefly under a new
+ * Page's authors. That bookkeeping sits in PageSession's constructor and
+ * close path, both already on the critical path (session.ts is loaded from
+ * main.tsx, not behind the editor), so it cannot be moved behind a dynamic
+ * import without delaying correctness until after the editor starts.
+ *
+ * Raised again from 584,100 for one key: `subjectKey` moved to the shared
+ * `shared/profile-subject.ts` (ProfileSubject, Profile, subjectKey), so the
+ * worker and the viewer compute it the same way instead of each building
+ * `"person:" + principal` strings by hand. `profile-names.ts`'s
+ * `liveAgentName`/`livePersonName` (fed by `comment-author-pictures.ts` and
+ * `session.ts`'s presence handling, both already on the critical path) now
+ * call it instead of inlining the format, adding `shared/profile-subject.ts`
+ * itself plus the import. The new picture lookup this change adds
+ * (`profile-picture.ts`'s `useLivePicture`, read by `CommentAvatar.tsx` and
+ * `PageActivity.tsx`) is kept in its own module behind the editor's dynamic
+ * import instead, so only the one shared key function's cost lands here.
+ *
+ * Raised again from 584,300 for the comment-author profile lookup's partial
+ * results (profile-lookup-machine.ts and profile-lookup.ts): the gateway
+ * answers `profilesPending` when the identity provider is slow, and the lookup
+ * re-asks that batch a bounded number of times with backoff, then resumes the
+ * unfinished batches on focus or online, so a late person or agent resolves
+ * without new author activity. The lookup's own code is about 3.9 KB; RxJS and
+ * the machine runner it builds on are already on this path. It runs from
+ * `useCommentAuthorPictures` (main.tsx), so it sits here with it. Moving it
+ * behind a dynamic import adds a hashed chunk, and the build is at the
+ * 100-rule `_headers` limit (see HEADER_RULE_LIMIT).
  */
-export const CRITICAL_PATH_CEILING = 584_000;
+export const CRITICAL_PATH_CEILING = 588_000;
 
 /**
  * The home route's critical path, checked: the files (app.js and its static

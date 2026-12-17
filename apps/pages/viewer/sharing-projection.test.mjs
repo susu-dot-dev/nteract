@@ -246,14 +246,16 @@ test("one Link access control lists Restricted, organizations, then domains, one
   );
 });
 
-test("blank legacy names fall back to an account reference and named rows stay bounded", () => {
+test("a blank name falls back to an account reference and named rows stay bounded", () => {
   const principal = "user:authsu:cccccccc-0000-4000-8000-000000000009";
   assert.deepEqual(directMemberLabel(principal, { displayName: "  " }), {
     label: "Account cccccccc-0000-4000-8000-000000000009",
     detail: "",
   });
+  // Older snapshots can contain the principal as displayName and are shown
+  // as stored when no live profile is available.
   assert.deepEqual(directMemberLabel(principal, { displayName: principal }), {
-    label: "Account cccccccc-0000-4000-8000-000000000009",
+    label: principal,
     detail: "",
   });
   assert.equal(directMemberLabel(principal, { displayName: "n".repeat(200) }).label.length, 128);
@@ -313,12 +315,17 @@ test("duplicateDirectMemberNames detects case-insensitive collisions including t
     { principal: "user:authsu:4", displayName: "Jean Du Plessis" },
     { principal: "user:authsu:5", displayName: "   " },
     { principal: "user:authsu:6", displayName: "   " },
+    // Stored names matching a principal are still compared like any other
+    // name.
     { principal: "user:authsu:7", displayName: "user:authsu:7" },
-    { principal: "user:authsu:7", displayName: "user:authsu:7" },
+    { principal: "user:authsu:7b", displayName: "user:authsu:7" },
     { principal: "user:authsu:8", displayName: `${longPrefix}1` },
     { principal: "user:authsu:9", displayName: `${longPrefix}2` },
   ]);
-  assert.deepEqual([...duplicates].sort(), [longPrefix, "alex", "kyle kelley"]);
+  assert.deepEqual(
+    [...duplicates].sort(),
+    [longPrefix, "alex", "kyle kelley", "user:authsu:7"].sort(),
+  );
 
   const principal = "user:authsu:4dfe774d-a9a5-4bb0-a280-f2a64964f6c5";
   assert.deepEqual(

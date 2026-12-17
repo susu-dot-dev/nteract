@@ -23,13 +23,11 @@ export type MenuAccount = Owner & {
 const LazyConnectedAgents = lazyDialog((module) => module.ConnectedAgents);
 
 /** The account's name as its menu shows it, or null when it has none to
- * show and the menu reads "Your account". */
+ * show and the menu reads "Your account". An email address is excluded
+ * since this menu never shows one as a name. */
 export function displayAccountName(menuAccount: MenuAccount | null): string | null {
-  return menuAccount?.displayName &&
-    menuAccount.displayName !== menuAccount.principal &&
-    !/@|%40/i.test(menuAccount.displayName)
-    ? menuAccount.displayName
-    : null;
+  const name = menuAccount?.displayName?.trim();
+  return name && !/@|%40/i.test(name) ? name : null;
 }
 
 export type AccountMenuProps = {

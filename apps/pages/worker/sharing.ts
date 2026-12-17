@@ -9,6 +9,7 @@ import { companyDomainProof, companyViewDomains, configuredDomainView } from "./
 import { organizationLeases, organizationProof } from "./organization-memberships.ts";
 import { configuredOrganizationAccess } from "./organization-access.ts";
 import { memberSearchAvailable } from "./organization-members.ts";
+import { resolveProfiles, subjectKey } from "./profiles.ts";
 
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
 export type PagesDurableObjectStorage = import("../types/pages.d.ts").PagesDurableObjectStorage;
@@ -20,7 +21,9 @@ export type DomainViewRecord = import("./authz.ts").DomainViewRecord;
 export type LinkRole = import("./authz.ts").LinkRole;
 export type DomainIdentity = import("./domain-access.ts").DomainIdentity;
 export type SharingIdentity = DomainIdentity & {
-  accountDisplayName?: string | null;
+  /** The account's real name, absent when the identity provider named none.
+   * See worker/auth.ts AuthenticatedPagesIdentity. */
+  displayName?: string;
   canShare?: boolean;
 };
 export type PickedOrganizationMember = { principal?: string; displayName?: string };
@@ -75,10 +78,25 @@ export async function organizationSharing(
   env: PagesEnv,
   now: number = Date.now(),
 ) {
-  const organizationOptions = (await organizationLeases(env, identity, now)).map(
-    ({ id, name }: { id: string; name: string }) => ({ id, name }),
-  );
+  const leases = (await organizationLeases(env, identity, now)) as Array<{
+    id: string;
+    name: string;
+  }>;
   const organization = configuredOrganizationAccess(metadata, env);
+  // The identity provider's current organization names replace the stored
+  // snapshots in what the owner sees. Grants keep storing the name as today.
+  // `via` is the owner reading: they hold the lease or prove membership.
+  const live = await resolveProfiles(
+    env,
+    [...new Set([...leases.map(({ id }) => id), ...(organization ? [organization.id] : [])])].map(
+      (id) => ({ kind: "organization" as const, id, via: identity.principal }),
+    ),
+  );
+  const liveName = (id: string, stored: string): string => {
+    const name = live.get(subjectKey({ kind: "organization", id, via: "" }))?.name;
+    return typeof name === "string" && name.trim() && !name.includes("@") ? name.trim() : stored;
+  };
+  const organizationOptions = leases.map(({ id, name }) => ({ id, name: liveName(id, name) }));
   const proof = (await organizationProof(
     env,
     identity,
@@ -99,7 +117,11 @@ export async function organizationSharing(
     memberSearch:
       organizationOptions.length > 0 && (await memberSearchAvailable(env, identity, now)),
     organizationAccess: organization
-      ? { id: organization.id, name: organization.name, role: organization.role }
+      ? {
+          id: organization.id,
+          name: liveName(organization.id, organization.name),
+          role: organization.role,
+        }
       : null,
     ...(organization && {
       organizationAccessOwnerVerified: proof[organization.id] === "verified",
@@ -157,9 +179,8 @@ export function observeDirectMemberName<T extends AccessMetadata>(
 ): T | null {
   const principal = identity.principal;
   const member = record.acl?.members?.[principal];
-  const storedName = typeof member?.displayName === "string" && member.displayName.trim();
-  const name =
-    typeof identity.accountDisplayName === "string" && identity.accountDisplayName.trim();
+  const memberName = typeof member?.displayName === "string" && member.displayName.trim();
+  const name = typeof identity.displayName === "string" && identity.displayName.trim();
   if (
     !member ||
     !roleValid(member.role) ||
@@ -167,15 +188,15 @@ export function observeDirectMemberName<T extends AccessMetadata>(
     name === principal ||
     name.length > 128 ||
     /[@＠\p{Cc}\p{Cf}]/u.test(name) ||
-    storedName === name
+    memberName === name
   )
     return null;
-  const isBareGrant = (!storedName || storedName === principal) && !member.email;
+  const isBareGrant = (!memberName || memberName === principal) && !member.email;
   const upgradesUsernameFallback =
-    !!storedName &&
-    storedName !== principal &&
+    !!memberName &&
+    memberName !== principal &&
     /\s/u.test(name) &&
-    (isAsciiHandle(storedName) || isEmailLocalPart(storedName, member.email));
+    (isAsciiHandle(memberName) || isEmailLocalPart(memberName, member.email));
   if (!isBareGrant && !upgradesUsernameFallback) return null;
   return {
     ...record,
@@ -275,7 +296,7 @@ export async function claimInvitation<T extends AccessMetadata>(
     if (!result.changed) acl.revision++;
     acl.members[identity.principal] = {
       ...acl.members[identity.principal],
-      displayName: identity.displayName,
+      ...(identity.displayName && { displayName: identity.displayName }),
       email: invite.email,
     };
     return { ...metadata, acl };

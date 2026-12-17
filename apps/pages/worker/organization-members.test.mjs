@@ -1,11 +1,17 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { beforeEach, test } from "node:test";
 import { SERVER_SESSION_COOKIE } from "@nteract/session";
 import { startLocalKiloHandoff } from "../scripts/fixtures/local-kilo-handoff.mjs";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import worker from "./index.ts";
 import { KILO_MEMBERSHIP_SECONDS } from "./kilo-config.ts";
-import { KILO_MEMBER_SEARCH_PATH, kiloDirectory, kiloMembers } from "./kilo-directory.ts";
+import {
+  KILO_MEMBER_SEARCH_PATH,
+  KILO_PROFILE_TTL_MS,
+  kiloDirectory,
+  kiloMembers,
+  kiloProfiles,
+} from "./kilo-directory.ts";
 import {
   DEFAULT_MINT_TIMEOUT_MS,
   MAX_PROOF_LENGTH,
@@ -27,6 +33,13 @@ import {
 } from "./organization-memberships.ts";
 import { world } from "./projects-fixture.mjs";
 import { lookupProfilePictures, recordProfilePicture } from "./profile-pictures.ts";
+import { resetProfileCache } from "./profiles.ts";
+
+// Kilo's profile source (kiloProfiles) reads D1 through the in-process
+// profiles.ts cache; several tests here reuse the same principal
+// (user:kilo:jesse-person) with a different picture, so each test starts
+// with no stale entry from a previous one.
+beforeEach(() => resetProfileCache());
 
 const acme = Object.freeze({ id: "org-acme-5d1e", name: "Acme Research" });
 const other = Object.freeze({ id: "org-other-8b20", name: "Other Guild" });
@@ -367,6 +380,38 @@ test("the exchange keeps a usable proof and signs in without one it can't use", 
     assert.equal(account.id, "person-1", String(unusable));
     assert.equal("memberSearchProof" in account, false, String(unusable));
   }
+});
+
+// --- Kilo as a profile source (profiles.ts) ---------------------------------
+
+test("kiloProfiles answers a person's cached D1 picture with no name, and omits everyone else", async (t) => {
+  const db = sqliteD1(t).open();
+  await recordProfilePicture(db, "user:kilo:ada", "https://avatars.example/ada.png");
+  const source = kiloProfiles(db);
+  assert.equal(source.ttlMs, KILO_PROFILE_TTL_MS);
+
+  const answer = await source.fetch([
+    { kind: "person", principal: "user:kilo:ada" },
+    // No cached picture: omitted, not answered null (the provider didn't say
+    // the subject is gone, it just has nothing to add).
+    { kind: "person", principal: "user:kilo:nopicture" },
+    // Kilo's directory doesn't answer agent or organization profiles.
+    { kind: "agent", principal: "user:kilo:ada", actorId: "agent-1" },
+    { kind: "organization", id: "org-acme-5d1e", via: "user:kilo:ada" },
+  ]);
+  assert.deepEqual(
+    [...answer],
+    [["person:user:kilo:ada", { name: null, picture: "https://avatars.example/ada.png" }]],
+  );
+});
+
+test("kiloProfiles with no subjects or an undefined database answers an empty map", async (t) => {
+  const db = sqliteD1(t).open();
+  assert.equal((await kiloProfiles(db).fetch([])).size, 0);
+  assert.equal(
+    (await kiloProfiles(undefined).fetch([{ kind: "person", principal: "user:kilo:ada" }])).size,
+    0,
+  );
 });
 
 // --- The credential, kept with the membership record ------------------------

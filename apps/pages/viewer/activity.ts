@@ -15,6 +15,7 @@ import { normalizeIconName } from "../model/icon-catalog.ts";
 import { normalizeAgentAvatarPath } from "../shared/agent-avatars.ts";
 import { monotonicNow } from "./monotonic.ts";
 import { actorIdOf, agentDisplayName } from "./agent-identity.ts";
+import { liveAgentName } from "./profile-names.ts";
 
 export { actorIdOf, agentDisplayName } from "./agent-identity.ts";
 
@@ -32,7 +33,8 @@ export type ActivityAgentTarget =
 export type ActivityProgressItem = {
   progress_id: string;
   principal: string;
-  displayName: string;
+  /** The account's real name, absent when the identity provider named none. */
+  displayName?: string;
   driver: string;
   actor: string | null;
   agent: string | null;
@@ -47,7 +49,8 @@ export type ActivityProgressItem = {
 export type ActivityAgentItem = {
   agent_id: string;
   principal: string;
-  displayName: string;
+  /** The account's real name, absent when the identity provider named none. */
+  displayName?: string;
   driver: string;
   actor: string | null;
   agent: string | null;
@@ -59,12 +62,15 @@ export type ActivityAgentItem = {
   targets: ActivityAgentTarget[];
   until: number;
   fadesAt: number | null;
+  /** Live display profile from the identity provider, when present. */
+  profile?: { name: string | null; picture: string | null } | null;
 };
 export type ActivityThreadItem = {
   activity_id: string;
   thread_id: string;
   principal: string;
-  displayName: string;
+  /** The account's real name, absent when the identity provider named none. */
+  displayName?: string;
   driver: string;
   actor: string | null;
   agent: string | null;
@@ -94,7 +100,8 @@ export type ActivitySnapshot = {
 export type AgentParticipant = {
   key: string;
   principal: string;
-  displayName: string;
+  /** The account's real name, absent when the identity provider named none. */
+  displayName?: string;
   driver: string;
   actor: string | null;
   agent: string | null;
@@ -127,6 +134,11 @@ const sessionNow = (session: { now?: () => number }) => session.now?.() ?? monot
 
 const bounded = (value: unknown, max: number): value is string =>
   typeof value === "string" && value.length > 0 && value.length <= max;
+// The account's real name, when the identity provider named one: absent is
+// valid (a credential with no name to give), but a present value is checked
+// like any other bounded string.
+const boundedOrAbsent = (value: unknown, max: number): value is string | undefined =>
+  value === undefined || bounded(value, max);
 // The host's MCP session tag: 16 hex digits, or null when the agent has none.
 
 const sessionTagOf = (value: unknown): string | null =>
@@ -180,7 +192,7 @@ export function activitySnapshot(
       !bounded(item.progress_id, 128) ||
       progress.has(item.progress_id) ||
       !bounded(item.principal, 512) ||
-      !bounded(item.displayName, 256) ||
+      !boundedOrAbsent(item.displayName, 256) ||
       !bounded(item.driver, 128) ||
       !bounded(item.message, 500) ||
       !Array.isArray(item.targets) ||
@@ -275,7 +287,7 @@ function threadActivitySnapshot(
       result.has(item.activity_id) ||
       !threadId ||
       !bounded(item.principal, 512) ||
-      !bounded(item.displayName, 256) ||
+      !boundedOrAbsent(item.displayName, 256) ||
       !bounded(item.driver, 128) ||
       !isCommentActivityState(item.state)
     )
@@ -346,7 +358,7 @@ function agentSnapshot(
       !bounded(item.agent_id, 128) ||
       result.has(item.agent_id) ||
       !bounded(item.principal, 512) ||
-      !bounded(item.displayName, 256) ||
+      !boundedOrAbsent(item.displayName, 256) ||
       !bounded(item.driver, 128) ||
       !isAgentState(item.state) ||
       typeof item.seq !== "number" ||
@@ -382,6 +394,17 @@ function agentSnapshot(
       }
     }
     const actor = actorIdOf(item);
+    const rawProfile =
+      item.profile && typeof item.profile === "object" && !Array.isArray(item.profile)
+        ? (item.profile as Record<string, unknown>)
+        : null;
+    const profile =
+      rawProfile !== null
+        ? {
+            name: typeof rawProfile.name === "string" ? rawProfile.name : null,
+            picture: typeof rawProfile.picture === "string" ? rawProfile.picture : null,
+          }
+        : null;
     result.set(item.agent_id, {
       agent_id: item.agent_id,
       principal: item.principal,
@@ -402,6 +425,7 @@ function agentSnapshot(
       targets,
       until: now + remaining,
       fadesAt: fading !== null && Number.isFinite(fading) ? now + fading : null,
+      ...(profile !== null && { profile }),
     });
   }
   return result;
@@ -422,6 +446,7 @@ export function activityIdentity(
         displayName?: string | null;
         driver?: string | null;
         actor?: string | { id?: string } | null;
+        principal?: string | null;
       }
     | null
     | undefined,
@@ -437,7 +462,8 @@ export function activityIdentity(
   const driver = identity?.driver?.trim();
   const actor = typeof identity?.actor === "string" ? identity.actor || null : actorIdOf(identity);
   if (actor) {
-    const agentName = agentDisplayName(actor);
+    const principal = typeof identity?.principal === "string" ? identity.principal : "";
+    const agentName = agentDisplayName(actor, principal ? liveAgentName(principal, actor) : null);
     return {
       name,
       driver,
@@ -600,7 +626,7 @@ function commentActorLabel(item: ActivityThreadItem): string {
   // Always derive the displayed principal from host-verified actor or
   // authenticated account displayName, paired with the delegated driver when
   // distinct from the generic API label.
-  if (item.actor) return agentDisplayName(item.actor);
+  if (item.actor) return agentDisplayName(item.actor, liveAgentName(item.principal, item.actor));
   const info = activityIdentity(item);
   if (info.delegated && info.driver && info.driver !== "API")
     return `${info.name} · ${info.driver}`;

@@ -56,7 +56,7 @@ import {
   localPictureOrigin,
 } from "./browser-account.ts";
 import { logAuthEvent, sessionRowPrincipal } from "./auth-events.ts";
-import { authsuProfilePictures } from "./authsu-profile-pictures.ts";
+
 import { checkInlineBatchSize } from "../model/sources-doc.ts";
 import { handleMcp } from "../mcp.ts";
 import { withMcpAgent } from "./client-provenance.ts";
@@ -148,7 +148,8 @@ import {
   handleAgentProfileRoutes,
   lookupAgentAvatars,
 } from "./agent-profiles.ts";
-import { enrichAccessProfilePictures, lookupProfilePictures } from "./profile-pictures.ts";
+import { enrichAccessProfilePictures } from "./profile-pictures.ts";
+import { resolveProfilesDetailed, type ProfileSubject } from "./profiles.ts";
 import {
   PREVIEW_MANAGE,
   publicPreviewResponse,
@@ -216,8 +217,7 @@ type Seen = { identity?: Identity };
 type GatewayEnv = import("./project-content.ts").ProjectContentEnv &
   import("./library-catalog.ts").LibraryCatalogEnv &
   Parameters<typeof handleLocalOidcRequest>[1] &
-  Parameters<typeof beginServerOidcLogin>[1] &
-  Parameters<typeof authsuProfilePictures>[0] & {
+  Parameters<typeof beginServerOidcLogin>[1] & {
     DB?: import("../types/pages.d.ts").PagesD1Database;
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: string;
     PAGES_LIBRARY_ORIGIN?: string;
@@ -426,17 +426,19 @@ async function invoke(
   input: unknown = {},
   seen?: Seen,
   call?: Parameters<typeof checkArguments>[0],
+  ctx?: Context | null,
 ) {
   const rest = call?.transport === "http-rest";
   if (!operations.has(operation) && !(rest && REST_OPERATIONS.has(operation)))
     throw unknownOperation(operation, operations);
   if (!isMap(input)) throw invalidArguments();
   let args = hostArguments(operation, input);
-  const identity = await authenticate(
-    request,
-    env,
-    operation === "report_comment_activity" ? { oauthRoutes: ["/api/tools"] } : undefined,
-  );
+  const identity = await authenticate(request, env, {
+    ...(operation === "report_comment_activity" && {
+      oauthRoutes: ["/api/tools"],
+    }),
+    ctx,
+  });
   if (seen) seen.identity = identity;
   if (
     [
@@ -456,13 +458,13 @@ async function invoke(
       const response = await env.CATALOGS.getByName(identity.principal).fetch(
         forwarded(request, "/internal/catalog", { operation, arguments: { ...args, read } }),
       );
-      return enrichAccessProfilePictures(env.DB, response);
+      return enrichAccessProfilePictures(env.DB, response, env, ctx);
     }
     const pageId = requirePageIdArgument(args.page_id);
     const response = await env.PAGES.getByName(pageId).fetch(
       forwarded(request, "/internal/access", { ...args, read }),
     );
-    return enrichAccessProfilePictures(env.DB, response);
+    return enrichAccessProfilePictures(env.DB, response, env, ctx);
   }
   if (!READ_OPERATIONS.includes(operation)) requireWrite(identity);
   if (call) checkArguments(call, identity);
@@ -1591,7 +1593,7 @@ const gateway = {
           identity
             ? {
                 identity: publicIdentity(identity),
-                ...(await browserAccountMenu(request, env, identity)),
+                ...(await browserAccountMenu(request, env, identity, ctx)),
                 canWrite: identity.canWrite,
                 expiresAt: identity.expiresAt,
                 // This host serves account-auth.ts, which only a browser
@@ -1643,11 +1645,19 @@ const gateway = {
             try {
               response = await invokeProjectApi(
                 (internal, internalArgs) =>
-                  invoke(invocationRequest, env, internal, internalArgs, usage.seen, {
-                    transport: "mcp",
-                    operation,
-                    args,
-                  }),
+                  invoke(
+                    invocationRequest,
+                    env,
+                    internal,
+                    internalArgs,
+                    usage.seen,
+                    {
+                      transport: "mcp",
+                      operation,
+                      args,
+                    },
+                    ctx,
+                  ),
                 operation,
                 args,
               );
@@ -1749,11 +1759,19 @@ const gateway = {
           if (typeof operation !== "string") throw unknownOperation(operation, operations);
           response = await invokeProjectApi(
             (internal, internalArgs) =>
-              invoke(invocationRequest, env, internal, internalArgs, usage.seen, {
-                transport: "http-tools",
-                operation,
-                args: body.arguments,
-              }),
+              invoke(
+                invocationRequest,
+                env,
+                internal,
+                internalArgs,
+                usage.seen,
+                {
+                  transport: "http-tools",
+                  operation,
+                  args: body.arguments,
+                },
+                ctx,
+              ),
             operation,
             body.arguments,
             { env },
@@ -1777,11 +1795,19 @@ const gateway = {
           const listing = attachTiming(withOwnOrigin(request, env), timing);
           response = await invokeProjectApi(
             (internal, internalArgs) =>
-              invoke(listing, env, internal, internalArgs, usage.seen, {
-                transport: "http-rest",
-                operation: "list_pages",
-                args,
-              }),
+              invoke(
+                listing,
+                env,
+                internal,
+                internalArgs,
+                usage.seen,
+                {
+                  transport: "http-rest",
+                  operation: "list_pages",
+                  args,
+                },
+                ctx,
+              ),
             "list_pages",
             args,
             { env },
@@ -1801,11 +1827,19 @@ const gateway = {
         try {
           if (!operation) throw new HttpError(405, "Use PUT or DELETE");
           args = { page_id: tagRoute[1], tag: tagFromSegment(tagRoute[2]) };
-          response = await invoke(request, env, operation, args, usage.seen, {
-            transport: "http-rest",
+          response = await invoke(
+            request,
+            env,
             operation,
             args,
-          });
+            usage.seen,
+            {
+              transport: "http-rest",
+              operation,
+              args,
+            },
+            ctx,
+          );
         } catch (error) {
           response = errorResponse(error, "gateway");
         }
@@ -1922,11 +1956,13 @@ const gateway = {
         const body = await readJson(request);
         const rawPrincipals = isMap(body) ? body.principals : undefined;
         const rawAgents = isMap(body) ? body.agents : undefined;
+        const rawActors = isMap(body) ? body.actors : undefined;
         const hasPrincipals = rawPrincipals !== undefined;
         const hasAgents = rawAgents !== undefined;
+        const hasActors = rawActors !== undefined;
         if (
           !isMap(body) ||
-          (!hasPrincipals && !hasAgents) ||
+          (!hasPrincipals && !hasAgents && !hasActors) ||
           (hasPrincipals &&
             (!Array.isArray(rawPrincipals) ||
               rawPrincipals.length > 50 ||
@@ -1943,23 +1979,38 @@ const gateway = {
                   typeof entry.agent !== "string" ||
                   !entry.agent.length ||
                   entry.agent.length > 64,
+              ))) ||
+          (hasActors &&
+            (!Array.isArray(rawActors) ||
+              rawActors.length > 50 ||
+              rawActors.some(
+                (entry) =>
+                  !isMap(entry) ||
+                  typeof entry.principal !== "string" ||
+                  !entry.principal.length ||
+                  entry.principal.length > 512 ||
+                  typeof entry.actor !== "string" ||
+                  !entry.actor.length ||
+                  entry.actor.length > 128,
               )))
         )
           throw new HttpError(
             400,
-            "Provide up to 50 author principals or agent entries",
+            "Provide up to 50 author principals, agent entries or actor entries",
             "invalid_arguments",
           );
         const admitted = await env.PAGES.getByName(pageId).fetch(
           forwarded(request, "/internal/comment-authors", {
             principals: hasPrincipals ? rawPrincipals : [],
             ...(hasAgents && { agents: rawAgents }),
+            ...(hasActors && { actors: rawActors }),
           }),
         );
         if (!admitted.ok) return admitted;
         const admittedBody = responseRecord(await admitted.json());
         const principals = admittedBody.principals;
         const admittedAgents = admittedBody.agents;
+        const admittedActors = admittedBody.actors;
         if (
           !Array.isArray(principals) ||
           !principals.every((id): id is string => typeof id === "string") ||
@@ -1970,20 +2021,69 @@ const gateway = {
                   isMap(entry) &&
                   typeof entry.principal === "string" &&
                   typeof entry.agent === "string",
+              ))) ||
+          (admittedActors !== undefined &&
+            (!Array.isArray(admittedActors) ||
+              !admittedActors.every(
+                (entry): entry is { principal: string; actor: string } =>
+                  isMap(entry) &&
+                  typeof entry.principal === "string" &&
+                  typeof entry.actor === "string",
               )))
         )
           throw new HttpError(502, "Invalid author list from the Page host");
-        const pictures = env.PAGES_AUTHSU_URL
-          ? await authsuProfilePictures(env, principals)
-          : env.PAGES_KILO_APP_URL
-            ? await lookupProfilePictures(env.DB, principals)
-            : new Map<string, string>();
+        // agentPictures is Pages' own D1 data for a registered (unverified)
+        // agent avatar (worker/agent-profiles.ts), not identity-provider
+        // data, so it stays a direct D1 lookup.
         const agentPictures = admittedAgents?.length
           ? await lookupAgentAvatars(env.DB, admittedAgents)
           : new Map<string, string>();
+        // Profiles for admitted subjects: persons + verified agents (actor ids).
+        // Only subjects that were admitted (visible, non-deleted authors) get
+        // profiles, and every identity-provider picture, Kilo's included,
+        // comes through this one port (worker/profiles.ts).
+        const profileSubjects: ProfileSubject[] = [
+          ...principals.map(
+            (principal): ProfileSubject => ({
+              kind: "person",
+              principal,
+            }),
+          ),
+          ...(admittedActors ?? []).map(
+            ({ principal, actor }): ProfileSubject => ({
+              kind: "agent",
+              principal,
+              actorId: actor,
+            }),
+          ),
+        ];
+        // Up to 50 admitted people and 50 admitted agents are resolved in one
+        // call (profiles.ts takes both). A subject the identity provider has
+        // not answered yet, or failed on, sets `profilesPending` so the viewer
+        // asks again after `retryAfterMs` rather than treating the answer as
+        // final. The late fetches keep running under `ctx`.
+        const resolved =
+          profileSubjects.length > 0
+            ? await resolveProfilesDetailed(env, profileSubjects, { ctx })
+            : null;
+        const liveProfiles =
+          resolved?.profiles ?? new Map<string, { name: string | null; picture: string | null }>();
         return json({
-          pictures: Object.fromEntries(pictures),
-          ...(agentPictures.size && { agentPictures: Object.fromEntries(agentPictures) }),
+          ...(agentPictures.size && {
+            agentPictures: Object.fromEntries(agentPictures),
+          }),
+          ...(liveProfiles.size > 0 && {
+            profiles: Object.fromEntries(
+              [...liveProfiles.entries()].map(([k, v]) => [
+                k,
+                { name: v.name, picture: v.picture },
+              ]),
+            ),
+          }),
+          ...(resolved &&
+            resolved.retryAfterMs !== undefined && {
+              profilesPending: { retryAfterMs: resolved.retryAfterMs },
+            }),
         });
       }
       const previewRoute = url.pathname.match(/^\/api\/pages\/([^/]+)\/open-preview$/);
@@ -2086,7 +2186,7 @@ const gateway = {
             new URL(env.NOTEBOOK_CLOUD_PUBLIC_ORIGIN || request.url).origin,
           );
         const response = await env.PAGES.getByName(pageId).fetch(internal);
-        return enrichAccessProfilePictures(env.DB, response);
+        return enrichAccessProfilePictures(env.DB, response, env, ctx);
       }
       if (ADMISSION_ROUTES.includes(url.pathname)) {
         let identity;

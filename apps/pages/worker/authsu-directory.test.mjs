@@ -341,7 +341,7 @@ test("the exchange is an RFC 8693 request with HTTP Basic client authentication 
     subject_token: "user-app-token",
     subject_token_type: "urn:ietf:params:oauth:token-type:access_token",
     audience: issuer,
-    scope: "org:read directory:read",
+    scope: "org:read directory:read profile:read agent:read",
   });
   assert.ok(!init.body.toString().includes(SECRET));
 });

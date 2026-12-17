@@ -10,7 +10,8 @@ export type CommentAnchor =
   | { kind: "selection"; anchor: CommentEndpoint; head: CommentEndpoint; quote?: string };
 export type CommentAuthor = {
   principal: string;
-  displayName: string;
+  /** Optional display-name snapshot; older values may include the principal. */
+  displayName?: string;
   driver: string;
   actor?: import("../types/pages.d.ts").PagesActor;
   agent?: import("../types/pages.d.ts").PagesAgentAssertion;

@@ -17,6 +17,7 @@ import {
   threadLocation,
   threadTitle,
 } from "./comment-thread-display.ts";
+import { resetLiveProfiles, setLiveProfile } from "./profile-names.ts";
 
 test("a bold lead-in becomes the title; otherwise the first sentence does", () => {
   assert.deepEqual(threadTitle("**CI handoff:** #4821 is pushed at `458706f86`."), {
@@ -73,6 +74,104 @@ test("people and agents read differently, with the full form kept for tooltips",
   assert.equal(attribution(undefined).name, "Collaborator");
   assert.equal(initials("claude-code"), "CC");
   assert.equal(initials(""), "?");
+});
+
+test("a human author's byline prefers the live person name, falling back to the stored snapshot", (t) => {
+  t.after(() => resetLiveProfiles());
+  resetLiveProfiles();
+  const author = { principal: "a:1", displayName: "Ada Lovelace", driver: "Browser" };
+  // No live profile yet: the stored snapshot's displayName is the fallback,
+  // exactly as before this wiring.
+  const before = attribution(author);
+  assert.equal(before.agent, false);
+  assert.equal(before.name, "Ada Lovelace");
+  assert.equal(before.person, "Ada Lovelace");
+  assert.equal(before.label, "Ada Lovelace");
+  assert.equal(before.personInitials, "AL");
+  // A live name from the identity provider overlays the stored snapshot.
+  setLiveProfile("person:a:1", { name: "Ada K. Lovelace", picture: null });
+  const live = attribution(author);
+  assert.equal(live.name, "Ada K. Lovelace");
+  assert.equal(live.person, "Ada K. Lovelace");
+  assert.equal(live.label, "Ada K. Lovelace");
+  assert.equal(live.personInitials, "AL");
+  // The same overlay applies to the "on behalf of" name for an agent writing
+  // for this principal, the same way agentDisplayName consults the store for
+  // the agent's own name.
+  const onBehalf = attribution({ ...author, driver: "Kilo" });
+  assert.equal(onBehalf.agent, true);
+  assert.equal(onBehalf.onBehalfOf, "Ada");
+  assert.equal(onBehalf.label, "Kilo on behalf of Ada K. Lovelace");
+  // A blank live name (provider answered nothing usable) still falls back to
+  // the snapshot rather than showing an empty byline.
+  setLiveProfile("person:a:1", { name: "   ", picture: null });
+  assert.equal(attribution(author).name, "Ada Lovelace");
+  // A different principal's live profile never leaks into this author's name.
+  setLiveProfile("person:a:2", { name: "Someone Else", picture: null });
+  assert.equal(attribution(author).name, "Ada Lovelace");
+});
+
+test("an older snapshot displayName equal to the author's own principal is shown as is", (t) => {
+  t.after(() => resetLiveProfiles());
+  resetLiveProfiles();
+  // Legacy snapshots may contain the principal as displayName and are read as
+  // stored when no live profile is available.
+  const principal = "user:authsu:01a24e48";
+  const selfNamed = { principal, displayName: principal, driver: "Browser" };
+  const person = attribution(selfNamed);
+  assert.equal(person.agent, false);
+  assert.equal(person.name, principal);
+  assert.equal(person.person, principal);
+  assert.equal(person.label, principal);
+  const agentOwner = { ...selfNamed, driver: "Agent" };
+  const owned = attribution(agentOwner);
+  assert.equal(owned.agent, true);
+  assert.equal(owned.person, principal);
+  assert.equal(owned.onBehalfOf, principal);
+  assert.equal(owned.label, `Agent on behalf of ${principal}`);
+  // A live profile for the same principal overlays the stored snapshot.
+  setLiveProfile(`person:${principal}`, { name: "Anil", picture: null });
+  assert.equal(attribution(selfNamed).name, "Anil");
+  assert.equal(attribution(agentOwner).onBehalfOf, "Anil");
+  resetLiveProfiles();
+  assert.equal(
+    attribution({ principal, displayName: "Note: Draft", driver: "Browser" }).name,
+    "Note: Draft",
+  );
+  assert.equal(
+    attribution({ principal, displayName: "user:authsu:someone-else", driver: "Browser" }).name,
+    "user:authsu:someone-else",
+  );
+});
+
+test("a verified agent's byline reads <agent> for <owner's live first name>, the owner's own principal included", (t) => {
+  t.after(() => resetLiveProfiles());
+  resetLiveProfiles();
+  const owner = "user:authsu:owner-1";
+  const other = "user:authsu:owner-2"; // a different account's agent
+  const ownerAuthor = {
+    principal: owner,
+    displayName: "Owner One",
+    driver: "Agent",
+    actor: { id: "019e2a999999" },
+  };
+  const otherAuthor = {
+    principal: other,
+    displayName: "Owner Two",
+    driver: "Agent",
+    actor: { id: "019e2b000000" },
+  };
+  // Without live profiles, the stored names supply the bylines.
+  assert.equal(bylineText(ownerAuthor), "Agent 019e2a for Owner");
+  assert.equal(bylineText(otherAuthor), "Agent 019e2b for Owner");
+  // A live profile for the owner overlays the stored snapshot the same way
+  // whether the owner is the account reading the thread or another account.
+  setLiveProfile(`person:${owner}`, { name: "Ada Lovelace", picture: null });
+  assert.equal(bylineText(ownerAuthor), "Agent 019e2a for Ada");
+  setLiveProfile(`person:${other}`, { name: "Bob Ng", picture: null });
+  assert.equal(bylineText(otherAuthor), "Agent 019e2b for Bob");
+  // Each overlay is keyed by its own owner's principal, not leaked across.
+  assert.equal(bylineText(ownerAuthor), "Agent 019e2a for Ada");
 });
 
 test("relative times step from minutes to days to dates", () => {

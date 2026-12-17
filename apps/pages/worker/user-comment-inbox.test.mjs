@@ -638,3 +638,42 @@ test("an author keeps only an author's fields", (t) => {
     );
   }
 });
+
+// An older host's push, or a Catalog row stored by one, names every author
+// with a `displayName` string; a push whose author has none is the shape this
+// build's host never sends, and a Catalog deployed before names were optional
+// refuses it. The store keeps a string in its JSON either way.
+test("an author with no name is stored and listed with an empty name string", (t) => {
+  const { storage, apply, list } = inbox(t);
+  const { displayName: _omitted, ...nameless } = person(OTHER);
+  assert.deepEqual(apply(push(PAGE, 1, [thread("a", "m1", nameless)])), { applied: true });
+  assert.deepEqual(list().threads[0].last.author, {
+    principal: OTHER,
+    displayName: "",
+    driver: "Browser",
+  });
+  assert.deepEqual(list().threads[0].actors, [
+    { principal: OTHER, displayName: "", driver: "Browser" },
+  ]);
+  const row = storage.sql
+    .exec("SELECT last_author, actors FROM comment_inbox_threads WHERE thread_id = 'a'")
+    .one();
+  assert.equal(JSON.parse(row.last_author).displayName, "", "the stored JSON holds a string");
+  assert.equal(JSON.parse(row.actors)[0].displayName, "");
+  // A name that is present still has to be a string within its bound.
+  assert.throws(
+    () => apply(push(PAGE, 2, [thread("b", "m2", { ...person(OTHER), displayName: 7 })])),
+    /bounds/,
+  );
+  assert.throws(
+    () =>
+      apply(push(PAGE, 3, [thread("c", "m3", { ...person(OTHER), displayName: "x".repeat(201) })])),
+    /bounds/,
+  );
+});
+
+test("a row an earlier build stored with a named author lists unchanged", (t) => {
+  const { apply, list } = inbox(t);
+  apply(push(PAGE, 1, [thread("a", "m1", person(OTHER))]));
+  assert.equal(list().threads[0].last.author.displayName, "Person");
+});

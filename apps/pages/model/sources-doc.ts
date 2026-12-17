@@ -128,10 +128,14 @@ export type SourceEditReceipt =
  * A source is a stable id, an editable name and the immutable Page asset it
  * currently names. `producer` is the write that set the entry: `by` is the
  * writer in a comment author's shape (author.ts), the account the host
- * authenticated and the labels and agent its client asserted. `current` and
- * `producer` are each replaced as one map value, so a reader never pairs one
- * write's asset with another's media type, or one write's time with
- * another's writer. Every write is the host's, serialized in the Page's
+ * authenticated and the labels and agent its client asserted. A stored `by`
+ * always carries `displayName` as a string, because source readers deployed
+ * earlier refuse an entry whose `producer.by` or any history state's `by`
+ * lacks one. A writer with no name is stored with `displayName: ""`, never
+ * with the principal as a stand-in; reads return it as no `displayName`.
+ * `current` and `producer` are each replaced as one map value, so a reader
+ * never pairs one write's asset with another's media type, or one write's time
+ * with another's writer. Every write is the host's, serialized in the Page's
  * queue, so `revision` moves once per accepted write.
  *
  * `history` is the source's newest states. The write that creates or changes
@@ -237,12 +241,14 @@ const within = (value: unknown, max: number): value is string =>
   typeof value === "string" && value.length <= max;
 /**
  * Whether `by` is a writer author.ts builds, within WRITER_LIMITS.
+ * `displayName` is optional because `authorOf` omits absent or blank values;
+ * older writer records may still contain the principal as a name snapshot.
  */
 const validWriter = (by: unknown): by is StoredAuthor =>
   isMap(by) &&
   Object.keys(by).every((key) => AUTHOR_FIELDS.includes(key)) &&
   typeof by.principal === "string" &&
-  within(by.displayName, WRITER_LIMITS.displayName) &&
+  (by.displayName === undefined || within(by.displayName, WRITER_LIMITS.displayName)) &&
   within(by.driver, WRITER_LIMITS.driver) &&
   (by.actor === undefined ||
     (isMap(by.actor) &&
@@ -257,14 +263,30 @@ const validWriter = (by: unknown): by is StoredAuthor =>
       (by.agent.model === undefined || within(by.agent.model, WRITER_LIMITS.agentModel))));
 
 /**
- * A plain copy of a stored writer.
+ * A plain copy of a writer as a reader sees it. A stored empty `displayName`
+ * is the storage encoding of "no name" (see `storedWriter`), so it reads back
+ * as an absent name; a nonblank one is a snapshot and is kept as stored.
  */
 const writerCopy = (by: StoredAuthor): StoredAuthor => ({
   principal: by.principal,
-  displayName: by.displayName,
+  ...(by.displayName && { displayName: by.displayName }),
   driver: by.driver,
   ...(by.actor && { actor: { id: by.actor.id } }),
   ...(by.agent && { agent: { ...by.agent } }),
+});
+
+/**
+ * A writer as the sources document stores it. Source readers deployed before
+ * `displayName` became optional require `by.displayName` to be a string in
+ * `producer` and in every history state, and refuse the entry otherwise. A
+ * writer with no name is therefore stored with `displayName: ""`: a string
+ * those readers accept, and never a stand-in such as the principal.
+ * `writerCopy` reads the empty string back as no name, keeping old, new unnamed
+ * and named states valid side by side in one history.
+ */
+const storedWriter = (by: StoredAuthor): StoredAuthor => ({
+  ...writerCopy(by),
+  displayName: by.displayName || "",
 });
 
 /** How many states a source's `history` list holds: the newest. */
@@ -743,7 +765,7 @@ export function setSources(
     const previous = previousOf[index];
     if (op.op === "delete_source") {
       // Retire the ID rather than letting a later create reuse revision 1.
-      sources[id] = { deleted: true, at, by: writerCopy(by) };
+      sources[id] = { deleted: true, at, by: storedWriter(by) };
       return { op: "delete_source", source_id: id };
     }
     const copied = op.source_from ? resolvedCopies?.get(id) : undefined;
@@ -757,8 +779,8 @@ export function setSources(
     const revision = String(previous ? Number(previous.source_revision) + 1 : 1);
     const name = (op.name ?? previous?.name ?? copied?.name ?? id).trim();
     const current = { media_type: mediaType, asset_id: assetId };
-    const producer = { kind: "upload", at, by: writerCopy(by) };
-    const state = { revision, name, ...current, at, by: writerCopy(by) };
+    const producer = { kind: "upload", at, by: storedWriter(by) };
+    const state = { revision, name, ...current, at, by: storedWriter(by) };
     if (!previous) {
       sources[id] = {
         name,

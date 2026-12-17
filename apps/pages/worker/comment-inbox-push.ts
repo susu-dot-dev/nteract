@@ -80,6 +80,11 @@ export type InboxRecipient = { principal: string; source: InboxSource };
 export type InboxAgent = { name?: string; model?: string; icon?: string };
 export type InboxAuthor = {
   principal: string;
+  /** Name snapshot copied from the comment author. A row always carries a
+   * string, because a Catalog deployed before the name became optional
+   * refuses a push whose author lacks one (user-comment-inbox.ts
+   * validAuthor). An author with no name is the empty string, never the
+   * principal; readers treat "" as no name. */
   displayName: string;
   driver: string;
   agent?: InboxAgent;

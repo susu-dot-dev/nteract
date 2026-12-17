@@ -25,16 +25,48 @@
 // access token as `subject_token` (`invalid_grant` for anything else) and
 // `audience` (or `resource`) naming authsu's own origin (`invalid_target`),
 // and issues a five-minute access token with no refresh or ID token for scope
-// within `org:read directory:read` (`invalid_scope` otherwise). Only such a
+// within `org:read directory:read profile:read agent:read` (`invalid_scope` otherwise). Only such a
 // token opens the directory route. A wrong or missing secret is a 401
 // `invalid_client` with `WWW-Authenticate: Basic`.
 //
-// An account is `{ id, name?, email?, orgId? }`; `orgId` is the `oid` claim, authsu's
+// The profile reads (`/api/profile`, `/api/agent/{id}`, `/api/org/{id}`) take
+// an exchanged token with `profile:read`, `agent:read` or `org:read`.
+// `agents: [{ id, ownerId, name, picture? }]` and `orgs: { [id]: name }` seed
+// them; an account's `picture` is its own. `respondApi(fn)` replaces the next
+// one and `apiRequests()` logs them.
+//
+// An account is `{ id, name?, email?, orgId?, picture? }`; `orgId` is the `oid` claim, authsu's
 // extension claim for the account's one organization. `signIn(account)` sets who the browser
 // is at authsu, or nobody with `null`. `claims(fn)` rewrites the claims of the
 // next ID token, and `respond(fn)` replaces the next token answer.
+//
+// A seeded `picture` is the stored descriptor, as authsu keeps it: `sprite:<name>`,
+// `monogram:<theme>:<text>`, an already-absolute URL, or undefined. `/api/profile`
+// and `/api/agent/{id}` answer the public image URL authsu's own `media.FormatURL`
+// builds for a descriptor (`<origin>/picture/sprite?variant=<name>` or
+// `<origin>/picture/monogram?theme=<theme>&text=<text>`), matching authsu's shipped
+// behavior of serving a URL rather than the descriptor. An already-absolute URL
+// passes through unchanged. `respondApi`/`claims` bypass this and can still answer
+// a bare `sprite:`/`monogram:` string, for a test that checks a client's handling
+// of that legacy shape.
 import { createServer } from "node:http";
 import { createHash, generateKeyPairSync, randomBytes, createSign } from "node:crypto";
+
+/** authsu's `media.FormatURL`: a stored `sprite:`/`monogram:` descriptor becomes
+ * the public image URL authsu now serves it as; anything else (an absolute URL,
+ * undefined, "") is returned unchanged. */
+function formatPicture(origin, stored) {
+  if (stored === undefined) return undefined;
+  const sprite = /^sprite:(.*)$/s.exec(stored);
+  if (sprite) return `${origin}/picture/sprite?variant=${encodeURIComponent(sprite[1])}`;
+  const monogram = /^monogram:([^:]*):(.*)$/s.exec(stored);
+  if (monogram) {
+    const query = new URLSearchParams({ theme: monogram[1], text: monogram[2] });
+    query.sort();
+    return `${origin}/picture/monogram?${query}`;
+  }
+  return stored;
+}
 
 const b64 = (value) => Buffer.from(value).toString("base64url");
 /** The scopes each resource defines, and the OpenID Connect words both accept
@@ -47,9 +79,19 @@ export const APP_SCOPES = Object.freeze([
   "mcp:read",
   "mcp:write",
 ]);
-export const AUTH_SCOPES = Object.freeze(["directory:read", "org:read"]);
+export const AUTH_SCOPES = Object.freeze([
+  "directory:read",
+  "org:read",
+  "profile:read",
+  "agent:read",
+]);
 /** What a token exchange may issue, and the client id that may ask. */
-export const EXCHANGE_SCOPES = Object.freeze(["org:read", "directory:read"]);
+export const EXCHANGE_SCOPES = Object.freeze([
+  "org:read",
+  "directory:read",
+  "profile:read",
+  "agent:read",
+]);
 export const APP_CLIENT_ID = "app.susu.dev";
 export const APP_CLIENT_SECRET = "local-authsu-app-client-secret-for-tests";
 const EXCHANGE_GRANT = "urn:ietf:params:oauth:grant-type:token-exchange";
@@ -87,6 +129,8 @@ export async function startLocalAuthsu({
   directoryMembers,
   appClientSecret,
   appOrigin: initialAppOrigin = "",
+  agents = [],
+  orgs = {},
 } = {}) {
   const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const jwk = { ...publicKey.export({ format: "jwk" }), kid: "fake-1", use: "sig", alg: "RS256" };
@@ -113,6 +157,8 @@ export async function startLocalAuthsu({
   let rewriteClaims = null;
   let override = null;
   let introspectOverride = null;
+  let apiOverride = null;
+  const apiRequests = [];
   const revoked = new Set();
 
   const grantKey = (grant) => JSON.stringify([grant.account.id, grant.clientId, grant.resource]);
@@ -362,6 +408,62 @@ export async function startLocalAuthsu({
       );
       return send(res, 200, { members: members.map(({ id, name }) => ({ id, name })) });
     }
+    // The profile reads: `GET /api/profile` (the token's own account),
+    // `GET /api/agent/{id}` (an agent its owner holds, else 404, as authsu
+    // hides other people's agents) and `GET /api/org/{id}` (the token's own
+    // organization, else 403). Each needs a live exchanged token with the
+    // scope that names it.
+    if (
+      req.method === "GET" &&
+      (url.pathname === "/api/profile" ||
+        url.pathname.startsWith("/api/agent/") ||
+        url.pathname.startsWith("/api/org/"))
+    ) {
+      const exchanged = accessTokens.get(req.headers.authorization?.split(" ")[1]);
+      apiRequests.push({
+        method: req.method,
+        path: url.pathname,
+        authorization: req.headers.authorization ?? null,
+      });
+      if (apiOverride) {
+        const fn = apiOverride;
+        apiOverride = null;
+        return fn(req, res);
+      }
+      const grant = exchanged?.grant;
+      if (!exchanged || exchanged.expiresAt <= now() || revoked.has(grant.account.id))
+        return send(res, 401, {});
+      const need =
+        url.pathname === "/api/profile"
+          ? "profile:read"
+          : url.pathname.startsWith("/api/agent/")
+            ? "agent:read"
+            : "org:read";
+      if (!exchanged.scope.includes(need)) return send(res, 403, {});
+      const me = grant.account;
+      if (url.pathname === "/api/profile") {
+        const picture = formatPicture(origin, me.picture);
+        return send(res, 200, {
+          id: me.id,
+          name: me.name ?? "",
+          ...(picture !== undefined ? { picture } : {}),
+        });
+      }
+      if (url.pathname.startsWith("/api/agent/")) {
+        const id = decodeURIComponent(url.pathname.slice("/api/agent/".length));
+        const agent = agents.find((a) => a.id === id);
+        if (!agent || agent.ownerId !== me.id) return send(res, 404, {});
+        const picture = formatPicture(origin, agent.picture);
+        return send(res, 200, {
+          id: agent.id,
+          name: agent.name,
+          ...(picture !== undefined ? { picture } : {}),
+        });
+      }
+      const id = decodeURIComponent(url.pathname.slice("/api/org/".length));
+      if (id !== me.orgId || !(id in orgs)) return send(res, 403, {});
+      return send(res, 200, { id, name: orgs[id] });
+    }
     if (req.method === "POST" && url.pathname === "/oauth/token") {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
@@ -529,6 +631,13 @@ export async function startLocalAuthsu({
     respondIntrospection(fn) {
       introspectOverride = fn;
     },
+    /** Replaces the next profile read (`/api/profile`, `/api/agent/*`,
+     * `/api/org/*`) with `fn(req, res)`. */
+    respondApi(fn) {
+      apiOverride = fn;
+    },
+    /** The profile reads made so far: `{ method, path, authorization }`. */
+    apiRequests: () => apiRequests.slice(),
     introspections: () => introspections.slice(),
     exchanges: () => exchanges.slice(),
     authorizations: () => authorizations.slice(),

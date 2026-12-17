@@ -9,6 +9,8 @@ import {
   recordProfilePicture,
   validProfilePictureUrl,
 } from "./profile-pictures.ts";
+import { resetProfileCache } from "./profiles.ts";
+import { kiloProfiles } from "./kilo-directory.ts";
 
 test("validProfilePictureUrl accepts bounded credential-free HTTPS URLs and rejects everything else", () => {
   assert.equal(
@@ -181,12 +183,18 @@ test("lookupProfilePictures stays within D1's 100-bind-parameter limit, re-valid
 });
 
 test("enrichAccessProfilePictures requires confirmed member provenance and never synthesizes owner", async (t) => {
+  resetProfileCache();
   const db = sqliteD1(t).open();
 
   await recordProfilePicture(db, "user:kilo:owner", "https://avatars.example/owner.png");
   await recordProfilePicture(db, "user:kilo:jesse", "https://avatars.example/jesse.png");
   await recordProfilePicture(db, "user:kilo:invited", "https://avatars.example/invited.png");
   await recordProfilePicture(db, "user:kilo:stranger", "https://avatars.example/stranger.png");
+
+  // Kilo's picture source reads the same D1 cache `recordProfilePicture`
+  // writes (kilo-directory.ts): the one path every picture, Kilo's
+  // included, now reaches `enrichAccessProfilePictures` through.
+  const source = kiloProfiles(db);
 
   // Page access response shape (existing owner object + members array).
   // Members with displayName or email are enriched; bare/raw principal grants are not.
@@ -201,7 +209,9 @@ test("enrichAccessProfilePictures requires confirmed member provenance and never
       { principal: "user:kilo:nopicture", role: "viewer", displayName: "No Photo" },
     ],
   });
-  const pageEnriched = await (await enrichAccessProfilePictures(db, pageRaw)).json();
+  const pageEnriched = await (
+    await enrichAccessProfilePictures(db, pageRaw, undefined, null, source)
+  ).json();
   assert.equal(pageEnriched.owner.imageUrl, "https://avatars.example/owner.png");
   assert.equal(pageEnriched.members[0].imageUrl, "https://avatars.example/jesse.png");
   assert.equal(pageEnriched.members[1].imageUrl, "https://avatars.example/invited.png");
@@ -220,7 +230,9 @@ test("enrichAccessProfilePictures requires confirmed member provenance and never
       "user:kilo:nopicture": { role: "viewer", displayName: "No Photo" },
     },
   });
-  const projectEnriched = await (await enrichAccessProfilePictures(db, projectRaw)).json();
+  const projectEnriched = await (
+    await enrichAccessProfilePictures(db, projectRaw, undefined, null, source)
+  ).json();
   assert.equal("owner" in projectEnriched, false);
   assert.equal(
     projectEnriched.members["user:kilo:jesse"].imageUrl,
@@ -239,13 +251,18 @@ test("enrichAccessProfilePictures requires confirmed member provenance and never
     revision: 0,
     members: { "user:kilo:stranger": { role: "viewer" } },
   });
-  const untouched = await (await enrichAccessProfilePictures(db, bareOnlyProject)).json();
+  const untouched = await (
+    await enrichAccessProfilePictures(db, bareOnlyProject, undefined, null, source)
+  ).json();
   assert.equal("owner" in untouched, false);
   assert.equal("imageUrl" in untouched.members["user:kilo:stranger"], false);
 
   // Non-OK response passes through untouched.
   const denied = new Response(JSON.stringify({ error: "Forbidden" }), { status: 403 });
-  assert.equal((await enrichAccessProfilePictures(db, denied)).status, 403);
+  assert.equal(
+    (await enrichAccessProfilePictures(db, denied, undefined, null, source)).status,
+    403,
+  );
 });
 
 test("cached profile pictures expire after PROFILE_PICTURE_TTL_MS and sweep deletes expired rows using the index", async (t) => {
@@ -285,4 +302,146 @@ test("cached profile pictures expire after PROFILE_PICTURE_TTL_MS and sweep dele
     .map((row) => row.detail)
     .join(" ");
   assert.match(plan, /pages_profile_pictures_updated_at/);
+});
+
+// --- Phase 3: live overlay tests
+
+/** Minimal scripted ProfileSource for overlay tests (no live authsu needed). */
+function scriptedSource(profiles, ttlMs = 1000) {
+  return {
+    ttlMs,
+    fetch: async () => new Map(Object.entries(profiles)),
+  };
+}
+
+/** env with a source injected via opts.source */
+const noAdapterEnv = {};
+
+test("enrichAccessProfilePictures overlay: live name + picture replace snapshot when provider answers", async (t) => {
+  resetProfileCache();
+  const db = sqliteD1(t).open();
+  await recordProfilePicture(db, "user:t:owner", "https://cache.example/owner-old.png");
+  await recordProfilePicture(db, "user:t:jesse", "https://cache.example/jesse-old.png");
+
+  const liveProfiles = {
+    "person:user:t:owner": { name: "Owner Live", picture: "https://live.example/owner.png" },
+    "person:user:t:jesse": { name: "Jesse Live", picture: "https://live.example/jesse.png" },
+  };
+  const source = scriptedSource(liveProfiles);
+
+  const pageRaw = Response.json({
+    owner: { principal: "user:t:owner", displayName: "Owner Snapshot" },
+    members: [{ principal: "user:t:jesse", role: "editor", displayName: "Jesse Snapshot" }],
+  });
+  const enriched = await (
+    await enrichAccessProfilePictures(db, pageRaw, undefined, null, source)
+  ).json();
+  // Live name + picture win over cache
+  assert.equal(enriched.owner.displayName, "Owner Live");
+  assert.equal(enriched.owner.imageUrl, "https://live.example/owner.png");
+  assert.equal(enriched.members[0].displayName, "Jesse Live");
+  assert.equal(enriched.members[0].imageUrl, "https://live.example/jesse.png");
+});
+
+test("enrichAccessProfilePictures overlay: a live sprite or monogram picture authsu now serves as a URL reaches the access list's imageUrl", async (t) => {
+  resetProfileCache();
+  const db = sqliteD1(t).open();
+
+  // The shape authsu's media.FormatURL now builds for a stored sprite/monogram
+  // descriptor: a public image URL on the issuer's HTTPS origin.
+  const liveProfiles = {
+    "person:user:t:owner": {
+      name: "Owner",
+      picture: "https://auth.susu.dev/picture/sprite?variant=courier",
+    },
+    "person:user:t:jesse": {
+      name: "Jesse",
+      picture: "https://auth.susu.dev/picture/monogram?text=AK&theme=cobalt",
+    },
+  };
+  const source = scriptedSource(liveProfiles);
+
+  const pageRaw = Response.json({
+    owner: { principal: "user:t:owner", displayName: "Owner Snapshot" },
+    members: [{ principal: "user:t:jesse", role: "editor", displayName: "Jesse Snapshot" }],
+  });
+  const enriched = await (
+    await enrichAccessProfilePictures(db, pageRaw, undefined, null, source)
+  ).json();
+  assert.equal(enriched.owner.imageUrl, "https://auth.susu.dev/picture/sprite?variant=courier");
+  assert.equal(
+    enriched.members[0].imageUrl,
+    "https://auth.susu.dev/picture/monogram?text=AK&theme=cobalt",
+  );
+});
+
+test("enrichAccessProfilePictures overlay: a non-Kilo provider that is silent for a person adds nothing (no second D1 read)", async (t) => {
+  resetProfileCache();
+  const db = sqliteD1(t).open();
+  await recordProfilePicture(db, "user:t:owner", "https://cache.example/owner.png");
+
+  // A provider (e.g. authsu) that answers nothing for this person: the D1
+  // picture cache is Kilo's own source now, not a second fallback this
+  // function reads itself, so a silent non-Kilo source leaves the snapshot.
+  const source = scriptedSource({});
+
+  const pageRaw = Response.json({
+    owner: { principal: "user:t:owner", displayName: "Owner" },
+    members: [],
+  });
+  const enriched = await (
+    await enrichAccessProfilePictures(db, pageRaw, undefined, null, source)
+  ).json();
+  assert.equal("imageUrl" in enriched.owner, false);
+  assert.equal(enriched.owner.displayName, "Owner");
+});
+
+test("enrichAccessProfilePictures overlay: Kilo's own source still reads the D1 picture cache", async (t) => {
+  resetProfileCache();
+  const db = sqliteD1(t).open();
+  await recordProfilePicture(db, "user:t:jesse", "https://cache.example/jesse.png");
+
+  const source = kiloProfiles(db);
+  const pageRaw = Response.json({
+    owner: { principal: "user:t:owner", displayName: "Owner" },
+    members: [{ principal: "user:t:jesse", role: "editor", displayName: "Jesse" }],
+  });
+  const enriched = await (
+    await enrichAccessProfilePictures(db, pageRaw, undefined, null, source)
+  ).json();
+  assert.equal(enriched.members[0].imageUrl, "https://cache.example/jesse.png");
+  assert.equal(enriched.members[0].displayName, "Jesse");
+  assert.equal("imageUrl" in enriched.owner, false);
+});
+
+test("enrichAccessProfilePictures overlay: no env and no test source leaves the response unchanged", async (t) => {
+  resetProfileCache();
+  const db = sqliteD1(t).open();
+  await recordProfilePicture(db, "user:t:jesse", "https://cache.example/jesse.png");
+
+  const pageRaw = Response.json({
+    owner: { principal: "user:t:owner", displayName: "Owner" },
+    members: [{ principal: "user:t:jesse", role: "editor", displayName: "Jesse" }],
+  });
+  const enriched = await (await enrichAccessProfilePictures(db, pageRaw)).json();
+  // No env, no test source — nothing to resolve profiles through, so the
+  // snapshot shows exactly as the access list reported it.
+  assert.equal("imageUrl" in enriched.members[0], false);
+  assert.equal(enriched.members[0].displayName, "Jesse");
+  assert.equal("imageUrl" in enriched.owner, false);
+});
+
+test("enrichAccessProfilePictures overlay: no adapter (env without provider) leaves response unchanged", async (t) => {
+  resetProfileCache();
+  const db = sqliteD1(t).open();
+
+  const pageRaw = Response.json({
+    owner: { principal: "user:t:owner", displayName: "Owner" },
+    members: [{ principal: "user:t:jesse", role: "editor", displayName: "Jesse" }],
+  });
+  // No DB records, and an env with no profiles adapter configured —
+  // resolveProfiles no-ops, so there is nothing to enrich.
+  const enriched = await (await enrichAccessProfilePictures(db, pageRaw, noAdapterEnv)).json();
+  assert.equal("imageUrl" in enriched.owner, false);
+  assert.equal("imageUrl" in enriched.members[0], false);
 });

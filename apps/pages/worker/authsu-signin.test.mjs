@@ -35,7 +35,7 @@ import { storeGrant } from "./authsu-grant.ts";
 import { memberSearchAvailable, searchOrganizationMembers } from "./organization-members.ts";
 import { handleOAuth } from "./oauth.ts";
 import { authenticate } from "./auth.ts";
-import { authsuProfilePictures } from "./authsu-profile-pictures.ts";
+
 import {
   AUTHSU_GRANT_CREDENTIAL,
   AUTHSU_ORGANIZATION_NAME,
@@ -49,6 +49,7 @@ import {
 } from "./organization-memberships.ts";
 import { issueAuthorizationCode, exchangeAuthorizationCode } from "./oauth-store.ts";
 import { secretHash } from "@nteract/session";
+import { resetProfileCache } from "./profiles.ts";
 
 const LEGACY_BINDING = "__Host-pages_authsu_login";
 const person = {
@@ -685,8 +686,6 @@ test("a renewal keeps the name and profile picture authsu gave at sign-in", asyn
   f.authsu.claims((claims) => ({ ...claims, picture }));
   const started = await begin(f);
   const done = await callback(f, await throughAuthsu(started.authorize), started.cookie);
-  const principal = principalFor(person);
-  assert.equal((await authsuProfilePictures(f.env, [principal])).get(principal), picture);
   const cookie = setCookie(done, SERVER_SESSION_COOKIE);
   await expireAccessToken(f);
   f.env.DB.sqlite
@@ -698,7 +697,6 @@ test("a renewal keeps the name and profile picture authsu gave at sign-in", asyn
   assert.equal(body.accountMenu.picture, picture);
   assert.deepEqual(body.accountMenu.links, links);
   assert.equal(body.identity.picture, undefined);
-  assert.equal((await authsuProfilePictures(f.env, [principal])).get(principal), picture);
   assert.equal(refreshesOf(f).length, 1);
   // The renewed session still names the person, not their principal.
   const renewed = await sessionOf(f, {
@@ -709,7 +707,6 @@ test("a renewal keeps the name and profile picture authsu gave at sign-in", asyn
   const nextLogin = await begin(f);
   const nextDone = await callback(f, await throughAuthsu(nextLogin.authorize), nextLogin.cookie);
   assert.equal(nextDone.status, 303);
-  assert.equal((await authsuProfilePictures(f.env, [principal])).has(principal), false);
 });
 
 test("a renewal whose ID token names another person ends the session and the grant", async (t) => {
@@ -1580,9 +1577,10 @@ test("comment pictures are limited to readable Pages and their visible human aut
   );
   const w = await world(t, { authsu: f.env });
   f.env.DB = w.env.DB;
+  // The account's own picture at authsu, read live via `/api/profile`; it is
+  // not the OIDC `picture` claim, which only reaches the ID token at sign-in.
   const picture = f.authsu.origin + "/api/pictures/owner";
-  f.authsu.claims((claims) => ({ ...claims, picture }));
-  const owner = await signInWithOrg(f);
+  const owner = await signInWithOrg(f, { ...withOrg, picture });
   const reader = await signInWithOrg(f, second);
   const { call, tool } = browserRoutes(f, w);
   const created = await tool(owner, "create_page", {
@@ -1599,7 +1597,7 @@ test("comment pictures are limited to readable Pages and their visible human aut
   assert.equal((await pictures(null, asked)).status, 401);
   assert.equal((await pictures(reader, [])).status, 403);
   assert.equal((await pictures(owner, Array(51).fill(who))).status, 400);
-  assert.deepEqual((await pictures(owner, asked)).data, { pictures: {} });
+  assert.deepEqual((await pictures(owner, asked)).data, {});
   const access = `/api/access?page=${page}`;
   const grant = await call(owner, access, {
     action: "set_role",
@@ -1645,7 +1643,11 @@ test("comment pictures are limited to readable Pages and their visible human aut
   // picture still resolves) and carrying no client label.
   const spoofed = await comment(add, claims);
   assert.equal(spoofed.status, 200, JSON.stringify(spoofed.data));
-  assert.deepEqual((await pictures(reader, asked)).data, { pictures: { [who]: picture } });
+  const spoofedPictures = await pictures(reader, asked);
+  assert.equal("pictures" in spoofedPictures.data, false);
+  assert.deepEqual(spoofedPictures.data, {
+    profiles: { [`person:${who}`]: { name: "Ada", picture } },
+  });
   assert.deepEqual(authorsStored().at(-1), {
     principal: who,
     displayName: authorsStored().at(-1).displayName,
@@ -1695,7 +1697,7 @@ test("comment pictures are limited to readable Pages and their visible human aut
       thread_id: data.result.thread_id,
       message_id: data.result.message_id,
     });
-  assert.deepEqual((await pictures(reader, asked)).data, { pictures: {} });
+  assert.deepEqual((await pictures(reader, asked)).data, {});
   // An agent acting for the owner holds an authsu token: its message carries a
   // verified actor, and is not the person's own. The same client claims, in
   // every place, change nothing about who it is.
@@ -1733,14 +1735,306 @@ test("comment pictures are limited to readable Pages and their visible human aut
   assert.deepEqual(byAgent.actor, { id: "agent-7" });
   assert.equal(byAgent.driver, "Agent");
   assert.equal(Object.hasOwn(byAgent, "agent"), false, "no client label is stored");
-  assert.deepEqual((await pictures(reader, asked)).data, { pictures: {} });
+  // A visible agent comment also admits its owner as a person subject.
+  assert.deepEqual((await pictures(reader, asked)).data, {
+    profiles: { [`person:${who}`]: { name: "Ada", picture } },
+  });
   const human = await comment(add);
   assert.equal(human.status, 200, JSON.stringify(human.data));
-  assert.deepEqual((await pictures(reader, asked)).data, { pictures: { [who]: picture } });
+  const humanPictures = await pictures(reader, asked);
+  assert.equal("pictures" in humanPictures.data, false);
+  assert.deepEqual(humanPictures.data, {
+    profiles: { [`person:${who}`]: { name: "Ada", picture } },
+  });
   const { thread_id, message_id } = human.data.result;
   const deleted = await comment({ action: "delete_message", thread_id, message_id });
   assert.equal(deleted.status, 200, JSON.stringify(deleted.data));
-  assert.deepEqual((await pictures(reader, asked)).data, { pictures: {} });
+  // The human message is gone, but the earlier agent comment (its owner is
+  // the same principal) is still visible, so the owner's profile still
+  // resolves.
+  assert.deepEqual((await pictures(reader, asked)).data, {
+    profiles: { [`person:${who}`]: { name: "Ada", picture } },
+  });
+});
+
+test("comment-author-pictures resolves an agent's live profile for a verified actor among the Page's visible authors, and nothing for an actor that is not one", async (t) => {
+  const f = await fixture(
+    t,
+    { PAGES_AUTHSU_CLIENT_SECRET: CLIENT_SECRET },
+    {
+      appClientSecret: CLIENT_SECRET,
+      agents: [{ id: "agent-7", ownerId: withOrg.id, name: "Release Agent" }],
+    },
+  );
+  const w = await world(t, { authsu: f.env });
+  f.env.DB = w.env.DB;
+  const owner = await signInWithOrg(f);
+  const reader = await signInWithOrg(f, { ...withOrg, id: "0190a0b0-0000-7000-8000-00000000a002" });
+  const { call, tool } = browserRoutes(f, w);
+  const created = await tool(owner, "create_page", {
+    title: "Agent discussion",
+    markdown: "Hello",
+    nonce: w.key(),
+  });
+  assert.equal(created.status, 200, JSON.stringify(created.data));
+  const page = created.data.page_id;
+  const ownerPrincipal = principalFor(withOrg);
+  const actorKey = (principal, actor) => `agent:${principal}:${actor}`;
+  const picturesByActors = (cookie, actors) =>
+    call(cookie, `/api/pages/${page}/comment-author-pictures`, { actors });
+  const access = `/api/access?page=${page}`;
+  const grant = await call(owner, access, {
+    action: "set_role",
+    principal: principalFor({ ...withOrg, id: "0190a0b0-0000-7000-8000-00000000a002" }),
+    role: "viewer",
+    expected_revision: (await call(owner, access)).data.access.revision,
+    nonce: w.key(),
+  });
+  assert.equal(grant.status, 200, JSON.stringify(grant.data));
+  const host = w.page(page);
+  host.commentsUuid = crypto.randomUUID();
+  let comments = newCommentsDoc(host.commentsUuid);
+  host.commentsHandle = {
+    doc: () => comments,
+    async update(fn) {
+      comments = fn(comments);
+    },
+    broadcast() {},
+  };
+  const doc = host.handle.doc();
+  const node_id = nodeAddresses(doc, Object.keys(doc.blocks)[0])[0];
+  const add = { action: "add", node_id, body: "Hello" };
+  // Not yet an author of anything visible on this Page: nothing resolves.
+  const before = await picturesByActors(reader, [{ principal: ownerPrincipal, actor: "agent-7" }]);
+  assert.deepEqual(before.data, {});
+  // An agent acting for the owner, holding an authsu token: its message
+  // carries a verified actor (agent-7), seeded above as the owner's agent.
+  const { token: agentToken } = f.authsu.appToken(withOrg, {
+    resource: f.origin,
+    scope: "pages:read pages:write",
+    agentId: "agent-7",
+  });
+  const agentComment = await worker.fetch(
+    new Request(new URL("/mcp", f.origin), {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${agentToken}`,
+        origin: f.origin,
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "manage_page_comment",
+          arguments: { page_id: page, nonce: w.key(), ...add },
+        },
+      }),
+    }),
+    w.env,
+  );
+  const called = (await agentComment.json()).result;
+  assert.ok(agentComment.status === 200 && !called.isError, JSON.stringify(called));
+  // Now a visible author of the Page's discussion: its live profile resolves,
+  // keyed `agent:<owner>:agent-7`, read from the fixture's seeded /api/agent
+  // route with the owner's grant.
+  const after = await picturesByActors(reader, [{ principal: ownerPrincipal, actor: "agent-7" }]);
+  assert.equal("pictures" in after.data, false);
+  assert.deepEqual(after.data, {
+    profiles: { [actorKey(ownerPrincipal, "agent-7")]: { name: "Release Agent", picture: null } },
+  });
+  // An actor id that never authored anything visible gets nothing, even
+  // though it is a real agent owned by the same principal.
+  const notAnAuthor = await picturesByActors(reader, [
+    { principal: ownerPrincipal, actor: "agent-404" },
+  ]);
+  assert.deepEqual(notAnAuthor.data, {});
+});
+
+test("comment-author-pictures reports a slow provider as pending and a retry resolves a person and an agent without new author activity", async (t) => {
+  resetProfileCache();
+  const f = await fixture(
+    t,
+    { PAGES_AUTHSU_CLIENT_SECRET: CLIENT_SECRET },
+    {
+      appClientSecret: CLIENT_SECRET,
+      agents: [
+        { id: "agent-9", ownerId: "0190a0b0-0000-7000-8000-00000000c001", name: "Slow Agent" },
+      ],
+    },
+  );
+  const w = await world(t, { authsu: f.env });
+  f.env.DB = w.env.DB;
+  const slowOwner = { ...withOrg, id: "0190a0b0-0000-7000-8000-00000000c001", name: "Slow Owner" };
+  const owner = await signInWithOrg(f, slowOwner);
+  const { call, tool } = browserRoutes(f, w);
+  const created = await tool(owner, "create_page", {
+    title: "Slow profiles",
+    markdown: "Hello",
+    nonce: w.key(),
+  });
+  assert.equal(created.status, 200, JSON.stringify(created.data));
+  const page = created.data.page_id;
+  const host = w.page(page);
+  host.commentsUuid = crypto.randomUUID();
+  let comments = newCommentsDoc(host.commentsUuid);
+  host.commentsHandle = {
+    doc: () => comments,
+    async update(fn) {
+      comments = fn(comments);
+    },
+    broadcast() {},
+  };
+  const doc = host.handle.doc();
+  const node_id = nodeAddresses(doc, Object.keys(doc.blocks)[0])[0];
+  const principal = principalFor(slowOwner);
+  const { token } = f.authsu.appToken(slowOwner, {
+    resource: f.origin,
+    scope: "pages:read pages:write",
+    agentId: "agent-9",
+  });
+  const mcp = await worker.fetch(
+    new Request(new URL("/mcp", f.origin), {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        origin: f.origin,
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "manage_page_comment",
+          arguments: { page_id: page, nonce: w.key(), action: "add", node_id, body: "Hi" },
+        },
+      }),
+    }),
+    w.env,
+  );
+  assert.ok(mcp.status === 200 && !(await mcp.json()).result.isError);
+  const human = await tool(owner, "manage_page_comment", {
+    page_id: page,
+    nonce: w.key(),
+    action: "add",
+    node_id,
+    body: "Human",
+  });
+  assert.equal(human.status, 200, JSON.stringify(human.data));
+
+  // authsu answers the profile reads slowly: past the gateway's budget. The
+  // fixture holds every read until released, then answers it normally.
+  let release;
+  const gate = new Promise((resolve) => (release = resolve));
+  const realFetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (/\/api\/(profile|agent\/)/.test(String(url))) await gate;
+    return realFetch(url, init);
+  });
+  const ask = () =>
+    call(owner, `/api/pages/${page}/comment-author-pictures`, {
+      principals: [principal],
+      actors: [{ principal, actor: "agent-9" }],
+    });
+  const first = await ask();
+  assert.equal(first.status, 200, JSON.stringify(first.data));
+  // The person is already warm from sign-in; the agent's read is still slow.
+  assert.equal(first.data.profiles[`person:${principal}`].name, "Slow Owner");
+  assert.equal(first.data.profiles[`agent:${principal}:agent-9`], undefined);
+  assert.ok(first.data.profilesPending.retryAfterMs > 0, "the answer is marked partial");
+
+  release();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const retry = await ask();
+  assert.equal(retry.data.profilesPending, undefined, "a complete answer carries no marker");
+  assert.equal(retry.data.profiles[`person:${principal}`].name, "Slow Owner");
+  assert.equal(retry.data.profiles[`agent:${principal}:agent-9`].name, "Slow Agent");
+});
+
+test("a sprite or monogram picture authsu now serves as a URL reaches comment-author-pictures and the account menu", async (t) => {
+  const f = await fixture(
+    t,
+    { PAGES_AUTHSU_CLIENT_SECRET: CLIENT_SECRET },
+    { appClientSecret: CLIENT_SECRET },
+  );
+  const w = await world(t, { authsu: f.env });
+  f.env.DB = w.env.DB;
+  const spriteUrl = `${f.authsu.origin}/picture/sprite?variant=courier`;
+  // A distinct account id, not `withOrg`'s: the in-process profile cache is
+  // keyed by subject alone (profiles.ts), so another test's seeded picture for
+  // `withOrg.id` would otherwise still be warm for this one.
+  const picturedOwner = {
+    ...withOrg,
+    id: "0190a0b0-0000-7000-8000-00000000b001",
+    picture: "sprite:courier",
+  };
+  const picturedReader = { ...withOrg, id: "0190a0b0-0000-7000-8000-00000000b002" };
+  const owner = await signInWithOrg(f, picturedOwner);
+  const reader = await signInWithOrg(f, picturedReader);
+  const { call, tool } = browserRoutes(f, w);
+
+  // The access list's owner entry is read, though `enrichAccessProfilePictures`
+  // overlays `imageUrl` only for a credential-free HTTPS, non-loopback URL
+  // (`validProfilePictureUrl`/`httpsProfilePicture`), so this HTTP loopback
+  // fixture's sprite URL does not reach `imageUrl` here; that overlay is
+  // already covered for an HTTPS source in profile-pictures.test.mjs.
+  const created = await tool(owner, "create_page", {
+    title: "Avatars",
+    markdown: "Hello",
+    nonce: w.key(),
+  });
+  assert.equal(created.status, 200, JSON.stringify(created.data));
+  const page = created.data.page_id;
+  const access = `/api/access?page=${page}`;
+  const read = await call(owner, access);
+  assert.equal(read.status, 200, JSON.stringify(read.data));
+
+  // comment-author-pictures' live `profiles` output for the same account,
+  // through `issuerProfilePicture`, which does admit this loopback issuer.
+  const who = principalFor(picturedOwner);
+  const grant = await call(owner, access, {
+    action: "set_role",
+    principal: principalFor(picturedReader),
+    role: "viewer",
+    expected_revision: read.data.access.revision,
+    nonce: w.key(),
+  });
+  assert.equal(grant.status, 200, JSON.stringify(grant.data));
+  const host = w.page(page);
+  host.commentsUuid = crypto.randomUUID();
+  let comments = newCommentsDoc(host.commentsUuid);
+  host.commentsHandle = {
+    doc: () => comments,
+    async update(fn) {
+      comments = fn(comments);
+    },
+    broadcast() {},
+  };
+  const doc = host.handle.doc();
+  const node_id = nodeAddresses(doc, Object.keys(doc.blocks)[0])[0];
+  await tool(owner, "manage_page_comment", {
+    page_id: page,
+    nonce: w.key(),
+    action: "add",
+    node_id,
+    body: "Hello",
+  });
+  const pictures = await call(reader, `/api/pages/${page}/comment-author-pictures`, {
+    principals: [who],
+  });
+  assert.equal("pictures" in pictures.data, false);
+  assert.deepEqual(pictures.data, {
+    profiles: { [`person:${who}`]: { name: "Ada", picture: spriteUrl } },
+  });
+
+  // The account menu's own picture, overlaid live over the sign-in snapshot.
+  const session = await call(owner, "/api/auth/session");
+  assert.equal(session.status, 200, JSON.stringify(session.data));
+  assert.equal(session.data.accountMenu?.picture, spriteUrl);
 });
 
 test("failed authsu callbacks clear their per-state login cookie once observed or consumed", async (t) => {
@@ -1904,7 +2198,7 @@ test("sign-in stores one grant for the person and exchanges nothing", async (t) 
   assert.equal(exchangesOf(f).length, 1);
   assert.equal(asked.subject_token_type, "urn:ietf:params:oauth:token-type:access_token");
   assert.equal(asked.audience, f.authsu.origin);
-  assert.equal(asked.scope, "org:read directory:read");
+  assert.equal(asked.scope, "org:read directory:read profile:read agent:read");
   assert.equal(asked.subject_token, await exchangedSubject(f));
   // HTTP Basic alone: no secret, client id or assertion in the body.
   for (const name of ["client_secret", "client_id", "client_assertion", "client_assertion_type"])
@@ -1997,6 +2291,10 @@ test("member search works from an agent request with no browser renewal for hour
     f.env,
   );
   assert.equal(identity.credentialKind, "oauth");
+  assert.equal(identity.displayName, "Ada");
+  // Authentication resolves the agent owner's live name with the combined
+  // API scope. Search needs the same scope and generation, so it reuses that
+  // cached API token instead of exchanging again.
   const before = exchangesOf(f).length;
   const found = await searchOrganizationMembers(f.env, identity, {
     organization_id: orgId,
@@ -2007,7 +2305,7 @@ test("member search works from an agent request with no browser renewal for hour
     ["Dana Cruz"],
   );
   assert.equal(refreshesOf(f).length, 1, "one refresh of the person's grant");
-  assert.equal(exchangesOf(f).length, before + 1);
+  assert.equal(exchangesOf(f).length, before, "the search reuses authenticate()'s cached token");
   // The agent call recorded the organization with the same marker, so it did
   // not clear the person's member search.
   assert.equal(storedMembership(f).directory_credential, AUTHSU_GRANT_CREDENTIAL);

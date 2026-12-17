@@ -93,7 +93,14 @@ export const MAX_CACHED = 1000;
 
 /**
  * This deployment's organization directory, or null when its sign-in
- * reports no organizations.
+ * reports no organizations. Kilo's static provider description always
+ * reports organizations (identity-provider.ts), so a real Kilo deployment
+ * never falls through the `!provider.organizations` branch here: `profiles`
+ * (profiles.ts) always reaches `kiloDirectory(env).profiles`. The branch
+ * exists for a future provider that can turn organizations off; this is
+ * still the one place that picks a deployment's directory, profile source
+ * included, so a provider gains a `ProfileSource` only by being wired in
+ * here.
  */
 export function organizationDirectory(env: PagesEnv): OrganizationDirectoryAdapter | null {
   const provider = identityProvider(env);

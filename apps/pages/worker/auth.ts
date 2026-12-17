@@ -36,6 +36,8 @@ import { rememberedServerAppSession } from "./session-memo.ts";
 import { timingFor } from "./server-timing.ts";
 import { editRefusalFields } from "./edit-refusal.ts";
 import { BodyTooLargeError, readBoundedText } from "./http-safety.ts";
+import { resolveProfiles, subjectKey } from "./profiles.ts";
+import type { WaitUntilContext } from "./request-hold.ts";
 
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
 export type PagesIdentity = import("../types/pages.d.ts").PagesIdentity;
@@ -48,8 +50,10 @@ export type EmailProofMetadata = import("./domain-access.ts").EmailProofMetadata
 export type KiloTokenAccount = import("./kilo-token.ts").KiloTokenAccount;
 export type AuthenticatedPagesIdentity = PagesIdentity & {
   driver: string;
-  displayName: string;
-  accountDisplayName?: string | null;
+  /** Optional display name from the authenticated identity. Older credentials
+   * may still hold the principal here; `authorOf` can preserve that value, and
+   * comment display uses it only when no live name is available. */
+  displayName?: string;
   canShare?: boolean;
   grantId?: string;
   verifiedEmail?: string;
@@ -317,6 +321,7 @@ async function authenticateAuthsuToken(
   env: PagesEnv,
   authsu: AuthsuResourceConfig,
   token: string,
+  ctx?: WaitUntilContext | null,
 ): Promise<AuthenticatedPagesIdentity> {
   const timing = timingFor(request);
   if (!onAgentRoute(request, KILO_ROUTES))
@@ -396,13 +401,17 @@ async function authenticateAuthsuToken(
       "credential_unverified",
     );
   }
+  // Authsu introspection has no person name; leave it absent when profile data
+  // has no name for this account.
+  const subject = { kind: "person" as const, principal: identity.principal };
+  const displayName = (await resolveProfiles(env, [subject], { ctx })).get(
+    subjectKey(subject),
+  )?.name;
   return accountAccess(
     request,
     {
       principal: identity.principal,
-      // authsu's introspection names no person, so the principal stands in.
-      displayName: identity.principal,
-      accountDisplayName: null,
+      ...(displayName && { displayName }),
       // Host-assigned label: an agent holds this grant when authsu names an
       // actor, and the person themselves otherwise. Client-supplied headers do
       // not override verified authsu actor attribution.
@@ -509,6 +518,10 @@ export type AuthenticateOptions = {
   /** Extra pathnames a `pages_*` OAuth MCP token may reach on this call
    * (used by `/api/tools` only for `report_comment_activity`). */
   oauthRoutes?: readonly (string | RegExp)[];
+  /** Keeps an authsu display-name refresh alive past this call's answer
+   * (resolveProfiles). Callers that have no `ctx` in scope omit it; the name
+   * lookup still runs within its own budget, just without a background hold. */
+  ctx?: WaitUntilContext | null;
 };
 
 /**
@@ -624,12 +637,7 @@ async function authenticateRequest(
         request,
         {
           principal: grant.identity.principal,
-          displayName: grant.identity.displayName || grant.identity.principal,
-          // Older consent snapshots filled a missing name with the principal.
-          accountDisplayName:
-            grant.identity.displayName === grant.identity.principal
-              ? null
-              : grant.identity.displayName || null,
+          ...(grant.identity.displayName && { displayName: grant.identity.displayName }),
           driver:
             claims &&
             (request.headers.has("x-pages-driver") ||
@@ -657,7 +665,7 @@ async function authenticateRequest(
     // grant ends access at once. Only the shape is checked here: authsu decides
     // the rest.
     const authsu = isAuthsuAccessToken(token) ? authsuResource(env, request) : null;
-    if (authsu) return authenticateAuthsuToken(request, env, authsu, token);
+    if (authsu) return authenticateAuthsuToken(request, env, authsu, token, options?.ctx);
     // Tested after the prefixes Pages issues, which no JWT carries. A Kilo
     // deployment has no API keys, so no bearer below is shadowed.
     const kilo = identityProvider(env).id === "kilo" ? kiloToken(env, request, token) : null;
@@ -679,8 +687,7 @@ async function authenticateRequest(
         request,
         {
           principal,
-          displayName: metadata.displayName || principal,
-          accountDisplayName: metadata.displayName || null,
+          ...(metadata.displayName && { displayName: metadata.displayName }),
           driver: bearerDriver(driver),
           ...(agent && { agent }),
           ...requestAssertions,
@@ -734,8 +741,7 @@ async function authenticateRequest(
       request,
       {
         principal: identity.principal,
-        displayName: identity.metadata.displayName || identity.principal,
-        accountDisplayName: identity.metadata.displayName || null,
+        ...(identity.metadata.displayName && { displayName: identity.metadata.displayName }),
         driver: bearerDriver(driver),
         ...(agent && { agent }),
         ...requestAssertions,
@@ -785,8 +791,7 @@ async function authenticateRequest(
     request,
     {
       principal: session.principal,
-      displayName: session.displayName || session.principal,
-      accountDisplayName: session.displayName || null,
+      ...(session.displayName && { displayName: session.displayName }),
       ...(session.avatarUrl && { avatarUrl: session.avatarUrl }),
       driver,
       ...provenanceAssertion,
@@ -849,7 +854,7 @@ export async function revalidateOidcSession(
 export function accountIdentity(identity: AuthenticatedPagesIdentity) {
   return {
     principal: identity.principal,
-    display_name: identity.accountDisplayName ?? null,
+    display_name: identity.displayName ?? null,
     ...(identity.credentialKind === "api-key" &&
       identity.verifiedEmail && { email: identity.verifiedEmail }),
   };

@@ -824,7 +824,7 @@ export class Space {
       title: title as string,
       description: description ?? "",
       owner: identity.principal,
-      owner_name: identity.displayName,
+      ...(identity.displayName && { owner_name: identity.displayName }),
       // Membership starts restricted to the owner.
       acl: { revision: 0, members: {} },
       document_id: args.document_id,

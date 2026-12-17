@@ -17,6 +17,7 @@ import { AGENT_PRESENCE, expiry, idleAt, markedNode, transition } from "../model
 import { requireActor } from "../model/author.ts";
 import { normalizeIconName } from "../model/icon-catalog.ts";
 import { normalizeAgentAvatarPath } from "../shared/agent-avatars.ts";
+import type { Profile } from "./profiles.ts";
 
 export type PageDoc = import("../types/pages.d.ts").PageDoc;
 export type CommentsDoc = import("../model/comments-doc.ts").CommentsDoc;
@@ -191,15 +192,23 @@ const publicProgress = ({
   expires_at: iso(expiresAt),
 });
 
-const byteSize = (value: unknown): number =>
+/** JSON-serialized byte size of a value, the same measure `assertSize` and
+ * `agentEvent`'s pre-commit budget check use. Exported so callers that build
+ * a snapshot outside this class (`PageHost.refreshAgentProfiles`) can apply
+ * the same `ACTIVITY_LIMITS.snapshotBytes` budget before committing. */
+export const byteSize = (value: unknown): number =>
   new TextEncoder().encode(JSON.stringify(value)).byteLength;
 // A record's time-based transitions travel with it: `idle_at` is when an
 // active caret fades (null for a reading marker) and `expires_at` when the
 // entry disappears. Readers apply them on their own clocks, so the host runs
 // no timer to announce them.
 
-const publicAgent = ({ agent_id, identity, record }: AgentEntry) => {
+const publicAgent = (
+  { agent_id, identity, record }: AgentEntry,
+  profileOf?: (identity: ActivityIdentity) => Profile | undefined,
+) => {
   const fades = idleAt(record);
+  const liveProfile = profileOf?.(identity);
   return {
     agent_id,
     principal: identity.principal,
@@ -216,6 +225,7 @@ const publicAgent = ({ agent_id, identity, record }: AgentEntry) => {
     updated_at: iso(record.lastCall),
     idle_at: fades === null ? null : iso(fades),
     expires_at: iso(expiry(record)),
+    ...(liveProfile && { profile: { name: liveProfile.name, picture: liveProfile.picture } }),
   };
 };
 
@@ -307,6 +317,7 @@ export class PageActivity {
   declare commentAccess;
   declare readAccess;
   declare profiles;
+  declare profileOf: ((identity: ActivityIdentity) => Profile | undefined) | undefined;
   declare onChange;
   declare now;
   declare epoch;
@@ -323,6 +334,7 @@ export class PageActivity {
     commentAccess = access,
     readAccess = access,
     profiles,
+    profileOf,
     onChange = () => {},
     now = Date.now,
     epoch = crypto.randomUUID(),
@@ -333,6 +345,8 @@ export class PageActivity {
     commentAccess?: (identity: ActivityIdentity) => ActivityAccessDecision;
     readAccess?: (identity: ActivityIdentity) => ActivityAccessDecision;
     profiles: () => Record<string, PeerProfile>;
+    /** Optional: returns the live profile for an agent identity, or undefined. */
+    profileOf?: (identity: ActivityIdentity) => Profile | undefined;
     onChange?: (snapshot: ReturnType<PageActivity["snapshotOf"]>) => void;
     now?: () => number;
     epoch?: string;
@@ -343,6 +357,7 @@ export class PageActivity {
     this.commentAccess = commentAccess;
     this.readAccess = readAccess;
     this.profiles = profiles;
+    this.profileOf = profileOf;
     this.onChange = onChange;
     this.now = now;
     this.epoch = epoch;
@@ -395,7 +410,7 @@ export class PageActivity {
       revision,
       observed_at: iso(now),
       progress: [...progress.values()].map(publicProgress),
-      agents: [...agents.values()].map(publicAgent),
+      agents: [...agents.values()].map((entry) => publicAgent(entry, this.profileOf)),
       thread_activity: [...threadActivity.values()].map(publicCommentActivity),
     };
   }
@@ -433,11 +448,16 @@ export class PageActivity {
 
     const fields: Array<[unknown, number]> = [
       [identity.principal, 512],
-      [identity.displayName, 256],
       [identity.driver, 128],
     ];
     for (const [value, max] of fields)
       if (typeof value !== "string" || !value || value.length > max) return false;
+    // A display name is optional for credentials without a name to provide.
+    if (
+      identity.displayName !== undefined &&
+      (typeof identity.displayName !== "string" || identity.displayName.length > 256)
+    )
+      return false;
     if (
       identity.agent !== undefined &&
       (typeof identity.agent !== "string" || !identity.agent || identity.agent.length > 128)
@@ -617,7 +637,6 @@ export class PageActivity {
 
     const identityLimits: Array<[string, number]> = [
       ["principal", 512],
-      ["displayName", 256],
       ["driver", 128],
     ];
     for (const [field, max] of identityLimits) {
@@ -625,6 +644,12 @@ export class PageActivity {
       if (typeof value !== "string" || !value || value.length > max)
         throw new HttpError(400, `Progress identity ${field} exceeds its display limit`);
     }
+    // A display name is optional for credentials without a name to provide.
+    if (
+      identity.displayName !== undefined &&
+      (typeof identity.displayName !== "string" || identity.displayName.length > 256)
+    )
+      throw new HttpError(400, "Progress identity displayName exceeds its display limit");
     this.prune();
     const progressId = input.progress_id as string | undefined;
     const previous = renewing && progressId ? this.progress.get(progressId) : undefined;
@@ -743,7 +768,6 @@ export class PageActivity {
 
     const identityLimits: Array<[string, number]> = [
       ["principal", 512],
-      ["displayName", 256],
       ["driver", 128],
     ];
     for (const [field, max] of identityLimits) {
@@ -751,6 +775,12 @@ export class PageActivity {
       if (typeof value !== "string" || !value || value.length > max)
         throw new HttpError(400, `Activity identity ${field} exceeds its display limit`);
     }
+    // A display name is optional for credentials without a name to provide.
+    if (
+      identity.displayName !== undefined &&
+      (typeof identity.displayName !== "string" || identity.displayName.length > 256)
+    )
+      throw new HttpError(400, "Activity identity displayName exceeds its display limit");
     if (
       identity.agent !== undefined &&
       (typeof identity.agent !== "string" || !identity.agent || identity.agent.length > 128)
@@ -900,7 +930,7 @@ export class PageActivity {
       agents: [...this.agents.entries()]
         .filter(([key]) => key !== excluded)
         .map(([, entry]) => ({
-          ...publicAgent(entry),
+          ...publicAgent(entry, this.profileOf),
           targets: entry.record.targets.map((target) =>
             target.kind === "block"
               ? { kind: "node", node_id: markedNode(doc, target) }

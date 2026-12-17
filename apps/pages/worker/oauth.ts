@@ -470,7 +470,7 @@ function withSessionCookie(result: Response, cookie: string | null | undefined):
 function consentIdentity(session: CloudAppSession): OAuthIdentityInput {
   return {
     principal: session.principal,
-    displayName: session.displayName || session.principal,
+    ...(session.displayName && { displayName: session.displayName }),
     namespace: session.principalNamespace,
     emailProof: {
       provider: "app-session",

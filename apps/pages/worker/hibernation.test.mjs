@@ -187,7 +187,6 @@ test("encodeSocketAttachment strips proofs, keeps domain/org namespaces, enforce
     identity: {
       principal: "user:kilo:alice",
       displayName: "Alice",
-      accountDisplayName: "Alice Private",
       namespace: "user:kilo",
       credentialKind: "oidc",
       driver: "Browser",

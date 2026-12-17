@@ -1603,3 +1603,33 @@ test("inline module set_source warms DO cache so set_view import checks make 0 R
   assert.equal(view.status, 200, JSON.stringify(view.body));
   assert.equal(getCalls, 0);
 });
+
+// A source write by an account the provider gives no name. The stored writer
+// must stay readable by source readers deployed before the name became
+// optional (a string `displayName` in `producer.by` and every history state),
+// while the read a tool returns says the name is unknown and never offers the
+// principal as one.
+test("a write by an unnamed account stores an empty name and reads back with none", async (t) => {
+  const h = await sourcesHost(t, { profile: {} });
+  const principal = `user:anaconda-fixture:${h.auth.subject}`;
+  const created = await h.setSource(h.host, [usage()]);
+  assert.equal(created.status, 200, JSON.stringify(created.body));
+  const renamed = await h.setSource(h.host, [usage({ name: "Daily", source_revision: "1" })]);
+  assert.equal(renamed.status, 200, JSON.stringify(renamed.body));
+
+  const { source } = (await h.tool(h.host, "read_page", { source_id: "usage" })).body;
+  const states = [source.producer.by, ...source.history.map((state) => state.by)];
+  assert.equal(states.length, 3);
+  for (const by of states) {
+    assert.equal(by.principal, principal);
+    assert.equal(Object.hasOwn(by, "displayName"), false, JSON.stringify(by));
+    assert.notEqual(by.displayName, principal);
+  }
+
+  // What the Page's sources document holds, as a deployed reader opens it.
+  const stored = h.host.sourcesView().sources.usage;
+  for (const by of [stored.producer.by, ...stored.history.map((state) => state.by)]) {
+    assert.equal(typeof by.displayName, "string");
+    assert.equal(by.displayName, "");
+  }
+});

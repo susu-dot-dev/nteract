@@ -387,18 +387,33 @@ test("OAuth whoami is a narrow read-only exception with no private proof or expi
   );
 });
 
-test("OAuth whoami keeps absent and legacy fallback names nullable", async (t) => {
-  for (const displayName of [undefined, person.principal]) {
-    const f = await fixture(t, "pages:read", { identity: { ...person, displayName } });
-    const response = await worker.fetch(
-      request("/whoami", f.tokens.access_token, {}, "GET"),
-      f.env,
-    );
-    assert.deepEqual((await response.json()).account, {
-      principal: person.principal,
-      display_name: null,
-    });
-  }
+test("OAuth whoami keeps an absent name nullable, and an older record's principal-as-name as is", async (t) => {
+  // No name at all: null, never the principal.
+  const absent = await fixture(t, "pages:read", {
+    identity: { ...person, displayName: undefined },
+  });
+  const absentResponse = await worker.fetch(
+    request("/whoami", absent.tokens.access_token, {}, "GET"),
+    absent.env,
+  );
+  assert.deepEqual((await absentResponse.json()).account, {
+    principal: person.principal,
+    display_name: null,
+  });
+  // An older record that stored the principal as its name (before auth.ts's
+  // producers were fixed) is read exactly as written, even when it matches
+  // the principal.
+  const legacy = await fixture(t, "pages:read", {
+    identity: { ...person, displayName: person.principal },
+  });
+  const legacyResponse = await worker.fetch(
+    request("/whoami", legacy.tokens.access_token, {}, "GET"),
+    legacy.env,
+  );
+  assert.deepEqual((await legacyResponse.json()).account, {
+    principal: person.principal,
+    display_name: person.principal,
+  });
 });
 
 test("OAuth whoami retains resource, scope and expiry validation", async (t) => {

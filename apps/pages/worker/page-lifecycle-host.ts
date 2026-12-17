@@ -72,6 +72,7 @@ import {
   type PageIdentity,
   type PendingLifecycle,
   type ViewEntry,
+  identityDisplayName,
   loadedPageValue,
   pageArguments,
   trashedMetadata,
@@ -861,7 +862,7 @@ export async function register(host: PageLifecycleHost, request: Request, identi
           recordStorage: "automerge",
           pageId: args.page_id,
           owner: identity.principal,
-          ownerName: identity.displayName,
+          ...(identityDisplayName(identity) && { ownerName: identityDisplayName(identity) }),
           documentId: args.document_id,
           comments_doc: await commentsDocUuid(args.page_id),
           // readRegistration admitted the draft in the format this build writes.

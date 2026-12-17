@@ -367,3 +367,53 @@ test("a claim per host actor would grow Page startup and every connect with each
     assert.equal(bytes.stats.loads, edits, "one storage read per claim at every Page start");
   }
 });
+
+test("an unnamed writer's record and a browser claim with no name keep no name and invent none", async () => {
+  const unnamed = { principal: "oidc:test|ghost", driver: "MCP" };
+  const writer = hostWriter(unnamed);
+  // The record is the writer as authorOf builds it: no name, never the principal.
+  assert.deepEqual(writer, { principal: unnamed.principal, driver: "MCP" });
+  assert.equal(
+    (await writerId(hostWriter({ ...unnamed, displayName: "  " }))) === (await writerId(writer)),
+    true,
+    "a blank name is the same writer as no name",
+  );
+  assert.notEqual(
+    await writerId(hostWriter({ ...unnamed, displayName: "Ghost" })),
+    await writerId(writer),
+  );
+
+  const storage = new Storage();
+  const { id, writes } = await recordWriter(storage, writer);
+  await storage.put(writes);
+  assert.deepEqual(cbor.decode(new Uint8Array(storage.values.get(WRITER_PREFIX + id))), writer);
+  assert.deepEqual(await recordWriter(storage, writer), { id, writes: {} });
+
+  const hostActor = prefix + "00".repeat(8);
+  const claims = new Map([
+    ["aa".repeat(16), { principal: "user:browser", driver: "Browser" }],
+    ["bb".repeat(16), { principal: "user:blank", displayName: "", driver: "Browser" }],
+    ["cc".repeat(16), { principal: "user:named", displayName: "Nan", driver: "Browser" }],
+  ]);
+  const writerOf = await resolveWriters({ storage, prefix, claim: (actor) => claims.get(actor) }, [
+    { actor: hostActor, author: id },
+  ]);
+  assert.deepEqual(writerOf({ actor: hostActor, author: id }), { ...writer, via: "tool" });
+  // A claim with no name is a writer with no name: the stored fields only.
+  assert.deepEqual(writerOf({ actor: "aa".repeat(16) }), {
+    principal: "user:browser",
+    driver: "Browser",
+    via: "sync",
+  });
+  assert.deepEqual(writerOf({ actor: "bb".repeat(16) }), {
+    principal: "user:blank",
+    driver: "Browser",
+    via: "sync",
+  });
+  assert.deepEqual(writerOf({ actor: "cc".repeat(16) }), {
+    principal: "user:named",
+    displayName: "Nan",
+    driver: "Browser",
+    via: "sync",
+  });
+});

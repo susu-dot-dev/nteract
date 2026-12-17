@@ -5,7 +5,7 @@ import { observeDirectMemberName, rememberDirectMemberName } from "./sharing.ts"
 
 test("only a recipient's provider name fills a bare active grant", () => {
   const principal = "user:test:member";
-  const identity = { principal, accountDisplayName: "Recipient" };
+  const identity = { principal, displayName: "Recipient" };
   const record = (member) => ({
     acl: { revision: 3, members: { [principal]: { generation: 2, role: "viewer", ...member } } },
   });
@@ -25,7 +25,7 @@ test("only a recipient's provider name fills a bare active grant", () => {
     { email: "claimed@example.invalid" },
   ])
     assert.equal(observeDirectMemberName(record(member), identity), null);
-  for (const accountDisplayName of [
+  for (const displayName of [
     "",
     undefined,
     principal,
@@ -36,8 +36,7 @@ test("only a recipient's provider name fills a bare active grant", () => {
     assert.equal(
       observeDirectMemberName(bare, {
         principal,
-        accountDisplayName,
-        displayName: "Fallback",
+        displayName,
         email: "claimed@example.invalid",
       }),
       null,
@@ -50,7 +49,7 @@ test("only a recipient's provider name fills a bare active grant", () => {
 
 test("a recipient's full provider name upgrades a stored handle or email local-part fallback", () => {
   const principal = "user:kilo:wcoyote";
-  const fullName = { principal, accountDisplayName: "Wile E. Coyote" };
+  const fullName = { principal, displayName: "Wile E. Coyote" };
   const record = (member) => ({
     acl: { revision: 3, members: { [principal]: { generation: 2, role: "editor", ...member } } },
   });
@@ -71,7 +70,7 @@ test("a recipient's full provider name upgrades a stored handle or email local-p
   assert.equal(
     observeDirectMemberName(record({ displayName: "山田太郎" }), {
       principal,
-      accountDisplayName: "Taro Yamada",
+      displayName: "Taro Yamada",
     }),
     null,
   );
@@ -79,14 +78,14 @@ test("a recipient's full provider name upgrades a stored handle or email local-p
   assert.equal(
     observeDirectMemberName(record({ displayName: "wcoyote" }), {
       principal,
-      accountDisplayName: "coyote",
+      displayName: "coyote",
     }),
     null,
   );
 });
 
 test("a name write is optional and repeated reads of a named grant need no storage", async () => {
-  const identity = { principal: "account:recipient", accountDisplayName: "Recipient" };
+  const identity = { principal: "account:recipient", displayName: "Recipient" };
   const bare = { acl: { members: { [identity.principal]: { role: "viewer" } } } };
   let writes = 0;
   const storage = {

@@ -142,7 +142,7 @@ export async function resolveWriters(
         typeof claimed?.principal === "string"
           ? {
               principal: claimed.principal,
-              displayName: claimed.displayName ?? "Collaborator",
+              ...(claimed.displayName && { displayName: claimed.displayName }),
               driver: claimed.driver ?? "Browser",
               via: "sync",
             }

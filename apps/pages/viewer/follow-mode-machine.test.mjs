@@ -287,3 +287,16 @@ test("presenceParticipants carries custom agent icon and avatar and suppresses t
   assert.equal(participants.find((p) => p.key === "agent:a2").icon, null);
   assert.equal(participants.find((p) => p.key === "agent:a2").avatar, null);
 });
+
+test("presenceParticipants carries the verified actor id so the render layer can look up its live picture", () => {
+  const participants = presenceParticipants({
+    peers: [{ id: "p1", displayName: "Kyle" }],
+    agents: [
+      { key: "a1", driver: "Voice Scribe", agent: "Voice Scribe", progress: [] },
+      { key: "a2", driver: "Agent", actor: "agent-7", progress: [] },
+    ],
+  });
+  assert.equal(participants.find((p) => p.key === "peer:p1").actorId, null);
+  assert.equal(participants.find((p) => p.key === "agent:a1").actorId, null);
+  assert.equal(participants.find((p) => p.key === "agent:a2").actorId, "agent-7");
+});

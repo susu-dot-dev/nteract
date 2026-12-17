@@ -34,7 +34,14 @@
  *
  * The module holds no state and logs nothing. Error messages are fixed text,
  * so the proof, the secret, a query or a name can't reach a log through
- * them. */
+ * them.
+ *
+ * `profiles` (profiles.ts) is Kilo's picture source: Pages already caches
+ * each account's latest HTTPS picture URL from sign-in and member-grant
+ * reports in D1 (`lookupProfilePictures`, profile-pictures.ts), so this reads
+ * that cache rather than adding a second call to Kilo. It answers a person's
+ * picture only (`{ name: null, picture }`); Kilo's name comes from the
+ * stored snapshot already. */
 import {
   KILO_MEMBERSHIP_SECONDS,
   kiloAccountId,
@@ -52,9 +59,13 @@ import {
   knownCapabilities,
   retryAfterMs,
 } from "./organization-directory.ts";
-import { validProfilePictureUrl } from "./profile-pictures.ts";
+import { lookupProfilePictures, validProfilePictureUrl } from "./profile-pictures.ts";
+import { subjectKey } from "../shared/profile-subject.ts";
+import type { Profile, ProfileSubject } from "../shared/profile-subject.ts";
+import type { ProfileSource } from "./profiles.ts";
 
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
+export type PagesD1Database = import("../types/pages.d.ts").PagesD1Database;
 export type KiloFetcher = import("./kilo-exchange.ts").KiloFetcher;
 export type DirectoryMember = import("./organization-directory.ts").DirectoryMember;
 export type DirectoryRefusal = import("./organization-directory.ts").DirectoryRefusal;
@@ -127,6 +138,46 @@ export function kiloMembers(value: unknown): DirectoryMember[] {
     members.set(id, { id, name, imageUrl: validProfilePictureUrl(record?.image_url) });
   }
   return [...members.values()];
+}
+
+/** How long a picture answer stays fresh: the D1 cache (profile-pictures.ts)
+ * already holds the picture for up to 30 days, so this only bounds how often
+ * one isolate re-reads it, not how fast a changed picture reaches a viewer. */
+export const KILO_PROFILE_TTL_MS = 60_000;
+
+/**
+ * Kilo as a profile source (profiles.ts). Kilo owns each account's picture;
+ * Pages caches the latest HTTPS URL it has observed, from sign-in and member
+ * grants, in D1 (`pages_profile_pictures`, profile-pictures.ts). This reads
+ * that cache rather than calling Kilo again: `resolveProfiles` is the one
+ * path every surface reads a person's picture through, and Kilo has no
+ * per-account read route beyond what sign-in and grants already report.
+ *
+ * Kilo has no name to add here (the stored snapshot already carries the name
+ * sign-in reported), so an answered entry is always `{ name: null, picture }`.
+ * A person with no cached picture is omitted, same as any subject the
+ * provider can't answer.
+ */
+export function kiloProfiles(db: PagesD1Database | undefined): ProfileSource {
+  return Object.freeze({
+    ttlMs: KILO_PROFILE_TTL_MS,
+    async fetch(subjects: ProfileSubject[]): Promise<Map<string, Profile | null>> {
+      const out = new Map<string, Profile | null>();
+      const principals = subjects
+        .filter(
+          (subject): subject is Extract<ProfileSubject, { kind: "person" }> =>
+            subject.kind === "person" && Boolean(subject.principal),
+        )
+        .map((subject) => subject.principal);
+      if (!principals.length) return out;
+      const pictures = await lookupProfilePictures(db, principals);
+      for (const principal of principals) {
+        const picture = pictures.get(principal);
+        if (picture) out.set(subjectKey({ kind: "person", principal }), { name: null, picture });
+      }
+      return out;
+    },
+  });
 }
 
 /**
@@ -264,6 +315,7 @@ export function kiloDirectory(
     provider: "kilo",
     namespace,
     evidenceSeconds: KILO_MEMBERSHIP_SECONDS,
+    profiles: kiloProfiles(env.DB as PagesD1Database | undefined),
     /** What an exchange (kilo-exchange.ts) reported for the account. */
     memberships(account) {
       const record =

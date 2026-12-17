@@ -342,7 +342,6 @@ test("a token names the person the browser sign-in names", async (t) => {
   assert.equal(identity.principal, `user:kilo-test:${encodeURIComponent(holder.id)}`);
   assert.equal(identity.namespace, browser.metadata.principalNamespace);
   assert.equal(identity.displayName, holder.name);
-  assert.equal(identity.accountDisplayName, holder.name);
   assert.equal(identity.credentialKind, "kilo-token");
   assert.equal(identity.canWrite, true);
   // A bearer is a client acting for the account, never the browser.

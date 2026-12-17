@@ -14,6 +14,7 @@ import { kiloSignIn } from "./kilo-config.ts";
 import { DEFAULT_MINT_TIMEOUT_MS } from "./kilo-exchange.ts";
 import { handleKiloSignIn, kiloSessionProvider } from "./kilo-handoff.ts";
 import { lookupProfilePictures, recordProfilePicture } from "./profile-pictures.ts";
+import { resetProfileCache } from "./profiles.ts";
 import { world } from "./projects-fixture.mjs";
 import { newCommentsDoc } from "../model/comments-test-support.mjs";
 
@@ -556,6 +557,7 @@ test("a Kilo session is never renewed", async (t) => {
 });
 
 test("Kilo sign-in threads image_url into session accountMenu.picture and D1 cache, clears on null, and leaves cache intact when omitted", async (t) => {
+  resetProfileCache();
   const { env, kilo } = await fixture(t);
   const picture = "https://lh3.googleusercontent.com/a/example-person";
   const signInWith = async (account) => {
@@ -575,12 +577,14 @@ test("Kilo sign-in threads image_url into session accountMenu.picture and D1 cac
   assert.equal(body.accountMenu?.picture, picture);
   assert.equal((await lookupProfilePictures(env.DB, [principal])).get(principal), picture);
 
-  // Sign-in when Kilo omits image_url is a clean no-op and keeps the cached directory picture.
+  // Sign-in when Kilo omits image_url is a clean no-op and keeps the cached
+  // directory picture, which the account menu now overlays live (Kilo is a
+  // profile source, kilo-directory.ts), not just the session snapshot.
   const cookieNoField = await signInWith({ ...user });
   const noFieldSession = await (
     await worker.fetch(request("/api/auth/session", { cookie: cookieNoField }), env)
   ).json();
-  assert.equal(noFieldSession.accountMenu?.picture, undefined);
+  assert.equal(noFieldSession.accountMenu?.picture, picture);
   assert.equal((await lookupProfilePictures(env.DB, [principal])).get(principal), picture);
 
   // Sign-in with explicit image_url: null clears the cached picture.
@@ -588,7 +592,8 @@ test("Kilo sign-in threads image_url into session accountMenu.picture and D1 cac
   assert.equal((await lookupProfilePictures(env.DB, [principal])).size, 0);
 });
 
-test("Kilo comment-author-pictures serves cached pictures only for visible comment authors on the Page", async (t) => {
+test("Kilo comment-author-pictures serves live profiles, Kilo's picture included, only for visible comment authors on the Page", async (t) => {
+  resetProfileCache();
   const w = await world(t, { kilo: {} });
   const pagesOrigin = w.env.NOTEBOOK_CLOUD_PUBLIC_ORIGIN;
   Object.assign(w.env, {
@@ -670,7 +675,117 @@ test("Kilo comment-author-pictures serves cached pictures only for visible comme
     pageEnv,
   );
   assert.equal(res.status, 200, await res.clone().text());
-  assert.deepEqual(await res.json(), {
-    pictures: { "user:kilo:commenter": "https://avatars.example/commenter.png" },
+  const body = await res.json();
+  // Every identity-provider picture, Kilo's included, now comes through
+  // `profiles` keyed by subjectKey: the route no longer answers a separate
+  // `pictures` field for people.
+  assert.equal("pictures" in body, false);
+  assert.deepEqual(body, {
+    profiles: {
+      "person:user:kilo:commenter": {
+        name: null,
+        picture: "https://avatars.example/commenter.png",
+      },
+    },
   });
+});
+
+test("comment-author-pictures admits actors only for visible non-deleted authors, never strangers", async (t) => {
+  resetProfileCache();
+  const w = await world(t, { kilo: {} });
+  const pagesOrigin = w.env.NOTEBOOK_CLOUD_PUBLIC_ORIGIN;
+  Object.assign(w.env, {
+    NOTEBOOK_CLOUD_LOCAL_OIDC: "true",
+    NOTEBOOK_CLOUD_OIDC_FLOW: "server",
+    NOTEBOOK_CLOUD_APP_SESSION_SECRET: "kilo-actors-fixture-secret-".repeat(3),
+  });
+  const pageEnv = w.env;
+  w.kilo.signIn({ ...user });
+  const start = await handleKiloSignIn(
+    new Request(new URL("/api/auth/login?return_to=%2Fpages", pagesOrigin)),
+    pageEnv,
+  );
+  const bindCookie = setCookie(start, BINDING);
+  const kiloAnswer = await fetch(start.headers.get("location"), { redirect: "manual" });
+  const signedIn = await handleKiloSignIn(
+    new Request(kiloAnswer.headers.get("location"), { headers: { cookie: bindCookie } }),
+    pageEnv,
+  );
+  const cookie = setCookie(signedIn, SERVER_SESSION_COOKIE);
+  const browserHeaders = {
+    cookie,
+    origin: pagesOrigin,
+    "sec-fetch-site": "same-origin",
+    "content-type": "application/json",
+  };
+
+  // Create a page.
+  const created = await worker.fetch(
+    new Request(new URL("/api/tools", pagesOrigin), {
+      method: "POST",
+      headers: browserHeaders,
+      body: JSON.stringify({
+        operation: "create_page",
+        arguments: { title: "Actors", markdown: "Hello", nonce: w.key() },
+      }),
+    }),
+    pageEnv,
+  );
+  const { page_id } = await created.json();
+
+  // Seed comments: one visible message with actor.id, one deleted, one without actor.id.
+  const host = w.page(page_id);
+  host.commentsUuid = crypto.randomUUID();
+  const comments = newCommentsDoc(host.commentsUuid);
+  comments.threads["thr-actors"] = {
+    id: "thr-actors",
+    state: "open",
+    created_at: Date.now(),
+    messages: {
+      "msg-1": {
+        id: "msg-1",
+        author: {
+          principal: "user:kilo:agent-owner",
+          driver: "API",
+          actor: { id: "actor-admitted" },
+        },
+        body: "Agent wrote this",
+        created_at: Date.now(),
+      },
+      "msg-2": {
+        id: "msg-2",
+        author: {
+          principal: "user:kilo:agent-owner",
+          driver: "API",
+          actor: { id: "actor-deleted" },
+        },
+        body: "Deleted",
+        created_at: Date.now(),
+        deletedAt: Date.now(),
+      },
+    },
+  };
+  host.commentsHandle = { doc: () => comments };
+
+  const res = await worker.fetch(
+    new Request(new URL(`/api/pages/${page_id}/comment-author-pictures`, pagesOrigin), {
+      method: "POST",
+      headers: browserHeaders,
+      body: JSON.stringify({
+        actors: [
+          { principal: "user:kilo:agent-owner", actor: "actor-admitted" },
+          { principal: "user:kilo:agent-owner", actor: "actor-deleted" }, // deleted message
+          { principal: "user:kilo:stranger", actor: "actor-stranger" }, // never an author
+        ],
+      }),
+    }),
+    pageEnv,
+  );
+  assert.equal(res.status, 200, await res.clone().text());
+  const body = await res.json();
+  // No person principal and no cached Kilo picture among the admitted
+  // subjects (Kilo's profile source answers people only, from the D1
+  // picture cache), so both fields are left out, not sent empty.
+  assert.equal("pictures" in body, false);
+  assert.equal("profiles" in body, false);
 });

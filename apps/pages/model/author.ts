@@ -2,7 +2,8 @@ export type PagesActor = import("../types/pages.d.ts").PagesActor;
 export type PagesAgentAssertion = import("../types/pages.d.ts").PagesAgentAssertion;
 export type StoredAuthor = {
   principal: string;
-  displayName: string;
+  /** Optional display-name snapshot; older values may include the principal. */
+  displayName?: string;
   driver: string;
   actor?: PagesActor;
   agent?: PagesAgentAssertion;
@@ -10,7 +11,9 @@ export type StoredAuthor = {
 export type AuthorIdentity =
   | {
       principal?: string;
-      displayName?: string;
+      /** Optional display-name snapshot from the authenticated identity.
+       * Legacy credentials may still supply the principal as this value. */
+      displayName?: string | null;
       driver?: string;
       actor?: unknown;
     }
@@ -52,7 +55,7 @@ export function requireActor(identity: AuthorIdentity): PagesActor | undefined {
 }
 
 /**
- * The writer a stored record names: `{ principal, displayName, driver,
+ * The writer a stored record names: `{ principal, displayName?, driver,
  * actor?, agent? }`. `identity` is the authenticated account (`principal`);
  * when the identity provider supplies a verified `actor` (`{ id }`), it is
  * stored and client-asserted `agent` labels are omitted. Otherwise, `agent` is
@@ -61,15 +64,20 @@ export function requireActor(identity: AuthorIdentity): PagesActor | undefined {
  * message's `author`, a source's `producer.by` and a host edit's writer record
  * (worker/host-writers.ts) are this value, so they never describe a writer
  * differently.
+ *
+ * A nonblank `identity.displayName` is stored as the writer's name snapshot.
+ * An absent or blank value stays absent; `authorOf` does not invent a name.
+ * Legacy credentials may still supply the principal as the snapshot.
  */
 export function authorOf(
   identity: AuthorIdentity,
   agent?: PagesAgentAssertion | null | undefined,
 ): StoredAuthor {
   const actor = requireActor(identity);
+  const name = identity?.displayName?.trim();
   return {
     principal: identity?.principal ?? "",
-    displayName: identity?.displayName ?? "Collaborator",
+    ...(name && { displayName: name }),
     driver: identity?.driver ?? "Browser",
     ...(actor ? { actor } : agent && Object.keys(agent).length ? { agent: { ...agent } } : {}),
   };

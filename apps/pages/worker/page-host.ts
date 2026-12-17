@@ -139,7 +139,8 @@ import { blockReport } from "../model/block-stats.ts";
 import type { PageDoc } from "../types/pages.d.ts";
 import { RoomReadProjection } from "../model/room-read-projection.ts";
 import { DatasetSummaries } from "./dataset-summary.ts";
-import { PageActivity } from "./page-activity.ts";
+import { ACTIVITY_LIMITS, PageActivity, byteSize } from "./page-activity.ts";
+import { resolveProfiles, subjectKey, type Profile, type ProfileSubject } from "./profiles.ts";
 import { CREATION_COMMIT, CREATION_REPLAY, pageLifecycle, recordOf } from "./page-lifecycle.ts";
 import {
   pageStartup,
@@ -203,6 +204,15 @@ type HostChange = import("../sync/host-handle.ts").HostHandleEventMap["change"];
 type CompactIdentity = import("../types/pages.d.ts").PagesCompactIdentity;
 type Attachment = import("../types/pages.d.ts").PagesSocketAttachment;
 type PlainConnection = import("./plain-sync.ts").PlainConnection;
+
+/** How often one verified agent's live profile is asked for while it keeps
+ * calling: the profile cache's own freshness (profiles.ts), so a refresh
+ * sooner than this would only read the cache. */
+const AGENT_PROFILE_REFRESH_MS = 300_000;
+/** The most agents the refresh table holds before it forgets those that left
+ * the roster. */
+const MAX_PROFILE_ASKS = 256;
+
 export class Page {
   declare plain?: PlainSync;
   declare policy?: DocumentPolicy;
@@ -215,6 +225,12 @@ export class Page {
   declare contentActivity?: ContentActivity;
   declare activeNodes?: ActiveNodes;
   declare activity?: PageActivity;
+  /** Live profiles keyed by subjectKey; filled by background resolveProfiles. */
+  declare liveProfiles: Map<string, Profile>;
+  /** When each verified agent's profile was last asked for (ms), keyed by
+   * subjectKey. A presence event refreshes it at most once per
+   * `AGENT_PROFILE_REFRESH_MS`, so a busy agent does not drive a read each call. */
+  declare profileAskedAt: Map<string, number>;
   declare browserWrites?: BrowserWrites;
   declare cardImageGuard?: CardImageGuard;
   declare datasetSummaries?: DatasetSummaries;
@@ -310,6 +326,8 @@ export class Page {
     this.rehydrating = null;
     this.scheduledAlarmAt = undefined;
     this.storedActivity = null;
+    this.liveProfiles = new Map();
+    this.profileAskedAt = new Map();
     this.tail = Promise.resolve();
     this.startupState = pageStartup.initial;
     // `ready` means the host record is read. Booting the repo and loading the
@@ -1818,6 +1836,12 @@ export class Page {
         loadedPageValue(this.policy, "access policy").account(identity, "comment"),
       readAccess: (identity) => loadedPageValue(this.policy, "access policy").account(identity),
       profiles: () => this.plain?.profiles() ?? {},
+      profileOf: (identity) => {
+        if (!identity.actor?.id) return undefined;
+        return this.liveProfiles.get(
+          subjectKey({ kind: "agent", principal: identity.principal, actorId: identity.actor.id }),
+        );
+      },
       onChange: (snapshot) => this.broadcastActivity(snapshot),
       ...(this.storedActivity && {
         epoch: this.storedActivity.epoch,
@@ -1825,6 +1849,86 @@ export class Page {
       }),
     });
     return this.activity;
+  }
+
+  /**
+   * Whether this actor's profile should be asked for now: it has never been
+   * asked for, or the last ask is a refresh interval old. Records the ask when
+   * it answers yes, so concurrent presence events from one agent share one read.
+   * The table is bounded by the roster: entries for actors that left it are
+   * dropped here.
+   */
+  profileRefreshDue(principal: string, actorId: string): boolean {
+    const now = Date.now();
+    const key = subjectKey({ kind: "agent", principal, actorId });
+    // Hosts built without the constructor (tests) have no table yet.
+    this.profileAskedAt ??= new Map();
+    const asked = this.profileAskedAt.get(key);
+    if (asked !== undefined && now >= asked && now - asked < AGENT_PROFILE_REFRESH_MS) return false;
+    if (this.profileAskedAt.size >= MAX_PROFILE_ASKS) {
+      const roster = new Set<string>();
+      for (const { identity } of this.activity?.agents.values() ?? []) {
+        if (identity.actor?.id)
+          roster.add(
+            subjectKey({
+              kind: "agent",
+              principal: identity.principal,
+              actorId: identity.actor.id,
+            }),
+          );
+      }
+      for (const known of this.profileAskedAt.keys())
+        if (!roster.has(known)) this.profileAskedAt.delete(known);
+    }
+    this.profileAskedAt.set(key, now);
+    return true;
+  }
+
+  /**
+   * Background-refresh live profiles for all verified-actor agents currently
+   * in the activity roster, then rebroadcast. Called fire-and-forget under
+   * `holdUntilSettled` after `publishAgentPresence`.
+   */
+  async refreshAgentProfiles() {
+    const activity = this.activity;
+    if (!activity) return;
+    const subjects: ProfileSubject[] = [];
+    for (const { identity } of activity.agents.values()) {
+      if (identity.actor?.id) {
+        subjects.push({
+          kind: "agent",
+          principal: identity.principal,
+          actorId: identity.actor.id,
+        });
+      }
+    }
+    if (!subjects.length) return;
+    try {
+      const got = await resolveProfiles(
+        this.env as unknown as import("../types/pages.d.ts").PagesEnv,
+        subjects,
+        { ctx: this.ctx },
+      );
+      let changed = false;
+      for (const [key, profile] of got) {
+        const prev = this.liveProfiles.get(key);
+        if (!prev || prev.name !== profile.name || prev.picture !== profile.picture) {
+          // Mirror agentEvent's check-then-commit: a `profile` attachment is
+          // decoration, so one that would push the broadcast snapshot over
+          // budget is omitted rather than committed and then clipped.
+          this.liveProfiles.set(key, profile);
+          if (byteSize(activity.snapshotOf()) > ACTIVITY_LIMITS.snapshotBytes) {
+            if (prev) this.liveProfiles.set(key, prev);
+            else this.liveProfiles.delete(key);
+            continue;
+          }
+          changed = true;
+        }
+      }
+      if (changed) this.broadcastActivity();
+    } catch {
+      // Profile refresh is optional decoration; never fails presence.
+    }
   }
 
   observeActivity() {
@@ -1866,7 +1970,14 @@ export class Page {
           ? target
           : { ...target, heads },
       );
-      this.activityState().agentEvent(identity, type, targets);
+      const changed = this.activityState().agentEvent(identity, type, targets);
+      // Refresh live profiles for a verified actor in the background once it
+      // is in the roster, at most once per `AGENT_PROFILE_REFRESH_MS` for each
+      // actor. The result rebroadcasts activity with the updated profiles.
+      const actorId = (identity as { actor?: { id?: string } }).actor?.id;
+      if (changed && actorId && this.profileRefreshDue(identity.principal, actorId)) {
+        holdUntilSettled(this.ctx, this.refreshAgentProfiles());
+      }
     } catch (error) {
       logFailure(error, "agent-presence");
     }

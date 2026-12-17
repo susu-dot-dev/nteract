@@ -1056,7 +1056,7 @@ with `grant_type=urn:ietf:params:oauth:grant-type:token-exchange`, the person's
 grant access token (refreshed first if it is stale, see
 [authsu grants and sessions](#authsu-grants-and-sessions)) as the
 `subject_token`, the issuer origin as the `audience`, and
-`scope=org:read directory:read`. It authenticates with HTTP Basic only: the
+`scope=org:read directory:read profile:read agent:read`. It authenticates with HTTP Basic only: the
 client id `app.susu.dev` (authsu's name for the app, not the Pages client
 document URL) and the secret, each form-urlencoded and then base64 encoded. It
 sends no `client_secret` or `client_assertion` parameter. The token authsu

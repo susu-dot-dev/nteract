@@ -51,6 +51,22 @@ test("legacy Pages are owner-only and capabilities combine role with credential 
   }
 });
 
+test("an ACL member row with no displayName at all still grants its role's access", () => {
+  const doc = metadata();
+  assert.equal("displayName" in doc.acl.members[editor.principal], false);
+  assert.equal("displayName" in doc.acl.members[viewer.principal], false);
+  const editorAccess = pageAccess(doc, editor, options);
+  assert.equal(editorAccess.canRead, true);
+  assert.equal(editorAccess.canWrite, true);
+  const viewerAccess = pageAccess(doc, viewer, options);
+  assert.equal(viewerAccess.canRead, true);
+  assert.equal(viewerAccess.canWrite, false);
+  // A credential without a display name is granted the same way: access
+  // depends on role and generation, not the name.
+  assert.equal("displayName" in editor, false);
+  assert.deepEqual(pageAccess(doc, editor, options), editorAccess);
+});
+
 test("deleted Pages, expired credentials, missing members and inherited member rows grant no access", () => {
   const doc = metadata();
   assert.equal(pageAccess({ ...doc, deleted: true }, owner, options).role, "none");

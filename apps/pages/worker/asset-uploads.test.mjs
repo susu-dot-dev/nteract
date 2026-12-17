@@ -472,8 +472,6 @@ test("an OAuth capability names its grant; a browser session is told to upload d
   assert.deepEqual(seen, ["g".repeat(43)]);
   assert.deepEqual(uploadIdentity(claims), {
     principal: "p",
-    displayName: "p",
-    accountDisplayName: null,
     driver: "API",
     canWrite: true,
     credentialKind: UPLOAD_CREDENTIAL,

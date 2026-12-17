@@ -16,7 +16,11 @@ const identity = (extra = {}) => ({
   expiresAt: 120_000,
   ...extra,
 });
-function fixture(t, markdown = "A visible selected passage. Another useful passage.") {
+function fixture(
+  t,
+  markdown = "A visible selected passage. Another useful passage.",
+  extraOptions = {},
+) {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
   const doc = A.change(A.from(createPageData({ pageId })), (draft) =>
     initializePage(draft, markdown),
@@ -29,6 +33,7 @@ function fixture(t, markdown = "A visible selected passage. Another useful passa
     access: (identity) => pageAccess(metadata, identity),
     profiles: () => profiles,
     onChange: (value) => broadcasts.push(value),
+    ...extraOptions,
   };
   const activity = new PageActivity(options);
   t.after(() => {
@@ -406,6 +411,47 @@ test("an oversized presence update is dropped without failing the call", (t) => 
   const huge = Array.from({ length: 3 }, () => ({ kind: "block", block_id: "x".repeat(30_000) }));
   assert.equal(f.activity.agentEvent(agentIdentity(), "write", huge), false);
   assert.equal(f.broadcasts.length, 0);
+});
+
+test("a verified actor's live profile attaches to its agent entry; an agent without one, or without a profileOf, gets no profile field", (t) => {
+  const live = new Map();
+  const f = fixture(t, undefined, { profileOf: (identity) => live.get(identity.actor?.id) });
+  assert.equal(
+    f.activity.agentEvent(agentIdentity({ actor: { id: "agent-7" } }), "write", blockTarget(f)),
+    true,
+  );
+  // No profile known yet for agent-7: the field is omitted entirely, not null.
+  let [agent] = f.broadcasts.at(-1).agents;
+  assert.equal(Object.hasOwn(agent, "profile"), false);
+  live.set("agent-7", { name: "Release Agent", picture: "https://issuer.example/a.png" });
+  // profileOf is consulted on every snapshot, not only at the event that
+  // changed the roster: a fresh read reflects the live value without a new
+  // agentEvent.
+  [agent] = f.activity.snapshot().agents;
+  assert.deepEqual(agent.profile, {
+    name: "Release Agent",
+    picture: "https://issuer.example/a.png",
+  });
+  // A name-only or picture-only profile still attaches, with the other half null.
+  live.set("agent-7", { name: "Release Agent", picture: null });
+  [agent] = f.activity.snapshot().agents;
+  assert.deepEqual(agent.profile, { name: "Release Agent", picture: null });
+  // A second, unverified agent (no actor.id) never gets a profile, even
+  // though profileOf is wired: publicAgent only calls it when actor.id exists.
+  f.metadata.acl.members["user:other"] = { role: "viewer", generation: 1 };
+  assert.equal(
+    f.activity.agentEvent(agentIdentity({ principal: "user:other" }), "write", blockTarget(f)),
+    true,
+  );
+  const unverified = f.activity.snapshot().agents.find((entry) => entry.principal === "user:other");
+  assert.equal(Object.hasOwn(unverified, "profile"), false);
+});
+
+test("with no profileOf at all, agent entries carry no profile field", (t) => {
+  const f = fixture(t);
+  f.activity.agentEvent(agentIdentity({ actor: { id: "agent-7" } }), "write", blockTarget(f));
+  const [agent] = f.activity.snapshot().agents;
+  assert.equal(Object.hasOwn(agent, "profile"), false);
 });
 
 test("progress carries the agent's session label so it merges with its caret", (t) => {

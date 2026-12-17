@@ -13,6 +13,9 @@ export type ProfilePictureProps = {
   onError?: () => void;
 };
 
+// Keyed by agentPictureKey only: an unverified agent's registered D1 avatar
+// (worker/agent-profiles.ts). A person's and a verified agent's live picture
+// come from profile-names.ts (livePicture/useLivePicture) instead.
 export const CommentAuthorPictures = createContext(null as ReadonlyMap<string, string> | null);
 export const ViewerProfile = createContext(null as ViewerProfileValue | null);
 

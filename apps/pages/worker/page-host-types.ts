@@ -133,6 +133,15 @@ export type PageIdentity =
   | Awaited<ReturnType<typeof authenticate>>;
 
 /**
+ * `PageIdentity` also covers the capability identities (upload/render/
+ * download), which carry no `displayName`. Narrow here instead of widening
+ * the union.
+ */
+export function identityDisplayName(identity: PageIdentity): string | undefined {
+  return "displayName" in identity ? identity.displayName : undefined;
+}
+
+/**
  * How a socket differs from a signed-in reader's (`Page.connect`). Each is
  * unset for a viewer's socket.
  */

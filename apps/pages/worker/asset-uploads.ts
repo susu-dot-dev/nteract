@@ -495,8 +495,6 @@ export function uploadIdentity(claims: UploadCapabilityClaims) {
         expiresAt: claims.domain_exp as number,
       }),
     }),
-    displayName: claims.principal,
-    accountDisplayName: null,
     driver: "API",
     canWrite: true,
     credentialKind: UPLOAD_CREDENTIAL,

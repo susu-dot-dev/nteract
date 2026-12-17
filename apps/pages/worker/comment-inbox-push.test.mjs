@@ -326,3 +326,32 @@ test("a participant who deletes their only message is sent a removal at a higher
     { page_id: pageId, acl_revision: 3, lifecycle_revision: 1, revision: 2 },
   );
 });
+
+// A Catalog deployed before a comment author's name became optional refuses a
+// push whose author has no `displayName` string (user-comment-inbox.ts
+// validAuthor). It is the contract an unnamed author's row has to keep.
+test("an unnamed author's row carries an empty name string, never the principal", () => {
+  const unnamed = { principal: GUEST, displayName: undefined, driver: "Browser" };
+  const c = conversation();
+  const opened = c.start("Who am I?", unnamed);
+  c.reply(opened.thread_id, "Still nobody.", ownersAgent, { agent: { name: "Claude" } });
+  const [row] = inboxThreads(c.doc);
+  const guestActor = row.actors.find((actor) => actor.principal === GUEST);
+  assert.deepEqual(guestActor, { principal: GUEST, displayName: "", driver: "Browser" });
+  assert.equal(typeof row.last.author.displayName, "string");
+  for (const author of [...row.actors, row.last.author])
+    assert.notEqual(author.displayName, author.principal);
+  const [wire] = inboxPush(
+    {
+      pageId,
+      title: "Plan",
+      threads: [row],
+      aclRevision: 3,
+      lifecycleRevision: 1,
+      state: { revision: 1 },
+    },
+    { principal: OWNER, source: "owned" },
+  ).threads;
+  for (const author of [...wire.actors, wire.last.author])
+    assert.equal(typeof author.displayName, "string", JSON.stringify(author));
+});

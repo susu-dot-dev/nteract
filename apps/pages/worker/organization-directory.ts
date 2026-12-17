@@ -37,6 +37,8 @@
  * member of the organization now, or `"request"` when it doesn't accept the
  * request. Anything else is one of the errors below. */
 
+import type { ProfileSource } from "./profiles.ts";
+
 export type DirectoryCapability = "member_search";
 export type DirectoryRefusal = "credential" | "membership" | "request";
 export type DirectoryMember = {
@@ -73,6 +75,8 @@ export type OrganizationDirectoryAdapter = {
     memberId: string;
   }) => Promise<DirectoryResolveResult>;
   memberPrincipal: (memberId: string) => string;
+  /** Live names and pictures, when the directory has them (profiles.ts). */
+  profiles?: ProfileSource;
 };
 
 /**

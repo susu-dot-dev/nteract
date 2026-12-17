@@ -1,6 +1,8 @@
 import { httpsProfilePicture } from "@nteract/session";
 import { migrateSchema } from "./d1-schema.ts";
 import { isolateSetup } from "./isolate-setup.ts";
+import { resolveProfiles, subjectKey, type ProfileSubject } from "./profiles.ts";
+import type { WaitUntilContext } from "./request-hold.ts";
 
 export type PagesD1Database = import("../types/pages.d.ts").PagesD1Database;
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
@@ -157,36 +159,57 @@ const hasConfirmedMemberIdentity = (member: Record<string, unknown>): boolean =>
   (typeof member.displayName === "string" && member.displayName.trim().length > 0) ||
   (typeof member.email === "string" && member.email.trim().length > 0);
 
+/** A display name as an access list takes one from the identity provider: not
+ * empty, bounded, and no address. */
+const liveDisplayName = (value: string | null | undefined): string | null => {
+  const name = typeof value === "string" ? value.trim() : "";
+  return name && name.length <= 128 && !/[@＠]/u.test(name) ? name : null;
+};
+
+const passThrough = (response: Response, text: string): Response =>
+  new Response(text, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+
 /**
- * Enriches an OK Page or Project access JSON response with cached `imageUrl`
- * fields for `owner` (only when `body.owner` is already present with a
- * non-empty `principal`) and confirmed `members` (only when the ACL entry
- * carries a non-empty `displayName` or `email`). Leaves the response untouched
- * when no cached pictures exist or when storage is unavailable.
+ * Enriches an OK Page or Project access JSON response with `imageUrl` fields
+ * for `owner` (only when `body.owner` is already present with a non-empty
+ * `principal`) and confirmed `members` (only when the ACL entry carries a
+ * non-empty `displayName` or `email`).
+ *
+ * Every live name and picture, Kilo's included, comes through one path:
+ * `resolveProfiles` (profiles.ts), reading whichever `ProfileSource` the
+ * deployment's directory offers (`organizationDirectory(env).profiles`). A
+ * Kilo deployment's source is `kiloProfiles` (kilo-directory.ts), which reads
+ * the same D1 picture cache this module writes
+ * (`pages_profile_pictures`, `lookupProfilePictures`); this function no
+ * longer reads that cache a second time. `db` is kept for callers that pass
+ * it, but is otherwise unused now that Kilo reads it through `profiles`.
+ * A live name replaces `displayName`; a live picture sets `imageUrl`. With no
+ * `env` (and no test `_source`), there is no profile source to read and the
+ * stored snapshot is left as it is. Leaves the response untouched when
+ * nothing resolves.
  */
 export async function enrichAccessProfilePictures(
   db: PagesD1Database | undefined,
   response: Response,
+  env?: PagesEnv,
+  ctx?: WaitUntilContext | null,
+  /** Test seam: overrides the deployment's profile source. */
+  _source?: import("./profiles.ts").ProfileSource | null,
 ): Promise<Response> {
-  if (!db || !response.ok) return response;
+  void db;
+  if ((!env && _source === undefined) || !response.ok) return response;
   const text = await response.text();
   let body: unknown;
   try {
     body = JSON.parse(text);
   } catch {
-    return new Response(text, {
-      status: response.status,
-      statusText: response.statusText,
-      headers: response.headers,
-    });
+    return passThrough(response, text);
   }
-  if (!isRecord(body)) {
-    return new Response(text, {
-      status: response.status,
-      statusText: response.statusText,
-      headers: response.headers,
-    });
-  }
+  if (!isRecord(body)) return passThrough(response, text);
   const owner =
     isRecord(body.owner) && typeof body.owner.principal === "string" && body.owner.principal
       ? body.owner
@@ -212,28 +235,32 @@ export async function enrichAccessProfilePictures(
       }
     }
   }
-  if (!principals.length) {
-    return new Response(text, {
-      status: response.status,
-      statusText: response.statusText,
-      headers: response.headers,
-    });
-  }
-  const pictures = await lookupProfilePictures(db, principals);
-  if (!pictures.size) {
-    return new Response(text, {
-      status: response.status,
-      statusText: response.statusText,
-      headers: response.headers,
-    });
-  }
+  if (!principals.length) return passThrough(response, text);
+  const unique = [...new Set(principals)];
+  const live = await resolveProfiles(
+    env ?? {},
+    unique.map((principal): ProfileSubject => ({ kind: "person", principal })),
+    { ctx, ...(_source !== undefined ? { source: _source } : {}) },
+  );
+  // The picture for a person: live only; null leaves the snapshot.
+  const pictureOf = (principal: string): string | null =>
+    validProfilePictureUrl(live.get(subjectKey({ kind: "person", principal }))?.picture);
+  const nameOf = (principal: string): string | null =>
+    liveDisplayName(live.get(subjectKey({ kind: "person", principal }))?.name);
+  const overlay = <T extends Record<string, unknown>>(principal: string, entry: T) => {
+    const picture = pictureOf(principal);
+    const name = nameOf(principal);
+    if (!picture && !name) return entry;
+    return {
+      ...entry,
+      ...(name && { displayName: name }),
+      ...(picture && { imageUrl: picture }),
+    };
+  };
+  if (!unique.some((principal) => pictureOf(principal) || nameOf(principal)))
+    return passThrough(response, text);
   const enriched: Record<string, unknown> = { ...body };
-  if (owner && ownerPrincipal) {
-    const ownerPicture = pictures.get(ownerPrincipal);
-    if (ownerPicture) {
-      enriched.owner = { ...owner, imageUrl: ownerPicture };
-    }
-  }
+  if (owner && ownerPrincipal) enriched.owner = overlay(ownerPrincipal, owner);
   if (Array.isArray(body.members)) {
     enriched.members = body.members.map((member) => {
       if (
@@ -242,15 +269,13 @@ export async function enrichAccessProfilePictures(
         !hasConfirmedMemberIdentity(member)
       )
         return member;
-      const picture = pictures.get(member.principal);
-      return picture ? { ...member, imageUrl: picture } : member;
+      return overlay(member.principal, member);
     });
   } else if (isRecord(body.members)) {
     enriched.members = Object.fromEntries(
       Object.entries(body.members).map(([principal, member]) => {
         if (!isRecord(member) || !hasConfirmedMemberIdentity(member)) return [principal, member];
-        const picture = pictures.get(principal);
-        return picture ? [principal, { ...member, imageUrl: picture }] : [principal, member];
+        return [principal, overlay(principal, member)];
       }),
     );
   }

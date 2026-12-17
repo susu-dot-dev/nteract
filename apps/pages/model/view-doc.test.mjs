@@ -11,6 +11,7 @@ import {
   viewGenesis,
   viewSummary,
 } from "./view-doc.ts";
+import { authorOf } from "./author.ts";
 import { setSources, sourcesGenesis } from "./sources-doc.ts";
 import { checkChartSpec } from "../shared/chart-spec.ts";
 import { VIEW_SPEC_MAX_BYTES, checkViewSpec } from "../shared/view-spec.ts";
@@ -516,4 +517,25 @@ test("set_view defaults omitted title, treats omitted view_revision as create-on
   });
   assert.equal(readView(doc, "daily").title, "Daily usage");
   assert.equal(readView(doc, "daily").revision, "3");
+});
+
+// A view's `producer.by` is only required to be a map (view-record.ts
+// readView), so an unnamed writer needs no placeholder there: the name stays
+// absent, and an entry saved by a named writer first still reads and edits.
+test("a view saved by an unnamed writer records no name, and named and unnamed edits interleave", () => {
+  const sourcesDoc = sources();
+  const unnamed = authorOf({ principal: "oidc:test|ghost", driver: "Agent" });
+  let doc = A.change(viewGenesis(uuid), (draft) => setView(draft, op(), { sourcesDoc, by }));
+  assert.equal(readView(doc, "daily").producer.by.displayName, "A");
+  doc = A.change(doc, (draft) =>
+    setView(draft, op({ view_revision: "1", title: "Two" }), { sourcesDoc, by: unnamed }),
+  );
+  const stored = readView(doc, "daily");
+  assert.deepEqual(stored.producer.by, { principal: "oidc:test|ghost", driver: "Agent" });
+  assert.notEqual(stored.producer.by.displayName, "oidc:test|ghost");
+  doc = A.change(doc, (draft) =>
+    setView(draft, op({ view_revision: "2", title: "Three" }), { sourcesDoc, by }),
+  );
+  assert.equal(readView(doc, "daily").producer.by.displayName, "A");
+  assert.equal(readView(A.load(A.save(doc)), "daily").revision, "3");
 });

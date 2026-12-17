@@ -1,11 +1,12 @@
-import { useContext, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { ChevronDown } from "lucide-react";
 import "./page-outline.css";
 import { normalizeAgentAvatarPath } from "../shared/agent-avatars.ts";
 import { AgentIcon, AgentMark, agentIconFor, agentMarkFor, markHasTile } from "./AgentMark.tsx";
-import { CommentAuthorPictures, ProfilePicture } from "./ProfilePicture.tsx";
+import { ProfilePicture } from "./ProfilePicture.tsx";
 import { activityIdentity, pageActivity, progressPassages } from "./activity.ts";
 import { presenceParticipants, type PresenceParticipant } from "./follow-mode-machine.ts";
+import { useLivePicture } from "./profile-picture.ts";
 
 export type { PresenceParticipant };
 
@@ -237,17 +238,34 @@ export function ActivityList({
 function PresenceAvatarButton({
   participant,
   following,
-  picture,
   onToggleFollow,
 }: {
   participant: PresenceParticipant;
   following: boolean;
-  picture?: string | null;
   onToggleFollow?: (participant: PresenceParticipant) => void;
 }) {
   const [failedAvatar, setFailedAvatar] = useState<string | null>(null);
+  // A verified agent's live picture (profile-names.ts), keyed by its owner
+  // and actor id; an unverified agent's registered avatar is Pages' own D1
+  // data, already on the participant from presence.
+  const liveAgentPicture = useLivePicture(
+    participant.kind === "agent" && participant.actorId && participant.principal
+      ? { kind: "agent", principal: participant.principal, actorId: participant.actorId }
+      : null,
+  );
+  // A peer's (a person's) live picture, the one port for identity-provider
+  // pictures.
+  const picture = useLivePicture(
+    participant.kind === "peer" && participant.principal
+      ? { kind: "person", principal: participant.principal }
+      : null,
+  );
   const rawAvatar =
-    participant.kind === "agent" ? normalizeAgentAvatarPath(participant.avatar) : null;
+    participant.kind === "agent"
+      ? participant.actorId
+        ? liveAgentPicture
+        : normalizeAgentAvatarPath(participant.avatar)
+      : null;
   const avatar = rawAvatar && rawAvatar !== failedAvatar ? rawAvatar : null;
   const fallbackIcon = participant.kind === "agent" ? agentIconFor(participant.icon) : null;
   const fallbackMark =
@@ -345,7 +363,6 @@ export function PageActivity({
 }) {
   const [overflowOpen, setOverflowOpen] = useState(false);
   const activity = usePageActivity(session, true);
-  const pictures = useContext(CommentAuthorPictures);
   const { count, participants } = activity;
 
   useEffect(() => {
@@ -370,11 +387,6 @@ export function PageActivity({
           key={participant.key}
           participant={participant}
           following={followingKey === participant.key}
-          picture={
-            participant.principal && participant.kind === "peer"
-              ? pictures?.get(participant.principal)
-              : null
-          }
           onToggleFollow={onToggleFollow}
         />
       ))}

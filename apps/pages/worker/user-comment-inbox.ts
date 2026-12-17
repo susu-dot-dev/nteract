@@ -288,7 +288,7 @@ function validAuthor(author: unknown): InboxAuthor {
   if (
     !isRecord(author) ||
     !isText(author.principal, PRINCIPAL_MAX) ||
-    !isText(author.displayName, WRITER_LIMITS.displayName) ||
+    (author.displayName !== undefined && !isText(author.displayName, WRITER_LIMITS.displayName)) ||
     !isText(author.driver, WRITER_LIMITS.driver) ||
     (agent !== undefined &&
       (!isRecord(agent) ||
@@ -298,10 +298,13 @@ function validAuthor(author: unknown): InboxAuthor {
           (!isText(agent.icon, WRITER_LIMITS.agentIcon) ||
             normalizeIconName(agent.icon) !== agent.icon))))
   )
-    throw invalid("An author needs principal, displayName and driver within their bounds");
+    throw invalid("An author needs principal and driver within their bounds");
+  // `displayName` is a string in the wire and in the stored JSON, because a
+  // Catalog deployed earlier refuses an author without one; "" is an author
+  // with no name. A row stored before names were optional holds a string too.
   return {
     principal: author.principal,
-    displayName: author.displayName,
+    displayName: typeof author.displayName === "string" ? author.displayName : "",
     driver: author.driver,
     ...(agent && {
       agent: {

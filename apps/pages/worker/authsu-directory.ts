@@ -31,6 +31,7 @@ import {
 } from "./organization-directory.ts";
 import { authsuPrincipal, authsuPrincipalNamespace, authsuSignIn } from "./authsu-config.ts";
 import { authsuClientSecret, authsuFetch, discardBody, readLimited } from "./authsu-http.ts";
+import { authsuProfiles } from "./authsu-profiles.ts";
 import {
   authsuApiToken,
   dropApiToken,
@@ -101,7 +102,7 @@ export function warnUnusableClientSecret(env: PagesEnv): void {
  * A deployment that takes its origin from each request has no single origin
  * to bind a grant to and so offers no member search from here.
  */
-function grantConfig(env: PagesEnv): AuthsuSignInConfig {
+export function grantConfig(env: PagesEnv): AuthsuSignInConfig {
   const origin =
     typeof env.NOTEBOOK_CLOUD_PUBLIC_ORIGIN === "string"
       ? env.NOTEBOOK_CLOUD_PUBLIC_ORIGIN.trim()
@@ -236,6 +237,7 @@ export function authsuDirectory(
       };
     },
     memberPrincipal: (id) => authsuPrincipal(namespace, id),
+    profiles: authsuProfiles(env, fetcher),
     search(input) {
       return lookup(env, fetcher, input, { query: input.query });
     },

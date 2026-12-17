@@ -58,6 +58,8 @@ import { connectUrl, requestConnect } from "./early-session.ts";
 import { PAGE_RECONNECTING, SAVE_UNCONFIRMED } from "./alerts.ts";
 import { monotonicNow } from "./monotonic.ts";
 import { activitySnapshot, actorIdOf, agentDisplayName, presenceLabel } from "./activity.ts";
+import { liveAgentName, mergeLiveProfiles, resetLiveProfiles } from "./profile-names.ts";
+import { subjectKey } from "../shared/profile-subject.ts";
 import { COMMENT_ACTIVITY, validatePeerCommentTyping } from "../model/comment-activity.ts";
 import { Store } from "./store.ts";
 import { OutboundSync } from "./outbound-sync.ts";
@@ -552,6 +554,8 @@ function actorProfile(value: unknown) {
     return undefined;
   return { principal, displayName, driver };
 }
+/** The pageId profile-names.ts currently holds entries for, if any. */
+let liveProfilesPageId: string | null = null;
 export class PageSession {
   declare pageId: string;
   declare projectId: string | null;
@@ -849,6 +853,8 @@ export class PageSession {
       viewDocumentId = deriveViewDocumentId,
     }: SessionOptions = {},
   ) {
+    if (liveProfilesPageId !== pageId) resetLiveProfiles();
+    liveProfilesPageId = pageId;
     this.pageId = pageId;
     this.projectId = projectId;
     this.discovery = discovery;
@@ -1306,6 +1312,8 @@ export class PageSession {
     this.sourceStore?.destroy();
     this.checkpointSnapshot = this.checkpointHeads = this.writtenCheckpoint = undefined;
     this.commentsCheckpointSnapshot = this.commentsCheckpointHeads = undefined;
+    // A session draining its close must not wipe a newer one's live profiles.
+    if (liveProfilesPageId === this.pageId) resetLiveProfiles();
     return this.releaseLocal();
   }
   /** Register a source of unsent comment drafts, which live only in the UI.
@@ -3542,6 +3550,15 @@ export class PageSession {
     this.agentProgress = snapshot.progress;
     this.agentPresence = snapshot.agents;
     this.threadActivity = snapshot.threadActivity;
+    // Feed the profile-names store with any live profiles from presence.
+    for (const item of snapshot.agents.values()) {
+      if (item.actor && item.profile && item.principal) {
+        mergeLiveProfiles({
+          [subjectKey({ kind: "agent", principal: item.principal, actorId: item.actor })]:
+            item.profile,
+        });
+      }
+    }
     this.expireActivity();
     this.notify(this.presenceObservers);
     return true;
@@ -3722,8 +3739,10 @@ export class PageSession {
         typeof message.identity?.actor === "string"
           ? message.identity.actor || null
           : actorIdOf(message.identity);
+      const identityPrincipal =
+        typeof message.identity?.principal === "string" ? message.identity.principal : "";
       const display = actor
-        ? `${agentDisplayName(actor)} · ${message.identity?.displayName || "Collaborator"}`
+        ? `${agentDisplayName(actor, identityPrincipal ? liveAgentName(identityPrincipal, actor) : null)} · ${message.identity?.displayName || "Collaborator"}`
         : [message.identity?.displayName, message.identity?.driver].filter(Boolean).join(" · ");
       for (const head of message.heads) {
         try {

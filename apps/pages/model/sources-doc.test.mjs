@@ -231,17 +231,29 @@ test("a write records the media type it is given, not one the caller names", () 
 });
 
 test("a writer's display name is cut to its bound; over-long driver and agent labels are refused", () => {
-  const long = authorOf({ principal: "user:long", displayName: "x".repeat(6000), driver: "MCP" });
+  const long = authorOf({
+    principal: "user:long",
+    displayName: "x".repeat(6000),
+    driver: "MCP",
+  });
   let doc = write(A.clone(sourcesGenesis(uuid)), [op()], long);
   const stored = readSource(doc, "usage");
   assert.equal(stored.producer.by.displayName, "x".repeat(WRITER_LIMITS.displayName));
   assert.deepEqual(stored.history[0].by, stored.producer.by);
   // A cut never leaves half a surrogate pair.
-  const astral = authorOf({ principal: "p", displayName: `${"x".repeat(199)}😀`, driver: "MCP" });
+  const astral = authorOf({
+    principal: "p",
+    displayName: `${"x".repeat(199)}😀`,
+    driver: "MCP",
+  });
   doc = write(doc, [op({ source_revision: "1" })], astral);
   assert.equal(readSource(doc, "usage").producer.by.displayName, "x".repeat(199));
   for (const by of [
-    authorOf({ principal: "p", displayName: "d", driver: "D".repeat(WRITER_LIMITS.driver + 1) }),
+    authorOf({
+      principal: "p",
+      displayName: "d",
+      driver: "D".repeat(WRITER_LIMITS.driver + 1),
+    }),
     writer("p", { name: "N".repeat(WRITER_LIMITS.agentName + 1) }),
     writer("p", { model: "M".repeat(WRITER_LIMITS.agentModel + 1) }),
   ])
@@ -881,7 +893,11 @@ test("history survives the host's chunked storage and compaction", async () => {
 test("source_from validates cleanly and records upstream provenance through local edits and upgrades", () => {
   const projectId = "prj_22222222-2222-4222-8222-222222222222";
   const pageId = "33333333-3333-4333-8333-333333333333";
-  const author = authorOf({ principal: "oidc:test|alice", displayName: "Alice", driver: "mcp" });
+  const author = authorOf({
+    principal: "oidc:test|alice",
+    displayName: "Alice",
+    driver: "mcp",
+  });
   const ESM = "text/javascript";
   const refusal = (operations) => {
     try {
@@ -1205,4 +1221,130 @@ test("source_from validates cleanly and records upstream provenance through loca
   assert.equal(withoutUpstream.asset_id, third);
   assert.equal(Object.hasOwn(withoutUpstream, "upstream"), false);
   assert.equal(listSources(broken).length, 1);
+});
+
+// The source reader deployed before `displayName` became optional: every
+// `producer.by` and history state's `by` must carry a string `displayName`
+// within bounds, or the whole entry is `invalid_source`. It is the contract
+// an unnamed writer's stored record has to keep.
+const deployedReaderAccepts = (entry) => {
+  const named = (by) =>
+    by &&
+    typeof by === "object" &&
+    typeof by.principal === "string" &&
+    typeof by.displayName === "string" &&
+    by.displayName.length <= WRITER_LIMITS.displayName &&
+    typeof by.driver === "string";
+  return named(entry.producer.by) && entry.history.every((state) => named(state.by));
+};
+const principalOf = (id) => `oidc:test|${id}`;
+const UNNAMED = authorOf({ principal: principalOf("ghost"), driver: "MCP" });
+const BLANK = authorOf({ principal: principalOf("blank"), displayName: "  ", driver: "MCP" });
+
+test("an unnamed writer is stored with an empty name string and read back with no name", () => {
+  for (const by of [UNNAMED, BLANK]) {
+    assert.equal("displayName" in by, false, "authorOf leaves the name absent");
+    const doc = write(A.clone(sourcesGenesis(uuid)), [op()], by);
+    const entry = doc.sources.usage;
+    // Durable form: a string, never the principal.
+    assert.equal(entry.producer.by.displayName, "");
+    assert.equal(entry.history[0].by.displayName, "");
+    assert.notEqual(entry.producer.by.displayName, by.principal);
+    assert.equal(deployedReaderAccepts(entry), true, "an older reader still opens the entry");
+    // Semantic form: no name, and the identity is the principal alone.
+    const read = readSource(doc, "usage");
+    assert.deepEqual(read.producer.by, {
+      principal: by.principal,
+      driver: "MCP",
+    });
+    assert.equal("displayName" in read.producer.by, false);
+    assert.deepEqual(read.history[0].by, read.producer.by);
+  }
+});
+
+test("a named writer's stored name is unchanged and is never replaced by an empty one", () => {
+  const doc = write(A.clone(sourcesGenesis(uuid)), [op()]);
+  assert.equal(doc.sources.usage.producer.by.displayName, "Owner");
+  assert.equal(readSource(doc, "usage").producer.by.displayName, "Owner");
+});
+
+test("a source edited by named and unnamed writers keeps every history state readable", () => {
+  let doc = write(A.clone(sourcesGenesis(uuid)), [op()], OWNER, "2026-11-12T10:00:00.000Z");
+  // A state an older host wrote with the principal as the name snapshot is
+  // data, not a fabrication of this host: it reads back as stored.
+  const legacy = authorOf({
+    principal: principalOf("legacy"),
+    displayName: principalOf("legacy"),
+    driver: "Browser",
+  });
+  doc = write(doc, [op({ source_revision: "1", name: "two" })], legacy, "2026-11-12T11:00:00.000Z");
+  doc = write(
+    doc,
+    [op({ source_revision: "2", name: "three", asset_id: second })],
+    UNNAMED,
+    "2026-11-12T12:00:00.000Z",
+  );
+  doc = write(doc, [op({ source_revision: "3", name: "four" })], OWNER, "2026-11-12T13:00:00.000Z");
+  doc = write(
+    doc,
+    [op({ source_revision: "4", name: "five", asset_id: third })],
+    BLANK,
+    "2026-11-12T14:00:00.000Z",
+  );
+  const stored = doc.sources.usage;
+  assert.deepEqual(
+    stored.history.map((state) => state.by.displayName),
+    ["Owner", principalOf("legacy"), "", "Owner", ""],
+  );
+  assert.equal(deployedReaderAccepts(stored), true, "mixed history opens in the older reader");
+  const read = readSource(doc, "usage");
+  assert.equal(read.source_revision, "5");
+  assert.deepEqual(
+    read.history.map((state) => state.by.displayName),
+    ["Owner", principalOf("legacy"), undefined, "Owner", undefined],
+  );
+  assert.deepEqual(
+    read.history.map((state) => state.by.principal),
+    [
+      "user:test:owner",
+      principalOf("legacy"),
+      principalOf("ghost"),
+      "user:test:owner",
+      principalOf("blank"),
+    ],
+  );
+  assert.deepEqual(read.producer.by, read.history.at(-1).by);
+  assert.equal(read.history_truncated, false);
+  // Survives save and load, and a later edit validates the whole history.
+  const loaded = A.load(A.save(doc));
+  assert.deepEqual(readSource(loaded, "usage"), read);
+  const next = write(loaded, [op({ source_revision: "5", name: "six" })], UNNAMED);
+  assert.equal(deployedReaderAccepts(next.sources.usage), true);
+  assert.equal(readSource(next, "usage").history.length, 6);
+});
+
+test("a named entry takes a later unnamed edit and keeps both writers", () => {
+  // A state written under a name, then an unnamed edit on top of it.
+  const doc = write(A.clone(sourcesGenesis(uuid)), [op()], OWNER);
+  const edited = write(doc, [op({ source_revision: "1", name: "renamed" })], UNNAMED);
+  const read = readSource(edited, "usage");
+  assert.equal(read.name, "renamed");
+  assert.equal(read.history[0].by.displayName, "Owner");
+  assert.equal("displayName" in read.history[1].by, false);
+  assert.equal(deployedReaderAccepts(edited.sources.usage), true);
+});
+
+test("a delete by an unnamed writer leaves a tombstone an older reader still opens", () => {
+  const doc = write(
+    initial(),
+    [{ op: "delete_source", source_id: "usage", source_revision: "1" }],
+    UNNAMED,
+    "2026-11-12T12:00:00.000Z",
+  );
+  assert.equal(doc.sources.usage.by.displayName, "");
+  assert.deepEqual(deletedSource(doc, "usage"), {
+    source_id: "usage",
+    at: "2026-11-12T12:00:00.000Z",
+    by: { principal: principalOf("ghost"), driver: "MCP" },
+  });
 });

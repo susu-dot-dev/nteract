@@ -13,5 +13,10 @@ export function actorIdOf(item: unknown): string | null {
   return typeof id === "string" && id.length > 0 && id.length <= 256 ? id : null;
 }
 
-/** Placeholder name for a verified agent: "Agent" plus the first 6 chars of its id. */
-export const agentDisplayName = (actorId: string): string => `Agent ${actorId.slice(0, 6)}`;
+/** Display name for a verified agent. When a live `name` is known (from the
+ * identity provider, via the profile-names store), it is returned; otherwise
+ * the placeholder "Agent" plus the first 6 chars of the actor id is used.
+ * Call sites that have a live name pass it here; `agentDisplayName(id)` is
+ * unchanged for call sites without one. */
+export const agentDisplayName = (actorId: string, liveName?: string | null): string =>
+  liveName && liveName.trim() ? liveName.trim() : `Agent ${actorId.slice(0, 6)}`;

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { beforeEach, test } from "node:test";
 import { build } from "esbuild";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -8,7 +8,7 @@ const require = createRequire(import.meta.url);
 const bundled = await build({
   stdin: {
     contents:
-      'export { Avatar, MessageAuthor } from "./CommentThreadParts.tsx"; export { ViewerProfile, CommentAuthorPictures } from "./ProfilePicture.tsx";',
+      'export { Avatar, MessageAuthor } from "./CommentThreadParts.tsx"; export { ViewerProfile, CommentAuthorPictures } from "./ProfilePicture.tsx"; export { resetLiveProfiles, setLiveProfile } from "./profile-names.ts";',
     resolveDir: fileURLToPath(new URL(".", import.meta.url)),
   },
   bundle: true,
@@ -29,7 +29,14 @@ const bundled = await build({
     },
   ],
 });
-const { Avatar, MessageAuthor, ViewerProfile, CommentAuthorPictures } = await import(
+const {
+  Avatar,
+  MessageAuthor,
+  ViewerProfile,
+  CommentAuthorPictures,
+  resetLiveProfiles,
+  setLiveProfile,
+} = await import(
   `data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].contents).toString("base64")}`
 );
 const { createElement } = await import("react");
@@ -39,6 +46,8 @@ const kyle = { principal: "user:t:kyle", displayName: "Kyle Kelley" };
 const render = (author) => renderToStaticMarkup(createElement(Avatar, { author }));
 const badge = (html) =>
   html.match(/<span class="comment-avatar-badge[^"]*">(.*?)<\/span>/)?.[0] ?? "";
+
+beforeEach(() => resetLiveProfiles());
 
 test("an agent's avatar shows its harness, with the reported model's mark as the badge", () => {
   const html = render({
@@ -108,19 +117,15 @@ test("the viewer can use their own session picture without a Page lookup", () =>
   assert.match(render({ ...kyle, driver: "Browser" }), />KK</);
 });
 
-test("a reader sees the verified picture for a different comment author", () => {
+test("a reader sees the live identity-provider picture for a different comment author (profile-names.ts), not an agent's", () => {
   const url = "https://issuer.example/pictures/author";
-  const pictures = new Map([[kyle.principal, url]]);
+  setLiveProfile(`person:${kyle.principal}`, { name: null, picture: url });
   const byline = (author) =>
     renderToStaticMarkup(
       createElement(
         ViewerProfile.Provider,
         { value: { principal: "reader" } },
-        createElement(
-          CommentAuthorPictures.Provider,
-          { value: pictures },
-          createElement(Avatar, { author }),
-        ),
+        createElement(Avatar, { author }),
       ),
     );
   assert.match(
@@ -129,6 +134,46 @@ test("a reader sees the verified picture for a different comment author", () => 
   );
   assert.doesNotMatch(byline({ ...kyle, driver: "Kilo" }), /<img[^>]+pictures\/author/);
   assert.match(byline({ ...kyle, principal: "other" }), />KK</);
+});
+
+test("an authsu person's avatar renders the live picture fed by profile-names.ts", () => {
+  const url = "https://auth.susu.dev/picture/sprite?variant=courier";
+  setLiveProfile("person:user:authsu:ada", { name: "Ada Lovelace", picture: url });
+  const html = renderToStaticMarkup(
+    createElement(
+      ViewerProfile.Provider,
+      { value: { principal: "reader" } },
+      createElement(Avatar, {
+        author: { principal: "user:authsu:ada", displayName: "Ada Lovelace", driver: "Browser" },
+      }),
+    ),
+  );
+  assert.match(html, new RegExp(`src="${url.replace(/[.?]/g, "\\$&")}"`));
+  // The viewer's own picture still comes from ViewerProfile, never this store.
+  const ownHtml = renderToStaticMarkup(
+    createElement(
+      ViewerProfile.Provider,
+      { value: { principal: "user:authsu:ada", picture: null } },
+      createElement(Avatar, {
+        author: { principal: "user:authsu:ada", displayName: "Ada Lovelace", driver: "Browser" },
+      }),
+    ),
+  );
+  assert.doesNotMatch(ownHtml, /<img/);
+});
+
+test("a verified agent's avatar renders its live picture (profile-names.ts), keyed by owner and actor id", () => {
+  const url = "https://auth.susu.dev/picture/sprite?variant=robot";
+  setLiveProfile(`agent:${kyle.principal}:agent-7`, { name: "Release Agent", picture: url });
+  const html = render({
+    ...kyle,
+    driver: "Agent",
+    actor: { id: "agent-7" },
+  });
+  assert.match(html, new RegExp(`src="${url.replace(/[.?]/g, "\\$&")}"`));
+  // A different actor id for the same owner gets nothing.
+  const other = render({ ...kyle, driver: "Agent", actor: { id: "agent-8" } });
+  assert.doesNotMatch(other, /<img/);
 });
 
 test("a custom agent persona icon renders inside the colored agent avatar with driver/model badge fallback", () => {
@@ -214,7 +259,9 @@ test("a registered agent avatar takes precedence over persona icons and driver m
   assert.doesNotMatch(external, /evil\.example/);
   assert.match(external, /agent-icon-bot/);
 
-  // Verified actors ignore registered agent avatars.
+  // Verified actors ignore registered agent avatars: their picture, if any,
+  // comes from the live profile store instead (profile-names.ts), and none
+  // is set here.
   const actor = renderWithPictures({
     ...kyle,
     driver: "Agent",
@@ -222,4 +269,5 @@ test("a registered agent avatar takes precedence over persona icons and driver m
     agent: { name: "Voice Scribe" },
   });
   assert.doesNotMatch(actor, /agent-avatars/);
+  assert.doesNotMatch(actor, /<img/);
 });
