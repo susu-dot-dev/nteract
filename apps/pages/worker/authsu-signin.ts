@@ -51,6 +51,7 @@ import {
 } from "@nteract/session";
 import { recordAuthsuProfilePicture } from "./authsu-profile-pictures.ts";
 import { browserSessionOptions } from "./browser-account.ts";
+import { insertUserProfileIfAbsent } from "./principal-profiles-store.ts";
 import { recordOidcEvent } from "./auth-events.ts";
 import { migrateSchema } from "./catalog-index.ts";
 import { isolateSetup } from "./isolate-setup.ts";
@@ -620,6 +621,17 @@ async function completeLogin(
       await storeGrant(env, config, grant.identity.principal, grant.subject, tokens, sentAt);
     } catch {
       return finish(signInFailed(503, "grant_unrecorded", returnTo));
+    }
+    // A verified sign-in initializes a missing profile, but never replaces a
+    // profile already recorded by the provider's change feed.
+    try {
+      await insertUserProfileIfAbsent(db, {
+        principal: grant.identity.principal,
+        displayName: grant.identity.metadata.displayName ?? null,
+        pictureUrl: grant.identity.metadata.avatarUrl ?? null,
+      });
+    } catch {
+      return finish(signInFailed(503, "profile_unrecorded", returnTo));
     }
     const pictureDb = db as unknown as import("./catalog-index.ts").D1Database;
     await rememberPicture(pictureDb, config.issuer, grant.identity, grant.issuedAt, sentAt);

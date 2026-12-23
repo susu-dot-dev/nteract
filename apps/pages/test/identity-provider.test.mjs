@@ -19,7 +19,12 @@ import {
   saveKeyCommand,
   setupPrompt,
 } from "../agent-client-setup.ts";
-import { companyDomainValid, identityProvider } from "../identity-provider.ts";
+import {
+  companyDomainValid,
+  IDENTITY_PROVIDER,
+  identityProvider,
+  isIdentityProviderId,
+} from "../identity-provider.ts";
 import { credentialRequired } from "../worker/auth.ts";
 import { authsuSignIn } from "../worker/authsu-config.ts";
 import { companyViewDomains } from "../worker/domain-access.ts";
@@ -36,6 +41,23 @@ const staging = {
   NOTEBOOK_CLOUD_ANACONDA_API_KEY_USERINFO_URL:
     "https://auth.stage.anaconda.com/api/auth/sessions/whoami",
 };
+
+test("provider IDs are shared with deployment selection and reject namespace strings", () => {
+  const cases = [
+    [{ PAGES_AUTHSU_URL: "https://auth.example" }, IDENTITY_PROVIDER.AUTHSU],
+    [kilo, IDENTITY_PROVIDER.KILO],
+    [{ PAGES_TAILSCALE_LOGINS: "person@example.com" }, IDENTITY_PROVIDER.TAILSCALE],
+    [{ NOTEBOOK_CLOUD_OIDC_ISSUER: "https://oidc.example" }, IDENTITY_PROVIDER.OIDC],
+    [production, IDENTITY_PROVIDER.ANACONDA],
+  ];
+  for (const [env, id] of cases) {
+    assert.equal(identityProvider(env).id, id);
+    assert.equal(isIdentityProviderId(id), true);
+  }
+  for (const value of ["user:authsu", "unknown", "", null, undefined]) {
+    assert.equal(isIdentityProviderId(value), false);
+  }
+});
 
 test("the authsu resource is the Pages origin, and no other value is accepted", () => {
   const config = (resource) =>

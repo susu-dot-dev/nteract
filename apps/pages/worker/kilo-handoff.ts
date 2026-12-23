@@ -37,6 +37,7 @@ import {
   secretHash,
   ServerSessionGrantRejected,
 } from "@nteract/session";
+import { IDENTITY_PROVIDER } from "../identity-provider.ts";
 import { browserSessionOptions, initializeSignInProfiles } from "./browser-account.ts";
 import { recordOidcEvent } from "./auth-events.ts";
 import { migrateSchema } from "./catalog-index.ts";
@@ -375,7 +376,7 @@ async function completeHandoff(
           pictureUrl: account.imageUrl,
         },
         organizations: account.organizations.map((organization) => ({
-          namespace: config.namespace,
+          provider: IDENTITY_PROVIDER.KILO,
           organizationId: organization.id,
           displayName: organization.name,
         })),

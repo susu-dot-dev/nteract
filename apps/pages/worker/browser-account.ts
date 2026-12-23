@@ -4,7 +4,11 @@ import {
   serverOidcSessionStatus,
 } from "@nteract/session";
 import { type AccountLink, accountLinks } from "../shared/account-links.ts";
-import { identityProvider } from "../identity-provider.ts";
+import {
+  IDENTITY_PROVIDER,
+  identityProvider,
+  type IdentityProviderId,
+} from "../identity-provider.ts";
 import { authsuIssuer } from "./authsu-config.ts";
 import { recordOidcEvent } from "./auth-events.ts";
 import {
@@ -30,7 +34,7 @@ export type ObservedUserProfile = {
   pictureUrl?: unknown;
 };
 export type ObservedOrganizationProfile = {
-  namespace: string;
+  provider: IdentityProviderId;
   organizationId: string;
   displayName?: string | null;
   pictureUrl?: unknown;
@@ -86,12 +90,12 @@ export async function initializeSignInProfiles(
 
   const organizations: Array<OrganizationProfileKey & ProfilePatch> = [];
   for (const entry of observation.organizations ?? []) {
-    if (!entry.namespace || !entry.organizationId) continue;
+    if (!entry.provider || !entry.organizationId) continue;
     const displayName = nonEmptyName(entry.displayName);
     const pictureUrl = httpsProfilePicture(entry.pictureUrl);
     if (!displayName && !pictureUrl) continue;
     organizations.push({
-      namespace: entry.namespace,
+      provider: entry.provider,
       organizationId: entry.organizationId,
       ...(displayName && { displayName }),
       ...(pictureUrl && { pictureUrl }),
@@ -172,7 +176,7 @@ export function browserSessionOptions(env: PagesEnv): {
     onAuthEvent: recordOidcEvent,
     retainAccountEmail: true,
     pictureOrigin: authsuIssuer(env) as string | null,
-    allowHttpsPicture: identityProvider(env).id === "kilo",
+    allowHttpsPicture: identityProvider(env).id === IDENTITY_PROVIDER.KILO,
   };
 }
 

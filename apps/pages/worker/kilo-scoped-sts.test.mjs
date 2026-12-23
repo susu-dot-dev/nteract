@@ -7,6 +7,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { SERVER_SESSION_COOKIE } from "@nteract/session";
+import { IDENTITY_PROVIDER } from "../identity-provider.ts";
 import { startLocalKiloHandoff } from "../scripts/fixtures/local-kilo-handoff.mjs";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import { authenticate } from "./auth.ts";
@@ -150,7 +151,10 @@ test("a deployment without the Kilo exchange secret serves health, signs in, exc
   assert.ok(signedIn.enter.searchParams.get("challenge"));
   assert.equal(kilo.exchanges()[0].authorization, `Bearer ${SERVICE_TOKENS[EXCHANGE_SCOPE]}`);
   assert.equal((await getUserProfile(env.DB, "user:kilo:scoped-person")).displayName, person.name);
-  assert.equal((await getOrganizationProfile(env.DB, "user:kilo", org.id)).displayName, org.name);
+  assert.equal(
+    (await getOrganizationProfile(env.DB, IDENTITY_PROVIDER.KILO, org.id)).displayName,
+    org.name,
+  );
 
   const found = await call("/api/organization-members", {
     method: "POST",

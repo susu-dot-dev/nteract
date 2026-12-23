@@ -7,6 +7,7 @@ import {
   SERVER_SESSION_COOKIE,
   ServerSessionGrantRejected,
 } from "@nteract/session";
+import { IDENTITY_PROVIDER } from "../identity-provider.ts";
 import { startLocalKiloHandoff } from "../scripts/fixtures/local-kilo-handoff.mjs";
 import { authenticate } from "./auth.ts";
 import worker from "./index.ts";
@@ -280,9 +281,11 @@ test("Kilo sign-in initializes profiles once and preserves existing rows", async
     const started = await begin(env);
     const response = await callback(env, await throughKilo(started.enter), started.cookie);
     assert.equal(response.status, 303);
-    assert.ok(await sessionOf(env, response));
+    const session = await sessionOf(env, response);
+    assert.ok(session);
+    return session;
   };
-  await signInWith({
+  const session = await signInWith({
     ...user,
     imageUrl: picture,
     organizations: [
@@ -291,6 +294,7 @@ test("Kilo sign-in initializes profiles once and preserves existing rows", async
       { id: "org-email", name: "private@example.test" },
     ],
   });
+  assert.equal(session.principal, principal);
   assert.deepEqual(await getUserProfile(env.DB, principal), {
     principal,
     displayName: user.name,
@@ -298,16 +302,22 @@ test("Kilo sign-in initializes profiles once and preserves existing rows", async
     removed: false,
   });
   assert.equal(
-    (await getOrganizationProfile(env.DB, "user:kilo-custom", "org-one")).displayName,
+    env.DB.sqlite
+      .prepare("SELECT provider FROM pages_organizations WHERE organization_id = ?")
+      .get("org-one").provider,
+    IDENTITY_PROVIDER.KILO,
+  );
+  assert.equal(
+    (await getOrganizationProfile(env.DB, IDENTITY_PROVIDER.KILO, "org-one")).displayName,
     "One",
   );
-  assert.equal(await getOrganizationProfile(env.DB, "user:kilo-custom", "org-fallback"), null);
+  assert.equal(await getOrganizationProfile(env.DB, IDENTITY_PROVIDER.KILO, "org-fallback"), null);
   assert.equal(
-    (await getOrganizationProfile(env.DB, "user:kilo-custom", "org-email")).displayName,
+    (await getOrganizationProfile(env.DB, IDENTITY_PROVIDER.KILO, "org-email")).displayName,
     "private@example.test",
   );
   await updateUserProfile(env.DB, principal, { removed: true });
-  await updateOrganizationProfile(env.DB, "user:kilo-custom", "org-one", { removed: true });
+  await updateOrganizationProfile(env.DB, IDENTITY_PROVIDER.KILO, "org-one", { removed: true });
 
   await signInWith({
     ...user,
@@ -319,10 +329,13 @@ test("Kilo sign-in initializes profiles once and preserves existing rows", async
   assert.equal((await getUserProfile(env.DB, principal)).pictureUrl, picture);
   assert.equal((await getUserProfile(env.DB, principal)).removed, true);
   assert.equal(
-    (await getOrganizationProfile(env.DB, "user:kilo-custom", "org-one")).displayName,
+    (await getOrganizationProfile(env.DB, IDENTITY_PROVIDER.KILO, "org-one")).displayName,
     "One",
   );
-  assert.equal((await getOrganizationProfile(env.DB, "user:kilo-custom", "org-one")).removed, true);
+  assert.equal(
+    (await getOrganizationProfile(env.DB, IDENTITY_PROVIDER.KILO, "org-one")).removed,
+    true,
+  );
 
   await signInWith({ ...user, name: null });
   assert.equal((await getUserProfile(env.DB, principal)).pictureUrl, picture);
@@ -330,7 +343,7 @@ test("Kilo sign-in initializes profiles once and preserves existing rows", async
   assert.equal((await getUserProfile(env.DB, principal)).pictureUrl, picture);
   await signInWith({ id: "unnamed", name: null, organizations: [{ id: "no-name-org" }] });
   assert.equal(await getUserProfile(env.DB, "user:kilo-custom:unnamed"), null);
-  assert.equal(await getOrganizationProfile(env.DB, "user:kilo-custom", "no-name-org"), null);
+  assert.equal(await getOrganizationProfile(env.DB, IDENTITY_PROVIDER.KILO, "no-name-org"), null);
   await signInWith({ id: "unnamed", name: null, imageUrl: "http://avatars.example/unsafe" });
   assert.equal(await getUserProfile(env.DB, "user:kilo-custom:unnamed"), null);
   await signInWith({
@@ -341,7 +354,7 @@ test("Kilo sign-in initializes profiles once and preserves existing rows", async
   });
   assert.equal((await getUserProfile(env.DB, "user:kilo-custom:unnamed")).pictureUrl, picture);
   assert.equal(
-    (await getOrganizationProfile(env.DB, "user:kilo-custom", "no-name-org")).displayName,
+    (await getOrganizationProfile(env.DB, IDENTITY_PROVIDER.KILO, "no-name-org")).displayName,
     "Named Later",
   );
   await signInWith({ id: "email-name", name: "private@example.test" });
@@ -380,7 +393,7 @@ test("Kilo sign-in initializes user and multiple organizations in one D1 batch",
   );
   assert.equal((await getUserProfile(env.DB, "user:kilo:person%3Aone")).displayName, user.name);
   assert.equal(
-    (await getOrganizationProfile(env.DB, "user:kilo", "org-11")).displayName,
+    (await getOrganizationProfile(env.DB, IDENTITY_PROVIDER.KILO, "org-11")).displayName,
     "Organization 11",
   );
 });
@@ -398,7 +411,7 @@ test("a Kilo profile write failure aborts browser sign-in with 503 and creates n
   const response = await callback(env, await throughKilo(started.enter), started.cookie);
   assert.equal(response.status, 503);
   assert.equal(response.headers.get("set-cookie"), null);
-  assert.equal(await getOrganizationProfile(env.DB, "user:kilo", "org-one"), null);
+  assert.equal(await getOrganizationProfile(env.DB, IDENTITY_PROVIDER.KILO, "org-one"), null);
   assert.equal(await getUserProfile(env.DB, "user:kilo:person%3Aone"), null);
 });
 

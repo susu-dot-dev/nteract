@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import { test } from "node:test";
 import * as A from "@automerge/automerge";
 import { createAuthFixture } from "../auth-fixtures.mjs";
+import { IDENTITY_PROVIDER } from "../identity-provider.ts";
 import { MEMBER_FORMATS } from "../model/document-types.ts";
 import { createPageData, initializePage } from "../model/page.ts";
 import { startLocalKiloHandoff } from "../scripts/fixtures/local-kilo-handoff.mjs";
@@ -376,7 +377,7 @@ test("Kilo token exchanges and leased replays do not create or update profiles",
     removed: true,
   });
   await upsertOrganizationProfile(env.DB, {
-    namespace: "user:kilo-custom",
+    provider: IDENTITY_PROVIDER.KILO,
     organizationId: "org-token",
     displayName: "Existing organization",
     removed: true,
@@ -417,16 +418,16 @@ test("Kilo token exchanges and leased replays do not create or update profiles",
     removed: true,
   });
   assert.equal(
-    (await getOrganizationProfile(env.DB, "user:kilo-custom", "org-token")).displayName,
+    (await getOrganizationProfile(env.DB, IDENTITY_PROVIDER.KILO, "org-token")).displayName,
     "Existing organization",
   );
   assert.equal(
-    (await getOrganizationProfile(env.DB, "user:kilo-custom", "org-token")).removed,
+    (await getOrganizationProfile(env.DB, IDENTITY_PROVIDER.KILO, "org-token")).removed,
     true,
   );
-  assert.equal(await getOrganizationProfile(env.DB, "user:kilo-custom", "org-fallback"), null);
+  assert.equal(await getOrganizationProfile(env.DB, IDENTITY_PROVIDER.KILO, "org-fallback"), null);
   assert.equal(await getUserProfile(env.DB, "user:kilo-custom:new-user"), null);
-  assert.equal(await getOrganizationProfile(env.DB, "user:kilo-custom", "new-org"), null);
+  assert.equal(await getOrganizationProfile(env.DB, IDENTITY_PROVIDER.KILO, "new-org"), null);
   assert.equal(kilo.exchanges().length, 3);
 });
 

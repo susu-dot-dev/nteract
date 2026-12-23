@@ -36,6 +36,7 @@ import { memberSearchAvailable, searchOrganizationMembers } from "./organization
 import { handleOAuth } from "./oauth.ts";
 import { authenticate } from "./auth.ts";
 import { authsuProfilePictures } from "./authsu-profile-pictures.ts";
+import { getUserProfile, upsertUserProfile } from "./principal-profiles-store.ts";
 import {
   AUTHSU_GRANT_CREDENTIAL,
   AUTHSU_ORGANIZATION_NAME,
@@ -221,6 +222,8 @@ test("the authorize request asks for what authsu's contract takes", async (t) =>
 
 test("a sign-in that starts and ends in one browser makes a session for the person", async (t) => {
   const f = await fixture(t);
+  const picture = `${f.authsu.origin}/api/pictures/one`;
+  f.authsu.claims((claims) => ({ ...claims, picture }));
   const started = await begin(f, { returnTo: "/p/abc?view=1#top" });
   const address = await throughAuthsu(started.authorize);
   const response = await callback(f, address, started.cookie);
@@ -230,6 +233,12 @@ test("a sign-in that starts and ends in one browser makes a session for the pers
   const session = await sessionOf(f, response);
   assert.equal(session.principal, `user:authsu:${encodeURIComponent(person.id)}`);
   assert.equal(session.displayName, "Ada");
+  assert.deepEqual(await getUserProfile(f.env.DB, session.principal), {
+    principal: session.principal,
+    displayName: "Ada",
+    pictureUrl: picture,
+    removed: false,
+  });
   assert.deepEqual(rows(f.env), []);
   assert.equal(
     setCookie(response, started.cookie.split("=")[0]),
@@ -242,6 +251,60 @@ test("a sign-in that starts and ends in one browser makes a session for the pers
   assert.equal(stored.includes(person.email), false);
   assert.equal(stored.includes("susu_at_"), false);
   assert.equal(stored.includes("susu_rt_"), false);
+});
+
+test("authsu sign-in does not replace an existing profile or removed marker", async (t) => {
+  const f = await fixture(t);
+  const principal = `user:authsu:${person.id}`;
+  for (const removed of [false, true]) {
+    const expected = {
+      principal,
+      displayName: "Queue name",
+      pictureUrl: "https://auth.example/queue-picture",
+      removed,
+    };
+    await upsertUserProfile(f.env.DB, expected);
+    const started = await begin(f);
+    const response = await callback(f, await throughAuthsu(started.authorize), started.cookie);
+    assert.equal(response.status, 303);
+    assert.deepEqual(await getUserProfile(f.env.DB, principal), expected);
+  }
+});
+
+test("authsu sign-in records absent profile fields without inventing a name", async (t) => {
+  const f = await fixture(t);
+  f.authsu.claims((claims) => ({ ...claims, name: undefined, picture: undefined }));
+  const started = await begin(f);
+  const response = await callback(f, await throughAuthsu(started.authorize), started.cookie);
+  assert.equal(response.status, 303);
+  const principal = `user:authsu:${person.id}`;
+  assert.deepEqual(await getUserProfile(f.env.DB, principal), {
+    principal,
+    displayName: null,
+    pictureUrl: null,
+    removed: false,
+  });
+});
+
+test("authsu sign-in fails without a session when profile initialization fails", async (t) => {
+  const f = await fixture(t);
+  const started = await begin(f);
+  const address = await throughAuthsu(started.authorize);
+  const prepare = f.env.DB.prepare.bind(f.env.DB);
+  const mock = t.mock.method(f.env.DB, "prepare", (sql) => {
+    if (sql.startsWith("INSERT INTO pages_users ")) throw new Error("profile write failed");
+    return prepare(sql);
+  });
+  const failed = await callback(f, address, started.cookie);
+  assert.equal(failed.status, 503);
+  assert.equal(setCookie(failed, SERVER_SESSION_COOKIE), undefined);
+  assert.equal(reasons(f.lines).at(-1).reason, "profile_unrecorded");
+  mock.mock.restore();
+
+  const retry = await begin(f);
+  const done = await callback(f, await throughAuthsu(retry.authorize), retry.cookie);
+  assert.equal(done.status, 303);
+  assert.equal((await getUserProfile(f.env.DB, `user:authsu:${person.id}`)).displayName, "Ada");
 });
 
 test("an address authsu reports is never treated as verified", async (t) => {
@@ -586,6 +649,7 @@ test("an ID token that fails any check signs nobody in", async (t) => {
     );
   });
   assert.equal((await callback(f, address, started.cookie)).status, 403);
+  assert.equal(await getUserProfile(f.env.DB, `user:authsu:${person.id}`), null);
 });
 
 test("the session renews from the person's grant, whose refresh token rotates once only", async (t) => {

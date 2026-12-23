@@ -155,6 +155,7 @@ export interface PagesEnv {
   PAGES_DB?: PagesD1Database;
   PAGES_BUCKET?: PagesR2Bucket;
   PAGES_IMAGES?: PagesR2Bucket;
+  PAGES_AUTHSU_ADMIN_API_KEY?: string;
   PAGE?: PagesDurableObjectNamespace;
   CATALOG?: PagesDurableObjectNamespace;
   SPACE?: PagesDurableObjectNamespace;

@@ -43,6 +43,8 @@ import {
 import { sessionKeysFailure } from "./session-keys.ts";
 import { PagesSecretsError, withPagesSecrets } from "./sts-secrets.ts";
 import type { BundleBinding } from "./sts-secrets.ts";
+import { handleAuthsuSyncQueue } from "./authsu-sync-queue.ts";
+import type { AuthsuQueueBatch } from "./authsu-sync-queue.ts";
 import {
   authsuConfigFailure,
   clientProvenanceDisabled,
@@ -1454,6 +1456,9 @@ export default {
     const secured = await withPagesSecrets(env);
     assertSessionKeyring(secured);
     await runScheduled(controller, secured);
+  },
+  async queue(batch: AuthsuQueueBatch, env: GatewayEnv, ctx?: Context) {
+    await handleAuthsuSyncQueue(batch, env, undefined, ctx);
   },
 };
 

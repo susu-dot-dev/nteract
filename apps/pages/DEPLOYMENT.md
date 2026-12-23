@@ -1037,6 +1037,19 @@ they were issued for (the Pages app, or authsu's own API) and are not accepted
 by the Pages MCP endpoint. Agents connect with the OAuth credentials Pages
 issues.
 
+#### authsu profile sync
+
+The Pages Worker can consume authsu's profile-change queue. Set the Worker
+secret `PAGES_AUTHSU_ADMIN_API_KEY` to an unsandboxed platform administrator
+key with `user:read`, `agent:read`, and `org:read` scopes. This is separate
+from the client secret used for directory token exchange. Pages uses it to read
+the current subject after receiving a signed change notification.
+
+The operator must attach the authsu queue to the Pages Worker and configure a
+dead-letter queue. Set the secret before attaching the consumer: failed
+messages are retried and, without a dead-letter queue, Cloudflare discards them
+after the retry limit. The Worker does not create the key or attach the queue.
+
 #### authsu directory token exchange
 
 Searching an authsu organization for people to share with needs a credential

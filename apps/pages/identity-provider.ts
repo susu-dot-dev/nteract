@@ -27,6 +27,22 @@
 import type { IdentityEnvironment } from "@nteract/session";
 import type { PagesEnv } from "./types/pages.d.ts";
 
+/** Identity providers supported by Pages deployments. */
+export const IDENTITY_PROVIDER = Object.freeze({
+  AUTHSU: "authsu",
+  KILO: "kilo",
+  TAILSCALE: "tailscale",
+  OIDC: "oidc",
+  ANACONDA: "anaconda",
+} as const);
+export type IdentityProviderId = (typeof IDENTITY_PROVIDER)[keyof typeof IDENTITY_PROVIDER];
+
+const IDENTITY_PROVIDER_IDS: ReadonlySet<string> = new Set(Object.values(IDENTITY_PROVIDER));
+
+export function isIdentityProviderId(value: unknown): value is IdentityProviderId {
+  return typeof value === "string" && IDENTITY_PROVIDER_IDS.has(value);
+}
+
 export type IdentityProviderEnvironment = PagesEnv &
   Pick<
     IdentityEnvironment,
@@ -131,7 +147,7 @@ function reviewedDomains(domains: readonly string[]) {
 const ANACONDA_COMPANY_DOMAINS = reviewedDomains(["anaconda.com"]);
 
 const KILO = Object.freeze({
-  id: "kilo",
+  id: IDENTITY_PROVIDER.KILO,
   /** What people call the provider, in running text. */
   label: "Kilo",
   /** Whether browser sign-in uses the shared server OIDC flow instead of a dedicated adapter. */
@@ -153,7 +169,7 @@ const KILO = Object.freeze({
 });
 
 const AUTHSU = Object.freeze({
-  id: "authsu",
+  id: IDENTITY_PROVIDER.AUTHSU,
   /** What people call the provider, in running text. */
   label: "authsu",
   accountLabel: "Pages",
@@ -172,7 +188,7 @@ const AUTHSU = Object.freeze({
 });
 
 const TAILSCALE = Object.freeze({
-  id: "tailscale",
+  id: IDENTITY_PROVIDER.TAILSCALE,
   /** What people call the provider, in running text. */
   label: "Tailscale",
   serverOidcSignIn: false,
@@ -191,7 +207,7 @@ const TAILSCALE = Object.freeze({
 // An OIDC sign-in proves an account. A verified address is optional, and
 // organization membership and API keys need a separate source of evidence.
 const OIDC = Object.freeze({
-  id: "oidc",
+  id: IDENTITY_PROVIDER.OIDC,
   label: "the configured identity provider",
   accountLabel: "Pages",
   serverOidcSignIn: true,
@@ -229,7 +245,7 @@ export function identityProvider(env?: IdentityProviderEnvironment | null): Iden
 export function authsuIssuesAgentOAuth(env: IdentityProviderEnvironment): boolean {
   const mode =
     typeof env.PAGES_AUTHSU_OAUTH_MODE === "string" ? env.PAGES_AUTHSU_OAUTH_MODE.trim() : "";
-  return mode !== "pages" && identityProvider(env).id === "authsu";
+  return mode !== "pages" && identityProvider(env).id === IDENTITY_PROVIDER.AUTHSU;
 }
 
 function anacondaProvider(env: IdentityProviderEnvironment) {
@@ -239,7 +255,7 @@ function anacondaProvider(env: IdentityProviderEnvironment) {
     ? "https://anaconda.com/app/profile/api-keys"
     : null;
   return {
-    id: "anaconda" as const,
+    id: IDENTITY_PROVIDER.ANACONDA,
     /** What people call the provider, in running text. */
     label: "Anaconda",
     serverOidcSignIn: true,
