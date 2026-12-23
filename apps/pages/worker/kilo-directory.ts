@@ -28,9 +28,8 @@
  * `invalid_client`, 401 `invalid_proof`, 403 `not_a_member`. 429 is its rate
  * limit, and 503 means its rate-limit rules don't exist yet.
  *
- * Kilo never sends an address, and Pages refuses one anyway: an entry whose
- * name is empty or holds an `@` is dropped, as is an entry without a usable
- * id. `image_url` is kept only as an `https:` URL.
+ * An entry with an empty name or without a usable id is dropped. `image_url`
+ * is kept only as an `https:` URL.
  *
  * The module holds no state and logs nothing. Error messages are fixed text,
  * so the proof, the secret, a query or a name can't reach a log through
@@ -102,9 +101,9 @@ async function readJson(response: Response): Promise<Record<string, unknown> | n
 
 /**
  * Kilo's `members`, as `[{ id, name, imageUrl }]` in Kilo's order and at
- * most `MAX_MEMBERS`. An entry Pages can't show, or one that could show an
- * address, is dropped; a repeated id keeps its first entry. Anything but an
- * array is a protocol error, since Kilo answers `[]` for nobody.
+ * most `MAX_MEMBERS`. An entry Pages can't show is dropped; a repeated id
+ * keeps its first entry. Anything but an array is a protocol error, since Kilo
+ * answers `[]` for nobody.
  */
 export function kiloMembers(value: unknown): DirectoryMember[] {
   if (!Array.isArray(value)) throw new DirectoryProtocolError();
@@ -123,7 +122,7 @@ export function kiloMembers(value: unknown): DirectoryMember[] {
     )
       continue;
     const name = typeof record?.name === "string" ? record.name.trim() : "";
-    if (!name || name.length > MAX_NAME_LENGTH || /[@＠]/u.test(name)) continue;
+    if (!name || name.length > MAX_NAME_LENGTH) continue;
     members.set(id, { id, name, imageUrl: validProfilePictureUrl(record?.image_url) });
   }
   return [...members.values()];

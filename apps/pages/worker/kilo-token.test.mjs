@@ -15,6 +15,12 @@ import { receiptKey } from "./operation-journal.ts";
 import { plainStub } from "./plain-stub.mjs";
 import { DocumentPolicy } from "./policy.ts";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
+import {
+  getOrganizationProfile,
+  getUserProfile,
+  upsertOrganizationProfile,
+  upsertUserProfile,
+} from "./principal-profiles-store.ts";
 
 const origin = "https://pages.invalid";
 const audience = "pages-test";
@@ -352,6 +358,76 @@ test("a token names the person the browser sign-in names", async (t) => {
     { authorization: `Bearer ${secret}`, fields: ["audience", "token"], audience, token },
   ]);
   assert.deepEqual(outbound, [`${kilo.origin}/api/pages-auth/exchange`]);
+});
+
+test("Kilo token exchanges and leased replays do not create or update profiles", async (t) => {
+  const { env, kilo } = await fixture(t, { PAGES_KILO_PRINCIPAL_NAMESPACE: "user:kilo-custom" });
+  const holder = {
+    ...person(),
+    verifiedEmail: "private@example.test",
+    imageUrl: "https://avatars.example/person.png",
+    organizations: [{ id: "org-token", name: "Token Guild" }, { id: "org-fallback" }],
+  };
+  const principal = `user:kilo-custom:${encodeURIComponent(holder.id)}`;
+  await upsertUserProfile(env.DB, {
+    principal,
+    displayName: "Existing profile",
+    pictureUrl: "https://avatars.example/existing.png",
+    removed: true,
+  });
+  await upsertOrganizationProfile(env.DB, {
+    namespace: "user:kilo-custom",
+    organizationId: "org-token",
+    displayName: "Existing organization",
+    removed: true,
+  });
+  const prepare = env.DB.prepare.bind(env.DB);
+  let profileWrites = 0;
+  t.mock.method(env.DB, "prepare", (sql) => {
+    if (/\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+pages_(?:users|organizations)\b/i.test(sql))
+      profileWrites++;
+    return prepare(sql);
+  });
+
+  const token = kilo.mintToken(holder, { audience });
+  assert.equal((await authenticate(request(token), env)).principal, principal);
+  await authenticate(request(token), env);
+  const newer = kilo.mintToken(
+    {
+      ...holder,
+      name: "Provider rename",
+      imageUrl: null,
+      organizations: [{ id: "org-token", name: "New name" }],
+    },
+    { audience, claims: unique() },
+  );
+  await authenticate(request(newer), env);
+  const newHolder = {
+    ...holder,
+    id: "new-user",
+    organizations: [{ id: "new-org", name: "New organization" }],
+  };
+  const newToken = kilo.mintToken(newHolder, { audience, claims: unique() });
+  assert.equal((await authenticate(request(newToken), env)).principal, "user:kilo-custom:new-user");
+  assert.equal(profileWrites, 0);
+  assert.deepEqual(await getUserProfile(env.DB, principal), {
+    principal,
+    displayName: "Existing profile",
+    pictureUrl: "https://avatars.example/existing.png",
+    removed: true,
+  });
+  assert.equal(
+    (await getOrganizationProfile(env.DB, "user:kilo-custom", "org-token")).displayName,
+    "Existing organization",
+  );
+  assert.equal(
+    (await getOrganizationProfile(env.DB, "user:kilo-custom", "org-token")).removed,
+    true,
+  );
+  assert.equal(await getOrganizationProfile(env.DB, "user:kilo-custom", "org-fallback"), null);
+  assert.equal(await getUserProfile(env.DB, "user:kilo-custom:new-user"), null);
+  assert.equal(await getOrganizationProfile(env.DB, "user:kilo-custom", "new-org"), null);
+  assert.equal(kilo.exchanges().length, 3);
 });
 
 test("a token reaches the tool routes and nothing else, and is refused before Kilo is asked", async (t) => {

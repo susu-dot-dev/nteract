@@ -10,7 +10,11 @@ import {
 import { authenticate } from "./auth.ts";
 import { browserSessionProvider, handleProviderSignIn } from "./custom-providers.ts";
 import worker from "./index.ts";
-import { getUser, readyPrincipalProfiles, updateUser } from "./principal-profiles-store.ts";
+import {
+  getUserProfile,
+  readyPrincipalProfiles,
+  updateUserProfile,
+} from "./principal-profiles-store.ts";
 import { decodeEncodedWords, tailscaleSignIn } from "./tailscale-config.ts";
 import { handleTailscaleSignIn, tailscaleSessionProvider } from "./tailscale-signin.ts";
 
@@ -117,25 +121,28 @@ test("a request through Serve from a listed login signs in as that login, with i
   assert.equal(identity.credentialKind, "oidc");
 });
 
-test("Tailscale records names on sign-in and renewal without overwriting other profile fields", async (t) => {
+test("Tailscale initializes a profile once and preserves later changes", async (t) => {
   const { env } = fixture(t);
   const principal = "user:tailscale:person%40example.test";
   await signIn(env, person, { name: "First Name" });
-  assert.deepEqual(await getUser(env.DB, principal), {
+  assert.deepEqual(await getUserProfile(env.DB, principal), {
     principal,
     displayName: "First Name",
     pictureUrl: null,
     removed: false,
   });
-  await updateUser(env.DB, principal, { pictureUrl: "https://example.test/photo", removed: true });
+  await updateUserProfile(env.DB, principal, {
+    pictureUrl: "https://example.test/photo",
+    removed: true,
+  });
 
   await tailscaleSessionProvider(env, request("/", { login: person, name: "New Name" })).refresh({
     kind: "tailscale",
     login: person,
   });
-  assert.deepEqual(await getUser(env.DB, principal), {
+  assert.deepEqual(await getUserProfile(env.DB, principal), {
     principal,
-    displayName: "New Name",
+    displayName: "First Name",
     pictureUrl: "https://example.test/photo",
     removed: true,
   });
@@ -146,20 +153,25 @@ test("Tailscale records names on sign-in and renewal without overwriting other p
     env,
     request("/", { login: person, name: "=?utf-8?q?=C3?=" }),
   ).refresh({ kind: "tailscale", login: person });
-  assert.equal((await getUser(env.DB, principal)).displayName, "New Name");
+  assert.equal((await getUserProfile(env.DB, principal)).displayName, "First Name");
 });
 
 test("Tailscale does not store login fallbacks or refused requesters as profile names", async (t) => {
   const { env } = fixture(t);
   const principal = "user:tailscale:person%40example.test";
   await signIn(env, person);
-  assert.equal((await getUser(env.DB, principal)).displayName, null);
+  assert.equal(await getUserProfile(env.DB, principal), null);
+  await tailscaleSessionProvider(env, request("/", { login: person, name: "Person" })).refresh({
+    kind: "tailscale",
+    login: person,
+  });
+  assert.equal((await getUserProfile(env.DB, principal)).displayName, "Person");
 
   await handleTailscaleSignIn(
     request("/api/auth/login", { login: "stranger@example.test", name: "Stranger" }),
     env,
   );
-  assert.equal(await getUser(env.DB, "user:tailscale:stranger%40example.test"), null);
+  assert.equal(await getUserProfile(env.DB, "user:tailscale:stranger%40example.test"), null);
   await assert.rejects(
     tailscaleSessionProvider(env, request("/", { login: relative, name: "Other" })).refresh({
       kind: "tailscale",
@@ -167,10 +179,10 @@ test("Tailscale does not store login fallbacks or refused requesters as profile 
     }),
     ServerSessionGrantRejected,
   );
-  assert.equal(await getUser(env.DB, "user:tailscale:relative%40example.test"), null);
+  assert.equal(await getUserProfile(env.DB, "user:tailscale:relative%40example.test"), null);
 });
 
-test("a profile write failure does not prevent a Tailscale sign-in or renewal", async (t) => {
+test("a profile write failure aborts Tailscale sign-in without creating a session and fails renewal", async (t) => {
   const { env } = fixture(t);
   await readyPrincipalProfiles(env.DB);
   const prepare = env.DB.prepare.bind(env.DB);
@@ -178,15 +190,21 @@ test("a profile write failure does not prevent a Tailscale sign-in or renewal", 
     if (sql.startsWith("INSERT INTO pages_users")) throw new Error("profile store unavailable");
     return prepare(sql);
   });
-  const warnings = [];
-  t.mock.method(console, "warn", (message) => warnings.push(message));
-  await signIn(env, person, { name: "Person" });
-  const grant = await tailscaleSessionProvider(
-    env,
-    request("/", { login: person, name: "Person" }),
-  ).refresh({ kind: "tailscale", login: person });
-  assert.equal(grant.identity.principal, "user:tailscale:person%40example.test");
-  assert.equal(warnings.length, 2);
+  await assert.rejects(() => signIn(env, person, { name: "Person" }), /profile store unavailable/);
+  assert.equal(
+    env.DB.sqlite
+      .prepare("SELECT name FROM sqlite_master WHERE name = 'oidc_server_sessions'")
+      .get(),
+    undefined,
+  );
+  await assert.rejects(
+    () =>
+      tailscaleSessionProvider(env, request("/", { login: person, name: "Person" })).refresh({
+        kind: "tailscale",
+        login: person,
+      }),
+    /profile store unavailable/,
+  );
 });
 
 test("a name Tailscale sends Q-encoded is decoded, and a login with no address carries no proof", async (t) => {

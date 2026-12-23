@@ -2,7 +2,8 @@
  *
  * A person who shares a Page or a Project types part of a name; Pages asks
  * the deployment's organization directory (organization-directory.ts) for
- * that organization's members and shows names and avatars, never an address.
+ * that organization's members and shows provider-supplied names and avatars,
+ * without a separate email field.
  * Granting a pick asks the directory again by id
  * (`resolveOrganizationMember`), and the grant names the account the
  * directory confirms, with the name it sent. Nothing the browser sends about

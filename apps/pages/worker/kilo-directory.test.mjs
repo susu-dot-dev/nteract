@@ -1,0 +1,105 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { sqliteD1 } from "../test/sqlite-d1.mjs";
+import { kiloDirectory } from "./kilo-directory.ts";
+import { DirectoryProtocolError } from "./organization-directory.ts";
+import {
+  getUserProfile,
+  readyPrincipalProfiles,
+  upsertUserProfile,
+} from "./principal-profiles-store.ts";
+
+const namespace = "user:kilo-directory";
+const input = {
+  principal: `${namespace}:searcher`,
+  organizationId: "org-one",
+  credential: "private-search-proof",
+};
+
+function fixture(t) {
+  const env = {
+    DB: sqliteD1(t).open(),
+    PAGES_KILO_APP_URL: "https://kilo.example",
+    PAGES_KILO_AUDIENCE: "pages-test",
+    PAGES_KILO_EXCHANGE_SECRET: "deployment-secret-0123456789-0123456789",
+    PAGES_KILO_PRINCIPAL_NAMESPACE: namespace,
+  };
+  let response = () => Response.json({ members: [] });
+  const directory = kiloDirectory(env, { fetcher: async () => response() });
+  return { env, directory, respond: (fn) => (response = fn) };
+}
+
+test("Kilo directory search and resolve do not write user profiles", async (t) => {
+  const { env, directory, respond } = fixture(t);
+  const principal = `${namespace}:person%2Fone`;
+  const picture = "https://avatars.example/person.png";
+  await upsertUserProfile(env.DB, { principal, displayName: "Existing", removed: true });
+  const calls = env.DB.calls;
+  respond(() =>
+    Response.json({
+      members: [
+        { id: "person/one", name: " Person One ", image_url: picture },
+        { id: "email", name: "private@example.test" },
+      ],
+    }),
+  );
+  assert.deepEqual(await directory.search({ ...input, query: "person" }), {
+    members: [
+      { id: "person/one", name: "Person One", imageUrl: picture },
+      { id: "email", name: "private@example.test", imageUrl: null },
+    ],
+  });
+  for (const image_url of [undefined, null, "http://avatars.example/unsafe"]) {
+    respond(() => Response.json({ members: [{ id: "person/one", name: "Renamed", image_url }] }));
+    const result = await directory.resolve({ ...input, memberId: "person/one" });
+    assert.equal(result.member.name, "Renamed");
+    assert.equal(result.member.imageUrl, null);
+  }
+  const withQuery = "https://avatars.example/person.png?size=128";
+  respond(() =>
+    Response.json({ members: [{ id: "person/one", name: "Renamed", image_url: withQuery }] }),
+  );
+  assert.equal(
+    (await directory.resolve({ ...input, memberId: "person/one" })).member.imageUrl,
+    withQuery,
+  );
+  assert.equal(env.DB.calls, calls);
+  assert.deepEqual(await getUserProfile(env.DB, principal), {
+    principal,
+    displayName: "Existing",
+    pictureUrl: null,
+    removed: true,
+  });
+  assert.equal(await getUserProfile(env.DB, `${namespace}:email`), null);
+});
+
+test("refused and mismatched Kilo directory answers record no profiles", async (t) => {
+  const { env, directory, respond } = fixture(t);
+  await readyPrincipalProfiles(env.DB);
+  respond(() => Response.json({ error: "invalid_proof" }, { status: 401 }));
+  assert.deepEqual(await directory.search({ ...input, query: "any" }), { refused: "credential" });
+  respond(() => Response.json({ members: [{ id: "wrong", name: "Wrong" }] }));
+  await assert.rejects(directory.resolve({ ...input, memberId: "wanted" }), DirectoryProtocolError);
+  assert.equal(await getUserProfile(env.DB, `${namespace}:wrong`), null);
+});
+
+test("Kilo directory results do not depend on D1", async (t) => {
+  const { env, directory, respond } = fixture(t);
+  respond(() => Response.json({ members: [] }));
+  assert.deepEqual(await directory.search({ ...input, query: "nobody" }), { members: [] });
+  assert.equal(env.DB.calls, 0);
+
+  env.DB.mode = "fail";
+  respond(() =>
+    Response.json({
+      members: [
+        { id: "one", name: "One" },
+        { id: "two", name: "Two" },
+        { id: "three", name: "Three" },
+      ],
+    }),
+  );
+  const result = await directory.search({ ...input, query: "o" });
+  assert.equal(result.members.length, 3);
+  assert.equal(env.DB.calls, 0);
+});

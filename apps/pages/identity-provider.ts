@@ -134,6 +134,8 @@ const KILO = Object.freeze({
   id: "kilo",
   /** What people call the provider, in running text. */
   label: "Kilo",
+  /** Whether browser sign-in uses the shared server OIDC flow instead of a dedicated adapter. */
+  serverOidcSignIn: false,
   emailInvitationsClaimable: true,
   /** Email domains an owner may open a Page to. Kilo has none. */
   companyDomains: reviewedDomains([]),
@@ -155,6 +157,7 @@ const AUTHSU = Object.freeze({
   /** What people call the provider, in running text. */
   label: "authsu",
   accountLabel: "Pages",
+  serverOidcSignIn: false,
   emailInvitationsClaimable: false,
   /** Email domains an owner may open a Page to. authsu has none. */
   companyDomains: reviewedDomains([]),
@@ -172,6 +175,7 @@ const TAILSCALE = Object.freeze({
   id: "tailscale",
   /** What people call the provider, in running text. */
   label: "Tailscale",
+  serverOidcSignIn: false,
   emailInvitationsClaimable: true,
   /** Email domains an owner may open a Page to. Tailscale has none. */
   companyDomains: reviewedDomains([]),
@@ -190,6 +194,7 @@ const OIDC = Object.freeze({
   id: "oidc",
   label: "the configured identity provider",
   accountLabel: "Pages",
+  serverOidcSignIn: true,
   emailInvitationsClaimable: true,
   verifiedEmail: false,
   // Existing OIDC deployments can explicitly enable this reviewed domain.
@@ -237,6 +242,7 @@ function anacondaProvider(env: IdentityProviderEnvironment) {
     id: "anaconda" as const,
     /** What people call the provider, in running text. */
     label: "Anaconda",
+    serverOidcSignIn: true,
     emailInvitationsClaimable: true,
     /** Email domains an owner may open a Page to. A deployment turns each on
      * with PAGES_COMPANY_VIEW_DOMAINS; it cannot add others. */

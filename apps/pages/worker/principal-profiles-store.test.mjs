@@ -3,17 +3,21 @@ import { test } from "node:test";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import {
   PRINCIPAL_PROFILES_MIGRATIONS,
-  getAgent,
-  getOrganization,
-  getUser,
+  getVerifiedAgentProfile,
+  getOrganizationProfile,
+  getUserProfile,
+  insertProfilesIfAbsent,
+  insertVerifiedAgentProfileIfAbsent,
+  insertOrganizationProfileIfAbsent,
+  insertUserProfileIfAbsent,
   migratePrincipalProfiles,
   readyPrincipalProfiles,
-  updateAgent,
-  updateOrganization,
-  updateUser,
-  upsertAgent,
-  upsertOrganization,
-  upsertUser,
+  updateVerifiedAgentProfile,
+  updateOrganizationProfile,
+  updateUserProfile,
+  upsertVerifiedAgentProfile,
+  upsertOrganizationProfile,
+  upsertUserProfile,
 } from "./principal-profiles-store.ts";
 
 const entities = [
@@ -23,9 +27,10 @@ const entities = [
     columns: ["principal", "display_name", "picture_url", "removed"],
     key: { principal: "user:O'Reilly:\u96ea" },
     missing: { principal: "missing" },
-    get: (db, key) => getUser(db, key.principal),
-    upsert: (db, value) => upsertUser(db, value),
-    update: (db, key, patch) => updateUser(db, key.principal, patch),
+    get: (db, key) => getUserProfile(db, key.principal),
+    initialize: (db, value) => insertUserProfileIfAbsent(db, value),
+    upsert: (db, value) => upsertUserProfile(db, value),
+    update: (db, key, patch) => updateUserProfile(db, key.principal, patch),
   },
   {
     name: "agent",
@@ -33,9 +38,11 @@ const entities = [
     columns: ["owner_principal", "agent_id", "display_name", "picture_url", "removed"],
     key: { ownerPrincipal: "user:O'Reilly:\u96ea", agentId: "agent:'\u732b" },
     missing: { ownerPrincipal: "missing", agentId: "missing" },
-    get: (db, key) => getAgent(db, key.ownerPrincipal, key.agentId),
-    upsert: (db, value) => upsertAgent(db, value),
-    update: (db, key, patch) => updateAgent(db, key.ownerPrincipal, key.agentId, patch),
+    get: (db, key) => getVerifiedAgentProfile(db, key.ownerPrincipal, key.agentId),
+    initialize: (db, value) => insertVerifiedAgentProfileIfAbsent(db, value),
+    upsert: (db, value) => upsertVerifiedAgentProfile(db, value),
+    update: (db, key, patch) =>
+      updateVerifiedAgentProfile(db, key.ownerPrincipal, key.agentId, patch),
   },
   {
     name: "organization",
@@ -43,9 +50,11 @@ const entities = [
     columns: ["namespace", "organization_id", "display_name", "picture_url", "removed"],
     key: { namespace: "ns:'\u6771\u4eac", organizationId: "org:O'Reilly" },
     missing: { namespace: "missing", organizationId: "missing" },
-    get: (db, key) => getOrganization(db, key.namespace, key.organizationId),
-    upsert: (db, value) => upsertOrganization(db, value),
-    update: (db, key, patch) => updateOrganization(db, key.namespace, key.organizationId, patch),
+    get: (db, key) => getOrganizationProfile(db, key.namespace, key.organizationId),
+    initialize: (db, value) => insertOrganizationProfileIfAbsent(db, value),
+    upsert: (db, value) => upsertOrganizationProfile(db, value),
+    update: (db, key, patch) =>
+      updateOrganizationProfile(db, key.namespace, key.organizationId, patch),
   },
 ];
 
@@ -70,12 +79,12 @@ test("migration is repeatable, frozen, aligned with tables and leaves legacy age
 
   const version = await migratePrincipalProfiles(db);
   assert.ok(Number.isInteger(version) && version > 0);
-  await upsertUser(db, { principal: "user:kept", displayName: "Kept" });
+  await upsertUserProfile(db, { principal: "user:kept", displayName: "Kept" });
   assert.equal(await migratePrincipalProfiles(db), version);
   await readyPrincipalProfiles(db);
   assert.equal(await migratePrincipalProfiles(db), version);
   assert.deepEqual(db.rows("SELECT * FROM pages_agent_profiles"), legacy);
-  assert.equal((await getUser(db, "user:kept")).displayName, "Kept");
+  assert.equal((await getUserProfile(db, "user:kept")).displayName, "Kept");
   assert.equal(
     db.rows(
       "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'pages_principal_profiles_schema'",
@@ -101,7 +110,7 @@ test("failed migration rolls back its batch and lazy setup retries", async (t) =
     [],
   );
   assert.deepEqual(db.rows("SELECT * FROM pages_principal_profiles_schema"), []);
-  assert.deepEqual(await upsertUser(db, { principal: "retry" }), {
+  assert.deepEqual(await upsertUserProfile(db, { principal: "retry" }), {
     principal: "retry",
     displayName: null,
     pictureUrl: null,
@@ -111,6 +120,47 @@ test("failed migration rolls back its batch and lazy setup retries", async (t) =
 });
 
 for (const entity of entities) {
+  test(`${entity.name} initializes once across connections and never overwrites existing rows`, async (t) => {
+    const { open } = sqliteD1(t);
+    const first = open();
+    const second = open();
+    const original = {
+      ...entity.key,
+      displayName: "First",
+      pictureUrl: "https://example.test/picture",
+      removed: true,
+    };
+    const [a, b] = await Promise.all([
+      entity.initialize(first, original),
+      entity.initialize(second, { ...entity.key, displayName: "Second" }),
+    ]);
+    assert.notEqual(a, b);
+    const initial = await entity.get(first, entity.key);
+    assert.equal(initial.displayName, a ? "First" : "Second");
+    await entity.update(first, entity.key, { displayName: "Synced", removed: true });
+    const synced = await entity.get(first, entity.key);
+    const changes = totalChanges(first);
+    assert.equal(await entity.initialize(first, original), false);
+    assert.deepEqual(await entity.get(second, entity.key), synced);
+    assert.equal(totalChanges(first), changes);
+  });
+
+  test(`${entity.name} initialization cannot overwrite a concurrent authoritative upsert`, async (t) => {
+    const { open } = sqliteD1(t);
+    const first = open();
+    const second = open();
+    await Promise.all([
+      entity.initialize(first, { ...entity.key, displayName: "Initial" }),
+      entity.upsert(second, { ...entity.key, displayName: "Synced", removed: true }),
+    ]);
+    assert.deepEqual(await entity.get(first, entity.key), {
+      ...entity.key,
+      displayName: "Synced",
+      pictureUrl: null,
+      removed: true,
+    });
+  });
+
   test(`${entity.name} upsert creates and atomically updates only supplied fields`, async (t) => {
     const db = sqliteD1(t).open();
     const original = {
@@ -207,9 +257,16 @@ for (const entity of entities) {
   test(`${entity.name} rejects invalid keys and field types before touching D1`, async (t) => {
     const db = sqliteD1(t).open();
     const invalidKey = Object.fromEntries(Object.keys(entity.key).map((name) => [name, 42]));
+    const emptyKey = Object.fromEntries(Object.keys(entity.key).map((name) => [name, ""]));
     for (const operation of [
       () => entity.get(db, invalidKey),
+      () => entity.get(db, emptyKey),
+      () => entity.initialize(db, invalidKey),
+      () => entity.initialize(db, emptyKey),
+      () => entity.initialize(db, null),
+      () => entity.initialize(db, { ...entity.key, removed: "false" }),
       () => entity.upsert(db, invalidKey),
+      () => entity.upsert(db, emptyKey),
       () => entity.upsert(db, null),
       () => entity.upsert(db, []),
       () => entity.upsert(db, { ...entity.key, displayName: 123 }),
@@ -217,6 +274,7 @@ for (const entity of entities) {
       () => entity.upsert(db, { ...entity.key, removed: null }),
       () => entity.upsert(db, { ...entity.key, removed: "false" }),
       () => entity.update(db, invalidKey, { displayName: "x" }),
+      () => entity.update(db, emptyKey, { displayName: "x" }),
       () => entity.update(db, entity.key, null),
       () => entity.update(db, entity.key, []),
       () => entity.update(db, entity.key, { displayName: 123 }),
@@ -232,6 +290,7 @@ for (const entity of entities) {
   test(`${entity.name} APIs independently initialize a fresh database`, async (t) => {
     for (const operation of [
       (db) => entity.get(db, entity.key),
+      (db) => entity.initialize(db, entity.key),
       (db) => entity.upsert(db, entity.key),
       (db) => entity.update(db, entity.key, {}),
       (db) => entity.update(db, entity.key, { removed: true }),
@@ -253,6 +312,7 @@ for (const entity of entities) {
     db.mode = "fail";
     for (const operation of [
       () => entity.get(db, entity.key),
+      () => entity.initialize(db, entity.key),
       () => entity.upsert(db, entity.key),
       () => entity.update(db, entity.key, {}),
       () => entity.update(db, entity.key, { displayName: "new" }),
@@ -274,14 +334,16 @@ test("composite identities isolate agents and organizations without an owner row
     { namespace: "ns:other", organizationId: "org", displayName: "two" },
     { namespace: "ns:'\u96ea", organizationId: "org:other", displayName: "three" },
   ];
-  for (const agent of agents) await upsertAgent(db, agent);
-  for (const organization of organizations) await upsertOrganization(db, organization);
-  await updateAgent(db, agents[0].ownerPrincipal, agents[0].agentId, { removed: true });
-  await updateOrganization(db, organizations[0].namespace, organizations[0].organizationId, {
+  for (const agent of agents) await upsertVerifiedAgentProfile(db, agent);
+  for (const organization of organizations) await upsertOrganizationProfile(db, organization);
+  await updateVerifiedAgentProfile(db, agents[0].ownerPrincipal, agents[0].agentId, {
+    removed: true,
+  });
+  await updateOrganizationProfile(db, organizations[0].namespace, organizations[0].organizationId, {
     removed: true,
   });
   for (const [index, agent] of agents.entries()) {
-    assert.deepEqual(await getAgent(db, agent.ownerPrincipal, agent.agentId), {
+    assert.deepEqual(await getVerifiedAgentProfile(db, agent.ownerPrincipal, agent.agentId), {
       ...agent,
       pictureUrl: null,
       removed: index === 0,
@@ -289,7 +351,7 @@ test("composite identities isolate agents and organizations without an owner row
   }
   for (const [index, organization] of organizations.entries()) {
     assert.deepEqual(
-      await getOrganization(db, organization.namespace, organization.organizationId),
+      await getOrganizationProfile(db, organization.namespace, organization.organizationId),
       {
         ...organization,
         pictureUrl: null,
@@ -297,29 +359,29 @@ test("composite identities isolate agents and organizations without an owner row
       },
     );
   }
-  assert.equal(await getUser(db, agents[0].ownerPrincipal), null);
+  assert.equal(await getUserProfile(db, agents[0].ownerPrincipal), null);
 });
 
 test("profiles survive reopening the database and rerunning migrations", async (t) => {
   const { open } = sqliteD1(t);
   const first = open();
-  const user = await upsertUser(first, { principal: "user:one", displayName: "Person" });
-  const agent = await upsertAgent(first, {
+  const user = await upsertUserProfile(first, { principal: "user:one", displayName: "Person" });
+  const agent = await upsertVerifiedAgentProfile(first, {
     ownerPrincipal: "user:one",
     agentId: "agent:one",
     displayName: "Agent",
     removed: true,
   });
-  const organization = await upsertOrganization(first, {
+  const organization = await upsertOrganizationProfile(first, {
     namespace: "user:example",
     organizationId: "org:one",
     pictureUrl: "https://example.test/org.png",
   });
   const reopened = open();
   await migratePrincipalProfiles(reopened);
-  assert.deepEqual(await getUser(reopened, "user:one"), user);
-  assert.deepEqual(await getAgent(reopened, "user:one", "agent:one"), agent);
-  assert.deepEqual(await getOrganization(reopened, "user:example", "org:one"), organization);
+  assert.deepEqual(await getUserProfile(reopened, "user:one"), user);
+  assert.deepEqual(await getVerifiedAgentProfile(reopened, "user:one", "agent:one"), agent);
+  assert.deepEqual(await getOrganizationProfile(reopened, "user:example", "org:one"), organization);
 });
 
 test("removed markers reject values other than zero and one", async (t) => {
@@ -332,4 +394,71 @@ test("removed markers reject values other than zero and one", async (t) => {
   ]) {
     assert.throws(() => db.sqlite.exec(sql), /CHECK constraint failed/);
   }
+});
+
+test("insertProfilesIfAbsent batches mixed entities in one D1 call, validates upfront, and preserves existing rows", async (t) => {
+  const db = sqliteD1(t).open();
+  for (const invalid of [
+    null,
+    [],
+    { users: "bad" },
+    { agents: {} },
+    { organizations: 7 },
+    { users: [{ principal: "" }] },
+    { users: [{ principal: "user:ok" }], organizations: [{ namespace: "ns", organizationId: "" }] },
+    { users: [{ principal: "user:ok", removed: "no" }] },
+  ]) {
+    await assert.rejects(() => insertProfilesIfAbsent(db, invalid), TypeError);
+  }
+  assert.equal(await insertProfilesIfAbsent(db, {}), 0);
+  assert.equal(await insertProfilesIfAbsent(db, { users: [], agents: [], organizations: [] }), 0);
+  assert.equal(db.calls, 0);
+
+  await readyPrincipalProfiles(db);
+  await upsertOrganizationProfile(db, {
+    namespace: "user:kilo",
+    organizationId: "org-existing",
+    displayName: "Keep Me",
+    removed: true,
+  });
+  const callsBefore = db.calls;
+  const inserted = await insertProfilesIfAbsent(db, {
+    users: [
+      { principal: "user:kilo:ada", displayName: "Ada", pictureUrl: "https://example.test/a.png" },
+    ],
+    agents: [{ ownerPrincipal: "user:kilo:ada", agentId: "agent-1", displayName: "Bot" }],
+    organizations: [
+      { namespace: "user:kilo", organizationId: "org-existing", displayName: "Overwritten" },
+      { namespace: "user:kilo", organizationId: "org-new", displayName: "New Org" },
+    ],
+  });
+  assert.equal(inserted, 3);
+  assert.equal(db.calls - callsBefore, 1);
+  assert.deepEqual(await getUserProfile(db, "user:kilo:ada"), {
+    principal: "user:kilo:ada",
+    displayName: "Ada",
+    pictureUrl: "https://example.test/a.png",
+    removed: false,
+  });
+  assert.deepEqual(await getVerifiedAgentProfile(db, "user:kilo:ada", "agent-1"), {
+    ownerPrincipal: "user:kilo:ada",
+    agentId: "agent-1",
+    displayName: "Bot",
+    pictureUrl: null,
+    removed: false,
+  });
+  assert.deepEqual(await getOrganizationProfile(db, "user:kilo", "org-existing"), {
+    namespace: "user:kilo",
+    organizationId: "org-existing",
+    displayName: "Keep Me",
+    pictureUrl: null,
+    removed: true,
+  });
+  assert.deepEqual(await getOrganizationProfile(db, "user:kilo", "org-new"), {
+    namespace: "user:kilo",
+    organizationId: "org-new",
+    displayName: "New Org",
+    pictureUrl: null,
+    removed: false,
+  });
 });

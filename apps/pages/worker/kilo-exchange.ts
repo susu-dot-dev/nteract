@@ -313,7 +313,7 @@ async function tokenRefusal(response: Response): Promise<KiloTokenRefusal> {
  * The organizations Kilo lists for the account, as `[{ id, name }]` in
  * Kilo's order and at most `MAX_ORGANIZATIONS` of them. An id is a non-empty
  * string of at most 255 characters with no surrounding space; a name is
- * trimmed to at most 200 and is the id when empty. An entry without a usable
+ * trimmed to at most 200 and left empty when unset. An entry without a usable
  * id, and a repeat of an id, is dropped, and anything but an array is no
  * organizations: dropping can only remove access, so nothing here fails a
  * sign-in. Kilo's `role` is not read.
@@ -336,7 +336,7 @@ export function kiloOrganizations(value: unknown): KiloOrganization[] {
       continue;
     const name =
       typeof record?.name === "string" ? record.name.trim().slice(0, MAX_NAME_LENGTH) : "";
-    organizations.set(id, { id, name: name || id });
+    organizations.set(id, { id, name });
   }
   return [...organizations.values()];
 }

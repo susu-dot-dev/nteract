@@ -236,7 +236,7 @@ test("the exchange reads the capabilities Kilo advertises and ignores names it d
   );
 });
 
-test("members Pages can't show, or that could show an address, are dropped", () => {
+test("members without usable ids or names are dropped", () => {
   const many = Array.from({ length: 14 }, (_, index) => ({
     id: `m-${index}`,
     name: `Member ${index}`,
@@ -260,6 +260,8 @@ test("members Pages can't show, or that could show an address, are dropped", () 
     ]),
     [
       { id: "a", name: "Ada Lovelace", imageUrl: null },
+      { id: "d", name: "someone@example.test", imageUrl: null },
+      { id: "e", name: "someone\uFF20example.test", imageUrl: null },
       { id: "f", name: "Grace Hopper", imageUrl: null },
       { id: "g", name: "Alan Turing", imageUrl: null },
       { id: "h", name: "Edsger Dijkstra", imageUrl: null },

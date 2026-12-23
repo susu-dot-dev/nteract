@@ -13,6 +13,11 @@ import { authenticate } from "./auth.ts";
 import worker from "./index.ts";
 import { kiloClient } from "./kilo-config.ts";
 import { withPagesSecrets } from "./sts-secrets.ts";
+import {
+  getOrganizationProfile,
+  getUserProfile,
+  updateUserProfile,
+} from "./principal-profiles-store.ts";
 
 const origin = "http://127.0.0.1:9481";
 const audience = "pages-scoped-test";
@@ -144,6 +149,8 @@ test("a deployment without the Kilo exchange secret serves health, signs in, exc
   assert.match(signedIn.enter.searchParams.get("state"), /^s1_[A-Za-z0-9_-]{43}$/);
   assert.ok(signedIn.enter.searchParams.get("challenge"));
   assert.equal(kilo.exchanges()[0].authorization, `Bearer ${SERVICE_TOKENS[EXCHANGE_SCOPE]}`);
+  assert.equal((await getUserProfile(env.DB, "user:kilo:scoped-person")).displayName, person.name);
+  assert.equal((await getOrganizationProfile(env.DB, "user:kilo", org.id)).displayName, org.name);
 
   const found = await call("/api/organization-members", {
     method: "POST",
@@ -157,7 +164,11 @@ test("a deployment without the Kilo exchange secret serves health, signs in, exc
     ["Tess Teammate"],
   );
   assert.equal(kilo.memberCalls().at(-1).authorization, `Bearer ${SERVICE_TOKENS[MEMBERS_SCOPE]}`);
+  assert.equal(await getUserProfile(env.DB, "user:kilo:teammate-1"), null);
 
+  await updateUserProfile(env.DB, "user:kilo:scoped-person", {
+    displayName: "Before token exchange",
+  });
   const token = kilo.mintToken(person, { audience });
   const agent = await authenticate(
     at("/mcp", { method: "POST", headers: { authorization: `Bearer ${token}` } }),
@@ -165,6 +176,10 @@ test("a deployment without the Kilo exchange secret serves health, signs in, exc
   );
   assert.equal(agent.principal, "user:kilo:scoped-person");
   assert.equal(agent.credentialKind, "kilo-token");
+  assert.equal(
+    (await getUserProfile(env.DB, agent.principal)).displayName,
+    "Before token exchange",
+  );
 
   // Each call named the deployment with the one scope Kilo admits for it, and
   // none carried the retired secret.

@@ -2,7 +2,7 @@ import { pagesPublicOrigin } from "../shared/public-origin.ts";
 import { FAVICON_LINK } from "../shared/brand-mark.ts";
 import { PRODUCT_NAME, tabTitle } from "../shared/product.ts";
 import { STYLESHEET, THEME_SCRIPT } from "../shared/shell-assets.ts";
-import { loadServerSession, readServerAppSession, serverOidcSessionStatus } from "@nteract/session";
+import { loadServerSession, readServerAppSession } from "@nteract/session";
 import {
   issueConsent,
   consumeConsent,
@@ -12,11 +12,10 @@ import {
   revokeOAuthToken,
   OAuthStoreError,
 } from "./oauth-store.ts";
-import { browserSessionOptions } from "./browser-account.ts";
+import { browserSessionStatus } from "./browser-account.ts";
 import { authsuLegacyGrantsEnabled } from "./authsu-config.ts";
 import { AUTHSU_APP_SCOPES, authsuResource } from "./authsu-resource.ts";
 import { logAuthEvent } from "./auth-events.ts";
-import { holdUntilSettled } from "./request-hold.ts";
 import { forgetServerAppSession } from "./session-memo.ts";
 import {
   OAuthError,
@@ -444,13 +443,8 @@ async function currentSession(
   ctx: WaitUntilContext | null | undefined,
   sessionProvider: (() => ServerSessionProvider | undefined) | undefined,
 ): Promise<CurrentSessionResult> {
-  const oidcEnv = env as unknown as ServerOidcEnvironment;
   const sessionEnv = env as unknown as ServerSessionEnvironment;
-  const refreshed = await serverOidcSessionStatus(request, oidcEnv, async () => {}, {
-    ...browserSessionOptions(env),
-    provider: sessionProvider?.(),
-    hold: (work) => holdUntilSettled(ctx, work),
-  });
+  const refreshed = await browserSessionStatus(request, env, sessionProvider?.(), ctx);
   await forgetServerAppSession(env, request);
   if (!refreshed.ok) return { response: refreshed };
   const now = Math.floor(Date.now() / 1000);

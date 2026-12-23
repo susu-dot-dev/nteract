@@ -194,6 +194,7 @@ test("PAGES_KILO_APP_URL selects Kilo, which has no API key and vouches for some
   assert.deepEqual(identityProvider(kilo), {
     id: "kilo",
     label: "Kilo",
+    serverOidcSignIn: false,
     emailInvitationsClaimable: true,
     companyDomains: [],
     organizations: true,
@@ -204,6 +205,7 @@ test("PAGES_KILO_APP_URL selects Kilo, which has no API key and vouches for some
   assert.equal(identityProvider({ PAGES_KILO_APP_URL: "not a url" }).id, "kilo");
   for (const env of [undefined, {}, production, { PAGES_KILO_APP_URL: "" }]) {
     assert.equal(identityProvider(env).id, "anaconda");
+    assert.equal(identityProvider(env).serverOidcSignIn, true);
     assert.equal(identityProvider(env).verifiedEmail, true);
     assert.equal(identityProvider(env).organizations, false);
   }
@@ -214,6 +216,7 @@ test("PAGES_TAILSCALE_LOGINS selects Tailscale, which has no API key, ahead of K
   assert.deepEqual(identityProvider(tailscale), {
     id: "tailscale",
     label: "Tailscale",
+    serverOidcSignIn: false,
     emailInvitationsClaimable: true,
     companyDomains: [],
     organizations: false,

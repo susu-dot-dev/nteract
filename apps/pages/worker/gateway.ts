@@ -39,7 +39,6 @@ import {
   completeServerOidcLogin,
   deleteServerOidcSession,
   loadServerSession,
-  serverOidcSessionStatus,
 } from "@nteract/session";
 import { sessionKeysFailure } from "./session-keys.ts";
 import { PagesSecretsError, withPagesSecrets } from "./sts-secrets.ts";
@@ -52,8 +51,9 @@ import {
 import { httpsRedirect, withTransportSecurity } from "./transport-security.ts";
 import {
   browserAccountMenu,
-  browserSessionOptions,
+  browserSessionStatus,
   localPictureOrigin,
+  oidcUserProfileInitializer,
 } from "./browser-account.ts";
 import { logAuthEvent, sessionRowPrincipal } from "./auth-events.ts";
 import { authsuProfilePictures } from "./authsu-profile-pictures.ts";
@@ -188,7 +188,6 @@ import {
   resolveProjectContent,
 } from "./project-content.ts";
 import { resolvePageQuota } from "./page-quota.ts";
-import { holdUntilSettled } from "./request-hold.ts";
 import {
   CARDS_LANE,
   CARDS_LANE_HEADER,
@@ -1528,7 +1527,7 @@ const gateway = {
       const providerDocument = handleProviderDocument(request, env);
       if (providerDocument) return providerDocument;
       const oauth = await handleOAuth(request, env, ctx, () =>
-        browserSessionProvider(env, request),
+        browserSessionProvider(env, request, ctx),
       );
       if (oauth) return await decorateHtmlResponse(oauth, env, url, { anyStatus: true });
       if (url.pathname === "/whoami") {
@@ -1548,7 +1547,12 @@ const gateway = {
       if (url.pathname === "/api/auth/login" && request.method === "GET")
         return beginServerOidcLogin(request, env);
       if (url.pathname === "/oidc")
-        return completeServerOidcLogin(request, env, noop, signInCallbackOptions(env));
+        return completeServerOidcLogin(
+          request,
+          env,
+          oidcUserProfileInitializer(env, undefined, ctx),
+          signInCallbackOptions(env),
+        );
       if (url.pathname === "/api/auth/logout" && request.method === "POST") {
         requireSameOrigin(request, env);
         // The audit line names who signed out; a missing or unreadable
@@ -1571,11 +1575,12 @@ const gateway = {
       if (url.pathname === "/api/auth/session" && request.method === "GET") {
         let refreshed;
         if (!request.headers.has("authorization")) {
-          refreshed = await serverOidcSessionStatus(request, env, noop, {
-            ...browserSessionOptions(env),
-            provider: browserSessionProvider(env, request),
-            hold: (work) => holdUntilSettled(ctx, work),
-          });
+          refreshed = await browserSessionStatus(
+            request,
+            env,
+            browserSessionProvider(env, request, ctx),
+            ctx,
+          );
           // A renewal may have changed or ended the session; the expiry
           // below comes from the row as it is now.
           await forgetServerAppSession(env, request);

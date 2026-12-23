@@ -11,6 +11,12 @@ import {
   logFailure,
 } from "./auth.ts";
 import worker from "./index.ts";
+import {
+  getUserProfile,
+  readyPrincipalProfiles,
+  upsertUserProfile,
+} from "./principal-profiles-store.ts";
+import { sqliteD1 } from "../test/sqlite-d1.mjs";
 
 test("whoami returns only verified self-account data and credential capability", async (t) => {
   const fixture = await createAuthFixture();
@@ -121,6 +127,53 @@ test("API keys use production scope checks and ignore claimed account/operator h
     authenticate(request(fixture.apiKey({ scopes: [] })), fixture.env),
     /scopes do not allow/,
   );
+});
+
+test("Anaconda API keys do not create or update profiles", async (t) => {
+  const fixture = await createAuthFixture();
+  const db = sqliteD1(t).open();
+  const env = { ...fixture.env, DB: db };
+  const principal = `user:anaconda-fixture:${fixture.subject}`;
+  t.mock.method(globalThis, "fetch", fixture.fetch);
+  await readyPrincipalProfiles(db);
+  await upsertUserProfile(db, {
+    principal,
+    displayName: "Existing profile",
+    pictureUrl: "https://example.test/photo",
+  });
+  const prepare = db.prepare.bind(db);
+  let profileWrites = 0;
+  t.mock.method(db, "prepare", (sql) => {
+    if (/\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+pages_users\b/i.test(sql)) profileWrites++;
+    return prepare(sql);
+  });
+  const auth = (token) =>
+    authenticate(
+      new Request("https://pages.invalid/api/connect", {
+        headers: { authorization: `Bearer ${token}` },
+      }),
+      env,
+    );
+  const firstKey = fixture.apiKey();
+  assert.equal((await auth(firstKey)).principal, principal);
+  await auth(firstKey);
+  await auth(fixture.apiKey({ profile: { first_name: "Updated", last_name: "Person" } }));
+  const viewerKey = fixture.apiKey({
+    scopes: ["cloud:read"],
+    profile: { first_name: "Viewer", last_name: "Only" },
+  });
+  const viewer = await auth(viewerKey);
+  assert.equal(viewer.canWrite, false);
+  const newPrincipal = "user:anaconda-fixture:new-user";
+  assert.equal((await auth(fixture.apiKey({ userId: "new-user" }))).principal, newPrincipal);
+  assert.equal(profileWrites, 0);
+  assert.deepEqual(await getUserProfile(db, principal), {
+    principal,
+    displayName: "Existing profile",
+    pictureUrl: "https://example.test/photo",
+    removed: false,
+  });
+  assert.equal(await getUserProfile(db, newPrincipal), null);
 });
 
 test("an API key can't present itself as a person in the browser", async (t) => {

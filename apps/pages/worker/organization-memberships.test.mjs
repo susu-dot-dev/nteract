@@ -130,8 +130,8 @@ test("Kilo's organizations are kept by id and name, in order, and never fail a s
     ]),
     [
       { id: "a", name: "Alpha" },
-      { id: "b", name: "b" },
-      { id: "c", name: "c" },
+      { id: "b", name: "" },
+      { id: "c", name: "" },
       { id: "x".repeat(255), name: "n".repeat(200) },
     ],
   );
