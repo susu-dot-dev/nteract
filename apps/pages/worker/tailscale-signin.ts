@@ -20,9 +20,11 @@ import { browserSessionOptions } from "./browser-account.ts";
 import { recordOidcEvent } from "./auth-events.ts";
 import { html } from "./oauth.ts";
 import { safeReturnTo } from "./http-safety.ts";
+import { upsertUser } from "./principal-profiles-store.ts";
 import { tailscaleIdentity, tailscaleRequester, tailscaleSignIn } from "./tailscale-config.ts";
 
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
+export type PagesD1Database = import("../types/pages.d.ts").PagesD1Database;
 export type ProviderSessionEnvironment = import("@nteract/session").ProviderSessionEnvironment;
 export type ServerSessionGrant = import("@nteract/session").ServerSessionGrant;
 export type ServerSessionProvider = import("@nteract/session").ServerSessionProvider;
@@ -93,6 +95,26 @@ function grantFor(
   };
 }
 
+/** Keep display data separate from the login fallback used by the session. */
+async function recordProfile(
+  env: PagesEnv,
+  config: TailscaleSignInConfig,
+  requester: TailscaleAllowedRequester,
+): Promise<void> {
+  const db = env.DB as PagesD1Database | undefined;
+  if (!db) return;
+  const principal = tailscaleIdentity(config, requester).principal;
+  try {
+    await upsertUser(db, {
+      principal,
+      ...(requester.name !== null && { displayName: requester.name }),
+    });
+  } catch {
+    // A display-profile write must not prevent sign-in or session renewal.
+    console.warn("Tailscale profile could not be recorded");
+  }
+}
+
 /**
  * `GET /api/auth/login`: starts a session for the login Serve names.
  */
@@ -116,6 +138,7 @@ async function signIn(
     grantFor(config, requester),
     browserSessionOptions(env),
   );
+  await recordProfile(env, config, requester);
   return noStore(
     new Response(null, { status: 303, headers: { Location: returnTo, "Set-Cookie": cookie } }),
   );
@@ -152,6 +175,7 @@ export function tailscaleSessionProvider(
         throw new TailscaleRequesterUnknown();
       if (requester.refused || requester.login !== bundle.login)
         throw new ServerSessionGrantRejected();
+      await recordProfile(env, config, requester);
       return grantFor(config, requester);
     },
   };

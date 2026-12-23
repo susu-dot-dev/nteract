@@ -124,7 +124,7 @@ function assertObject(value: unknown, label: string): void {
   }
 }
 
-function encodeCreateField<K extends ProfileKey>(property: K, fields: ProfileFields): SqlValue {
+function encodeUpsertField<K extends ProfileKey>(property: K, fields: ProfileFields): SqlValue {
   const spec = PROFILE_FIELDS[property];
   const value = Object.hasOwn(fields, property) ? fields[property] : undefined;
   return spec.toSql(value === undefined ? spec.defaultValue : value, property);
@@ -146,7 +146,7 @@ type TableSpec<K extends Record<string, string>> = {
   readonly selectColumns: string;
   readonly whereClause: string;
   readonly getSql: string;
-  readonly insertSql: string;
+  readonly upsertSql: (columns: readonly string[]) => string;
   readonly keyValues: (key: K) => string[];
   readonly decode: (row: Record<string, unknown> | null) => (K & Profile) | null;
 };
@@ -176,16 +176,19 @@ function defineTable<K extends Record<string, string>>(
   const insertPlaceholders = insertColumns.map(() => "?").join(", ");
   const conflictTarget = keyColumnNames.join(", ");
   const getSql = `SELECT ${selectColumns} FROM ${table} WHERE ${whereClause}`;
-  const insertSql =
-    `INSERT INTO ${table} (${insertColumns.join(", ")}) VALUES (${insertPlaceholders}) ` +
-    `ON CONFLICT (${conflictTarget}) DO NOTHING RETURNING ${selectColumns}`;
+  const insert = `INSERT INTO ${table} (${insertColumns.join(", ")}) VALUES (${insertPlaceholders})`;
 
   return {
     table,
     selectColumns,
     whereClause,
     getSql,
-    insertSql,
+    upsertSql(columns) {
+      const assignments = columns.length
+        ? columns.map((column) => `${column} = excluded.${column}`).join(", ")
+        : `${keyColumnNames[0]} = excluded.${keyColumnNames[0]}`;
+      return `${insert} ON CONFLICT (${conflictTarget}) DO UPDATE SET ${assignments} RETURNING ${selectColumns}`;
+    },
     keyValues(key) {
       return keyEntries.map(([property]) => {
         const value = Object.hasOwn(key, property) ? key[property] : undefined;
@@ -239,20 +242,28 @@ async function get<K extends Record<string, string>>(
   return table.decode(row);
 }
 
-async function create<K extends Record<string, string>>(
+/** Insert or update only the supplied fields in one statement. This does not
+ * order observations from concurrent writers; a provider needs its own fence. */
+async function upsert<K extends Record<string, string>>(
   db: PagesD1Database,
   table: TableSpec<K>,
   entry: K & ProfileFields,
-): Promise<(K & Profile) | null> {
+): Promise<K & Profile> {
   assertObject(entry, "Profile");
   const boundKeys = table.keyValues(entry);
-  const boundFields = PROFILE_FIELD_KEYS.map((property) => encodeCreateField(property, entry));
+  const boundFields = PROFILE_FIELD_KEYS.map((property) => encodeUpsertField(property, entry));
+  const columns = PROFILE_FIELD_KEYS.flatMap((property) => {
+    const patch = encodePatchField(property, entry);
+    return patch ? [patch.column] : [];
+  });
   await readyPrincipalProfiles(db);
   const row = await db
-    .prepare(table.insertSql)
+    .prepare(table.upsertSql(columns))
     .bind(...boundKeys, ...boundFields)
     .first<Record<string, unknown>>();
-  return table.decode(row);
+  const result = table.decode(row);
+  if (!result) throw new Error("Profile upsert returned no row");
+  return result;
 }
 
 async function update<K extends Record<string, string>>(
@@ -282,18 +293,18 @@ async function update<K extends Record<string, string>>(
   return table.decode(row);
 }
 
-// Creates never replace an existing row; updates never create one. Null means
-// missing (or already present for create). Database failures are propagated.
+// Updates never create a row and return null when it is missing. Database
+// failures are propagated.
 export const getUser = (db: PagesD1Database, principal: string) => get(db, users, { principal });
-export const createUser = (db: PagesD1Database, user: UserKey & ProfileFields) =>
-  create(db, users, user);
+export const upsertUser = (db: PagesD1Database, user: UserKey & ProfileFields) =>
+  upsert(db, users, user);
 export const updateUser = (db: PagesD1Database, principal: string, fields: ProfileFields) =>
   update(db, users, { principal }, fields);
 
 export const getAgent = (db: PagesD1Database, ownerPrincipal: string, agentId: string) =>
   get(db, agents, { ownerPrincipal, agentId });
-export const createAgent = (db: PagesD1Database, agent: AgentKey & ProfileFields) =>
-  create(db, agents, agent);
+export const upsertAgent = (db: PagesD1Database, agent: AgentKey & ProfileFields) =>
+  upsert(db, agents, agent);
 export const updateAgent = (
   db: PagesD1Database,
   ownerPrincipal: string,
@@ -303,10 +314,10 @@ export const updateAgent = (
 
 export const getOrganization = (db: PagesD1Database, namespace: string, organizationId: string) =>
   get(db, organizations, { namespace, organizationId });
-export const createOrganization = (
+export const upsertOrganization = (
   db: PagesD1Database,
   organization: OrganizationKey & ProfileFields,
-) => create(db, organizations, organization);
+) => upsert(db, organizations, organization);
 export const updateOrganization = (
   db: PagesD1Database,
   namespace: string,
