@@ -27,8 +27,7 @@ export type SchemaSessionLike = import("./source-schema-store.ts").SchemaSession
 export type SourcePreviewSession = import("./source-preview-store.ts").SourcePreviewSession;
 export type SourcesPanelSession = SourcesPanelStoreSession &
   SchemaSessionLike &
-  SourcePreviewSession &
-  import("./comment-author-pictures.ts").ProfileInvalidationSession & {
+  SourcePreviewSession & {
     pageSources: import("./page-source-store.ts").PageSourceStore;
   };
 export type SourceWriterValue = {
@@ -486,7 +485,7 @@ export function SourcesPanel({ session, selection, onClose, onReveal }: SourcesP
     source && !unavailable && !attached
       ? sourceProfileAuthors(producer, history, tab === "history")
       : [];
-  const profiles = useSubjectProfiles(scope?.pageId, scope?.reader, visibleAuthors, session);
+  const profiles = useSubjectProfiles(scope?.pageId, scope?.reader, visibleAuthors);
   const incomplete = value.unresolvedViews.length > 0 || value.unreadableBlocks > 0;
   const searchable = value.sources.length + Number(value.libraryPins.length > 0) > 1;
   const libraryPins = value.libraryPins.filter((pin) =>

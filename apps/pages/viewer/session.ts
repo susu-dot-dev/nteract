@@ -639,7 +639,6 @@ export class PageSession {
   draftSources = new Set<() => Draft[] | undefined>();
   observers = new Set<(event: ChangeEvent) => void>();
   presenceObservers = new Set<() => void>();
-  subjectProfileObservers = new Set<() => void>();
   peers = new Map<string, PeerActivityRecord>();
   commentTypingPeers = new Map<string, import("./activity.ts").PeerCommentTypingItem>();
   agentProgress: ActivitySnapshot["progress"] = new Map();
@@ -2942,7 +2941,6 @@ export class PageSession {
         hostId: present(this.connection, "discovery").serverSenderId,
       });
       this.socketAdmittedAt.set(socket, this.now());
-      if ((this.connectionGeneration ?? 0) > 1) this.notify(this.subjectProfileObservers);
       if (this.handle) {
         this.openComments();
         this.commentsOpen({ type: "reconnected" });
@@ -3448,10 +3446,6 @@ export class PageSession {
     this.presenceObservers.add(fn);
     return () => this.presenceObservers.delete(fn);
   }
-  watchSubjectProfiles(fn: () => void) {
-    this.subjectProfileObservers.add(fn);
-    return () => this.subjectProfileObservers.delete(fn);
-  }
   /** Share this tab's caret. It goes out with the next outbound send, after
    * the edits waiting with it, and only the newest value goes. */
   publishPresence(value: import("./wordgard-collaboration.ts").PeerSelectionPayload | null) {
@@ -3632,10 +3626,6 @@ export class PageSession {
     // names every connection (sync/host.ts), and its own messages carry the
     // connect response's serverSenderId.
     if (senderId === this.connection?.serverSenderId) {
-      if (message.kind === "subject-profiles-invalidated") {
-        if (Object.keys(message).length === 1) this.notify(this.subjectProfileObservers);
-        return;
-      }
       if (message.kind === "page-activity") {
         this.receiveActivity(message);
         return;

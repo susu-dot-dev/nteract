@@ -1,107 +1,232 @@
+import "fake-indexeddb/auto";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { JSDOM } from "jsdom";
 import { act, createElement, useContext } from "react";
 import { createRoot } from "react-dom/client";
+import { IDENTITY_PROVIDER } from "../identity-provider-id.ts";
+import { formatAgentId } from "../model/agent-id.ts";
+import { agentProfileTreeId, userProfileTreeId } from "../model/profile-doc.ts";
+import { DEFAULT_PROFILE_SHARD, signProfileGrant } from "../worker/profile-grants.ts";
+import { applyProfileGrants, openProfilesSync } from "../worker/profiles-client.ts";
 import {
+  createProfilesFixture,
+  seedUserProfile,
+  seedVerifiedAgentProfile,
+} from "../worker/profiles-fixture.mjs";
+import {
+  EMPTY_SUBJECT_PROFILES,
+  PageSubjectProfiles,
+  actorPairKey,
   agentSubjectDisplayName,
   readProfiles,
   sessionSubjectTargets,
   subjectDisplayName,
+  subjectPictureUrl,
+  subjectProfile,
   subjectTargets,
   useSessionSubjectAuthors,
   useSubjectProfiles,
 } from "./comment-author-pictures.ts";
+import { LocalStore } from "./local-store.ts";
 import { SubjectProfilesContext } from "./ProfilePicture.tsx";
 import { sourceProfileAuthors } from "./source-profile-targets.ts";
 import { attribution } from "./comment-thread-display.ts";
 import { subjectAgentProfile } from "./response-values.ts";
 
+const SESSION_SECRET = "comment-author-pictures-test-secret-0123456789abcdef";
+const BOT_UUID = "11111111-1111-4111-8111-111111111111";
+const BOT_AGENT_ID = formatAgentId(IDENTITY_PROVIDER.AUTHSU, BOT_UUID);
+
+let dbSeq = 0;
+const makeStore = () => new LocalStore({ database: `comment-author-pictures-test-${++dbSeq}` });
+
+function waitFor(predicate, { timeoutMs = 4_000, intervalMs = 10, label = "condition" } = {}) {
+  return new Promise((resolve, reject) => {
+    const start = Date.now();
+    const check = async () => {
+      try {
+        const value = await predicate();
+        if (value) return resolve(value);
+      } catch (error) {
+        return reject(error);
+      }
+      if (Date.now() - start > timeoutMs) {
+        return reject(new Error(`Timed out waiting for ${label}`));
+      }
+      setTimeout(() => void check(), intervalMs);
+    };
+    void check();
+  });
+}
+
+function setupDom() {
+  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "http://localhost" });
+  const saved = new Map();
+  for (const [key, value] of Object.entries({
+    window: dom.window,
+    document: dom.window.document,
+    navigator: dom.window.navigator,
+    location: dom.window.location,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })) {
+    saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  }
+  const root = createRoot(dom.window.document.getElementById("root"));
+  return {
+    dom,
+    root,
+    async teardown() {
+      await act(async () => root.unmount());
+      dom.window.close();
+      for (const [key, descriptor] of saved) {
+        if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+        else delete globalThis[key];
+      }
+    },
+  };
+}
+
+function createHarness(t, { reader = "reader", admit = ({ principals, actors }) => ({ principals, actors }), onPageGrants } = {}) {
+  const fixture = createProfilesFixture(t, {
+    env: {
+      NOTEBOOK_CLOUD_APP_SESSION_KEYS: JSON.stringify({
+        active: "k1",
+        keys: { k1: SESSION_SECRET },
+      }),
+    },
+  });
+  const env = fixture.env;
+  const pageGrantRequests = [];
+
+  const mockFetch = async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input.url;
+    const body = init.body ? JSON.parse(String(init.body)) : {};
+
+    const pageMatch = /^\/api\/pages\/([^/]+)\/profile-grants$/.exec(url);
+    if (pageMatch) {
+      const pageId = decodeURIComponent(pageMatch[1]);
+      pageGrantRequests.push({ pageId, body });
+      if (onPageGrants) {
+        const override = await onPageGrants({ pageId, body, attempt: pageGrantRequests.length });
+        if (override) return override;
+      }
+      const admitted = admit({
+        pageId,
+        principals: body.principals ?? [],
+        actors: body.actors ?? [],
+      });
+      const admittedUsers = new Set(admitted.principals);
+      const admittedPairs = new Set(
+        admitted.actors.map((a) => actorPairKey(a.principal, a.actorId)),
+      );
+      const users = (body.principals ?? []).filter((p) => admittedUsers.has(p));
+      const notAdmittedPrincipals = (body.principals ?? []).filter((p) => !admittedUsers.has(p));
+      const admittedActors = (body.actors ?? []).filter((a) =>
+        admittedPairs.has(actorPairKey(a.principal, a.actorId)),
+      );
+      const notAdmittedActors = (body.actors ?? []).filter(
+        (a) => !admittedPairs.has(actorPairKey(a.principal, a.actorId)),
+      );
+      const userEntries = await Promise.all(
+        users.map(async (p) => [p, await userProfileTreeId(p)]),
+      );
+      const agentEntries = await Promise.all(
+        admittedActors.map(async ({ principal, actorId }) => [
+          `${principal}\0${actorId}`,
+          await agentProfileTreeId(actorId),
+        ]),
+      );
+      const uniqueDocs = [
+        ...new Set([...userEntries.map(([, id]) => id), ...agentEntries.map(([, id]) => id)]),
+      ];
+      let grant = null;
+      let exp = null;
+      if (uniqueDocs.length > 0) {
+        const signed = await signProfileGrant(env, {
+          reader,
+          pageId,
+          shard: DEFAULT_PROFILE_SHARD,
+          docs: uniqueDocs,
+        });
+        grant = signed.token;
+        exp = signed.exp;
+      }
+      return Response.json({
+        shard: DEFAULT_PROFILE_SHARD,
+        grant,
+        exp,
+        docs: {
+          users: Object.fromEntries(userEntries),
+          agents: Object.fromEntries(agentEntries),
+        },
+        readerPrincipal: reader,
+        admittedActors,
+        notAdmitted: {
+          principals: notAdmittedPrincipals,
+          actors: notAdmittedActors,
+        },
+      });
+    }
+
+    if (url === "/api/profiles/grants") {
+      const applied = await applyProfileGrants(
+        env,
+        { principal: reader, senderId: body.senderId, grants: body.grants },
+        body.shard ?? DEFAULT_PROFILE_SHARD,
+      );
+      return Response.json(applied);
+    }
+
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  const createSocket = async (wsUrl) => {
+    const parsed = new URL(wsUrl);
+    const senderId = parsed.searchParams.get("sender");
+    const shard = parsed.searchParams.get("shard") ?? DEFAULT_PROFILE_SHARD;
+    const response = await openProfilesSync(
+      env,
+      { principal: reader, senderId },
+      {
+        request: new Request("https://pages.test/api/profiles/sync", {
+          headers: { upgrade: "websocket" },
+        }),
+        shard,
+      },
+    );
+    return response.webSocket;
+  };
+
+  return { fixture, fetch: mockFetch, createSocket, pageGrantRequests };
+}
+
 test("Page agent profiles require the exact admitted person and canonical actor pair", () => {
   const agent = { displayName: "Reviewer", pictureUrl: "https://example.test/a", removed: false };
+  const user = { displayName: "Alice", pictureUrl: "https://example.test/u", removed: false };
   const profiles = {
-    users: {},
+    users: { alice: user },
     agents: { "agent:authsu:bot": agent },
-    agentPairs: { [JSON.stringify(["alice", "agent:authsu:bot"])]: agent },
+    agentPairs: { [actorPairKey("alice", "agent:authsu:bot")]: agent },
   };
-  assert.equal(subjectDisplayName(profiles, "alice", "bot"), "Reviewer");
+  assert.equal(subjectDisplayName(profiles, "alice", "bot"), "Reviewer · Alice");
   assert.equal(subjectDisplayName(profiles, "bob", "bot"), "Agent");
   assert.equal(subjectAgentProfile(profiles, "bob", "agent:authsu:bot"), undefined);
+  assert.equal(subjectProfile(profiles, "alice"), user);
+  assert.equal(subjectProfile(profiles, "alice", "bot"), agent);
+  assert.equal(subjectProfile(profiles, "bob", "bot"), undefined);
+  assert.equal(subjectPictureUrl(profiles, "alice"), "https://example.test/u");
+  assert.equal(subjectPictureUrl(profiles, "alice", "bot"), "https://example.test/a");
+  assert.equal(subjectPictureUrl(profiles, "bob", "bot"), null);
   assert.equal(attribution({ principal: "bob", actor: { id: "bot" } }, profiles).name, "Agent");
   assert.equal(
     attribution({ principal: "alice", actor: { id: "bot" } }, profiles).name,
     "Reviewer",
   );
-});
-
-test("Page profile answers bind the reader and admitted pair, and unavailable D1 retains names", async () => {
-  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "http://localhost" });
-  const saved = new Map();
-  const requests = [];
-  for (const [key, value] of Object.entries({
-    window: dom.window,
-    document: dom.window.document,
-    navigator: dom.window.navigator,
-    IS_REACT_ACT_ENVIRONMENT: true,
-    fetch: (url, options) => new Promise((resolve) => requests.push({ url, options, resolve })),
-  })) {
-    saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
-    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
-  }
-  const authors = [
-    { principal: "alice", actor: { id: "bot" } },
-    { principal: "bob", actor: { id: "bot" } },
-  ];
-  function View() {
-    const profiles = useSubjectProfiles("page", "reader", authors);
-    return createElement(
-      "span",
-      null,
-      `${subjectDisplayName(profiles, "alice", "bot")}|${subjectDisplayName(profiles, "bob", "bot")}`,
-    );
-  }
-  const root = createRoot(dom.window.document.getElementById("root"));
-  try {
-    await act(async () => root.render(createElement(View)));
-    assert.equal(JSON.parse(requests[0].options.body).expectedPrincipal, "reader");
-    await act(async () =>
-      requests[0].resolve(
-        Response.json({
-          readerPrincipal: "reader",
-          admittedActors: [{ principal: "alice", actorId: "agent:authsu:bot" }],
-          users: {},
-          agents: {
-            "agent:authsu:bot": { displayName: "Reviewer", pictureUrl: null, removed: false },
-          },
-        }),
-      ),
-    );
-    assert.equal(dom.window.document.body.textContent, "Reviewer|Agent");
-    await act(async () => dom.window.dispatchEvent(new dom.window.Event("online")));
-    await act(async () =>
-      requests[1].resolve(Response.json({ error: "Page profiles unavailable" }, { status: 503 })),
-    );
-    assert.equal(dom.window.document.body.textContent, "Reviewer|Agent");
-    await act(async () => dom.window.dispatchEvent(new dom.window.Event("online")));
-    await act(async () =>
-      requests[2].resolve(
-        Response.json({
-          readerPrincipal: "other",
-          admittedActors: [],
-          users: {},
-          agents: {},
-        }),
-      ),
-    );
-    assert.equal(dom.window.document.body.textContent, "Agent|Agent");
-  } finally {
-    await act(async () => root.unmount());
-    dom.window.close();
-    for (const [key, descriptor] of saved) {
-      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-      else delete globalThis[key];
-    }
-  }
+  assert.equal(agentSubjectDisplayName(EMPTY_SUBJECT_PROFILES, "alice", undefined), "Agent");
+  assert.equal(agentSubjectDisplayName(profiles, "alice", undefined), "Agent · Alice");
+  assert.equal(agentSubjectDisplayName(profiles, "alice", "bot"), "Reviewer · Alice");
 });
 
 test("targets are bounded to named authors and normalize verified actors", () => {
@@ -161,33 +286,36 @@ test("session targets use authenticated IDs and stable set equality, not display
   session.commentTypingPeers.set("typing", { profile: { principal: "typist" } });
   assert.ok(JSON.parse(sessionSubjectTargets(session)).principals.includes("typist"));
   assert.equal(subjectDisplayName(null, "person"), "Collaborator");
-  const profiles = {
-    users: { person: { displayName: "Person" } },
-    agents: { "agent:authsu:raw-id": { displayName: "Agent profile" } },
-  };
-  assert.equal(subjectDisplayName(profiles, "person"), "Person");
-  assert.equal(subjectDisplayName(profiles, "person", "raw-id"), "Agent profile · Person");
-  assert.equal(subjectDisplayName(profiles, "person", "agent:unknown:raw-id"), "Agent · Person");
 });
 
-test("one Page profile lookup serves blocks and ignores caret-only updates", async () => {
-  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "http://localhost" });
-  const saved = new Map();
-  const requests = [];
-  for (const [key, value] of Object.entries({
-    window: dom.window,
-    document: dom.window.document,
-    navigator: dom.window.navigator,
-    IS_REACT_ACT_ENVIRONMENT: true,
-    fetch: (url, options) => new Promise((resolve) => requests.push({ url, options, resolve })),
-  })) {
-    saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
-    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
-  }
+test("useSubjectProfiles syncs live Automerge profiles, enforces pair admission, ignores caret motion, and resets on scope change", async (t) => {
+  const store = makeStore();
+  t.after(() => store.close());
+  const harness = createHarness(t, {
+    reader: "reader",
+    admit: ({ principals, actors }) => ({
+      principals,
+      actors: actors.filter((a) => a.principal === "alice"),
+    }),
+  });
+  await seedUserProfile(harness.fixture, { principal: "alice", displayName: "Alice" });
+  await seedVerifiedAgentProfile(harness.fixture, {
+    agentId: BOT_AGENT_ID,
+    ownerPrincipal: "alice",
+    displayName: "Reviewer",
+    pictureUrl: null,
+  });
+
+  const ui = setupDom();
+  t.after(() => ui.teardown());
+
   const listeners = new Set();
   const session = {
-    peers: new Map([["peer", { at: 1, profile: { principal: "person" } }]]),
-    agentPresence: new Map(),
+    peers: new Map([["peer", { at: 1, profile: { principal: "alice" } }]]),
+    agentPresence: new Map([
+      ["a1", { principal: "alice", actor: BOT_UUID }],
+      ["a2", { principal: "bob", actor: BOT_UUID }],
+    ]),
     agentProgress: new Map(),
     threadActivity: new Map(),
     commentTypingPeers: new Map(),
@@ -199,652 +327,196 @@ test("one Page profile lookup serves blocks and ignores caret-only updates", asy
       return () => listeners.delete(listener);
     },
   };
+
   function Block() {
     const profiles = useContext(SubjectProfilesContext);
-    return createElement("span", null, profiles?.users.person?.displayName ?? "neutral");
+    return createElement(
+      "span",
+      null,
+      `${subjectDisplayName(profiles, "alice", BOT_UUID)}|${subjectDisplayName(profiles, "bob", BOT_UUID)}`,
+    );
   }
+
+  const options = { fetch: harness.fetch, createSocket: harness.createSocket, store };
   function Page({ pageId }) {
     const authors = useSessionSubjectAuthors(pageId ? session : null);
-    const profiles = useSubjectProfiles(pageId, "reader", authors);
+    const profiles = useSubjectProfiles(pageId, "reader", authors, options);
     return createElement(
       SubjectProfilesContext.Provider,
       { value: profiles },
-      ...Array.from({ length: 8 }, (_, key) => createElement(Block, { key })),
+      createElement(Block),
     );
   }
-  const root = createRoot(dom.window.document.getElementById("root"));
-  try {
-    await act(async () => root.render(createElement(Page, { pageId: "one" })));
-    assert.equal(requests.length, 1);
-    await act(async () =>
-      requests[0].resolve(
-        Response.json({
-          readerPrincipal: "reader",
-          admittedActors: [],
-          users: { person: { displayName: "Person", pictureUrl: null, removed: false } },
-          agents: {},
-        }),
-      ),
-    );
-    await act(async () => {
-      session.peers.get("peer").at++;
-      for (const listener of listeners) listener();
+
+  await act(async () => ui.root.render(createElement(Page, { pageId: "page-1" })));
+  await act(async () => {
+    await waitFor(() => ui.dom.window.document.body.textContent === "Reviewer · Alice|Agent", {
+      label: "initial synced display names",
     });
-    assert.equal(requests.length, 1);
-    assert.equal(dom.window.document.body.textContent, "Person".repeat(8));
-    await act(async () => root.render(createElement(Page, { pageId: undefined })));
-    assert.equal(dom.window.document.body.textContent, "neutral".repeat(8));
-    await act(async () => root.render(createElement(Page, { pageId: "two" })));
-    assert.equal(requests.length, 2);
-    assert.equal(dom.window.document.body.textContent, "neutral".repeat(8));
-  } finally {
-    await act(async () => root.unmount());
-    dom.window.close();
-    for (const [key, descriptor] of saved) {
-      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-      else delete globalThis[key];
-    }
-  }
+  });
+  assert.equal(harness.pageGrantRequests.length, 1);
+
+  // Caret-only presence updates do not trigger new grant requests.
+  await act(async () => {
+    session.peers.get("peer").at++;
+    for (const listener of listeners) listener();
+  });
+  assert.equal(harness.pageGrantRequests.length, 1);
+
+  // Live rename pushed from Profiles DO updates React UI without re-minting grants.
+  await act(async () => {
+    await seedUserProfile(harness.fixture, { principal: "alice", displayName: "Alice Live" });
+    await harness.fixture.flush();
+    await waitFor(() => ui.dom.window.document.body.textContent === "Reviewer · Alice Live|Agent", {
+      label: "live Automerge rename reflected in React",
+    });
+  });
+  assert.equal(harness.pageGrantRequests.length, 1);
+
+  // Clearing pageId drops profiles immediately.
+  await act(async () => ui.root.render(createElement(Page, { pageId: undefined })));
+  assert.equal(ui.dom.window.document.body.textContent, "Agent|Agent");
 });
 
-test("a Page or reader change aborts old work and never renders its result", async () => {
-  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "http://localhost" });
-  const saved = new Map();
-  const requests = [];
-  for (const [key, value] of Object.entries({
-    window: dom.window,
-    document: dom.window.document,
-    navigator: dom.window.navigator,
-    IS_REACT_ACT_ENVIRONMENT: true,
-    fetch: (url, options) => new Promise((resolve) => requests.push({ url, options, resolve })),
-  })) {
-    saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
-    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
-  }
-  function View({ pageId, reader }) {
-    const profiles = useSubjectProfiles(pageId, reader, [{ principal: "p" }]);
-    return createElement("span", null, profiles?.users.p?.displayName ?? "neutral");
-  }
-  const root = createRoot(dom.window.document.getElementById("root"));
-  try {
-    await act(async () => root.render(createElement(View, { pageId: "one", reader: "r1" })));
-    await act(async () => root.render(createElement(View, { pageId: "two", reader: "r2" })));
-    assert.equal(requests[0].options.signal.aborted, true);
-    assert.equal(dom.window.document.body.textContent, "neutral");
-    await act(async () => {
-      requests[0].resolve(
-        Response.json({
-          readerPrincipal: "r1",
-          admittedActors: [],
-          users: { p: { displayName: "Stale", pictureUrl: null, removed: false } },
-          agents: {},
-        }),
-      );
-      requests[1].resolve(
-        Response.json({
-          readerPrincipal: "r2",
-          admittedActors: [],
-          users: { p: { displayName: "Current", pictureUrl: null, removed: false } },
-          agents: {},
-        }),
-      );
+test("useSubjectProfiles tears down and resets immediately on readerPrincipal change without leaking stale grants", async (t) => {
+  const store = makeStore();
+  t.after(() => store.close());
+
+  const harnessA = createHarness(t, { reader: "reader-a" });
+  await seedUserProfile(harnessA.fixture, { principal: "alice", displayName: "Alice For A" });
+
+  let releaseBGrant;
+  const harnessB = createHarness(t, {
+    reader: "reader-b",
+    onPageGrants: () =>
+      new Promise((resolve) => {
+        releaseBGrant = () => resolve(null);
+      }),
+  });
+  await seedUserProfile(harnessB.fixture, { principal: "alice", displayName: "Alice For B" });
+
+  const ui = setupDom();
+  t.after(() => ui.teardown());
+
+  const authors = [{ principal: "alice" }];
+  function View({ reader, harness }) {
+    const profiles = useSubjectProfiles("page-reader-switch", reader, authors, {
+      fetch: harness.fetch,
+      createSocket: harness.createSocket,
+      store,
     });
-    assert.equal(dom.window.document.body.textContent, "Current");
-    await act(async () => root.render(createElement(View, { pageId: "two", reader: "r3" })));
-    assert.equal(dom.window.document.body.textContent, "neutral");
-    await act(async () => root.render(createElement(View, { pageId: "two", reader: "r2" })));
-    assert.equal(
-      dom.window.document.body.textContent,
-      "neutral",
-      "returning to an earlier scope must fetch again",
-    );
-  } finally {
-    await act(async () => root.unmount());
-    dom.window.close();
-    for (const [key, descriptor] of saved) {
-      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-      else delete globalThis[key];
-    }
+    return createElement("span", null, profiles?.users.alice?.displayName ?? "neutral");
   }
+
+  await act(async () =>
+    ui.root.render(createElement(View, { reader: "reader-a", harness: harnessA })),
+  );
+  await act(async () => {
+    await waitFor(() => ui.dom.window.document.body.textContent === "Alice For A", {
+      label: "reader-a synced",
+    });
+  });
+
+  // Switching reader resets immediately to neutral while reader-b's grant is pending.
+  await act(async () =>
+    ui.root.render(createElement(View, { reader: "reader-b", harness: harnessB })),
+  );
+  assert.equal(ui.dom.window.document.body.textContent, "neutral");
+
+  // Live update on reader-a's fixture must never leak into reader-b's view.
+  await act(async () => {
+    await seedUserProfile(harnessA.fixture, { principal: "alice", displayName: "Leaked From A" });
+    await harnessA.fixture.flush();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+  });
+  assert.equal(ui.dom.window.document.body.textContent, "neutral");
+
+  await waitFor(() => typeof releaseBGrant === "function", { label: "reader-b grant in flight" });
+  releaseBGrant();
+  await act(async () => {
+    await waitFor(() => ui.dom.window.document.body.textContent === "Alice For B", {
+      label: "reader-b synced",
+    });
+  });
 });
 
-test("source history authors share bounded requests and retry only the failed batch", async () => {
-  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "http://localhost" });
-  const saved = new Map();
-  const requests = [];
-  for (const [key, value] of Object.entries({
-    window: dom.window,
-    document: dom.window.document,
-    navigator: dom.window.navigator,
-    IS_REACT_ACT_ENVIRONMENT: true,
-    fetch: (url, options) =>
-      new Promise((resolve, reject) => requests.push({ url, options, resolve, reject })),
-  })) {
-    saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
-    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
-  }
+test("useSubjectProfiles keeps existing profiles while admitting new targets and sourceProfileAuthors bounds visible writers", async (t) => {
   const producer = { by: { principal: "p00" } };
-  const history = Array.from({ length: 59 }, (_, i) => ({
-    by: { principal: `p${String(i + 1).padStart(2, "0")}` },
+  const history = Array.from({ length: 5 }, (_, i) => ({
+    by: { principal: `p0${i + 1}` },
   }));
   assert.deepEqual(sourceProfileAuthors(producer, history, false), [producer.by]);
-  const authors = sourceProfileAuthors(producer, history, true);
-  function View() {
-    const profiles = useSubjectProfiles("page", "reader", authors);
-    return createElement("span", null, profiles?.users.p00?.displayName ?? "neutral");
-  }
-  const root = createRoot(dom.window.document.getElementById("root"));
-  try {
-    await act(async () => root.render(createElement(View)));
-    assert.equal(requests.length, 1, "one panel lookup starts, not one request per writer");
-    assert.equal(JSON.parse(requests[0].options.body).principals.length, 50);
-    await act(async () =>
-      requests[0].resolve(
-        Response.json({
-          readerPrincipal: "reader",
-          admittedActors: [],
-          users: { p00: { displayName: "Current", pictureUrl: null, removed: false } },
-          agents: {},
-        }),
-      ),
-    );
-    assert.equal(requests.length, 2);
-    const secondBatch = JSON.parse(requests[1].options.body);
-    assert.equal(secondBatch.principals.length, 10);
-    await act(async () => requests[1].reject(new TypeError("Failed to fetch")));
-    assert.equal(dom.window.document.body.textContent, "neutral");
-    await act(async () => {
-      dom.window.dispatchEvent(new dom.window.Event("online"));
-      dom.window.dispatchEvent(new dom.window.Event("focus"));
-    });
-    assert.equal(requests.length, 3, "repeated wakeups do not start overlapping requests");
-    assert.deepEqual(JSON.parse(requests[2].options.body), secondBatch);
-    await act(async () =>
-      requests[2].resolve(
-        Response.json({ readerPrincipal: "reader", admittedActors: [], users: {}, agents: {} }),
-      ),
-    );
-    assert.equal(dom.window.document.body.textContent, "Current");
-    await act(async () => dom.window.dispatchEvent(new dom.window.Event("focus")));
-    assert.equal(requests.length, 3, "a completed lookup does not retry");
-  } finally {
-    await act(async () => root.unmount());
-    dom.window.close();
-    for (const [key, descriptor] of saved) {
-      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-      else delete globalThis[key];
-    }
-  }
-});
+  assert.equal(sourceProfileAuthors(producer, history, true).length, 6);
 
-test("focus retries unanswered requests, but changing scope removes the old retry", async () => {
-  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "http://localhost" });
-  const saved = new Map();
-  const requests = [];
-  for (const [key, value] of Object.entries({
-    window: dom.window,
-    document: dom.window.document,
-    navigator: dom.window.navigator,
-    IS_REACT_ACT_ENVIRONMENT: true,
-    fetch: (url, options) =>
-      new Promise((resolve, reject) => requests.push({ url, options, resolve, reject })),
-  })) {
-    saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
-    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
-  }
-  function View({ pageId }) {
-    const profiles = useSubjectProfiles(pageId, "reader", [{ principal: "p" }]);
-    return createElement("span", null, profiles?.users.p?.displayName ?? "neutral");
-  }
-  const root = createRoot(dom.window.document.getElementById("root"));
-  try {
-    await act(async () => root.render(createElement(View, { pageId: "old" })));
-    await act(async () => requests[0].reject(new TypeError("Failed to fetch")));
-    await act(async () => dom.window.dispatchEvent(new dom.window.Event("focus")));
-    assert.equal(requests.length, 2);
-    await act(async () => requests[1].reject(new TypeError("Failed to fetch")));
-    await act(async () => root.render(createElement(View, { pageId: "new" })));
-    assert.equal(requests.length, 3);
-    await act(async () => dom.window.dispatchEvent(new dom.window.Event("online")));
-    assert.equal(requests.length, 3, "the old waiting scope no longer listens");
-    assert.match(requests[2].url, /\/new\/subject-profiles$/);
-    await act(async () =>
-      requests[2].resolve(Response.json({ error: "No access" }, { status: 403 })),
-    );
-    await act(async () => dom.window.dispatchEvent(new dom.window.Event("focus")));
-    assert.equal(requests.length, 3, "a refusal is not retried as an outage");
-  } finally {
-    await act(async () => root.unmount());
-    dom.window.close();
-    for (const [key, descriptor] of saved) {
-      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-      else delete globalThis[key];
-    }
-  }
-});
+  const store = makeStore();
+  t.after(() => store.close());
+  const harness = createHarness(t, { reader: "reader" });
+  await seedUserProfile(harness.fixture, { principal: "p1", displayName: "One" });
+  await seedUserProfile(harness.fixture, { principal: "p2", displayName: "Two" });
 
-test("agentSubjectDisplayName keeps unverified agents neutral and useSubjectProfiles keeps existing profiles while loading new targets on the same Page", async () => {
-  const profiles = {
-    users: { alice: { displayName: "Alice", pictureUrl: null, removed: false } },
-    agents: { "agent:authsu:bot": { displayName: "Reviewer", pictureUrl: null, removed: false } },
-  };
-  assert.equal(agentSubjectDisplayName(null, "alice", undefined), "Agent");
-  assert.equal(agentSubjectDisplayName(profiles, "alice", undefined), "Agent · Alice");
-  assert.equal(agentSubjectDisplayName(profiles, "alice", "bot"), "Reviewer · Alice");
+  const ui = setupDom();
+  t.after(() => ui.teardown());
 
-  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "http://localhost" });
-  const saved = new Map();
-  const requests = [];
-  for (const [key, value] of Object.entries({
-    window: dom.window,
-    document: dom.window.document,
-    navigator: dom.window.navigator,
-    IS_REACT_ACT_ENVIRONMENT: true,
-    fetch: (url, options) =>
-      new Promise((resolve, reject) => requests.push({ url, options, resolve, reject })),
-  })) {
-    saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
-    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
-  }
+  const options = { fetch: harness.fetch, createSocket: harness.createSocket, store };
   function View({ authors }) {
-    const loaded = useSubjectProfiles("page", "reader", authors);
+    const loaded = useSubjectProfiles("page-add", "reader", authors, options);
     return createElement(
       "span",
       null,
       `${loaded?.users.p1?.displayName ?? "neutral"}|${loaded?.users.p2?.displayName ?? "neutral"}`,
     );
   }
-  const root = createRoot(dom.window.document.getElementById("root"));
-  try {
-    await act(async () => root.render(createElement(View, { authors: [{ principal: "p1" }] })));
-    await act(async () =>
-      requests[0].resolve(
-        Response.json({
-          readerPrincipal: "reader",
-          admittedActors: [],
-          users: { p1: { displayName: "One", pictureUrl: null, removed: false } },
-          agents: {},
-        }),
-      ),
-    );
-    assert.equal(dom.window.document.body.textContent, "One|neutral");
-    await act(async () =>
-      root.render(createElement(View, { authors: [{ principal: "p1" }, { principal: "p2" }] })),
-    );
-    assert.equal(requests.length, 2);
-    assert.equal(
-      dom.window.document.body.textContent,
-      "One|neutral",
-      "existing profiles do not flicker to neutral when a new author joins the same Page",
-    );
-    await act(async () =>
-      requests[1].resolve(
-        Response.json({
-          readerPrincipal: "reader",
-          admittedActors: [],
-          users: {
-            p1: { displayName: "One", pictureUrl: null, removed: false },
-            p2: { displayName: "Two", pictureUrl: null, removed: false },
-          },
-          agents: {},
-        }),
-      ),
-    );
-    assert.equal(dom.window.document.body.textContent, "One|Two");
-  } finally {
-    await act(async () => root.unmount());
-    dom.window.close();
-    for (const [key, descriptor] of saved) {
-      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-      else delete globalThis[key];
-    }
-  }
+
+  await act(async () => ui.root.render(createElement(View, { authors: [{ principal: "p1" }] })));
+  await act(async () => {
+    await waitFor(() => ui.dom.window.document.body.textContent === "One|neutral", {
+      label: "p1 synced",
+    });
+  });
+
+  await act(async () =>
+    ui.root.render(createElement(View, { authors: [{ principal: "p1" }, { principal: "p2" }] })),
+  );
+  // Existing profile does not flicker while p2 is admitted.
+  assert.ok(ui.dom.window.document.body.textContent.startsWith("One|"));
+  await act(async () => {
+    await waitFor(() => ui.dom.window.document.body.textContent === "One|Two", {
+      label: "p2 synced alongside p1",
+    });
+  });
+  assert.equal(harness.pageGrantRequests.length, 2);
+  assert.deepEqual(harness.pageGrantRequests[1].body.principals, ["p2"]);
 });
 
-test("host invalidations refresh independent Page and source lookups, coalescing in-flight bursts", async () => {
-  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "http://localhost" });
-  const saved = new Map();
-  const requests = [];
-  for (const [key, value] of Object.entries({
-    window: dom.window,
-    document: dom.window.document,
-    navigator: dom.window.navigator,
-    IS_REACT_ACT_ENVIRONMENT: true,
-    fetch: (url, options) =>
-      new Promise((resolve, reject) => requests.push({ url, options, resolve, reject })),
-  })) {
-    saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
-    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
-  }
-  const listeners = new Set();
+test("PageSubjectProfiles mounts cleanly without watchSubjectProfiles on session", async () => {
+  const ui = setupDom();
+  const reports = [];
   const session = {
-    pageId: "page",
-    identity: { principal: "reader" },
-    access: { canRead: true },
-    alive: true,
-    watchSubjectProfiles: (listener) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
+    peers: new Map(),
+    agentPresence: new Map(),
+    agentProgress: new Map(),
+    threadActivity: new Map(),
+    commentTypingPeers: new Map(),
+    actorProfiles: new Map(),
+    attestedChanges: new Map(),
+    changeIdentities: new Map(),
+    watchPresence: () => () => {},
   };
-  const response = (id, name) =>
-    Response.json({
-      readerPrincipal: "reader",
-      admittedActors: [],
-      users: { [id]: { displayName: name, pictureUrl: null, removed: false } },
-      agents: {},
-    });
-  const send = () => {
-    for (const listener of listeners) listener();
-  };
-  function View({ pageId = "page", reader = "reader", active = session }) {
-    const page = useSubjectProfiles(pageId, reader, [{ principal: "author" }], active);
-    const sources = useSubjectProfiles(pageId, reader, [{ principal: "producer" }], active);
-    return createElement(
-      "span",
-      null,
-      `${page?.users.author?.displayName ?? "neutral"}|${sources?.users.producer?.displayName ?? "neutral"}`,
-    );
-  }
-  const root = createRoot(dom.window.document.getElementById("root"));
   try {
-    await act(async () => root.render(createElement(View)));
-    assert.equal(requests.length, 2);
-    await act(async () => {
-      requests[0].resolve(response("author", "Old author"));
-      requests[1].resolve(response("producer", "Old producer"));
-    });
-    assert.equal(dom.window.document.body.textContent, "Old author|Old producer");
-    await act(async () => {
-      send();
-      send();
-      send();
-    });
-    assert.equal(requests.length, 4, "one refresh per consumer starts during a burst");
-    assert.equal(dom.window.document.body.textContent, "Old author|Old producer");
-    await act(async () => {
-      requests[2].resolve(response("author", "Obsolete author"));
-      requests[3].reject(new TypeError("Failed to fetch"));
-    });
-    assert.equal(requests.length, 6, "both success and failure honor a trailing invalidation");
-    assert.equal(
-      dom.window.document.body.textContent,
-      "Old author|Old producer",
-      "superseded answers are not published",
-    );
-    const trailing = requests.slice(4);
-    const authorRetry = trailing.find((r) => JSON.parse(r.options.body).principals[0] === "author");
-    const producerRetry = trailing.find(
-      (r) => JSON.parse(r.options.body).principals[0] === "producer",
-    );
-    assert.ok(authorRetry, "expected trailing refresh for page authors");
-    assert.ok(producerRetry, "expected trailing refresh for source authors");
-    await act(async () => {
-      authorRetry.resolve(response("author", "New author"));
-      producerRetry.resolve(response("producer", "New producer"));
-    });
-    assert.equal(dom.window.document.body.textContent, "New author|New producer");
-    session.identity = { principal: "other" };
-    await act(async () => send());
-    assert.equal(
-      requests.length,
-      6,
-      "a session with a different reader cannot refresh the old scope",
-    );
-    session.identity = { principal: "reader" };
-    await act(async () => send());
-    assert.equal(requests.length, 8);
-    // Losing scope while a refresh is in flight must not wedge future invalidations.
-    session.identity = { principal: "other" };
-    await act(async () => {
-      requests[6].resolve(response("author", "Ignored author"));
-      requests[7].reject(new TypeError("Failed to fetch"));
-    });
-    session.identity = { principal: "reader" };
-    await act(async () => send());
-    assert.equal(requests.length, 10, "refresh resumes once the matching session returns");
     await act(async () =>
-      root.render(
-        createElement(View, {
-          pageId: "other",
-          reader: "other",
-          active: {
-            ...session,
-            pageId: "other",
-            identity: { principal: "other" },
-          },
+      ui.root.render(
+        createElement(PageSubjectProfiles, {
+          pageId: "page-bridge",
+          reader: "reader",
+          session,
+          threads: [],
+          onProfiles: (value) => reports.push(value),
         }),
       ),
     );
-    assert.equal(requests[8].options.signal.aborted, true);
-    assert.equal(requests[9].options.signal.aborted, true);
-    await act(async () => {
-      requests[8].resolve(response("author", "Stale author"));
-      requests[9].resolve(response("producer", "Stale producer"));
-    });
-    assert.equal(dom.window.document.body.textContent, "neutral|neutral");
+    assert.ok(reports.length >= 1);
   } finally {
-    await act(async () => root.unmount());
-    assert.equal(listeners.size, 0);
-    dom.window.close();
-    for (const [key, descriptor] of saved) {
-      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-      else delete globalThis[key];
-    }
+    await ui.teardown();
   }
-});
-
-test("useSubjectProfiles hydrates from device cache offline, writes revisioned updates, and clears on refusal", async () => {
-  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "http://localhost" });
-  const saved = new Map();
-  const requests = [];
-  for (const [key, value] of Object.entries({
-    window: dom.window,
-    document: dom.window.document,
-    navigator: dom.window.navigator,
-    IS_REACT_ACT_ENVIRONMENT: true,
-    fetch: (url, options) =>
-      new Promise((resolve, reject) => requests.push({ url, options, resolve, reject })),
-  })) {
-    saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
-    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
-  }
-  const stored = new Map([
-    [
-      "reader/page",
-      {
-        users: [
-          {
-            principal: "alice",
-            profile: { displayName: "Cached Alice", pictureUrl: null, removed: false, revision: 1 },
-          },
-        ],
-        agents: [
-          {
-            principal: "alice",
-            actorId: "agent:authsu:bot",
-            profile: { displayName: "Cached Bot", pictureUrl: null, removed: false, revision: 1 },
-          },
-        ],
-      },
-    ],
-  ]);
-  const writes = [];
-  const clearedPages = [];
-  const cache = {
-    read: async (reader, pageId) => stored.get(`${reader}/${pageId}`) ?? null,
-    write: async (reader, pageId, profiles) => {
-      writes.push({ reader, pageId, profiles });
-      stored.set(`${reader}/${pageId}`, profiles);
-      return true;
-    },
-    clearPage: async (reader, pageId) => {
-      clearedPages.push({ reader, pageId });
-      stored.delete(`${reader}/${pageId}`);
-      return true;
-    },
-    clearReader: async () => true,
-    clear: async () => true,
-  };
-  const authors = [{ principal: "alice", actor: { id: "bot" } }];
-  function View() {
-    const profiles = useSubjectProfiles("page", "reader", authors, null, cache);
-    return createElement(
-      "span",
-      null,
-      `${subjectDisplayName(profiles, "alice")}|${subjectDisplayName(profiles, "alice", "bot")}`,
-    );
-  }
-  const root = createRoot(dom.window.document.getElementById("root"));
-  try {
-    await act(async () => root.render(createElement(View)));
-    assert.equal(dom.window.document.body.textContent, "Cached Alice|Cached Bot · Cached Alice");
-    await act(async () => requests[0].reject(new TypeError("Failed to fetch")));
-    assert.equal(
-      dom.window.document.body.textContent,
-      "Cached Alice|Cached Bot · Cached Alice",
-      "offline failure retains cached profiles",
-    );
-    await act(async () => dom.window.dispatchEvent(new dom.window.Event("online")));
-    await act(async () =>
-      requests[1].resolve(
-        Response.json({
-          readerPrincipal: "reader",
-          admittedActors: [{ principal: "alice", actorId: "agent:authsu:bot" }],
-          users: {
-            alice: { displayName: "Live Alice", pictureUrl: null, removed: false, revision: 2 },
-          },
-          agents: {
-            "agent:authsu:bot": {
-              displayName: "Live Bot",
-              pictureUrl: null,
-              removed: false,
-              revision: 3,
-            },
-          },
-        }),
-      ),
-    );
-    assert.equal(dom.window.document.body.textContent, "Live Alice|Live Bot · Live Alice");
-    assert.equal(writes.length, 1);
-    assert.deepEqual(writes[0], {
-      reader: "reader",
-      pageId: "page",
-      profiles: {
-        users: [
-          {
-            principal: "alice",
-            profile: { displayName: "Live Alice", pictureUrl: null, removed: false, revision: 2 },
-          },
-        ],
-        agents: [
-          {
-            principal: "alice",
-            actorId: "agent:authsu:bot",
-            profile: { displayName: "Live Bot", pictureUrl: null, removed: false, revision: 3 },
-          },
-        ],
-      },
-    });
-    await act(async () => dom.window.dispatchEvent(new dom.window.Event("online")));
-    await act(async () =>
-      requests[2].resolve(Response.json({ error: "Forbidden" }, { status: 403 })),
-    );
-    assert.equal(dom.window.document.body.textContent, "Collaborator|Agent");
-    assert.deepEqual(clearedPages, [{ reader: "reader", pageId: "page" }]);
-  } finally {
-    await act(async () => root.unmount());
-    dom.window.close();
-    for (const [key, descriptor] of saved) {
-      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-      else delete globalThis[key];
-    }
-  }
-});
-
-test("a slow device cache read never overwrites a live server answer or a refusal", async () => {
-  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "http://localhost" });
-  const saved = new Map();
-  const requests = [];
-  for (const [key, value] of Object.entries({
-    window: dom.window,
-    document: dom.window.document,
-    navigator: dom.window.navigator,
-    IS_REACT_ACT_ENVIRONMENT: true,
-    fetch: (url, options) =>
-      new Promise((resolve, reject) => requests.push({ url, options, resolve, reject })),
-  })) {
-    saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
-    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
-  }
-  const reads = [];
-  const cache = {
-    read: () => new Promise((resolve) => reads.push(resolve)),
-    write: async () => true,
-    clearPage: async () => true,
-    clearReader: async () => true,
-    clear: async () => true,
-  };
-  const authors = [{ principal: "alice" }];
-  function View({ pageId }) {
-    const profiles = useSubjectProfiles(pageId, "reader", authors, null, cache);
-    return createElement("span", null, subjectDisplayName(profiles, "alice"));
-  }
-  const root = createRoot(dom.window.document.getElementById("root"));
-  try {
-    await act(async () => root.render(createElement(View, { pageId: "live-page" })));
-    await act(async () =>
-      requests[0].resolve(
-        Response.json({
-          readerPrincipal: "reader",
-          admittedActors: [],
-          users: {
-            alice: { displayName: "Live Alice", pictureUrl: null, removed: false, revision: 2 },
-          },
-          agents: {},
-        }),
-      ),
-    );
-    await act(async () =>
-      reads[0]({
-        users: [
-          {
-            principal: "alice",
-            profile: { displayName: "Stale Cache", pictureUrl: null, removed: false, revision: 1 },
-          },
-        ],
-        agents: [],
-      }),
-    );
-    assert.equal(dom.window.document.body.textContent, "Live Alice");
-
-    await act(async () => root.render(createElement(View, { pageId: "refused-page" })));
-    await act(async () =>
-      requests[1].resolve(Response.json({ error: "Forbidden" }, { status: 403 })),
-    );
-    await act(async () =>
-      reads[1]({
-        users: [
-          {
-            principal: "alice",
-            profile: {
-              displayName: "Cached After Refusal",
-              pictureUrl: null,
-              removed: false,
-              revision: 1,
-            },
-          },
-        ],
-        agents: [],
-      }),
-    );
-    assert.equal(dom.window.document.body.textContent, "Collaborator");
-  } finally {
-    await act(async () => root.unmount());
-    dom.window.close();
-    for (const [key, descriptor] of saved) {
-      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-      else delete globalThis[key];
-    }
-  }
+  assert.equal(reports[reports.length - 1], null);
 });

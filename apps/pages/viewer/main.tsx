@@ -18,7 +18,7 @@ import {
   X,
 } from "lucide-react";
 import type { SubjectProfiles } from "./comment-author-pictures.ts";
-import { clearProfileDeviceCache } from "./profile-device-clear.ts";
+import { clearProfileLocalCache } from "./profile-local-clear.ts";
 import { sharingAvailable } from "./sharing-access.ts";
 import { SubjectProfilesContext, SubjectProfileScope, ViewerProfile } from "./ProfilePicture.tsx";
 import { isUnansweredFailure, observeSignedOut, request, tool } from "./request.ts";
@@ -307,7 +307,7 @@ const inboxMarks = new InboxMarks({
  * (every account's); resolves once that removal settles. */
 function forgetAccountData({ device = true } = {}) {
   const cleared = device
-    ? Promise.all([listingCache.clearDevice(), clearProfileDeviceCache()])
+    ? Promise.all([listingCache.clearDevice(), clearProfileLocalCache()])
     : (listingCache.clear(), Promise.resolve());
   projectList.reset();
   picker.forget();

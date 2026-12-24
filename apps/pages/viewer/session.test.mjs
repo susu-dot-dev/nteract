@@ -244,40 +244,6 @@ test("activity trusts only the current host and ordered snapshots in its admitte
   assert.equal(session.activityTimer, undefined);
 });
 
-test("subject profile invalidations accept only subject-free messages from the current host", async () => {
-  const session = new PageSession("fixture");
-  session.connection = { serverSenderId: "host" };
-  let count = 0;
-  const unwatch = session.watchSubjectProfiles(() => count++);
-  const send = (senderId, message = { kind: "subject-profiles-invalidated" }) =>
-    session.ephemeral({ senderId, message });
-  send("peer");
-  send("host", { kind: "subject-profiles-invalidated", principal: "private" });
-  assert.equal(count, 0);
-  send("host");
-  assert.equal(count, 1);
-  session.connection = { serverSenderId: "new-host" };
-  send("host");
-  send("new-host");
-  assert.equal(count, 2);
-  session.clearPresence();
-  send("new-host");
-  assert.equal(count, 2, "disconnected sessions ignore hints");
-  unwatch();
-  for (const pause of [
-    (value) => value.requireSignIn(),
-    (value) => value.pauseForAccess("Access changed", { checkpoint: false }),
-  ]) {
-    const paused = new PageSession("fixture");
-    paused.connection = { serverSenderId: "host" };
-    let notifications = 0;
-    paused.watchSubjectProfiles(() => notifications++);
-    await pause(paused);
-    paused.ephemeral({ senderId: "host", message: { kind: "subject-profiles-invalidated" } });
-    assert.equal(notifications, 0, "paused sessions ignore hints");
-  }
-});
-
 test("activity expires locally despite clock skew and replay cannot extend its lifetime", (t) => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
   // Activity lifetimes run on the session's monotonic clock; here it follows
