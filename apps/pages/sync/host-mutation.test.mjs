@@ -1378,3 +1378,224 @@ for (const change of ["expiry", "denied", "read", "write", "closed"])
     assert.equal(h.doc(id).title, "Before");
     assert.equal(h.actor("ee".repeat(16)), undefined);
   });
+
+test("unload frees an idle document without deleting DocStore bytes, and re-registering reloads cleanly", async (t) => {
+  const { h, bytes, id } = await fixture(t);
+  assert.equal(await h.unload(newId()), false);
+
+  const written = await h.mutate(
+    id,
+    (d) => {
+      d.title = "Persisted";
+      d.blocks.b.richText = "Kept in DocStore";
+    },
+    { actor },
+  );
+  const bytesBefore = bytes.bytesAtRest();
+  const freedBefore = h.stats.freed;
+
+  assert.equal(await h.unload(id), true);
+  assert.equal(h.stats.freed, freedBefore + 1);
+  assert.equal(h.doc(id), null);
+  assert.equal(await h.document(id), null);
+  assert.equal(await h.unload(id), false);
+  assert.equal(bytes.bytesAtRest(), bytesBefore);
+
+  const saved = await stored(bytes, id);
+  assert.equal(saved.title, "Persisted");
+  assert.equal(saved.blocks.b.richText, "Kept in DocStore");
+  assert.deepEqual(A.getHeads(saved), written.heads);
+  A.free(saved);
+
+  const events = [];
+  h.on("change", (event) => events.push(event));
+  h.on("heads-changed", (event) => events.push(event));
+
+  h.register(id, "page");
+  const reloaded = await h.document(id);
+  assert.ok(reloaded);
+  assert.equal(reloaded.title, "Persisted");
+  assert.equal(reloaded.blocks.b.richText, "Kept in DocStore");
+  assert.deepEqual(A.getHeads(reloaded), written.heads);
+  assert.deepEqual(events, []);
+
+  // Re-unload and verify mutate + browser sync reload directly from DocStore.
+  assert.equal(await h.unload(id), true);
+  assert.equal(h.doc(id), null);
+  h.register(id, "page");
+  const next = await h.mutate(
+    id,
+    (d) => {
+      d.future.push("after-unload");
+    },
+    { actor },
+  );
+  assert.equal(h.doc(id).title, "Persisted");
+  assert.deepEqual(h.doc(id).future, ["after-unload"]);
+
+  assert.equal(await h.unload(id), true);
+  h.register(id, "page");
+  const peer = await browser(h, { principal: "account:a" });
+  t.after(() => peer.repo.shutdown());
+  const handle = await peer.repo.find(urlOf(id));
+  await until(() => handle.doc().title === "Persisted");
+  assert.deepEqual(A.getHeads(handle.doc()), next.heads);
+  assert.deepEqual(handle.doc().future, ["after-unload"]);
+});
+
+test("unload refuses while a connection is subscribed and succeeds after it closes", async (t) => {
+  const { h, id } = await fixture(t);
+  const peer = await browser(h, { principal: "account:a" });
+  t.after(() => peer.repo.shutdown());
+  const handle = await peer.repo.find(urlOf(id));
+  await until(() => handle.doc().title === "Before");
+
+  assert.equal(await h.unload(id), false);
+  assert.equal(h.doc(id)?.title, "Before");
+
+  await peer.repo.shutdown();
+  await until(() => h.connections().length === 0);
+
+  assert.equal(await h.unload(id), true);
+  assert.equal(h.doc(id), null);
+});
+
+test("unload refuses while a trusted write has failed durability without triggering storage reloads", async (t) => {
+  const { h, bytes, id } = await fixture(t);
+  bytes.failNext();
+  await assert.rejects(
+    h.mutate(
+      id,
+      (d) => {
+        d.title = "Pending retry";
+      },
+      { actor },
+    ),
+    { queued: true },
+  );
+
+  // Even while storage reads fail, unload refuses cleanly without reloading or throwing.
+  const originalLoad = bytes.load.bind(bytes);
+  bytes.load = async () => {
+    throw new Error("storage outage");
+  };
+  t.after(() => {
+    bytes.load = originalLoad;
+  });
+  const loadsBefore = bytes.stats.loads;
+  assert.equal(await h.unload(id), false);
+  assert.equal(bytes.stats.loads, loadsBefore);
+  assert.equal(h.doc(id)?.title, "Before");
+
+  bytes.load = originalLoad;
+  await h.durable(id);
+  assert.equal(h.doc(id)?.title, "Pending retry");
+
+  assert.equal(await h.unload(id), true);
+  assert.equal(h.doc(id), null);
+
+  const saved = await stored(bytes, id);
+  assert.equal(saved.title, "Pending retry");
+  A.free(saved);
+});
+
+test("unload refuses while document() is loading from storage and leaves the reader handle live", async (t) => {
+  const { h, bytes, id } = await fixture(t);
+  assert.equal(await h.unload(id), true);
+  h.register(id, "page");
+
+  const entered = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  const originalLoad = bytes.load.bind(bytes);
+  bytes.load = async (key) => {
+    entered.resolve();
+    await gate.promise;
+    return originalLoad(key);
+  };
+  const release = () => {
+    bytes.load = originalLoad;
+    gate.resolve();
+  };
+  t.after(release);
+
+  const reading = h.document(id);
+  await entered.promise;
+  const unloading = h.unload(id);
+  release();
+
+  const [doc, unloaded] = await Promise.all([reading, unloading]);
+  assert.equal(unloaded, false);
+  assert.equal(doc?.title, "Before");
+  assert.equal(h.doc(id)?.title, "Before");
+
+  // Once the load settles, unloading succeeds while the previously borrowed snapshot stays readable.
+  assert.equal(await h.unload(id), true);
+  assert.equal(h.doc(id), null);
+  assert.equal(doc.title, "Before");
+});
+
+test("concurrent mutate queued right after unload persists cleanly and remains readable", async (t) => {
+  const { h, bytes, id } = await fixture(t);
+
+  // Back-to-back unload + mutate on an idle document.
+  const unloading = h.unload(id);
+  const writing = h.mutate(
+    id,
+    (d) => {
+      d.title = "Concurrent write";
+    },
+    { actor },
+  );
+  const [unloaded, result] = await Promise.all([unloading, writing]);
+  assert.equal(unloaded, false);
+  assert.equal(h.doc(id)?.title, "Concurrent write");
+  assert.deepEqual(A.getHeads(await h.document(id)), result.heads);
+  const savedAfterDirect = await stored(bytes, id);
+  assert.equal(savedAfterDirect.title, "Concurrent write");
+  assert.deepEqual(A.getHeads(savedAfterDirect), result.heads);
+  A.free(savedAfterDirect);
+
+  // In-flight write followed by unload and another queued mutate.
+  const gate1 = holdWrites(t, bytes);
+  const first = h.mutate(
+    id,
+    (d) => {
+      d.future.push("first");
+    },
+    { actor },
+  );
+  await gate1.entered;
+  const queuedUnload = h.unload(id);
+  const second = h.mutate(
+    id,
+    (d) => {
+      d.future.push("second");
+    },
+    { actor },
+  );
+  gate1.release();
+  const [, queuedUnloaded, secondResult] = await Promise.all([first, queuedUnload, second]);
+  assert.equal(queuedUnloaded, false);
+  assert.deepEqual(h.doc(id)?.future, ["first", "second"]);
+  assert.deepEqual(A.getHeads(h.doc(id)), secondResult.heads);
+
+  // In-flight write followed by unload with no trailing work waits for the write, then unloads.
+  const gate2 = holdWrites(t, bytes);
+  const finalWrite = h.mutate(
+    id,
+    (d) => {
+      d.future.push("third");
+    },
+    { actor },
+  );
+  await gate2.entered;
+  const finalUnload = h.unload(id);
+  gate2.release();
+  const [finalResult, finalUnloaded] = await Promise.all([finalWrite, finalUnload]);
+  assert.equal(finalUnloaded, true);
+  assert.equal(h.doc(id), null);
+  const savedFinal = await stored(bytes, id);
+  assert.deepEqual(savedFinal.future, ["first", "second", "third"]);
+  assert.deepEqual(A.getHeads(savedFinal), finalResult.heads);
+  A.free(savedFinal);
+});

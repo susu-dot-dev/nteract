@@ -370,6 +370,8 @@ export class SyncHost {
 
   #borrowed: WeakSet<object> = new WeakSet();
 
+  #loadingReaders: WeakMap<HostDocument, number> = new WeakMap();
+
   hostActorPrefix: string | undefined;
   stats = {
     admitted: 0,
@@ -477,7 +479,16 @@ export class SyncHost {
    */
   async document(id: string): Promise<HostAutomergeDoc | null> {
     const doc = this.#docs.get(id);
-    return doc ? this.#borrow(await this.#live(doc)) : null;
+    if (!doc) return null;
+    if (doc.live && !doc.reloadNeeded) return this.#borrow(doc.live);
+    this.#loadingReaders.set(doc, (this.#loadingReaders.get(doc) ?? 0) + 1);
+    try {
+      return this.#borrow(await this.#live(doc));
+    } finally {
+      const remaining = (this.#loadingReaders.get(doc) ?? 1) - 1;
+      if (remaining > 0) this.#loadingReaders.set(doc, remaining);
+      else this.#loadingReaders.delete(doc);
+    }
   }
 
   on<K extends keyof HostEventMap>(event: K, listener: (payload: HostEventMap[K]) => void): this {
@@ -633,6 +644,36 @@ export class SyncHost {
     if (!doc) return [];
     await doc.queue;
     return (await this.store.open(id))?.heads ?? [];
+  }
+
+  /**
+   * Free the in-memory Automerge handle and drop the registration for an idle
+   * document without removing its durable history from DocStore.
+   */
+  async unload(id: string): Promise<boolean> {
+    const doc = this.#docs.get(id);
+    if (!doc) return false;
+    let tail: Promise<unknown> | undefined;
+    const run = this.#run(
+      doc,
+      async () => {
+        if (this.#docs.get(id) !== doc) return false;
+        if (doc.conns.size > 0) return false;
+        if (doc.durability.status !== "durable" || doc.reloadNeeded) return false;
+        if (doc.loading || this.#loadingReaders.has(doc)) return false;
+        if (doc.queue !== tail) return false;
+        if (doc.live) {
+          this.#free(doc.live);
+          doc.live = null;
+        }
+        doc.publishedHeads = null;
+        this.#docs.delete(id);
+        return true;
+      },
+      { reload: false },
+    );
+    tail = doc.queue;
+    return run;
   }
 
   /**
@@ -945,11 +986,15 @@ export class SyncHost {
     }
   }
 
-  #run<T>(doc: HostDocument, work: () => Promise<T>): Promise<T> {
+  #run<T>(
+    doc: HostDocument,
+    work: () => Promise<T>,
+    { reload = true }: { reload?: boolean } = {},
+  ): Promise<T> {
     const run = doc.queue
       .catch(() => {})
       .then(async () => {
-        if (doc.reloadNeeded) await this.#live(doc);
+        if (reload && doc.reloadNeeded) await this.#live(doc);
         return work();
       });
     doc.queue = run.catch(() => {});
