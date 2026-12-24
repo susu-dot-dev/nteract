@@ -88,6 +88,15 @@ export const PRINCIPAL_PROFILES_MIGRATIONS = Object.freeze([
       )`,
     ]),
   }),
+  Object.freeze({
+    version: 2,
+    name: "remove_authsu_picture_cache",
+    // These observations are no longer read; profile records are not rewritten.
+    statements: Object.freeze([
+      "DROP TABLE IF EXISTS authsu_profile_pictures",
+      "DROP TABLE IF EXISTS authsu_profile_picture_schema",
+    ]),
+  }),
 ]);
 
 export function migratePrincipalProfiles(db: PagesD1Database): Promise<number> {

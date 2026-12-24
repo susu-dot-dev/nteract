@@ -141,6 +141,63 @@ test("failed migration rolls back its batch and lazy setup retries", async (t) =
   assert.ok((await migratePrincipalProfiles(db)) > 0);
 });
 
+test("retiring authsu picture observations preserves current profiles and retries atomically", async (t) => {
+  const db = sqliteD1(t).open();
+  await migratePrincipalProfiles(db);
+  await upsertUserProfile(db, {
+    principal: "user:authsu:kept",
+    displayName: "Current",
+    pictureUrl: "https://example.test/current",
+    removed: true,
+  });
+  db.sqlite.exec(`
+    CREATE TABLE authsu_profile_pictures (issuer TEXT, principal TEXT, picture TEXT);
+    INSERT INTO authsu_profile_pictures VALUES ('https://example.test', 'user:authsu:kept', 'old');
+    CREATE TABLE authsu_profile_picture_schema (version INTEGER);
+    INSERT INTO authsu_profile_picture_schema VALUES (1);
+    DELETE FROM pages_principal_profiles_schema WHERE version = 2;
+  `);
+  db.failAt = 1;
+  await assert.rejects(migratePrincipalProfiles(db), /injected database failure/);
+  assert.equal(db.rows("SELECT * FROM authsu_profile_pictures").length, 1);
+  assert.equal(db.rows("SELECT * FROM authsu_profile_picture_schema").length, 1);
+  assert.equal(await migratePrincipalProfiles(db), 2);
+  assert.deepEqual(
+    db.rows("SELECT name FROM sqlite_master WHERE name LIKE 'authsu_profile_picture%'"),
+    [],
+  );
+  assert.deepEqual(await getUserProfile(db, "user:authsu:kept"), {
+    principal: "user:authsu:kept",
+    displayName: "Current",
+    pictureUrl: "https://example.test/current",
+    removed: true,
+  });
+  assert.equal(await migratePrincipalProfiles(db), 2);
+});
+
+test("picture cache retirement tolerates partial legacy schema and concurrent migrations", async (t) => {
+  const { open } = sqliteD1(t);
+  const first = open();
+  const second = open();
+  await migratePrincipalProfiles(first);
+  first.sqlite.exec(`
+    CREATE TABLE authsu_profile_picture_schema (version INTEGER);
+    DELETE FROM pages_principal_profiles_schema WHERE version = 2;
+  `);
+  assert.deepEqual(
+    await Promise.all([migratePrincipalProfiles(first), migratePrincipalProfiles(second)]),
+    [2, 2],
+  );
+  assert.deepEqual(
+    first.rows("SELECT name FROM sqlite_master WHERE name LIKE 'authsu_profile_picture%'"),
+    [],
+  );
+  assert.equal(
+    first.rows("SELECT * FROM pages_principal_profiles_schema WHERE version = 2").length,
+    1,
+  );
+});
+
 for (const entity of entities) {
   test(`${entity.name} initializes once across connections and never overwrites existing rows`, async (t) => {
     const { open } = sqliteD1(t);

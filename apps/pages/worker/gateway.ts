@@ -152,7 +152,7 @@ import {
   resolveVersionedProfileDisplays,
   withProfileRead,
 } from "./profile-display.ts";
-import { getUserProfile, getUserProfiles } from "./principal-profiles-store.ts";
+import { getUserProfile } from "./principal-profiles-store.ts";
 import { normalizeReadAgentId } from "../model/agent-id.ts";
 import {
   PREVIEW_MANAGE,
@@ -220,8 +220,7 @@ type Seen = { identity?: Identity };
 type GatewayEnv = import("./project-content.ts").ProjectContentEnv &
   import("./library-catalog.ts").LibraryCatalogEnv &
   Parameters<typeof handleLocalOidcRequest>[1] &
-  Parameters<typeof beginServerOidcLogin>[1] &
-  Parameters<typeof import("./authsu-profile-pictures.ts").authsuProfilePictures>[0] & {
+  Parameters<typeof beginServerOidcLogin>[1] & {
     DB?: import("../types/pages.d.ts").PagesD1Database;
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: string;
     PAGES_LIBRARY_ORIGIN?: string;
@@ -2045,81 +2044,6 @@ const gateway = {
         });
         response.headers.set("cache-control", "private, no-store");
         return response;
-      }
-      const picturesRoute = url.pathname.match(/^\/api\/pages\/([^/]+)\/comment-author-pictures$/);
-      if (picturesRoute) {
-        if (request.method !== "POST") throw new HttpError(405, "Use POST");
-        const identity = await authenticate(request, env);
-        if (identity.credentialKind !== "oidc")
-          throw new HttpError(403, "A signed-in browser session is required");
-        const pageId = picturesRoute[1];
-        if (!validPageId(pageId)) throw new HttpError(400, "Invalid page_id");
-        const body = await readJson(request);
-        const rawPrincipals = isMap(body) ? body.principals : undefined;
-        const rawAgents = isMap(body) ? body.agents : undefined;
-        const hasPrincipals = rawPrincipals !== undefined;
-        const hasAgents = rawAgents !== undefined;
-        if (
-          !isMap(body) ||
-          (!hasPrincipals && !hasAgents) ||
-          (hasPrincipals &&
-            (!Array.isArray(rawPrincipals) ||
-              rawPrincipals.length > 50 ||
-              rawPrincipals.some((p) => typeof p !== "string" || !p.length || p.length > 512))) ||
-          (hasAgents &&
-            (!Array.isArray(rawAgents) ||
-              rawAgents.length > 50 ||
-              rawAgents.some(
-                (entry) =>
-                  !isMap(entry) ||
-                  typeof entry.principal !== "string" ||
-                  !entry.principal.length ||
-                  entry.principal.length > 512 ||
-                  typeof entry.agent !== "string" ||
-                  !entry.agent.length ||
-                  entry.agent.length > 64,
-              )))
-        )
-          throw new HttpError(
-            400,
-            "Provide up to 50 author principals or agent entries",
-            "invalid_arguments",
-          );
-        const admitted = await env.PAGES.getByName(pageId).fetch(
-          forwarded(request, "/internal/comment-authors", {
-            principals: hasPrincipals ? rawPrincipals : [],
-            ...(hasAgents && { agents: rawAgents }),
-          }),
-        );
-        if (!admitted.ok) return admitted;
-        const admittedBody = responseRecord(await admitted.json());
-        const principals = admittedBody.principals;
-        const admittedAgents = admittedBody.agents;
-        if (
-          !Array.isArray(principals) ||
-          !principals.every((id): id is string => typeof id === "string") ||
-          (admittedAgents !== undefined &&
-            (!Array.isArray(admittedAgents) ||
-              !admittedAgents.every(
-                (entry): entry is { principal: string; agent: string } =>
-                  isMap(entry) &&
-                  typeof entry.principal === "string" &&
-                  typeof entry.agent === "string",
-              )))
-        )
-          throw new HttpError(502, "Invalid author list from the Page host");
-        const profiles = env.DB
-          ? await withProfileRead(getUserProfiles(env.DB, principals)).catch(() => [])
-          : [];
-        const pictures = new Map<string, string>(
-          profiles.flatMap((profile) =>
-            profile.pictureUrl ? [[profile.principal, profile.pictureUrl] as [string, string]] : [],
-          ),
-        );
-        return json({
-          pictures: Object.fromEntries(pictures),
-          ...(hasAgents && { agentPictures: {} }),
-        });
       }
       const previewRoute = url.pathname.match(/^\/api\/pages\/([^/]+)\/open-preview$/);
       if (previewRoute && request.method === "POST") {

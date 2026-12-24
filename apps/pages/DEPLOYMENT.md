@@ -938,13 +938,20 @@ different issuer needs a distinct principal namespace.
 
 Authsu can supply an optional issuer-hosted `picture` URL in a profile-scoped
 ID token and in organization directory entries. Pages uses the sign-in picture
-on the account button and the directory picture in member search. Signing in
-again reads a new picture claim. Pages records the last verified picture URL
-for each issuer and principal in its D1 database. Readers of a Page can see
-that picture on the author's browser comments, including comments written
-before upload. An author with an existing session can sign in again to make
-their picture available after upgrading. If the issuer removes a picture or
-the image fails to load, the comment shows the author's initials.
+to initialize a missing user profile, and the directory picture in member
+search. Existing profiles are updated by the authsu profile-change queue, not
+by later sign-ins. Without a working queue, existing profile pictures and names
+can become stale. Readers see profiles for subjects admitted by the Page host;
+if an image is unavailable, the viewer uses a fallback.
+
+The new profile schema removes the old `authsu_profile_pictures` observation
+table and its schema ledger. Observations not already in the new profile store
+are not copied: they become available after sign-in initializes a missing
+profile or a profile-change notification is processed. The old table cannot be
+recovered by rolling back the Worker; back up D1 before upgrading if those
+observations are needed for rollback. Use a single Worker cutover: an older
+Worker running alongside the new version can still try to write the retired
+table, and older browser builds cannot use the removed comment-picture route.
 
 When upgrading from the initial authsu adapter, switch traffic to the new
 version in one cutover. Users sign in once after the cutover. During a

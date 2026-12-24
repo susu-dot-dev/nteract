@@ -3,7 +3,7 @@ import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import worker from "./index.ts";
 import { authenticate } from "./auth.ts";
-import { gatewayFixture, pageId, publicOrigin } from "./gateway-fixture.mjs";
+import { gatewayFixture, publicOrigin } from "./gateway-fixture.mjs";
 import {
   AGENT_AVATAR_MAX_BYTES,
   AGENT_PROFILE_LIMIT,
@@ -489,7 +489,7 @@ test("concurrent avatar uploads use CAS so the loser cleans up its R2 object and
   assert.equal(f.r2.objects.size, 1);
 });
 
-test("authenticate resolves registered agentAvatar and fallback icon, and comment-author-pictures admits only visible agent authors", async (t) => {
+test("registered agent profile lookup enriches identities with avatar and fallback icon", async (t) => {
   const f = await setup(t);
   await f.call("/api/agents/voice-scribe", {
     method: "PUT",
@@ -503,19 +503,7 @@ test("authenticate resolves registered agentAvatar and fallback icon, and commen
   });
   const avatarUrl = (await upload.json()).agent.avatar_url;
 
-  await f.call("/api/agents/silent-bot", {
-    method: "PUT",
-    headers: { ...f.bearer, "content-type": "application/json" },
-    body: JSON.stringify({ display_name: "Silent Bot" }),
-  });
-  await f.call("/api/agents/silent-bot/avatar", {
-    method: "PUT",
-    headers: { ...f.bearer, "content-type": "image/png" },
-    body: ONE_BY_ONE_PNG,
-  });
-
-  // authenticate() never performs agent-profile D1 lookups; admitted presence
-  // paths enrich the identity with withRegisteredAgentProfile().
+  // authenticate() never performs agent-profile D1 lookups.
   const rawIdentity = await authenticate(
     new Request(`${publicOrigin}/internal/tool`, {
       method: "POST",
@@ -595,47 +583,4 @@ test("authenticate resolves registered agentAvatar and fallback icon, and commen
   const stripped = stripAvatarMetadata(pngWithText, "image/png");
   assert.equal(Buffer.from(stripped).includes("secret-gps-note"), false);
   assert.deepEqual(Buffer.from(stripped), ONE_BY_ONE_PNG);
-
-  // Attach a persisted comment from Voice Scribe on the fixture Page, then resolve via comment-author-pictures.
-  f.page.formatRefusal = () => null;
-  f.page.loadComments = async () => {};
-  f.page.commentsView = () => ({
-    threads: {
-      "thread-1": {
-        messages: {
-          "msg-1": {
-            author: {
-              principal: f.principal,
-              displayName: "Fixture Person",
-              driver: "pages-harness",
-              agent: { name: "Voice Scribe" },
-            },
-          },
-          "msg-deleted": {
-            deletedAt: "2026-01-01T00:00:00.000Z",
-            author: {
-              principal: f.principal,
-              displayName: "Fixture Person",
-              driver: "pages-harness",
-              agent: { name: "Silent Bot" },
-            },
-          },
-        },
-      },
-    },
-  });
-
-  const picsRes = await f.call(`/api/pages/${pageId}/comment-author-pictures`, {
-    method: "POST",
-    headers: { ...f.cookie, "content-type": "application/json" },
-    body: JSON.stringify({
-      agents: [
-        { principal: f.principal, agent: "Voice Scribe" },
-        { principal: f.principal, agent: "Silent Bot" },
-      ],
-    }),
-  });
-  assert.equal(picsRes.status, 200);
-  const picsBody = await picsRes.json();
-  assert.deepEqual(picsBody.agentPictures, {});
 });

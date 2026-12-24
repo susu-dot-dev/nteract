@@ -1511,11 +1511,11 @@ The rest of this list is what every other deployment, and
   in `list_page_comments`, `read_page`, and `read_page_changes`. Threads render
   `"<agent name> via <driver> for <person>"` with the persona icon on the
   colored agent squircle and a known model or driver mark in the corner badge.
-  Live presence broadcasts (`page-activity`) publish `icon` and same-origin
-  registered `avatar` paths on agent presence, progress, and comment-activity
-  records for `oauth`, `api-key`, and `kilo-token` credentials, and suppress
-  them for browser `oidc` sessions and host-verified `authsu` actors
-  (`actor: { id }`). `edit_page`, `set_source`, and `set_view` keep
+  Live presence broadcasts (`page-activity`) can carry a declared `icon` and a
+  same-origin `avatar` path when present on agent presence, progress, and
+  comment-activity records for `oauth`, `api-key`, and `kilo-token` credentials;
+  they suppress both for browser `oidc` sessions and host-verified `authsu`
+  actors (`actor: { id }`). `edit_page`, `set_source`, and `set_view` keep
   `{name?, model?}` without `icon`.
 - **Registered agent profiles & avatars (`worker/agent-profiles.ts`):**
   accounts can register up to 20 agent profiles in normative D1 table
@@ -1526,12 +1526,9 @@ The rest of this list is what every other deployment, and
   `DELETE /api/agents/:slug`. Avatars serve unauthenticated at
   `GET /api/agent-avatars/:id` with `Cross-Origin-Resource-Policy: same-origin`,
   `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`,
-  and `Cache-Control: public, max-age=86400`. Runtime lookups run via read-only
-  SELECT only when admitted Page presence/progress/comment-activity events
-  publish (matching `X-Pages-Agent` / `_meta.agent.name` folded to a canonical
-  slug; never during auth or tag writes); persisted comments store no avatar URL
-  in Automerge and resolve visible agent avatars through
-  `POST /api/pages/:id/comment-author-pictures`.
+  and `Cache-Control: public, max-age=86400`. Persisted comments store no avatar
+  URL in Automerge; subject profiles resolve admitted authors through
+  `POST /api/pages/:id/subject-profiles`.
 
 `Browser` is the one driver a bearer credential can't claim: viewers show a
 browser session by the person's name alone, so on a request with an API key or

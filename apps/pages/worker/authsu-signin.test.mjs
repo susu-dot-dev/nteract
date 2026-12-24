@@ -35,7 +35,6 @@ import { storeGrant } from "./authsu-grant.ts";
 import { memberSearchAvailable, searchOrganizationMembers } from "./organization-members.ts";
 import { handleOAuth } from "./oauth.ts";
 import { authenticate } from "./auth.ts";
-import { authsuProfilePictures } from "./authsu-profile-pictures.ts";
 import {
   compareAndSetProfile,
   getUserProfile,
@@ -247,6 +246,12 @@ test("a sign-in that starts and ends in one browser makes a session for the pers
     pictureUrl: picture,
     removed: false,
   });
+  assert.deepEqual(
+    f.env.DB.sqlite
+      .prepare("SELECT name FROM sqlite_master WHERE name LIKE 'authsu_profile_picture%'")
+      .all(),
+    [],
+  );
   assert.deepEqual(rows(f.env), []);
   assert.equal(
     setCookie(response, started.cookie.split("=")[0]),
@@ -758,7 +763,7 @@ test("a renewal keeps the name and profile picture authsu gave at sign-in", asyn
   const started = await begin(f);
   const done = await callback(f, await throughAuthsu(started.authorize), started.cookie);
   const principal = principalFor(person);
-  assert.equal((await authsuProfilePictures(f.env, [principal])).get(principal), picture);
+  assert.equal((await getUserProfile(f.env.DB, principal)).pictureUrl, picture);
   const cookie = setCookie(done, SERVER_SESSION_COOKIE);
   await expireAccessToken(f);
   f.env.DB.sqlite
@@ -770,7 +775,7 @@ test("a renewal keeps the name and profile picture authsu gave at sign-in", asyn
   assert.equal(body.accountMenu.picture, picture);
   assert.deepEqual(body.accountMenu.links, links);
   assert.equal(body.identity.picture, undefined);
-  assert.equal((await authsuProfilePictures(f.env, [principal])).get(principal), picture);
+  assert.equal((await getUserProfile(f.env.DB, principal)).pictureUrl, picture);
   assert.equal(refreshesOf(f).length, 1);
   // The renewed session still names the person, not their principal.
   const renewed = await sessionOf(f, {
@@ -781,7 +786,7 @@ test("a renewal keeps the name and profile picture authsu gave at sign-in", asyn
   const nextLogin = await begin(f);
   const nextDone = await callback(f, await throughAuthsu(nextLogin.authorize), nextLogin.cookie);
   assert.equal(nextDone.status, 303);
-  assert.equal((await authsuProfilePictures(f.env, [principal])).has(principal), false);
+  assert.equal((await getUserProfile(f.env.DB, principal)).pictureUrl, picture);
 });
 
 test("a renewal whose ID token names another person ends the session and the grant", async (t) => {
@@ -1643,7 +1648,7 @@ test("dashboard previews require the owner's browser session and hide unavailabl
   assert.equal(result.data.page_id, created.data.page_id);
 });
 
-test("comment pictures are limited to readable Pages and their visible human authors", async (t) => {
+test("authsu comments use verified authors and Page-scoped profiles", async (t) => {
   const second = { ...withOrg, id: "0190a0b0-0000-7000-8000-00000000a002" };
   const f = await fixture(
     t,
@@ -1664,22 +1669,16 @@ test("comment pictures are limited to readable Pages and their visible human aut
   });
   assert.equal(created.status, 200, JSON.stringify(created.data));
   const page = created.data.page_id;
-  const pictures = (cookie, principals) =>
-    call(cookie, `/api/pages/${page}/comment-author-pictures`, { principals });
   const profiles = (cookie, body, headers) =>
     call(cookie, `/api/pages/${page}/subject-profiles`, body, headers);
   const who = principalFor(person);
   const asked = [who, principalFor(second)];
-  assert.equal((await pictures(null, asked)).status, 401);
   assert.equal((await profiles(null, { principals: asked, actors: [] })).status, 401);
   assert.equal(
     (await profiles(owner, { principals: asked, actors: [] }, { origin: "https://other.invalid" }))
       .status,
     403,
   );
-  assert.equal((await pictures(reader, [])).status, 403);
-  assert.equal((await pictures(owner, Array(51).fill(who))).status, 400);
-  assert.deepEqual((await pictures(owner, asked)).data, { pictures: {} });
   const access = `/api/access?page=${page}`;
   const grant = await call(owner, access, {
     action: "set_role",
@@ -1725,7 +1724,6 @@ test("comment pictures are limited to readable Pages and their visible human aut
   // picture still resolves) and carrying no client label.
   const spoofed = await comment(add, claims);
   assert.equal(spoofed.status, 200, JSON.stringify(spoofed.data));
-  assert.deepEqual((await pictures(reader, asked)).data, { pictures: { [who]: picture } });
   assert.deepEqual(authorsStored().at(-1), {
     principal: who,
     displayName: authorsStored().at(-1).displayName,
@@ -1775,7 +1773,6 @@ test("comment pictures are limited to readable Pages and their visible human aut
       thread_id: data.result.thread_id,
       message_id: data.result.message_id,
     });
-  assert.deepEqual((await pictures(reader, asked)).data, { pictures: {} });
   // An agent acting for the owner holds an authsu token: its message carries a
   // verified actor, and is not the person's own. The same client claims, in
   // every place, change nothing about who it is.
@@ -1848,14 +1845,11 @@ test("comment pictures are limited to readable Pages and their visible human aut
       actors: [{ principal: principalFor(second), actorId: agentId }],
     },
   });
-  assert.deepEqual((await pictures(reader, asked)).data, { pictures: {} });
   const human = await comment(add);
   assert.equal(human.status, 200, JSON.stringify(human.data));
-  assert.deepEqual((await pictures(reader, asked)).data, { pictures: { [who]: picture } });
   const { thread_id, message_id } = human.data.result;
   const deleted = await comment({ action: "delete_message", thread_id, message_id });
   assert.equal(deleted.status, 200, JSON.stringify(deleted.data));
-  assert.deepEqual((await pictures(reader, asked)).data, { pictures: {} });
 });
 
 test("subject profile gateway fences the reader and returns only requested admitted actor pairs", async (t) => {

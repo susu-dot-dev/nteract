@@ -38,9 +38,8 @@ export function agentProfileSlug(label: unknown): string | null {
 }
 
 /**
- * Canonical agent label shared by runtime auth resolution, comment admission,
- * and viewer lookups so live presence and stored comments always resolve the
- * same profile slug. Generic drivers ("API", "Browser") do not match a profile.
+ * Canonical agent label for registered profile lookups. Generic drivers
+ * ("API", "Browser") do not match a profile.
  */
 export function agentProfileLabel(source: {
   agentName?: unknown;
@@ -72,7 +71,7 @@ export function normalizeAgentAvatarPath(value: unknown): string | null {
 
 /**
  * Map key pairing a Pages principal with a canonical agent slug in
- * `comment-author-pictures` responses and viewer lookups.
+ * registered agent avatar lookups.
  */
 export function agentPictureKey(principal: string, labelOrSlug: string): string | null {
   if (!principal) return null;
