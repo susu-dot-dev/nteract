@@ -134,7 +134,9 @@ function defaultCreateSocket(url: string): ProfileSyncSocket {
 function waitSocketOpen(socket: ProfileSyncSocket): Promise<void> {
   if (socket.readyState === 1) return Promise.resolve();
   if (socket.readyState === 2 || socket.readyState === 3) {
-    return Promise.reject(Object.assign(new Error("Profile sync socket closed"), { code: "NETWORK_ERROR" }));
+    return Promise.reject(
+      Object.assign(new Error("Profile sync socket closed"), { code: "NETWORK_ERROR" }),
+    );
   }
   return new Promise<void>((resolve, reject) => {
     let settled = false;
@@ -216,9 +218,7 @@ function sameProfile(a: SubjectProfile | undefined, b: SubjectProfile | undefine
   if (a === b) return true;
   if (!a || !b) return false;
   return (
-    a.displayName === b.displayName &&
-    a.pictureUrl === b.pictureUrl &&
-    a.removed === b.removed
+    a.displayName === b.displayName && a.pictureUrl === b.pictureUrl && a.removed === b.removed
   );
 }
 
@@ -609,8 +609,7 @@ class ShardConnection {
     this.#grantFlushAgain = false;
 
     const fatal =
-      this.#grants.size === 0 ||
-      (detail?.code !== undefined && FATAL_CLOSE_CODES.has(detail.code));
+      this.#grants.size === 0 || (detail?.code !== undefined && FATAL_CLOSE_CODES.has(detail.code));
     this.#state = profileShardStep(this.#state, { type: "close", fatal });
 
     if (this.#state.status === "reconnecting") {
@@ -819,13 +818,16 @@ class ShardConnection {
     this.#handles.set(docId, { handle, onChange });
     const current = handle.doc();
     if (current) {
-      const unchangedFromSeed =
-        seededHeads !== null && sameHeads(A.getHeads(current), seededHeads);
+      const unchangedFromSeed = seededHeads !== null && sameHeads(A.getHeads(current), seededHeads);
       this.#onDocChanged(docId, current, { persist: !unchangedFromSeed });
     }
   }
 
-  #onDocChanged(docId: string, doc: ClientDoc, { persist = true }: { persist?: boolean } = {}): void {
+  #onDocChanged(
+    docId: string,
+    doc: ClientDoc,
+    { persist = true }: { persist?: boolean } = {},
+  ): void {
     if (this.#closed || !this.#docRefCounts.has(docId)) return;
     const snapshot = readProfileDoc(doc);
     if (!snapshot) return;
@@ -890,7 +892,11 @@ function parseGrantResponse(raw: unknown): ParsedGrantResponse | null {
     }
     if (Array.isArray(raw.notAdmitted.actors)) {
       for (const a of raw.notAdmitted.actors) {
-        if (isResponseObject(a) && typeof a.principal === "string" && typeof a.actorId === "string") {
+        if (
+          isResponseObject(a) &&
+          typeof a.principal === "string" &&
+          typeof a.actorId === "string"
+        ) {
           notAdmittedActors.push({ principal: a.principal, actorId: a.actorId });
         }
       }
@@ -972,9 +978,7 @@ export class ProfileSyncClient {
     this.#now = options.now ?? (() => Date.now());
 
     if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
-      this.#subscriptions.add(
-        fromEvent(window, "online").subscribe(() => this.#onOnline()),
-      );
+      this.#subscriptions.add(fromEvent(window, "online").subscribe(() => this.#onOnline()));
     }
   }
 
@@ -1088,21 +1092,15 @@ export class ProfileSyncClient {
 
   async #prepareAndAdmit(prepGen: number): Promise<void> {
     // 1. Compute deterministic doc IDs for any new targets.
-    const principalsToHash = [...this.#requestedPrincipals].filter(
-      (p) => !this.#userDocIds.has(p),
-    );
+    const principalsToHash = [...this.#requestedPrincipals].filter((p) => !this.#userDocIds.has(p));
     const agentIdsToHash = [
       ...new Set([...this.#requestedActors.values()].map((a) => a.actorId)),
     ].filter((id) => !this.#agentDocIds.has(id));
 
     if (principalsToHash.length > 0 || agentIdsToHash.length > 0) {
       const [hashedUsers, hashedAgents] = await Promise.all([
-        Promise.all(
-          principalsToHash.map(async (p) => [p, await userProfileTreeId(p)] as const),
-        ),
-        Promise.all(
-          agentIdsToHash.map(async (id) => [id, await agentProfileTreeId(id)] as const),
-        ),
+        Promise.all(principalsToHash.map(async (p) => [p, await userProfileTreeId(p)] as const)),
+        Promise.all(agentIdsToHash.map(async (id) => [id, await agentProfileTreeId(id)] as const)),
       ]);
       if (this.#closed || this.#grantState.status === "revoked") return;
       for (const [p, docId] of hashedUsers) this.#userDocIds.set(p, docId);
@@ -1197,7 +1195,10 @@ export class ProfileSyncClient {
     if (this.#closed || this.#grantState.status === "revoked") return;
     const previous = this.#grantState;
     if (renewAll) {
-      const event = previous.status === "idle" ? ({ type: "targets_changed" } as const) : ({ type: "renew_due" } as const);
+      const event =
+        previous.status === "idle"
+          ? ({ type: "targets_changed" } as const)
+          : ({ type: "renew_due" } as const);
       this.#grantState = profileGrantStep(previous, event);
       if (
         (this.#grantState.status !== "renewing" && this.#grantState.status !== "admitting") ||
@@ -1289,7 +1290,9 @@ export class ProfileSyncClient {
         parsed,
         batchPrincipals,
         batchActors,
-        renewalPrefix ? `${renewalPrefix}${batchIndex++}` : `${this.pageId}:grant:${++this.#grantSeq}`,
+        renewalPrefix
+          ? `${renewalPrefix}${batchIndex++}`
+          : `${this.pageId}:grant:${++this.#grantSeq}`,
       );
     }
 

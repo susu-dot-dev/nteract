@@ -13,10 +13,7 @@ import {
   seedVerifiedAgentProfile,
 } from "../worker/profiles-fixture.mjs";
 import { LocalStore } from "./local-store.ts";
-import {
-  readCachedProfileDocBytes,
-  readCachedProfileSnapshots,
-} from "./profile-local-cache.ts";
+import { readCachedProfileDocBytes, readCachedProfileSnapshots } from "./profile-local-cache.ts";
 import {
   EMPTY_SUBJECT_PROFILES,
   PROFILE_GRANT_BATCH,
@@ -248,7 +245,8 @@ test("mints grants, syncs live Automerge profiles, pushes renames without re-min
   await waitFor(
     () =>
       client.snapshot().users[ALICE]?.displayName === "Alice Original" &&
-      client.snapshot().agentPairs?.[actorPairKey(ALICE, AGENT_ID)]?.displayName === "Code Reviewer",
+      client.snapshot().agentPairs?.[actorPairKey(ALICE, AGENT_ID)]?.displayName ===
+        "Code Reviewer",
     { label: "initial synced user + agent profiles" },
   );
 
@@ -481,7 +479,8 @@ test("agent pair isolation exposes only admitted (principal, agentId) pairs", as
   });
 
   await waitFor(
-    () => client.snapshot().agentPairs?.[actorPairKey(ALICE, AGENT_ID)]?.displayName === "Scoped Agent",
+    () =>
+      client.snapshot().agentPairs?.[actorPairKey(ALICE, AGENT_ID)]?.displayName === "Scoped Agent",
     { label: "admitted agent pair synced" },
   );
 
@@ -510,8 +509,9 @@ test("batches grant requests by 50 targets and retains synced profiles on 503", 
     },
   });
 
-  const principals = Array.from({ length: PROFILE_GRANT_BATCH + 10 }, (_, i) =>
-    `user:authsu:person-${String(i).padStart(2, "0")}`,
+  const principals = Array.from(
+    { length: PROFILE_GRANT_BATCH + 10 },
+    (_, i) => `user:authsu:person-${String(i).padStart(2, "0")}`,
   );
   await seedUserProfile(harness.fixture, {
     principal: principals[0],
@@ -769,7 +769,9 @@ test("stale grant and LocalStore hydration responses after close() or revocation
     store: delayedStore,
   });
   raceClient.setTargets({ principals: [ALICE], actors: [] });
-  await waitFor(() => typeof releaseRead === "function", { label: "delayed LocalStore read started" });
+  await waitFor(() => typeof releaseRead === "function", {
+    label: "delayed LocalStore read started",
+  });
   raceClient.close();
   releaseRead();
   await new Promise((resolve) => setTimeout(resolve, 30));

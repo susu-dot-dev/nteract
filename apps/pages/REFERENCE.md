@@ -1527,8 +1527,40 @@ The rest of this list is what every other deployment, and
   `GET /api/agent-avatars/:id` with `Cross-Origin-Resource-Policy: same-origin`,
   `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`,
   and `Cache-Control: public, max-age=86400`. Persisted comments store no avatar
-  URL in Automerge; subject profiles resolve admitted authors through
-  `POST /api/pages/:id/subject-profiles`.
+  URL in Automerge; subject profiles sync through the `Profiles` Durable Object
+  described below.
+- **Subject profiles & Automerge profile sync (`worker/profiles-host.ts`, `worker/profile-routes.ts`, `model/profile-doc.ts`, `viewer/profile-sync-client.ts`):**
+  the `Profiles` Durable Object (`PROFILES` binding, `v4` SQLite migration
+  `new_sqlite_classes: ["Profiles"]`) is the normative home for user,
+  verified-agent, and organization profiles. Each subject is stored as a small
+  per-subject Automerge document (`model/profile-doc.ts`, under `plain/*` via
+  `SyncHost` + `DocStore`) keyed by its deterministic hashed tree ID (raw
+  principal and organization IDs are never stored inside the Automerge payload).
+  Co-located DO SQLite tables (`users_current`, `agents_current`,
+  `organizations_current`, versioned in `profiles_schema`) are updated in
+  lockstep with every commit for batched server-side reads without opening
+  Automerge handles. Three OIDC-authenticated gateway routes serve browsers:
+  - `POST /api/pages/:id/profile-grants`: checks Page-host admission
+    (`/internal/subject-profiles`) for the requested principals and
+    `(principal, actorId)` pairs, returns their canonical profile document IDs,
+    and mints a short-lived HMAC-SHA256 read grant (`ppg1.<kid>.<payload>.<sig>`,
+    15-minute TTL, signed with `@nteract/session`'s `sessionKeyring`).
+  - `GET /api/profiles/sync`: same-origin WebSocket upgrade to the `Profiles` DO
+    (`sender`, `shard`), hibernated when supported, automatically authorizing
+    the caller's own user and current organization profile documents and
+    periodically revalidating the OIDC session.
+  - `POST /api/profiles/grants`: attaches one or more signed read grant tokens
+    (`grant` / `grants`, up to 32) to an active profile-sync socket (`senderId`,
+    `shard`) without reopening the WebSocket.
+  Page routes lazy-load `ProfileSyncClient` (`viewer/profile-sync-client.ts`),
+  keeping the Home route free of Automerge WASM. It pools one WebSocket per
+  shard (`SyncClient` + `socketTransport` over an in-memory `DocStore`), drives
+  capability requests and renewals with explicit state machines
+  (`viewer/profile-sync-machines.ts`), and persists merged CRDT bytes in the
+  multi-tab `LocalStore` IndexedDB cache (`pages-profile-cache`) under
+  `profiles-am/v1/<readerHash>/<docId>` (`viewer/profile-local-cache.ts`, merged
+  conflict-free inside one readwrite transaction and cleared on sign-out via
+  `viewer/profile-local-clear.ts`).
 
 `Browser` is the one driver a bearer credential can't claim: viewers show a
 browser session by the person's name alone, so on a request with an API key or

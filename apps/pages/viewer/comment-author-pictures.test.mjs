@@ -88,7 +88,14 @@ function setupDom() {
   };
 }
 
-function createHarness(t, { reader = "reader", admit = ({ principals, actors }) => ({ principals, actors }), onPageGrants } = {}) {
+function createHarness(
+  t,
+  {
+    reader = "reader",
+    admit = ({ principals, actors }) => ({ principals, actors }),
+    onPageGrants,
+  } = {},
+) {
   const fixture = createProfilesFixture(t, {
     env: {
       NOTEBOOK_CLOUD_APP_SESSION_KEYS: JSON.stringify({
