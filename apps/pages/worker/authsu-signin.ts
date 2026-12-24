@@ -50,7 +50,7 @@ import {
   secretHash,
 } from "@nteract/session";
 import { browserSessionOptions } from "./browser-account.ts";
-import { insertUserProfileIfAbsent } from "./principal-profiles-store.ts";
+import { initializeProfiles } from "./profiles-client.ts";
 import { recordOidcEvent } from "./auth-events.ts";
 import { migrateSchema } from "./catalog-index.ts";
 import { isolateSetup } from "./isolate-setup.ts";
@@ -597,14 +597,16 @@ async function completeLogin(
     }
     // A verified sign-in initializes a missing profile, but never replaces a
     // profile already recorded by the provider's change feed.
-    try {
-      await insertUserProfileIfAbsent(db, {
-        principal: grant.identity.principal,
-        displayName: grant.identity.metadata.displayName ?? null,
-        pictureUrl: grant.identity.metadata.avatarUrl ?? null,
-      });
-    } catch {
-      return finish(signInFailed(503, "profile_unrecorded", returnTo));
+    const displayName = grant.identity.metadata.displayName?.trim() || null;
+    const pictureUrl = grant.identity.metadata.avatarUrl || null;
+    if (displayName || pictureUrl) {
+      try {
+        await initializeProfiles(env, {
+          users: [{ principal: grant.identity.principal, displayName, pictureUrl }],
+        });
+      } catch {
+        return finish(signInFailed(503, "profile_unrecorded", returnTo));
+      }
     }
     let sessionCookie;
     try {

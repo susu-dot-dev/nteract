@@ -1,18 +1,19 @@
 import { identityProvider } from "../identity-provider.ts";
-import { isMap } from "../model/view-record.ts";
-import {
-  getOrganizationProfiles,
-  getUserProfiles,
-  getVerifiedAgentProfiles,
-  getVersionedUserProfiles,
-  getVersionedVerifiedAgentProfiles,
-  type ProfileValues,
-} from "./principal-profiles-store.ts";
 import { ACTOR_ID_LIMIT, type AgentId } from "../model/agent-id.ts";
+import type { ProfileValues, UserProfile } from "../model/profile-doc.ts";
+import { isMap } from "../model/view-record.ts";
 import { HttpError } from "./auth.ts";
+import {
+  emptyProfileReadResult,
+  profilesStub,
+  readProfiles,
+  type ProfileReadQuery,
+  type ProfileReadResult,
+  type ProfilesEnv,
+} from "./profiles-client.ts";
 
 type PagesEnv = import("../types/pages.d.ts").PagesEnv;
-type PagesD1Database = import("../types/pages.d.ts").PagesD1Database;
+export type { ProfilesEnv } from "./profiles-client.ts";
 export type SubjectActorRef = { principal: string; actorId: string };
 export const PROFILE_READ_TIMEOUT_MS = 2_500;
 export const SUBJECT_PROFILE_LIMIT = 50;
@@ -59,12 +60,6 @@ export function parseSubjectProfileRequest(body: unknown): {
   };
 }
 
-/** Extract the D1 database binding from a Pages worker environment when present. */
-export const pagesDb = (env: PagesEnv | null | undefined): PagesD1Database | undefined =>
-  env?.DB && typeof (env.DB as PagesD1Database).prepare === "function"
-    ? (env.DB as PagesD1Database)
-    : undefined;
-
 /** A presentation read must not indefinitely delay an otherwise usable request. */
 export function withProfileRead<T>(work: Promise<T>): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -79,17 +74,45 @@ export function withProfileRead<T>(work: Promise<T>): Promise<T> {
   ]).finally(() => clearTimeout(timer));
 }
 
+function hasProfileReadTargets(query: ProfileReadQuery): boolean {
+  if ((query.principals?.length ?? 0) > 0 || (query.agentIds?.length ?? 0) > 0) return true;
+  if (!query.organizations) return false;
+  return "ids" in query.organizations
+    ? query.organizations.ids.length > 0
+    : query.organizations.length > 0;
+}
+
+/**
+ * Best-effort bounded batch profile read for presentation paths.
+ * Returns empty Maps without arming a timer when `PROFILES` is unbound or the
+ * query has no targets, and degrades to empty Maps on timeout or storage error.
+ */
+export async function tryReadProfiles(
+  env: ProfilesEnv | null | undefined,
+  query: ProfileReadQuery,
+): Promise<ProfileReadResult> {
+  if (!profilesStub(env) || !hasProfileReadTargets(query)) return emptyProfileReadResult();
+  return withProfileRead(readProfiles(env, query)).catch(emptyProfileReadResult);
+}
+
+/** Best-effort bounded single-user profile read for presentation paths. */
+export async function tryReadUserProfile(
+  env: ProfilesEnv | null | undefined,
+  principal: string,
+): Promise<UserProfile | null> {
+  if (!principal) return null;
+  return (await tryReadProfiles(env, { principals: [principal] })).users.get(principal) ?? null;
+}
+
 /** Call only with identities already admitted by the owning host. */
 export async function resolveProfileDisplays(
-  db: PagesD1Database | undefined,
+  env: ProfilesEnv | null | undefined,
   input: { principals: readonly string[]; agentIds: readonly AgentId[] },
 ): Promise<{ users: Record<string, ProfileValues>; agents: Record<string, ProfileValues> }> {
-  if (!db || (!input.principals.length && !input.agentIds.length)) return { users: {}, agents: {} };
-  const [users, agents] = await withProfileRead(
-    Promise.all([
-      getUserProfiles(db, input.principals),
-      getVerifiedAgentProfiles(db, input.agentIds),
-    ]),
+  if (!profilesStub(env) || (!input.principals.length && !input.agentIds.length))
+    return { users: {}, agents: {} };
+  const { users, agents } = await withProfileRead(
+    readProfiles(env, { principals: input.principals, agentIds: input.agentIds }),
   );
   const display = ({ displayName, pictureUrl, removed }: ProfileValues): ProfileValues => ({
     displayName,
@@ -97,40 +120,39 @@ export async function resolveProfileDisplays(
     removed,
   });
   return {
-    users: Object.fromEntries(users.map((p) => [p.principal, display(p)])),
-    agents: Object.fromEntries(agents.map((p) => [p.agentId, display(p)])),
+    users: Object.fromEntries(Array.from(users, ([principal, p]) => [principal, display(p)])),
+    agents: Object.fromEntries(Array.from(agents, ([agentId, p]) => [agentId, display(p)])),
   };
 }
 
-/** Page cache responses carry each admitted profile's fence from the same read. */
+/**
+ * Page cache responses carry each admitted profile's fence from the same read.
+ * Temporary compatibility shape until `/api/pages/:id/subject-profiles` is
+ * replaced by live Automerge profile sync in Phase 4.
+ */
 export async function resolveVersionedProfileDisplays(
-  db: PagesD1Database | undefined,
+  env: ProfilesEnv | null | undefined,
   input: { principals: readonly string[]; agentIds: readonly AgentId[] },
 ): Promise<{
   users: Record<string, ProfileValues & { revision: number }>;
   agents: Record<string, ProfileValues & { revision: number }>;
 }> {
-  if (!db || (!input.principals.length && !input.agentIds.length)) return { users: {}, agents: {} };
-  const [users, agents] = await withProfileRead(
-    Promise.all([
-      getVersionedUserProfiles(db, input.principals),
-      getVersionedVerifiedAgentProfiles(db, input.agentIds),
-    ]),
-  );
-  const display = ({
-    displayName,
-    pictureUrl,
-    removed,
-    revision,
-  }: ProfileValues & { revision: number }) => ({ displayName, pictureUrl, removed, revision });
+  const { users, agents } = await resolveProfileDisplays(env, input);
   return {
-    users: Object.fromEntries(users.map((p) => [p.principal, display(p)])),
-    agents: Object.fromEntries(agents.map((p) => [p.agentId, display(p)])),
+    users: Object.fromEntries(
+      Object.entries(users).map(([principal, display]) => [principal, { ...display, revision: 1 }]),
+    ),
+    agents: Object.fromEntries(
+      Object.entries(agents).map(([agentId, display]) => [agentId, { ...display, revision: 1 }]),
+    ),
   };
 }
 
 /** Replace display snapshots only after a host has authorized a sharing response. */
-export async function enrichAccessProfiles(env: PagesEnv, response: Response): Promise<Response> {
+export async function enrichAccessProfiles(
+  env: (PagesEnv & ProfilesEnv) | undefined,
+  response: Response,
+): Promise<Response> {
   if (!response.ok) return response;
   const text = await response.text();
   let body: unknown;
@@ -166,15 +188,12 @@ export async function enrichAccessProfiles(env: PagesEnv, response: Response): P
     ),
     ...(typeof organization?.id === "string" ? [organization.id] : []),
   ];
-  const db = pagesDb(env);
-  const [users, orgs] = db
-    ? await Promise.all([
-        withProfileRead(getUserProfiles(db, principals)).catch(() => []),
-        withProfileRead(getOrganizationProfiles(db, identityProvider(env).id, ids)).catch(() => []),
-      ])
-    : ([[], []] as const);
-  const userProfiles = new Map(users.map((profile) => [profile.principal, profile]));
-  const orgProfiles = new Map(orgs.map((profile) => [profile.organizationId, profile]));
+  const { users: userProfiles, organizations: orgProfiles } = env
+    ? await tryReadProfiles(env, {
+        principals,
+        organizations: { provider: identityProvider(env).id, ids },
+      })
+    : emptyProfileReadResult();
   const person = (value: Record<string, unknown>, principal: string) => {
     const { displayName: _name, imageUrl: _image, pictureUrl: _picture, ...rest } = value;
     const profile = userProfiles.get(principal);

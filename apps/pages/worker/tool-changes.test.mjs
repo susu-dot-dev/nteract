@@ -5,8 +5,7 @@ import { createPageData, initializePage, applyPageOperation } from "../model/pag
 import { readChangesTool } from "./tool-changes.ts";
 import { nodeAddresses } from "../model/addresses.ts";
 import { revisionTable } from "./revisions-fixture.mjs";
-import { sqliteD1 } from "../test/sqlite-d1.mjs";
-import { upsertUserProfile } from "./principal-profiles-store.ts";
+import { createProfilesFixture, seedUserProfile } from "./profiles-fixture.mjs";
 import { comment, newCommentsDoc } from "../model/comments-test-support.mjs";
 
 const read = (f, args, revisions = f.revisions, doc = f.doc) =>
@@ -38,8 +37,8 @@ async function fixture(t) {
 
 test("change reads project writer and comment names without changing stored attribution", async (t) => {
   const f = await fixture(t);
-  const db = sqliteD1(t).open();
-  await upsertUserProfile(db, { principal: "user:one", displayName: "Current" });
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
+  await seedUserProfile(profiles, { principal: "user:one", displayName: "Current" });
   const { comments } = comment(
     f.doc,
     newCommentsDoc(),
@@ -56,7 +55,7 @@ test("change reads project writer and comment names without changing stored attr
   const options = {
     revisions: f.revisions,
     commentsDoc: comments,
-    profileDb: db,
+    profileEnv: profiles.env,
     writers: async () => () => writer,
   };
   const result = await readChangesTool(f.doc, { since_revision: f.base, comments: "all" }, options);
@@ -71,7 +70,7 @@ test("change reads project writer and comment names without changing stored attr
     Object.values(Object.values(comments.threads)[0].messages)[0].author.displayName,
     "",
   );
-  await upsertUserProfile(db, { principal: "user:one", displayName: "x".repeat(6000) });
+  await seedUserProfile(profiles, { principal: "user:one", displayName: "x".repeat(6000) });
   const oversized = await readChangesTool(
     f.doc,
     { since_revision: f.base, comments: "all", max_bytes: 4096 },

@@ -16,12 +16,15 @@ import { receiptKey } from "./operation-journal.ts";
 import { plainStub } from "./plain-stub.mjs";
 import { DocumentPolicy } from "./policy.ts";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
+import { getOrganizationProfiles, getUserProfile, PROFILES_READ_PATH } from "./profiles-client.ts";
 import {
-  getOrganizationProfile,
-  getUserProfile,
-  upsertOrganizationProfile,
-  upsertUserProfile,
-} from "./principal-profiles-store.ts";
+  createProfilesFixture,
+  seedOrganizationProfile,
+  seedUserProfile,
+} from "./profiles-fixture.mjs";
+
+const getOrganizationProfile = async (env, provider, id) =>
+  (await getOrganizationProfiles(env, provider, [id]))[0] ?? null;
 
 const origin = "https://pages.invalid";
 const audience = "pages-test";
@@ -40,8 +43,10 @@ const unique = () => ({ iat: Math.floor(Date.now() / 1000) - (++minted % 500) })
 async function fixture(t, extra = {}) {
   const deployment = extra.PAGES_KILO_AUDIENCE ?? audience;
   const kilo = await startLocalKiloHandoff({ deployments: { [deployment]: origin }, secret });
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
   const env = {
     DB: sqliteD1(t).open(),
+    PROFILES: profiles.namespace,
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
     NOTEBOOK_CLOUD_LOCAL_OIDC: "true",
     PAGES_KILO_APP_URL: kilo.origin,
@@ -63,7 +68,7 @@ async function fixture(t, extra = {}) {
       ),
     );
   t.after(() => kilo.close());
-  return { env, kilo, outbound, lines };
+  return { env, kilo, profiles, outbound, lines };
 }
 
 const request = (token, { path = "/mcp", method = "POST", headers = {} } = {}) =>
@@ -362,7 +367,9 @@ test("a token names the person the browser sign-in names", async (t) => {
 });
 
 test("Kilo token exchanges and leased replays do not create or update profiles", async (t) => {
-  const { env, kilo } = await fixture(t, { PAGES_KILO_PRINCIPAL_NAMESPACE: "user:kilo-custom" });
+  const { env, kilo, profiles } = await fixture(t, {
+    PAGES_KILO_PRINCIPAL_NAMESPACE: "user:kilo-custom",
+  });
   const holder = {
     ...person(),
     verifiedEmail: "private@example.test",
@@ -370,24 +377,23 @@ test("Kilo token exchanges and leased replays do not create or update profiles",
     organizations: [{ id: "org-token", name: "Token Guild" }, { id: "org-fallback" }],
   };
   const principal = `user:kilo-custom:${encodeURIComponent(holder.id)}`;
-  await upsertUserProfile(env.DB, {
+  await seedUserProfile(profiles, {
     principal,
     displayName: "Existing profile",
     pictureUrl: "https://avatars.example/existing.png",
     removed: true,
   });
-  await upsertOrganizationProfile(env.DB, {
+  await seedOrganizationProfile(profiles, {
     provider: IDENTITY_PROVIDER.KILO,
     organizationId: "org-token",
     displayName: "Existing organization",
     removed: true,
   });
-  const prepare = env.DB.prepare.bind(env.DB);
+  const fetchProfiles = profiles.profiles.fetch.bind(profiles.profiles);
   let profileWrites = 0;
-  t.mock.method(env.DB, "prepare", (sql) => {
-    if (/\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+pages_(?:users|organizations)\b/i.test(sql))
-      profileWrites++;
-    return prepare(sql);
+  t.mock.method(profiles.profiles, "fetch", (request) => {
+    if (new URL(request.url).pathname !== PROFILES_READ_PATH) profileWrites++;
+    return fetchProfiles(request);
   });
 
   const token = kilo.mintToken(holder, { audience });
@@ -411,23 +417,23 @@ test("Kilo token exchanges and leased replays do not create or update profiles",
   const newToken = kilo.mintToken(newHolder, { audience, claims: unique() });
   assert.equal((await authenticate(request(newToken), env)).principal, "user:kilo-custom:new-user");
   assert.equal(profileWrites, 0);
-  assert.deepEqual(await getUserProfile(env.DB, principal), {
+  assert.deepEqual(await getUserProfile(env, principal), {
     principal,
     displayName: "Existing profile",
     pictureUrl: "https://avatars.example/existing.png",
     removed: true,
   });
   assert.equal(
-    (await getOrganizationProfile(env.DB, IDENTITY_PROVIDER.KILO, "org-token")).displayName,
+    (await getOrganizationProfile(env, IDENTITY_PROVIDER.KILO, "org-token")).displayName,
     "Existing organization",
   );
   assert.equal(
-    (await getOrganizationProfile(env.DB, IDENTITY_PROVIDER.KILO, "org-token")).removed,
+    (await getOrganizationProfile(env, IDENTITY_PROVIDER.KILO, "org-token")).removed,
     true,
   );
-  assert.equal(await getOrganizationProfile(env.DB, IDENTITY_PROVIDER.KILO, "org-fallback"), null);
-  assert.equal(await getUserProfile(env.DB, "user:kilo-custom:new-user"), null);
-  assert.equal(await getOrganizationProfile(env.DB, IDENTITY_PROVIDER.KILO, "new-org"), null);
+  assert.equal(await getOrganizationProfile(env, IDENTITY_PROVIDER.KILO, "org-fallback"), null);
+  assert.equal(await getUserProfile(env, "user:kilo-custom:new-user"), null);
+  assert.equal(await getOrganizationProfile(env, IDENTITY_PROVIDER.KILO, "new-org"), null);
   assert.equal(kilo.exchanges().length, 3);
 });
 

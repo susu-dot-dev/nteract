@@ -1349,7 +1349,7 @@ export class Catalog {
           if (actorId) agentIds.add(actorId);
         }
       }
-      const profiles = await resolveProfileDisplays(this.env.DB, {
+      const profiles = await resolveProfileDisplays(this.env, {
         principals: [...principals],
         agentIds: [...agentIds],
       }).catch(() => ({ users: {}, agents: {} }));

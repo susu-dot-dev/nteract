@@ -21,14 +21,13 @@ import { DEFAULT_PROFILE_SHARD } from "./profile-grants.ts";
 
 export { DEFAULT_PROFILE_SHARD } from "./profile-grants.ts";
 
-export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
 export type PagesDurableObjectNamespace = import("../types/pages.d.ts").PagesDurableObjectNamespace;
 export type PagesDurableObjectStub = import("../types/pages.d.ts").PagesDurableObjectStub;
 export type PagesSessionCheck = import("../types/pages.d.ts").PagesSessionCheck;
 export type NamedDurableObjectNamespace = import("./project-access.ts").NamedDurableObjectNamespace;
 
 export type ProfilesNamespace = NamedDurableObjectNamespace | PagesDurableObjectNamespace;
-export type ProfilesEnv = PagesEnv & {
+export type ProfilesEnv = {
   PROFILES?: ProfilesNamespace;
 };
 
@@ -211,6 +210,15 @@ function normalizeOrganizationQuery(query: OrganizationProfileQuery | undefined)
   };
 }
 
+/** Empty batch result shared by unbound/no-op/fallback profile reads. */
+export function emptyProfileReadResult(): ProfileReadResult {
+  return {
+    users: new Map(),
+    agents: new Map(),
+    organizations: new Map(),
+  };
+}
+
 /**
  * Batch-read user, verified agent, and organization profiles from the `Profiles`
  * Durable Object's co-located SQLite tables without loading Automerge handles.
@@ -223,13 +231,8 @@ export async function readProfiles(
   env: ProfilesEnv | null | undefined,
   query: ProfileReadQuery,
 ): Promise<ProfileReadResult> {
-  const empty = (): ProfileReadResult => ({
-    users: new Map(),
-    agents: new Map(),
-    organizations: new Map(),
-  });
   const stub = profilesStub(env, profileShardFor());
-  if (!stub) return empty();
+  if (!stub) return emptyProfileReadResult();
 
   const principals = [
     ...new Set((query.principals ?? []).filter((p) => typeof p === "string" && p.length > 0)),
@@ -239,7 +242,8 @@ export async function readProfiles(
   ];
   const { singleProvider, groups } = normalizeOrganizationQuery(query.organizations);
 
-  if (principals.length === 0 && agentIds.length === 0 && groups.length === 0) return empty();
+  if (principals.length === 0 && agentIds.length === 0 && groups.length === 0)
+    return emptyProfileReadResult();
 
   const payload = await postProfilesJson<WireReadResponse>(stub, PROFILES_READ_PATH, {
     ...(principals.length > 0 && { principals }),
@@ -265,9 +269,6 @@ export async function readProfiles(
 
   return { users, agents, organizations };
 }
-
-/** Alias for `readProfiles` for batch callers migrating from D1. */
-export const readProfileBatch = readProfiles;
 
 /** Convenience helper: read one user profile, or `null` if absent/unbound. */
 export async function getUserProfile(

@@ -10,11 +10,8 @@ import {
 import { authenticate } from "./auth.ts";
 import { browserSessionProvider, handleProviderSignIn } from "./custom-providers.ts";
 import worker from "./index.ts";
-import {
-  getUserProfile,
-  readyPrincipalProfiles,
-  updateUserProfile,
-} from "./principal-profiles-store.ts";
+import { getUserProfile, PROFILES_INITIALIZE_PATH } from "./profiles-client.ts";
+import { createProfilesFixture, seedUserProfile } from "./profiles-fixture.mjs";
 import { decodeEncodedWords, tailscaleSignIn } from "./tailscale-config.ts";
 import { handleTailscaleSignIn, tailscaleSessionProvider } from "./tailscale-signin.ts";
 
@@ -53,8 +50,10 @@ class SqliteD1 {
 }
 
 function fixture(t, extra = {}) {
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
   const env = {
     DB: new SqliteD1(),
+    PROFILES: profiles.namespace,
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
     NOTEBOOK_CLOUD_LOCAL_OIDC: "true",
     NOTEBOOK_CLOUD_OIDC_FLOW: "server",
@@ -68,7 +67,7 @@ function fixture(t, extra = {}) {
     restore.mock.restore();
     env.DB.sqlite.close();
   });
-  return { env, lines };
+  return { env, profiles, lines };
 }
 
 /** A request as Tailscale Serve hands it on: `login` and `name` become the
@@ -122,16 +121,17 @@ test("a request through Serve from a listed login signs in as that login, with i
 });
 
 test("Tailscale initializes a profile once and preserves later changes", async (t) => {
-  const { env } = fixture(t);
+  const { env, profiles } = fixture(t);
   const principal = "user:tailscale:person%40example.test";
   await signIn(env, person, { name: "First Name" });
-  assert.deepEqual(await getUserProfile(env.DB, principal), {
+  assert.deepEqual(await getUserProfile(env, principal), {
     principal,
     displayName: "First Name",
     pictureUrl: null,
     removed: false,
   });
-  await updateUserProfile(env.DB, principal, {
+  await seedUserProfile(profiles, {
+    principal,
     pictureUrl: "https://example.test/photo",
     removed: true,
   });
@@ -140,7 +140,7 @@ test("Tailscale initializes a profile once and preserves later changes", async (
     kind: "tailscale",
     login: person,
   });
-  assert.deepEqual(await getUserProfile(env.DB, principal), {
+  assert.deepEqual(await getUserProfile(env, principal), {
     principal,
     displayName: "First Name",
     pictureUrl: "https://example.test/photo",
@@ -153,25 +153,25 @@ test("Tailscale initializes a profile once and preserves later changes", async (
     env,
     request("/", { login: person, name: "=?utf-8?q?=C3?=" }),
   ).refresh({ kind: "tailscale", login: person });
-  assert.equal((await getUserProfile(env.DB, principal)).displayName, "First Name");
+  assert.equal((await getUserProfile(env, principal)).displayName, "First Name");
 });
 
 test("Tailscale does not store login fallbacks or refused requesters as profile names", async (t) => {
   const { env } = fixture(t);
   const principal = "user:tailscale:person%40example.test";
   await signIn(env, person);
-  assert.equal(await getUserProfile(env.DB, principal), null);
+  assert.equal(await getUserProfile(env, principal), null);
   await tailscaleSessionProvider(env, request("/", { login: person, name: "Person" })).refresh({
     kind: "tailscale",
     login: person,
   });
-  assert.equal((await getUserProfile(env.DB, principal)).displayName, "Person");
+  assert.equal((await getUserProfile(env, principal)).displayName, "Person");
 
   await handleTailscaleSignIn(
     request("/api/auth/login", { login: "stranger@example.test", name: "Stranger" }),
     env,
   );
-  assert.equal(await getUserProfile(env.DB, "user:tailscale:stranger%40example.test"), null);
+  assert.equal(await getUserProfile(env, "user:tailscale:stranger%40example.test"), null);
   await assert.rejects(
     tailscaleSessionProvider(env, request("/", { login: relative, name: "Other" })).refresh({
       kind: "tailscale",
@@ -179,16 +179,16 @@ test("Tailscale does not store login fallbacks or refused requesters as profile 
     }),
     ServerSessionGrantRejected,
   );
-  assert.equal(await getUserProfile(env.DB, "user:tailscale:relative%40example.test"), null);
+  assert.equal(await getUserProfile(env, "user:tailscale:relative%40example.test"), null);
 });
 
 test("a profile write failure aborts Tailscale sign-in without creating a session and fails renewal", async (t) => {
-  const { env } = fixture(t);
-  await readyPrincipalProfiles(env.DB);
-  const prepare = env.DB.prepare.bind(env.DB);
-  t.mock.method(env.DB, "prepare", (sql) => {
-    if (sql.startsWith("INSERT INTO pages_users")) throw new Error("profile store unavailable");
-    return prepare(sql);
+  const { env, profiles } = fixture(t);
+  const fetchProfiles = profiles.profiles.fetch.bind(profiles.profiles);
+  t.mock.method(profiles.profiles, "fetch", (req) => {
+    if (new URL(req.url).pathname === PROFILES_INITIALIZE_PATH)
+      throw new Error("profile store unavailable");
+    return fetchProfiles(req);
   });
   await assert.rejects(() => signIn(env, person, { name: "Person" }), /profile store unavailable/);
   assert.equal(

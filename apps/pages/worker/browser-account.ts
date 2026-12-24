@@ -9,25 +9,23 @@ import {
   identityProvider,
   type IdentityProviderId,
 } from "../identity-provider.ts";
+import type {
+  OrganizationProfileKey,
+  ProfilePatch,
+  ProfileValues,
+  UserProfileKey,
+} from "../model/profile-doc.ts";
 import { authsuIssuer } from "./authsu-config.ts";
 import { recordOidcEvent } from "./auth-events.ts";
-import {
-  insertProfilesIfAbsent,
-  getOrganizationProfiles,
-  type OrganizationProfileKey,
-  type ProfileValues,
-  type ProfilePatch,
-  type UserProfileKey,
-} from "./principal-profiles-store.ts";
+import { initializeProfiles, profilesStub } from "./profiles-client.ts";
 import { holdUntilSettled, type WaitUntilContext } from "./request-hold.ts";
 import { rememberedServerAppSession } from "./session-memo.ts";
-import { pagesDb, withProfileRead } from "./profile-display.ts";
+import { tryReadProfiles } from "./profile-display.ts";
 
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
 export type PagesIdentity = import("../types/pages.d.ts").PagesIdentity;
 export type PagesOrganizationLease = import("../types/pages.d.ts").PagesOrganizationLease;
 export type AppSessionEnvironment = import("@nteract/session").AppSessionEnvironment;
-type PagesD1Database = import("../types/pages.d.ts").PagesD1Database;
 type AuthenticatedConnection = import("@nteract/identity").AuthenticatedConnection;
 type ServerOidcEnvironment = import("@nteract/session").ServerOidcEnvironment;
 type ServerSessionProvider = import("@nteract/session").ServerSessionProvider;
@@ -61,11 +59,24 @@ function nonEmptyName(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+function observedProfilePatch(entry: {
+  displayName?: string | null;
+  pictureUrl?: unknown;
+}): ProfilePatch | null {
+  const displayName = nonEmptyName(entry.displayName);
+  const pictureUrl = httpsProfilePicture(entry.pictureUrl);
+  if (!displayName && !pictureUrl) return null;
+  return {
+    ...(displayName && { displayName }),
+    ...(pictureUrl && { pictureUrl }),
+  };
+}
+
 /**
  * One-shot initialization of the signed-in user and any observed organizations
  * from a verified browser sign-in or session renewal. Drops entries with no
- * usable display data, writes in one D1 batch, and propagates storage failures
- * so sign-in does not issue a session without its persisted profile.
+ * usable display data, writes in one Profiles DO batch, and propagates storage
+ * failures so sign-in does not issue a session without its persisted profile.
  */
 export async function initializeSignInProfiles(
   env: PagesEnv,
@@ -73,61 +84,50 @@ export async function initializeSignInProfiles(
     user?: ObservedUserProfile;
     organizations?: readonly ObservedOrganizationProfile[];
   },
-  ctx?: WaitUntilContext | null,
+  _ctx?: WaitUntilContext | null,
 ): Promise<number> {
-  const db = env?.DB as PagesD1Database | undefined;
-  if (!db) return 0;
+  if (!profilesStub(env)) return 0;
 
   let user: (UserProfileKey & ProfilePatch) | undefined;
   if (observation.user?.principal) {
-    const displayName = nonEmptyName(observation.user.displayName);
-    const pictureUrl = httpsProfilePicture(observation.user.pictureUrl);
-    if (displayName || pictureUrl) {
-      user = {
-        principal: observation.user.principal,
-        ...(displayName && { displayName }),
-        ...(pictureUrl && { pictureUrl }),
-      };
-    }
+    const patch = observedProfilePatch(observation.user);
+    if (patch) user = { principal: observation.user.principal, ...patch };
   }
 
   const organizations: Array<OrganizationProfileKey & ProfilePatch> = [];
   for (const entry of observation.organizations ?? []) {
     if (!entry.provider || !entry.organizationId) continue;
-    const displayName = nonEmptyName(entry.displayName);
-    const pictureUrl = httpsProfilePicture(entry.pictureUrl);
-    if (!displayName && !pictureUrl) continue;
+    const patch = observedProfilePatch(entry);
+    if (!patch) continue;
     organizations.push({
       provider: entry.provider,
       organizationId: entry.organizationId,
-      ...(displayName && { displayName }),
-      ...(pictureUrl && { pictureUrl }),
+      ...patch,
     });
   }
 
   if (!user && organizations.length === 0) return 0;
-  return await insertProfilesIfAbsent(db, { ...(user && { users: [user] }), organizations }, ctx);
+  const result = await initializeProfiles(env, {
+    ...(user && { users: [user] }),
+    ...(organizations.length > 0 && { organizations }),
+  });
+  return result.users + result.organizations;
 }
 
 /** Initialize a generic OIDC browser user's profile; propagates storage failures. */
 export async function initializeOidcUserProfile(
   env: PagesEnv,
   identity: AuthenticatedConnection,
-  ctx?: WaitUntilContext | null,
+  _ctx?: WaitUntilContext | null,
 ): Promise<boolean> {
-  if (!env?.DB) return false;
   if (!identityProvider(env).serverOidcSignIn) return false;
-  const inserted = await initializeSignInProfiles(
-    env,
-    {
-      user: {
-        principal: identity.principal,
-        displayName: identity.metadata.displayName,
-        pictureUrl: identity.metadata.avatarUrl,
-      },
+  const inserted = await initializeSignInProfiles(env, {
+    user: {
+      principal: identity.principal,
+      displayName: identity.metadata.displayName,
+      pictureUrl: identity.metadata.avatarUrl,
     },
-    ctx,
-  );
+  });
   return inserted > 0;
 }
 
@@ -214,19 +214,12 @@ export async function browserAccountMenu(
   profile: ProfileValues | null,
 ): Promise<BrowserAccountMenuResult> {
   if (identity.credentialKind !== "oidc") return {};
-  const db = pagesDb(env);
-  const organizations = db
-    ? await withProfileRead(
-        getOrganizationProfiles(
-          db,
-          identityProvider(env).id,
-          (identity.organizations ?? []).map((org) => org.id),
-        ),
-      ).catch(() => [])
-    : [];
-  const byId = new Map(organizations.map((org) => [org.organizationId, org.displayName?.trim()]));
+  const orgIds = (identity.organizations ?? []).map((org) => org.id);
+  const { organizations } = await tryReadProfiles(env, {
+    organizations: { provider: identityProvider(env).id, ids: orgIds },
+  });
   const names = (identity.organizations ?? []).flatMap((org) => {
-    const name = byId.get(org.id);
+    const name = organizations.get(org.id)?.displayName?.trim();
     return name ? [name] : [];
   });
   const menu: NonNullable<BrowserAccountMenuResult["accountMenu"]> = {};

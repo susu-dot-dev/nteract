@@ -7,7 +7,7 @@ import { PROJECT_ACCESS_LEASE_MS } from "./project-access.ts";
 import { OPENED_PROJECT_HINTS } from "./project-opened.ts";
 import { PROJECT_READ_TTL_MS } from "./project-read-memo.ts";
 import { IDENTITY_PROVIDER } from "../identity-provider.ts";
-import { upsertOrganizationProfile } from "./principal-profiles-store.ts";
+import { seedOrganizationProfile } from "./profiles-fixture.mjs";
 import { world } from "./projects-fixture.mjs";
 
 const now = Math.floor(Date.now() / 1000) * 1000;
@@ -204,9 +204,9 @@ const listed = async (w, who) => {
   return response.body.projects.map(({ project_id }) => project_id);
 };
 
-test("an owner shares a Project only with an organization they hold a lease for, and the name resolves from D1", async (t) => {
+test("an owner shares a Project only with an organization they hold a lease for, and the name resolves from Profiles", async (t) => {
   const w = await world(t, { kilo: { owner: [acme], member: [acme], stranger: [other] } });
-  await upsertOrganizationProfile(w.db, {
+  await seedOrganizationProfile(w.profiles, {
     provider: IDENTITY_PROVIDER.KILO,
     organizationId: acme.id,
     displayName: acme.name,

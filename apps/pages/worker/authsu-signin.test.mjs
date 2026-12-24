@@ -35,13 +35,12 @@ import { storeGrant } from "./authsu-grant.ts";
 import { memberSearchAvailable, searchOrganizationMembers } from "./organization-members.ts";
 import { handleOAuth } from "./oauth.ts";
 import { authenticate } from "./auth.ts";
+import { getUserProfile, PROFILES_INITIALIZE_PATH, PROFILES_READ_PATH } from "./profiles-client.ts";
 import {
-  compareAndSetProfile,
-  getUserProfile,
-  readProfileRevision,
-  upsertUserProfile,
-  upsertVerifiedAgentProfile,
-} from "./principal-profiles-store.ts";
+  createProfilesFixture,
+  seedUserProfile,
+  seedVerifiedAgentProfile,
+} from "./profiles-fixture.mjs";
 import { IDENTITY_PROVIDER } from "../identity-provider.ts";
 import { formatAgentId } from "../model/agent-id.ts";
 import {
@@ -118,8 +117,10 @@ async function fixture(t, extra = {}, issuerOptions) {
   const pages = await startPagesDocument(() => env);
   const origin = `http://127.0.0.1:${pages.address().port}`;
   const db = new SqliteD1();
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
   env = {
     DB: db,
+    PROFILES: profiles.namespace,
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
     NOTEBOOK_CLOUD_LOCAL_OIDC: "true",
     NOTEBOOK_CLOUD_OIDC_FLOW: "server",
@@ -137,7 +138,7 @@ async function fixture(t, extra = {}, issuerOptions) {
   });
   const request = (path, { method = "GET", cookie } = {}) =>
     new Request(new URL(path, origin), { method, headers: cookie ? { cookie } : {} });
-  return { env, authsu, lines, origin, request };
+  return { env, authsu, profiles, lines, origin, request };
 }
 
 const setCookie = (response, name) =>
@@ -240,7 +241,7 @@ test("a sign-in that starts and ends in one browser makes a session for the pers
   const session = await sessionOf(f, response);
   assert.equal(session.principal, `user:authsu:${encodeURIComponent(person.id)}`);
   assert.equal(session.displayName, "Ada");
-  assert.deepEqual(await getUserProfile(f.env.DB, session.principal), {
+  assert.deepEqual(await getUserProfile(f.env, session.principal), {
     principal: session.principal,
     displayName: "Ada",
     pictureUrl: picture,
@@ -276,25 +277,32 @@ test("authsu sign-in does not replace an existing profile or removed marker", as
       pictureUrl: "https://auth.example/queue-picture",
       removed,
     };
-    await upsertUserProfile(f.env.DB, expected);
+    await seedUserProfile(f.env, expected);
     const started = await begin(f);
     const response = await callback(f, await throughAuthsu(started.authorize), started.cookie);
     assert.equal(response.status, 303);
-    assert.deepEqual(await getUserProfile(f.env.DB, principal), expected);
+    assert.deepEqual(await getUserProfile(f.env, principal), expected);
   }
 });
 
 test("authsu sign-in records absent profile fields without inventing a name", async (t) => {
   const f = await fixture(t);
-  f.authsu.claims((claims) => ({ ...claims, name: undefined, picture: undefined }));
-  const started = await begin(f);
-  const response = await callback(f, await throughAuthsu(started.authorize), started.cookie);
-  assert.equal(response.status, 303);
   const principal = `user:authsu:${person.id}`;
-  assert.deepEqual(await getUserProfile(f.env.DB, principal), {
+  f.authsu.claims((claims) => ({ ...claims, name: undefined, picture: undefined }));
+  const first = await begin(f);
+  const firstResponse = await callback(f, await throughAuthsu(first.authorize), first.cookie);
+  assert.equal(firstResponse.status, 303);
+  assert.equal(await getUserProfile(f.env, principal), null);
+
+  const picture = `${f.authsu.origin}/api/pictures/unnamed`;
+  f.authsu.claims((claims) => ({ ...claims, name: undefined, picture }));
+  const second = await begin(f);
+  const secondResponse = await callback(f, await throughAuthsu(second.authorize), second.cookie);
+  assert.equal(secondResponse.status, 303);
+  assert.deepEqual(await getUserProfile(f.env, principal), {
     principal,
     displayName: null,
-    pictureUrl: null,
+    pictureUrl: picture,
     removed: false,
   });
 });
@@ -303,10 +311,11 @@ test("authsu sign-in fails without a session when profile initialization fails",
   const f = await fixture(t);
   const started = await begin(f);
   const address = await throughAuthsu(started.authorize);
-  const prepare = f.env.DB.prepare.bind(f.env.DB);
-  const mock = t.mock.method(f.env.DB, "prepare", (sql) => {
-    if (sql.startsWith("INSERT INTO pages_users ")) throw new Error("profile write failed");
-    return prepare(sql);
+  const fetchProfiles = f.profiles.profiles.fetch.bind(f.profiles.profiles);
+  const mock = t.mock.method(f.profiles.profiles, "fetch", (request) => {
+    if (new URL(request.url).pathname === PROFILES_INITIALIZE_PATH)
+      throw new Error("profile write failed");
+    return fetchProfiles(request);
   });
   const failed = await callback(f, address, started.cookie);
   assert.equal(failed.status, 503);
@@ -317,7 +326,7 @@ test("authsu sign-in fails without a session when profile initialization fails",
   const retry = await begin(f);
   const done = await callback(f, await throughAuthsu(retry.authorize), retry.cookie);
   assert.equal(done.status, 303);
-  assert.equal((await getUserProfile(f.env.DB, `user:authsu:${person.id}`)).displayName, "Ada");
+  assert.equal((await getUserProfile(f.env, `user:authsu:${person.id}`)).displayName, "Ada");
 });
 
 test("an address authsu reports is never treated as verified", async (t) => {
@@ -662,7 +671,7 @@ test("an ID token that fails any check signs nobody in", async (t) => {
     );
   });
   assert.equal((await callback(f, address, started.cookie)).status, 403);
-  assert.equal(await getUserProfile(f.env.DB, `user:authsu:${person.id}`), null);
+  assert.equal(await getUserProfile(f.env, `user:authsu:${person.id}`), null);
 });
 
 test("the session renews from the person's grant, whose refresh token rotates once only", async (t) => {
@@ -763,7 +772,7 @@ test("a renewal keeps the name and profile picture authsu gave at sign-in", asyn
   const started = await begin(f);
   const done = await callback(f, await throughAuthsu(started.authorize), started.cookie);
   const principal = principalFor(person);
-  assert.equal((await getUserProfile(f.env.DB, principal)).pictureUrl, picture);
+  assert.equal((await getUserProfile(f.env, principal)).pictureUrl, picture);
   const cookie = setCookie(done, SERVER_SESSION_COOKIE);
   await expireAccessToken(f);
   f.env.DB.sqlite
@@ -775,7 +784,7 @@ test("a renewal keeps the name and profile picture authsu gave at sign-in", asyn
   assert.equal(body.accountMenu.picture, picture);
   assert.deepEqual(body.accountMenu.links, links);
   assert.equal(body.identity.picture, undefined);
-  assert.equal((await getUserProfile(f.env.DB, principal)).pictureUrl, picture);
+  assert.equal((await getUserProfile(f.env, principal)).pictureUrl, picture);
   assert.equal(refreshesOf(f).length, 1);
   // The renewed session still names the person, not their principal.
   const renewed = await sessionOf(f, {
@@ -786,7 +795,7 @@ test("a renewal keeps the name and profile picture authsu gave at sign-in", asyn
   const nextLogin = await begin(f);
   const nextDone = await callback(f, await throughAuthsu(nextLogin.authorize), nextLogin.cookie);
   assert.equal(nextDone.status, 303);
-  assert.equal((await getUserProfile(f.env.DB, principal)).pictureUrl, picture);
+  assert.equal((await getUserProfile(f.env, principal)).pictureUrl, picture);
 });
 
 test("a renewal whose ID token names another person ends the session and the grant", async (t) => {
@@ -1626,6 +1635,7 @@ test("dashboard previews require the owner's browser session and hide unavailabl
   const f = await fixture(t);
   const w = await world(t, { authsu: f.env });
   f.env.DB = w.env.DB;
+  f.env.PROFILES = w.env.PROFILES;
   const owner = await signInWithOrg(f);
   const other = await signInWithOrg(f, { ...withOrg, id: "0190a0b0-0000-7000-8000-00000000a002" });
   const { call, tool } = browserRoutes(f, w);
@@ -1657,6 +1667,7 @@ test("authsu comments use verified authors and Page-scoped profiles", async (t) 
   );
   const w = await world(t, { authsu: f.env });
   f.env.DB = w.env.DB;
+  f.env.PROFILES = w.env.PROFILES;
   const picture = f.authsu.origin + "/api/pictures/owner";
   f.authsu.claims((claims) => ({ ...claims, picture }));
   const owner = await signInWithOrg(f);
@@ -1811,7 +1822,7 @@ test("authsu comments use verified authors and Page-scoped profiles", async (t) 
   assert.deepEqual(byAgent.actor, { id: agentId });
   assert.equal(byAgent.driver, "Agent");
   assert.equal(Object.hasOwn(byAgent, "agent"), false, "no client label is stored");
-  await upsertVerifiedAgentProfile(w.env.DB, {
+  await seedVerifiedAgentProfile(w.env, {
     agentId,
     ownerPrincipal: who,
     displayName: "Profile agent",
@@ -1869,8 +1880,8 @@ test("subject profile gateway fences the reader and returns only requested admit
   const missingActorId = formatAgentId(IDENTITY_PROVIDER.AUTHSU, "missing-agent");
   const deniedActorId = formatAgentId(IDENTITY_PROVIDER.AUTHSU, "denied-agent");
   const pictureUrl = "https://profiles.example/picture";
-  await upsertUserProfile(f.env.DB, { principal, displayName: "Person", pictureUrl });
-  await upsertVerifiedAgentProfile(f.env.DB, {
+  await seedUserProfile(f.env, { principal, displayName: "Person", pictureUrl });
+  await seedVerifiedAgentProfile(f.env, {
     agentId: actorId,
     ownerPrincipal: principal,
     displayName: "Agent",
@@ -1878,22 +1889,16 @@ test("subject profile gateway fences the reader and returns only requested admit
   });
   let hostCalls = 0;
   let profileReads = 0;
-  const lookupValues = [];
+  const lookupBodies = [];
   let forwardedBody;
-  const db = f.env.DB;
-  const prepare = db.prepare.bind(db);
-  db.prepare = (sql) => {
-    const statement = prepare(sql);
-    if (!/^SELECT .* FROM pages_(users|agents)\b/.test(sql)) return statement;
-    profileReads++;
-    return {
-      ...statement,
-      bind: (...values) => {
-        lookupValues.push(values);
-        return statement.bind(...values);
-      },
-    };
-  };
+  const fetchProfiles = f.profiles.profiles.fetch.bind(f.profiles.profiles);
+  t.mock.method(f.profiles.profiles, "fetch", async (request) => {
+    if (new URL(request.url).pathname === PROFILES_READ_PATH) {
+      profileReads++;
+      lookupBodies.push(await request.clone().json());
+    }
+    return fetchProfiles(request);
+  });
   const env = {
     ...f.env,
     PAGES: {
@@ -1956,60 +1961,56 @@ test("subject profile gateway fences the reader and returns only requested admit
       { principal: otherPrincipal, actorId: "agent:invalid" },
     ],
   });
-  assert.equal(profileReads, 2, "one user and one agent lookup");
-  assert.equal(lookupValues.flat().includes("not-admitted"), false);
-  assert.equal(lookupValues.flat().includes(otherPrincipal), false);
-  assert.equal(lookupValues.flat().includes(deniedActorId), false);
+  assert.equal(profileReads, 1, "one batched user and agent lookup");
+  const requestedIds = lookupBodies.flatMap((body) => [
+    ...(body.principals ?? []),
+    ...(body.agentIds ?? []),
+  ]);
+  assert.equal(requestedIds.includes("not-admitted"), false);
+  assert.equal(requestedIds.includes(otherPrincipal), false);
+  assert.equal(requestedIds.includes(deniedActorId), false);
   assert.equal(upstreamCalls, 0);
   const reordered = await ask(owner, {
     principals: [...request.principals].reverse(),
     actors: [...request.actors].reverse(),
   });
   assert.deepEqual(reordered.data, legacy.data);
-  const userRevision = await readProfileRevision(db, { kind: "user", principal });
-  const agentRevision = await readProfileRevision(db, { kind: "agent", agentId: actorId });
-  assert.equal(legacy.data.users[principal].revision, userRevision);
-  assert.equal(legacy.data.agents[actorId].revision, agentRevision);
+  assert.equal(legacy.data.users[principal].revision, 1);
+  assert.equal(legacy.data.agents[actorId].revision, 1);
 
-  assert.equal(
-    await compareAndSetProfile(
-      db,
-      { kind: "user", principal, displayName: "New Person", pictureUrl, removed: false },
-      userRevision,
-    ),
-    true,
-  );
+  await seedUserProfile(f.env, {
+    principal,
+    displayName: "New Person",
+    pictureUrl,
+    removed: false,
+  });
   const matched = await ask(owner, { ...request, expectedPrincipal: principal });
   assert.equal(matched.status, 200);
-  assert.equal(matched.data.users[principal].revision, userRevision + 1);
+  assert.equal(matched.data.users[principal].revision, 1);
   assert.equal(matched.data.users[principal].displayName, "New Person");
-  assert.equal(matched.data.agents[actorId].revision, agentRevision);
+  assert.equal(matched.data.agents[actorId].revision, 1);
   assert.deepEqual(forwardedBody, request, "cache-only field is not sent to the Page host");
-  assert.equal(
-    await compareAndSetProfile(
-      db,
-      { kind: "user", principal, displayName: null, pictureUrl: null, removed: true },
-      userRevision + 1,
-    ),
-    true,
-  );
-  assert.equal(
-    await compareAndSetProfile(
-      db,
-      { kind: "agent", agentId: actorId, displayName: null, pictureUrl: null, removed: true },
-      agentRevision,
-    ),
-    true,
-  );
+  await seedUserProfile(f.env, {
+    principal,
+    displayName: null,
+    pictureUrl: null,
+    removed: true,
+  });
+  await seedVerifiedAgentProfile(f.env, {
+    agentId: actorId,
+    displayName: null,
+    pictureUrl: null,
+    removed: true,
+  });
   const removed = await ask(owner, request);
   assert.equal(removed.data.users[principal].removed, true);
   assert.equal(removed.data.users[principal].displayName, "New Person");
   assert.equal(removed.data.users[principal].pictureUrl, pictureUrl);
-  assert.equal(removed.data.users[principal].revision, userRevision + 2);
+  assert.equal(removed.data.users[principal].revision, 1);
   assert.equal(removed.data.agents[actorId].removed, true);
   assert.equal(removed.data.agents[actorId].displayName, "Agent");
   assert.equal(removed.data.agents[actorId].pictureUrl, pictureUrl);
-  assert.equal(removed.data.agents[actorId].revision, agentRevision + 1);
+  assert.equal(removed.data.agents[actorId].revision, 1);
   assert.deepEqual(removed.data.unknown, legacy.data.unknown);
   const secondReader = await ask(other, request);
   assert.equal(secondReader.status, 200);
@@ -2032,15 +2033,16 @@ test("subject profile gateway distinguishes missing storage, empty admission and
   const page = crypto.randomUUID();
   const actorId = formatAgentId(IDENTITY_PROVIDER.AUTHSU, "agent");
   const db = f.env.DB;
-  // The real session uses D1; switch only after the gateway has authenticated.
+  const profilesNs = f.env.PROFILES;
   let mode = "empty";
   const env = {
     ...f.env,
     PAGES: {
       getByName: () => ({
         fetch: async () => {
-          if (["missing", "empty-missing", "actor-missing"].includes(mode)) env.DB = undefined;
-          if (mode === "bad-binding") env.DB = {};
+          if (["missing", "empty-missing", "actor-missing"].includes(mode))
+            env.PROFILES = undefined;
+          if (mode === "bad-binding") env.PROFILES = {};
           return Response.json({
             principals: ["empty", "empty-missing", "actor-missing"].includes(mode)
               ? []
@@ -2058,11 +2060,11 @@ test("subject profile gateway distinguishes missing storage, empty admission and
       ...body,
     });
   let profileReads = 0;
-  const prepare = db.prepare.bind(db);
-  db.prepare = (sql) => {
-    if (/^SELECT .* FROM pages_(users|agents)\b/.test(sql)) profileReads++;
-    return prepare(sql);
-  };
+  const fetchProfiles = f.profiles.profiles.fetch.bind(f.profiles.profiles);
+  const profilesMock = t.mock.method(f.profiles.profiles, "fetch", (request) => {
+    if (new URL(request.url).pathname === PROFILES_READ_PATH) profileReads++;
+    return fetchProfiles(request);
+  });
   assert.deepEqual((await ask()).data, {
     users: {},
     agents: {},
@@ -2091,10 +2093,10 @@ test("subject profile gateway distinguishes missing storage, empty admission and
   assert.equal(noCookie.status, 401);
   env.DB = db;
   mode = "empty-missing";
-  const emptyWithoutDb = await ask({ principals: [], actors: [] });
-  env.DB = db;
-  assert.equal(emptyWithoutDb.status, 200);
-  assert.deepEqual(emptyWithoutDb.data, {
+  const emptyWithoutProfiles = await ask({ principals: [], actors: [] });
+  env.PROFILES = profilesNs;
+  assert.equal(emptyWithoutProfiles.status, 200);
+  assert.deepEqual(emptyWithoutProfiles.data, {
     users: {},
     agents: {},
     readerPrincipal: principal,
@@ -2102,13 +2104,13 @@ test("subject profile gateway distinguishes missing storage, empty admission and
     unknown: { principals: [], actors: [] },
     notAdmitted: { principals: [], actors: [] },
   });
-  const noAdmissionWithoutDb = await ask({
+  const noAdmissionWithoutProfiles = await ask({
     principals: [principal],
     actors: [{ principal, actorId: "agent" }],
   });
-  env.DB = db;
-  assert.equal(noAdmissionWithoutDb.status, 200);
-  assert.deepEqual(noAdmissionWithoutDb.data, {
+  env.PROFILES = profilesNs;
+  assert.equal(noAdmissionWithoutProfiles.status, 200);
+  assert.deepEqual(noAdmissionWithoutProfiles.data, {
     users: {},
     agents: {},
     readerPrincipal: principal,
@@ -2119,65 +2121,40 @@ test("subject profile gateway distinguishes missing storage, empty admission and
   assert.equal(profileReads, 0, "no admitted subjects require no profile reads");
   mode = "missing";
   const missing = await ask();
-  env.DB = db;
+  env.PROFILES = profilesNs;
   assert.equal(missing.status, 503);
   assert.equal(missing.data.code, "profile_unavailable");
   assert.equal(missing.data.retryable, true);
   mode = "actor-missing";
   const missingActor = await ask({ principals: [], actors: [{ principal, actorId }] });
-  env.DB = db;
+  env.PROFILES = profilesNs;
   assert.equal(missingActor.status, 503);
   assert.equal(missingActor.data.code, "profile_unavailable");
   assert.equal(missingActor.data.retryable, true);
   mode = "bad-binding";
   const badBinding = await ask();
-  env.DB = db;
+  env.PROFILES = profilesNs;
   assert.equal(badBinding.status, 503);
   assert.equal(badBinding.data.code, "profile_unavailable");
   assert.equal(badBinding.data.retryable, true);
 
-  db.prepare = (sql) => {
-    if (/^SELECT .* FROM pages_users\b/.test(sql) && mode === "fail")
-      return {
-        bind: () => ({
-          all: async () => {
-            throw new Error("D1 unavailable");
-          },
-        }),
-      };
-    if (/^SELECT .* FROM pages_users\b/.test(sql) && mode === "hang")
-      return { bind: () => ({ all: () => new Promise(() => {}) }) };
-    if (/^SELECT .* FROM pages_users\b/.test(sql) && mode === "invalid")
-      return {
-        bind: () => ({
-          all: async () => ({
-            results: [{ principal, displayName: null, pictureUrl: null, removed: 0, revision: 0 }],
-          }),
-        }),
-      };
-    if (/^SELECT .* FROM pages_users\b/.test(sql) && mode === "unsuccessful")
-      return { bind: () => ({ all: async () => ({ success: false, results: [] }) }) };
-    if (/^SELECT .* FROM pages_users\b/.test(sql) && mode === "missing-results")
-      return { bind: () => ({ all: async () => ({ success: true }) }) };
-    if (/^SELECT .* FROM pages_users\b/.test(sql) && mode === "invalid-results")
-      return { bind: () => ({ all: async () => ({ success: true, results: {} }) }) };
-    if (/^SELECT .* FROM pages_users\b/.test(sql) && mode === "null-row")
-      return { bind: () => ({ all: async () => ({ success: true, results: [null] }) }) };
-    return prepare(sql);
-  };
-  for (mode of [
-    "fail",
-    "hang",
-    "invalid",
-    "unsuccessful",
-    "missing-results",
-    "invalid-results",
-    "null-row",
-  ]) {
+  profilesMock.mock.restore();
+  t.mock.method(f.profiles.profiles, "fetch", (request) => {
+    if (new URL(request.url).pathname === PROFILES_READ_PATH) {
+      if (mode === "fail") throw new Error("Profiles DO unavailable");
+      if (mode === "hang") return new Promise(() => {});
+      if (mode === "http-500") return new Response("error", { status: 500 });
+      if (mode === "http-503") return Response.json({ error: "unavailable" }, { status: 503 });
+      if (mode === "invalid-json") return new Response("not json", { status: 200 });
+      if (mode === "null-payload") return Response.json(null);
+    }
+    return fetchProfiles(request);
+  });
+  for (mode of ["fail", "hang", "http-500", "http-503", "invalid-json", "null-payload"]) {
     const failure = await ask();
-    assert.equal(failure.status, 503);
-    assert.equal(failure.data.code, "profile_unavailable");
-    assert.equal(failure.data.retryable, true);
+    assert.equal(failure.status, 503, mode);
+    assert.equal(failure.data.code, "profile_unavailable", mode);
+    assert.equal(failure.data.retryable, true, mode);
   }
 });
 
@@ -2337,7 +2314,7 @@ async function exchangedSubject(f) {
 
 test("sign-in stores one grant for the person and exchanges nothing", async (t) => {
   const f = await directoryFixture(t);
-  await upsertUserProfile(f.env.DB, {
+  await seedUserProfile(f.env, {
     principal: principalFor(colleague),
     displayName: "Profile Dana",
   });
@@ -2456,7 +2433,7 @@ test("a wrong client secret leaves member search refused and sign-in intact", as
 
 test("member search works from an agent request with no browser renewal for hours", async (t) => {
   const f = await directoryFixture(t);
-  await upsertUserProfile(f.env.DB, {
+  await seedUserProfile(f.env, {
     principal: principalFor(colleague),
     displayName: "Profile Dana",
   });

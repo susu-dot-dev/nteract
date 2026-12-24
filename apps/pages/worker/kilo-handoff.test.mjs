@@ -15,12 +15,18 @@ import { kiloSignIn } from "./kilo-config.ts";
 import { DEFAULT_MINT_TIMEOUT_MS } from "./kilo-exchange.ts";
 import { handleKiloSignIn, kiloSessionProvider } from "./kilo-handoff.ts";
 import {
-  getOrganizationProfile,
+  getOrganizationProfiles,
   getUserProfile,
-  readyPrincipalProfiles,
-  updateOrganizationProfile,
-  updateUserProfile,
-} from "./principal-profiles-store.ts";
+  PROFILES_INITIALIZE_PATH,
+} from "./profiles-client.ts";
+import {
+  createProfilesFixture,
+  seedOrganizationProfile,
+  seedUserProfile,
+} from "./profiles-fixture.mjs";
+
+const getOrganizationProfile = async (env, provider, id) =>
+  (await getOrganizationProfiles(env, provider, [id]))[0] ?? null;
 
 const origin = "http://127.0.0.1:9477";
 const audience = "pages-test";
@@ -61,8 +67,10 @@ class SqliteD1 {
 async function fixture(t, extra = {}) {
   const kilo = await startLocalKiloHandoff({ deployments: { [audience]: origin }, secret });
   kilo.signIn(user);
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
   const env = {
     DB: new SqliteD1(),
+    PROFILES: profiles.namespace,
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
     NOTEBOOK_CLOUD_LOCAL_OIDC: "true",
     NOTEBOOK_CLOUD_OIDC_FLOW: "server",
@@ -81,7 +89,7 @@ async function fixture(t, extra = {}) {
     await kilo.close();
     env.DB.sqlite.close();
   });
-  return { env, kilo, lines };
+  return { env, kilo, profiles, lines };
 }
 const request = (path, { method = "GET", cookie, headers = {} } = {}) =>
   new Request(new URL(path, origin), {
@@ -270,7 +278,9 @@ test("a sign-in that starts and ends in one browser makes a session without an e
 });
 
 test("Kilo sign-in initializes profiles once and preserves existing rows", async (t) => {
-  const { env, kilo } = await fixture(t, { PAGES_KILO_PRINCIPAL_NAMESPACE: "user:kilo-custom" });
+  const { env, kilo, profiles } = await fixture(t, {
+    PAGES_KILO_PRINCIPAL_NAMESPACE: "user:kilo-custom",
+  });
   const principal = "user:kilo-custom:person%3Aone";
   const picture = "https://avatars.example/person.png";
   const signInWith = async (account) => {
@@ -292,29 +302,34 @@ test("Kilo sign-in initializes profiles once and preserves existing rows", async
     ],
   });
   assert.equal(session.principal, principal);
-  assert.deepEqual(await getUserProfile(env.DB, principal), {
+  assert.deepEqual(await getUserProfile(env, principal), {
     principal,
     displayName: user.name,
     pictureUrl: picture,
     removed: false,
   });
   assert.equal(
-    env.DB.sqlite
-      .prepare("SELECT provider FROM pages_organizations WHERE organization_id = ?")
-      .get("org-one").provider,
+    profiles.storage.rows(
+      "SELECT provider FROM organizations_current WHERE organization_id = ?",
+      "org-one",
+    )[0].provider,
     IDENTITY_PROVIDER.KILO,
   );
   assert.equal(
-    (await getOrganizationProfile(env.DB, IDENTITY_PROVIDER.KILO, "org-one")).displayName,
+    (await getOrganizationProfile(env, IDENTITY_PROVIDER.KILO, "org-one")).displayName,
     "One",
   );
-  assert.equal(await getOrganizationProfile(env.DB, IDENTITY_PROVIDER.KILO, "org-fallback"), null);
+  assert.equal(await getOrganizationProfile(env, IDENTITY_PROVIDER.KILO, "org-fallback"), null);
   assert.equal(
-    (await getOrganizationProfile(env.DB, IDENTITY_PROVIDER.KILO, "org-email")).displayName,
+    (await getOrganizationProfile(env, IDENTITY_PROVIDER.KILO, "org-email")).displayName,
     "private@example.test",
   );
-  await updateUserProfile(env.DB, principal, { removed: true });
-  await updateOrganizationProfile(env.DB, IDENTITY_PROVIDER.KILO, "org-one", { removed: true });
+  await seedUserProfile(profiles, { principal, removed: true });
+  await seedOrganizationProfile(profiles, {
+    provider: IDENTITY_PROVIDER.KILO,
+    organizationId: "org-one",
+    removed: true,
+  });
 
   await signInWith({
     ...user,
@@ -322,55 +337,60 @@ test("Kilo sign-in initializes profiles once and preserves existing rows", async
     imageUrl: "http://avatars.example/unsafe.png",
     organizations: [{ id: "org-one" }],
   });
-  assert.equal((await getUserProfile(env.DB, principal)).displayName, user.name);
-  assert.equal((await getUserProfile(env.DB, principal)).pictureUrl, picture);
-  assert.equal((await getUserProfile(env.DB, principal)).removed, true);
+  assert.equal((await getUserProfile(env, principal)).displayName, user.name);
+  assert.equal((await getUserProfile(env, principal)).pictureUrl, picture);
+  assert.equal((await getUserProfile(env, principal)).removed, true);
   assert.equal(
-    (await getOrganizationProfile(env.DB, IDENTITY_PROVIDER.KILO, "org-one")).displayName,
+    (await getOrganizationProfile(env, IDENTITY_PROVIDER.KILO, "org-one")).displayName,
     "One",
   );
   assert.equal(
-    (await getOrganizationProfile(env.DB, IDENTITY_PROVIDER.KILO, "org-one")).removed,
+    (await getOrganizationProfile(env, IDENTITY_PROVIDER.KILO, "org-one")).removed,
     true,
   );
 
   await signInWith({ ...user, name: null });
-  assert.equal((await getUserProfile(env.DB, principal)).pictureUrl, picture);
+  assert.equal((await getUserProfile(env, principal)).pictureUrl, picture);
   await signInWith({ ...user, imageUrl: null });
-  assert.equal((await getUserProfile(env.DB, principal)).pictureUrl, picture);
+  assert.equal((await getUserProfile(env, principal)).pictureUrl, picture);
   await signInWith({ id: "unnamed", name: null, organizations: [{ id: "no-name-org" }] });
-  assert.equal(await getUserProfile(env.DB, "user:kilo-custom:unnamed"), null);
-  assert.equal(await getOrganizationProfile(env.DB, IDENTITY_PROVIDER.KILO, "no-name-org"), null);
+  assert.equal(await getUserProfile(env, "user:kilo-custom:unnamed"), null);
+  assert.equal(await getOrganizationProfile(env, IDENTITY_PROVIDER.KILO, "no-name-org"), null);
   await signInWith({ id: "unnamed", name: null, imageUrl: "http://avatars.example/unsafe" });
-  assert.equal(await getUserProfile(env.DB, "user:kilo-custom:unnamed"), null);
+  assert.equal(await getUserProfile(env, "user:kilo-custom:unnamed"), null);
   await signInWith({
     id: "unnamed",
     name: null,
     imageUrl: picture,
     organizations: [{ id: "no-name-org", name: "Named Later" }],
   });
-  assert.equal((await getUserProfile(env.DB, "user:kilo-custom:unnamed")).pictureUrl, picture);
+  assert.equal((await getUserProfile(env, "user:kilo-custom:unnamed")).pictureUrl, picture);
   assert.equal(
-    (await getOrganizationProfile(env.DB, IDENTITY_PROVIDER.KILO, "no-name-org")).displayName,
+    (await getOrganizationProfile(env, IDENTITY_PROVIDER.KILO, "no-name-org")).displayName,
     "Named Later",
   );
   await signInWith({ id: "email-name", name: "private@example.test" });
   await signInWith({ id: "email-name", name: "Changed", imageUrl: picture });
   assert.equal(
-    (await getUserProfile(env.DB, "user:kilo-custom:email-name")).displayName,
+    (await getUserProfile(env, "user:kilo-custom:email-name")).displayName,
     "private@example.test",
   );
-  assert.equal((await getUserProfile(env.DB, "user:kilo-custom:email-name")).pictureUrl, null);
+  assert.equal((await getUserProfile(env, "user:kilo-custom:email-name")).pictureUrl, null);
 });
 
-test("Kilo sign-in initializes user and multiple organizations in one D1 batch", async (t) => {
-  const { env, kilo } = await fixture(t);
-  await readyPrincipalProfiles(env.DB);
+test("Kilo sign-in initializes user and multiple organizations in one Profiles batch", async (t) => {
+  const { env, kilo, profiles } = await fixture(t);
   const batches = [];
-  const batch = env.DB.batch.bind(env.DB);
-  t.mock.method(env.DB, "batch", (statements) => {
-    batches.push(statements.length);
-    return batch(statements);
+  const fetchProfiles = profiles.profiles.fetch.bind(profiles.profiles);
+  t.mock.method(profiles.profiles, "fetch", async (request) => {
+    if (new URL(request.url).pathname === PROFILES_INITIALIZE_PATH) {
+      const body = await request.clone().json();
+      batches.push({
+        users: body.users?.length ?? 0,
+        organizations: body.organizations?.length ?? 0,
+      });
+    }
+    return fetchProfiles(request);
   });
   kilo.signIn({
     ...user,
@@ -384,32 +404,29 @@ test("Kilo sign-in initializes user and multiple organizations in one D1 batch",
   batches.length = 0;
   const response = await callback(env, await throughKilo(started.enter), started.cookie);
   assert.equal(response.status, 303);
-  assert.ok(
-    batches.includes(13),
-    `expected one 13-statement profile batch, saw ${JSON.stringify(batches)}`,
-  );
-  assert.equal((await getUserProfile(env.DB, "user:kilo:person%3Aone")).displayName, user.name);
+  assert.deepEqual(batches, [{ users: 1, organizations: 12 }]);
+  assert.equal((await getUserProfile(env, "user:kilo:person%3Aone")).displayName, user.name);
   assert.equal(
-    (await getOrganizationProfile(env.DB, IDENTITY_PROVIDER.KILO, "org-11")).displayName,
+    (await getOrganizationProfile(env, IDENTITY_PROVIDER.KILO, "org-11")).displayName,
     "Organization 11",
   );
 });
 
 test("a Kilo profile write failure aborts browser sign-in with 503 and creates no session or partial profiles", async (t) => {
-  const { env, kilo } = await fixture(t);
-  await readyPrincipalProfiles(env.DB);
-  const prepare = env.DB.prepare.bind(env.DB);
-  t.mock.method(env.DB, "prepare", (sql) => {
-    if (/INSERT.*pages_users/i.test(sql)) throw new Error("private profile failure");
-    return prepare(sql);
+  const { env, kilo, profiles } = await fixture(t);
+  const fetchProfiles = profiles.profiles.fetch.bind(profiles.profiles);
+  t.mock.method(profiles.profiles, "fetch", (request) => {
+    if (new URL(request.url).pathname === PROFILES_INITIALIZE_PATH)
+      throw new Error("private profile failure");
+    return fetchProfiles(request);
   });
   kilo.signIn({ ...user, organizations: [{ id: "org-one", name: "One" }] });
   const started = await begin(env);
   const response = await callback(env, await throughKilo(started.enter), started.cookie);
   assert.equal(response.status, 503);
   assert.equal(response.headers.get("set-cookie"), null);
-  assert.equal(await getOrganizationProfile(env.DB, IDENTITY_PROVIDER.KILO, "org-one"), null);
-  assert.equal(await getUserProfile(env.DB, "user:kilo:person%3Aone"), null);
+  assert.equal(await getOrganizationProfile(env, IDENTITY_PROVIDER.KILO, "org-one"), null);
+  assert.equal(await getUserProfile(env, "user:kilo:person%3Aone"), null);
 });
 
 test("a callback that reaches another browser signs nobody in and ends that sign-in", async (t) => {
@@ -721,7 +738,7 @@ test("Kilo sign-in initializes the profile picture shown in the account menu and
   const body = await authSession.json();
   const principal = body.identity.principal;
   assert.equal(body.accountMenu?.picture, picture);
-  assert.equal((await getUserProfile(env.DB, principal)).pictureUrl, picture);
+  assert.equal((await getUserProfile(env, principal)).pictureUrl, picture);
 
   // Sign-in when Kilo omits image_url is a clean no-op and keeps the stored profile picture.
   const cookieNoField = await signInWith({ ...user });
@@ -729,7 +746,7 @@ test("Kilo sign-in initializes the profile picture shown in the account menu and
     await worker.fetch(request("/api/auth/session", { cookie: cookieNoField }), env)
   ).json();
   assert.equal(noFieldSession.accountMenu?.picture, picture);
-  assert.equal((await getUserProfile(env.DB, principal)).pictureUrl, picture);
+  assert.equal((await getUserProfile(env, principal)).pictureUrl, picture);
 
   // An explicit null also leaves the existing profile unchanged.
   const cookieNull = await signInWith({ ...user, imageUrl: null });
@@ -737,5 +754,5 @@ test("Kilo sign-in initializes the profile picture shown in the account menu and
     await worker.fetch(request("/api/auth/session", { cookie: cookieNull }), env)
   ).json();
   assert.equal(nullSession.accountMenu?.picture, picture);
-  assert.equal((await getUserProfile(env.DB, principal)).pictureUrl, picture);
+  assert.equal((await getUserProfile(env, principal)).pictureUrl, picture);
 });

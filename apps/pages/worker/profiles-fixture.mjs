@@ -7,6 +7,19 @@ import { SqliteObjectStorage } from "../test/sqlite-object.mjs";
 import { DEFAULT_PROFILE_SHARD } from "./profile-grants.ts";
 import { Profiles } from "./profiles-host.ts";
 
+/** Internal map from a fixture object or its `PROFILES` namespace to its test-only write handle. */
+const fixtureHandles = new WeakMap();
+
+function resolveFixtureHandle(target) {
+  const handle =
+    (target && fixtureHandles.get(target)) ??
+    (target?.PROFILES && fixtureHandles.get(target.PROFILES));
+  if (!handle) {
+    throw new Error("Expected a Profiles test fixture, namespace, or env with a PROFILES fixture");
+  }
+  return handle;
+}
+
 /**
  * In-memory Durable Object storage combining Map KV, alarms, and real SQLite
  * (`storage.sql` + `transactionSync`).
@@ -220,9 +233,16 @@ export function installProfilesWebSocketPair(t) {
  */
 export function createProfilesFixture(
   t,
-  { shard = DEFAULT_PROFILE_SHARD, env: baseEnv = {}, fetcher, now, hibernation = true } = {},
+  {
+    shard = DEFAULT_PROFILE_SHARD,
+    env: baseEnv = {},
+    fetcher,
+    now,
+    hibernation = true,
+    installWebSocket = true,
+  } = {},
 ) {
-  const restoreWs = installProfilesWebSocketPair(t);
+  const restoreWs = installWebSocket ? installProfilesWebSocketPair(t) : null;
   const storage = new ProfilesObjectStorage();
   const acceptedSockets = new Set();
   const pendingWork = new Set();
@@ -296,6 +316,13 @@ export function createProfilesFixture(
     return currentProfiles;
   };
 
+  /**
+   * Test-only insert/update helper: delegates to `Profiles.upsertProfile` so
+   * test seeding exercises the exact same Automerge + SQLite commit path and
+   * per-subject serialization as production writes without exposing an HTTP route.
+   */
+  const upsert = (key, patch = {}) => currentProfiles.upsertProfile(key, patch);
+
   let closed = false;
   const close = async () => {
     if (closed) return;
@@ -308,7 +335,7 @@ export function createProfilesFixture(
     }
     await flush();
     storage.close();
-    if (!t?.after) restoreWs();
+    if (restoreWs && !t?.after) restoreWs();
   };
 
   if (t?.after) {
@@ -317,7 +344,7 @@ export function createProfilesFixture(
     });
   }
 
-  return {
+  const fixture = {
     get profiles() {
       return currentProfiles;
     },
@@ -325,8 +352,51 @@ export function createProfilesFixture(
     env,
     storage,
     acceptedSockets,
+    upsert,
     restart,
     flush,
     close,
   };
+
+  const handle = { upsert };
+  fixtureHandles.set(namespace, handle);
+  fixtureHandles.set(fixture, handle);
+
+  return fixture;
+}
+
+/**
+ * Test-only upsert helper for inserting or updating any profile subject in a
+ * `createProfilesFixture()` instance (accepts the fixture, `env`, or `env.PROFILES`).
+ */
+export async function upsertTestProfile(target, entry) {
+  const handle = resolveFixtureHandle(target);
+  if (entry.kind === "user") {
+    const { kind, principal, ...patch } = entry;
+    return handle.upsert({ kind, principal }, patch);
+  }
+  if (entry.kind === "agent") {
+    const { kind, agentId, ...patch } = entry;
+    return handle.upsert({ kind, agentId }, patch);
+  }
+  if (entry.kind === "org") {
+    const { kind, provider, organizationId, ...patch } = entry;
+    return handle.upsert({ kind, provider, organizationId }, patch);
+  }
+  throw new TypeError(`Unknown profile kind: ${String(entry?.kind)}`);
+}
+
+/** Test-only helper: insert or update a user profile in a `Profiles` fixture. */
+export async function seedUserProfile(target, { principal, ...patch }) {
+  return upsertTestProfile(target, { kind: "user", principal, ...patch });
+}
+
+/** Test-only helper: insert or update a verified agent profile in a `Profiles` fixture. */
+export async function seedVerifiedAgentProfile(target, { agentId, ...patch }) {
+  return upsertTestProfile(target, { kind: "agent", agentId, ...patch });
+}
+
+/** Test-only helper: insert or update an organization profile in a `Profiles` fixture. */
+export async function seedOrganizationProfile(target, { provider, organizationId, ...patch }) {
+  return upsertTestProfile(target, { kind: "org", provider, organizationId, ...patch });
 }

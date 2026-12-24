@@ -36,8 +36,8 @@ import {
   organizationDirectory,
   organizationProof,
 } from "./organization-memberships.ts";
-import { getUserProfiles, insertUserProfileIfAbsent } from "./principal-profiles-store.ts";
-import { pagesDb, withProfileRead } from "./profile-display.ts";
+import { initializeProfiles } from "./profiles-client.ts";
+import { tryReadProfiles } from "./profile-display.ts";
 
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
 export type PagesIdentity = import("../types/pages.d.ts").PagesIdentity;
@@ -213,16 +213,9 @@ export async function searchOrganizationMembers(
   const candidates = answer.members
     .map((member) => ({ member, principal: directory.memberPrincipal(member.id) }))
     .filter(({ principal }) => principal !== identity.principal);
-  const db = pagesDb(env);
-  const profiles = db
-    ? await withProfileRead(
-        getUserProfiles(
-          db,
-          candidates.map(({ principal }) => principal),
-        ),
-      ).catch(() => [])
-    : [];
-  const byPrincipal = new Map(profiles.map((profile) => [profile.principal, profile]));
+  const { users: byPrincipal } = await tryReadProfiles(env, {
+    principals: candidates.map(({ principal }) => principal),
+  });
   return {
     members: candidates.map(({ member: { id, accountId }, principal }) => ({
       id,
@@ -255,15 +248,18 @@ export async function resolveOrganizationMember(
       MEMBER_NOT_FOUND,
     );
   const principal = directory.memberPrincipal(answer.member.id);
-  const db = pagesDb(env);
   if (directory.provider === "kilo") {
     const trimmedName = answer.member.name.trim() || null;
-    if (db && (trimmedName || answer.member.imageUrl)) {
-      await insertUserProfileIfAbsent(db, {
-        principal,
-        ...(trimmedName && { displayName: trimmedName }),
-        ...(answer.member.imageUrl && { pictureUrl: answer.member.imageUrl }),
-      }).catch(() => false);
+    if (trimmedName || answer.member.imageUrl) {
+      await initializeProfiles(env, {
+        users: [
+          {
+            principal,
+            ...(trimmedName && { displayName: trimmedName }),
+            ...(answer.member.imageUrl && { pictureUrl: answer.member.imageUrl }),
+          },
+        ],
+      }).catch(() => {});
     }
   }
   return {

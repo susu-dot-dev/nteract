@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import { oidcUserProfileInitializer, initializeOidcUserProfile } from "./browser-account.ts";
-import { getUserProfile, updateUserProfile } from "./principal-profiles-store.ts";
+import { getUserProfile } from "./profiles-client.ts";
+import { createProfilesFixture, seedUserProfile } from "./profiles-fixture.mjs";
 
 const identity = (metadata) => ({
   principal: "user:example:person",
@@ -18,10 +18,13 @@ const identity = (metadata) => ({
 });
 
 test("OIDC browser profiles initialize only once from a meaningful observation", async (t) => {
-  const db = sqliteD1(t).open();
-  const oidcEnv = { DB: db, NOTEBOOK_CLOUD_OIDC_ISSUER: "https://id.example" };
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
+  const oidcEnv = {
+    PROFILES: profiles.namespace,
+    NOTEBOOK_CLOUD_OIDC_ISSUER: "https://id.example",
+  };
   const anacondaEnv = {
-    DB: db,
+    PROFILES: profiles.namespace,
     NOTEBOOK_CLOUD_OIDC_ISSUER: "https://id.example",
     NOTEBOOK_CLOUD_ANACONDA_API_KEY_USERINFO_URL: "https://anaconda.com/api/auth/sessions/whoami",
   };
@@ -30,7 +33,7 @@ test("OIDC browser profiles initialize only once from a meaningful observation",
     await initializeOidcUserProfile(oidcEnv, identity({ avatarUrl: "javascript:alert(1)" })),
     false,
   );
-  assert.equal(await getUserProfile(db, principal), null);
+  assert.equal(await getUserProfile(oidcEnv, principal), null);
   assert.equal(
     await initializeOidcUserProfile(
       oidcEnv,
@@ -38,8 +41,8 @@ test("OIDC browser profiles initialize only once from a meaningful observation",
     ),
     true,
   );
-  await updateUserProfile(db, principal, { removed: true });
-  assert.deepEqual(await getUserProfile(db, principal), {
+  await seedUserProfile(profiles, { principal, removed: true });
+  assert.deepEqual(await getUserProfile(oidcEnv, principal), {
     principal,
     displayName: "First",
     pictureUrl: "https://example.test/a.png",
@@ -49,7 +52,7 @@ test("OIDC browser profiles initialize only once from a meaningful observation",
     await initializeOidcUserProfile(anacondaEnv, identity({ displayName: "Later Name" })),
     false,
   );
-  assert.deepEqual(await getUserProfile(db, principal), {
+  assert.deepEqual(await getUserProfile(oidcEnv, principal), {
     principal,
     displayName: "First",
     pictureUrl: "https://example.test/a.png",
@@ -58,15 +61,15 @@ test("OIDC browser profiles initialize only once from a meaningful observation",
   assert.equal(
     await initializeOidcUserProfile(
       { NOTEBOOK_CLOUD_OIDC_ISSUER: "https://id.example" },
-      identity({ displayName: "NoDB" }),
+      identity({ displayName: "NoProfiles" }),
     ),
     false,
   );
 });
 
 test("initialization accepts provider-supplied names without fallback heuristics", async (t) => {
-  const db = sqliteD1(t).open();
-  const env = { DB: db, NOTEBOOK_CLOUD_OIDC_ISSUER: "https://id.example" };
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
+  const env = { PROFILES: profiles.namespace, NOTEBOOK_CLOUD_OIDC_ISSUER: "https://id.example" };
   for (const [index, displayName] of [
     "person@example.test",
     "Person <person@example.test>",
@@ -81,35 +84,38 @@ test("initialization accepts provider-supplied names without fallback heuristics
       }),
       true,
     );
-    assert.equal((await getUserProfile(db, principal)).displayName, displayName);
+    assert.equal((await getUserProfile(env, principal)).displayName, displayName);
   }
 });
 
 test("a partial first profile is not filled from later observations", async (t) => {
-  const db = sqliteD1(t).open();
-  const env = { DB: db, NOTEBOOK_CLOUD_OIDC_ISSUER: "https://id.example" };
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
+  const env = { PROFILES: profiles.namespace, NOTEBOOK_CLOUD_OIDC_ISSUER: "https://id.example" };
   assert.equal(await initializeOidcUserProfile(env, identity({ displayName: "First" })), true);
   assert.equal(
     await initializeOidcUserProfile(env, identity({ avatarUrl: "https://example.test/later.png" })),
     false,
   );
-  assert.equal((await getUserProfile(db, "user:example:person")).pictureUrl, null);
+  assert.equal((await getUserProfile(env, "user:example:person")).pictureUrl, null);
 });
 
 test("custom providers and custom session providers do not record generic OIDC profile observations", async (t) => {
-  const db = sqliteD1(t).open();
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
   for (const config of [
     { PAGES_AUTHSU_URL: "https://authsu.example" },
     { PAGES_KILO_APP_URL: "https://kilo.example" },
     { PAGES_TAILSCALE_LOGINS: "person@example.test" },
   ]) {
     assert.equal(
-      await initializeOidcUserProfile({ DB: db, ...config }, identity({ displayName: "Ignored" })),
+      await initializeOidcUserProfile(
+        { PROFILES: profiles.namespace, ...config },
+        identity({ displayName: "Ignored" }),
+      ),
       false,
     );
   }
   const customSync = oidcUserProfileInitializer(
-    { DB: db, NOTEBOOK_CLOUD_OIDC_ISSUER: "https://id.example" },
+    { PROFILES: profiles.namespace, NOTEBOOK_CLOUD_OIDC_ISSUER: "https://id.example" },
     {
       refresh: async () => {
         throw new Error("unused");
@@ -117,17 +123,23 @@ test("custom providers and custom session providers do not record generic OIDC p
     },
   );
   await customSync(identity({ displayName: "Ignored by custom provider" }));
-  assert.equal(await getUserProfile(db, "user:example:person"), null);
+  assert.equal(await getUserProfile(profiles.env, "user:example:person"), null);
 });
 
 test("blank and whitespace-only display names do not burn initialization or store empty strings", async (t) => {
-  const db = sqliteD1(t).open();
-  const env = { DB: db, NOTEBOOK_CLOUD_OIDC_ISSUER: "https://id.example" };
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
+  const env = { PROFILES: profiles.namespace, NOTEBOOK_CLOUD_OIDC_ISSUER: "https://id.example" };
+  const fetchProfiles = profiles.profiles.fetch.bind(profiles.profiles);
+  let calls = 0;
+  t.mock.method(profiles.profiles, "fetch", (request) => {
+    calls++;
+    return fetchProfiles(request);
+  });
   for (const blankName of ["", "   "]) {
     assert.equal(await initializeOidcUserProfile(env, identity({ displayName: blankName })), false);
   }
-  assert.equal(db.calls, 0);
-  assert.equal(await getUserProfile(db, "user:example:person"), null);
+  assert.equal(calls, 0);
+  assert.equal(await getUserProfile(env, "user:example:person"), null);
 
   // Empty displayName alongside a valid picture stores displayName: null, not "".
   assert.equal(
@@ -137,7 +149,7 @@ test("blank and whitespace-only display names do not burn initialization or stor
     ),
     true,
   );
-  assert.deepEqual(await getUserProfile(db, "user:example:person"), {
+  assert.deepEqual(await getUserProfile(env, "user:example:person"), {
     principal: "user:example:person",
     displayName: null,
     pictureUrl: "https://example.test/avatar.png",
@@ -153,18 +165,20 @@ test("blank and whitespace-only display names do not burn initialization or stor
     }),
     true,
   );
-  assert.equal((await getUserProfile(db, padded)).displayName, "Ada Lovelace");
+  assert.equal((await getUserProfile(env, padded)).displayName, "Ada Lovelace");
 });
 
 test("a profile storage failure propagates to fail authentication", async (t) => {
-  const db = sqliteD1(t).open();
-  db.mode = "fail";
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
+  t.mock.method(profiles.profiles, "fetch", () => {
+    throw new Error("injected PROFILES outage");
+  });
   await assert.rejects(
     () =>
       initializeOidcUserProfile(
-        { DB: db, NOTEBOOK_CLOUD_OIDC_ISSUER: "https://id.example" },
+        { PROFILES: profiles.namespace, NOTEBOOK_CLOUD_OIDC_ISSUER: "https://id.example" },
         identity({ displayName: "Person", email: "private@example.test" }),
       ),
-    /injected D1 outage/,
+    /injected PROFILES outage/,
   );
 });

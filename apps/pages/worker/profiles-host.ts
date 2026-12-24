@@ -36,6 +36,7 @@ import {
   type ProfileDoc,
   type ProfileInitBatch,
   type ProfileKind,
+  type ProfilePatch,
   type ProfileSnapshot,
   type ProfileSubjectKey,
   type ProfileWriteState,
@@ -1127,6 +1128,110 @@ export class Profiles {
     }
   }
 
+  async #readOrRecoverCurrentRow(
+    key: ProfileSubjectKey,
+    docId: string,
+  ): Promise<ProfileSnapshot | null> {
+    const existing = this.#readCurrentRow(key);
+    if (existing !== null) return existing;
+    // Self-heal SQLite from normative Automerge history if a prior commit
+    // persisted to DocStore before updating SQLite, without overwriting it.
+    if (await this.host.store.open(docId)) {
+      const storedSnapshot = await this.#readStoredAutomergeSnapshot(docId);
+      if (storedSnapshot) {
+        this.#upsertCurrentRow(key, docId, storedSnapshot);
+        return storedSnapshot;
+      }
+    }
+    return null;
+  }
+
+  async #commitResolvedProfile(
+    docId: string,
+    uuid: string,
+    key: ProfileSubjectKey,
+    resolved: ProfileSnapshot,
+  ): Promise<void> {
+    try {
+      await this.#writeAutomergeDoc(docId, uuid, key.kind, resolved);
+      this.#upsertCurrentRow(key, docId, resolved);
+    } finally {
+      await this.host.unload(docId).catch(() => {});
+    }
+  }
+
+  /**
+   * Direct in-process profile insert/update (for tests; never exposed over HTTP).
+   * Commits to both the normative Automerge `ProfileDoc` and SQLite `*_current`
+   * through the same per-subject commit queue as production writes.
+   */
+  async upsertProfile(
+    key: ProfileSubjectKey,
+    patch: ProfilePatch & { ownerPrincipal?: string | null } = {},
+  ): Promise<UserProfile | VerifiedAgentProfile | OrganizationProfile> {
+    await this.ready;
+    const uuid = await profileDocUuid(key);
+    const docId = uuid.replaceAll("-", "");
+    const isAgent = key.kind === "agent";
+    const resolved = await this.#enqueueDocCommit(docId, async () => {
+      await this.#ensureRehydrated();
+      const existing = await this.#readOrRecoverCurrentRow(key, docId);
+      const displayName =
+        patch.displayName !== undefined
+          ? typeof patch.displayName === "string" && patch.displayName.trim().length > 0
+            ? patch.displayName.trim()
+            : null
+          : (existing?.displayName ?? null);
+      const pictureUrl =
+        patch.pictureUrl !== undefined
+          ? typeof patch.pictureUrl === "string" && patch.pictureUrl.length > 0
+            ? patch.pictureUrl
+            : null
+          : (existing?.pictureUrl ?? null);
+      const incoming: ProfileSnapshot = {
+        displayName,
+        pictureUrl,
+        removed:
+          patch.removed !== undefined ? Boolean(patch.removed) : (existing?.removed ?? false),
+        ...(isAgent && {
+          ownerPrincipal:
+            patch.ownerPrincipal !== undefined
+              ? patch.ownerPrincipal
+              : (existing?.ownerPrincipal ?? null),
+        }),
+      };
+      const next = resolveProfileUpdate(existing, incoming, isAgent);
+      if (profileDisplayChanged(existing, incoming, isAgent)) {
+        await this.#commitResolvedProfile(docId, uuid, key, next);
+      }
+      return next;
+    });
+    if (key.kind === "user") {
+      return {
+        principal: key.principal,
+        displayName: resolved.displayName,
+        pictureUrl: resolved.pictureUrl,
+        removed: resolved.removed,
+      };
+    }
+    if (key.kind === "agent") {
+      return {
+        agentId: key.agentId,
+        ownerPrincipal: resolved.ownerPrincipal ?? null,
+        displayName: resolved.displayName,
+        pictureUrl: resolved.pictureUrl,
+        removed: resolved.removed,
+      };
+    }
+    return {
+      provider: key.provider,
+      organizationId: key.organizationId,
+      displayName: resolved.displayName,
+      pictureUrl: resolved.pictureUrl,
+      removed: resolved.removed,
+    };
+  }
+
   async #handleInitialize(
     body: unknown,
   ): Promise<{ users: number; agents: number; organizations: number }> {
@@ -1146,24 +1251,9 @@ export class Profiles {
       resolvedEntries.map(async ({ key, snapshot, uuid, docId }) => {
         const inserted = await this.#enqueueDocCommit(docId, async () => {
           await this.#ensureRehydrated();
-          const existing = this.#readCurrentRow(key);
-          if (existing !== null) return false;
-          // Self-heal SQLite from normative Automerge history if a prior commit
-          // persisted to DocStore before updating SQLite, without overwriting it.
-          if (await this.host.store.open(docId)) {
-            const storedSnapshot = await this.#readStoredAutomergeSnapshot(docId);
-            if (storedSnapshot) {
-              this.#upsertCurrentRow(key, docId, storedSnapshot);
-              return false;
-            }
-          }
+          if ((await this.#readOrRecoverCurrentRow(key, docId)) !== null) return false;
           const resolved = resolveProfileUpdate(null, snapshot, key.kind === "agent");
-          try {
-            await this.#writeAutomergeDoc(docId, uuid, key.kind, resolved);
-            this.#upsertCurrentRow(key, docId, resolved);
-          } finally {
-            await this.host.unload(docId).catch(() => {});
-          }
+          await this.#commitResolvedProfile(docId, uuid, key, resolved);
           return true;
         });
         if (!inserted) return;
@@ -1209,20 +1299,10 @@ export class Profiles {
             : null,
       }),
     };
-    let previous = this.#readCurrentRow(key);
-    if (previous === null && (await this.host.store.open(docId))) {
-      previous = await this.#readStoredAutomergeSnapshot(docId);
-      if (previous) this.#upsertCurrentRow(key, docId, previous);
-    }
+    const previous = await this.#readOrRecoverCurrentRow(key, docId);
     if (!profileDisplayChanged(previous, incoming, isAgent)) return false;
     const resolved = resolveProfileUpdate(previous, incoming, isAgent);
-
-    try {
-      await this.#writeAutomergeDoc(docId, uuid, key.kind, resolved);
-      this.#upsertCurrentRow(key, docId, resolved);
-    } finally {
-      await this.host.unload(docId).catch(() => {});
-    }
+    await this.#commitResolvedProfile(docId, uuid, key, resolved);
     return true;
   }
 

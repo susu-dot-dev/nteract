@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { sqliteD1 } from "../test/sqlite-d1.mjs";
-import { upsertUserProfile, upsertVerifiedAgentProfile } from "./principal-profiles-store.ts";
+import { PROFILES_READ_PATH } from "./profiles-client.ts";
+import {
+  createProfilesFixture,
+  seedUserProfile,
+  seedVerifiedAgentProfile,
+} from "./profiles-fixture.mjs";
 import { formatAgentId } from "../model/agent-id.ts";
 import { IDENTITY_PROVIDER } from "../identity-provider.ts";
 import { attachToolAuthorProfiles } from "./tool-author-display.ts";
@@ -9,11 +13,11 @@ import worker from "./index.ts";
 import { fixture, pageId } from "./trash-fixture.mjs";
 
 test("tool author profiles are limited to explicit output fields and leave the input untouched", async (t) => {
-  const db = sqliteD1(t).open();
-  await upsertUserProfile(db, { principal: "person", displayName: "Current" });
-  await upsertUserProfile(db, { principal: "secret", displayName: "Private" });
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
+  await seedUserProfile(profiles, { principal: "person", displayName: "Current" });
+  await seedUserProfile(profiles, { principal: "secret", displayName: "Private" });
   const agentId = formatAgentId(IDENTITY_PROVIDER.AUTHSU, "legacy");
-  await upsertVerifiedAgentProfile(db, {
+  await seedVerifiedAgentProfile(profiles, {
     agentId,
     ownerPrincipal: "person",
     displayName: "Current agent",
@@ -37,19 +41,15 @@ test("tool author profiles are limited to explicit output fields and leave the i
   };
   const before = structuredClone(original);
   const queries = [];
-  const prepare = db.prepare.bind(db);
-  db.prepare = (sql) => {
-    const statement = prepare(sql);
-    if (!sql.includes("FROM pages_users") || !sql.includes(" IN ")) return statement;
-    return {
-      ...statement,
-      bind(...values) {
-        queries.push(values);
-        return statement.bind(...values);
-      },
-    };
-  };
-  const result = await attachToolAuthorProfiles(original, "read_page", db);
+  const originalFetch = profiles.profiles.fetch.bind(profiles.profiles);
+  t.mock.method(profiles.profiles, "fetch", async (request) => {
+    if (new URL(request.url).pathname === PROFILES_READ_PATH) {
+      const payload = await request.clone().json();
+      if (Array.isArray(payload.principals)) queries.push(payload.principals);
+    }
+    return originalFetch(request);
+  });
+  const result = await attachToolAuthorProfiles(original, "read_page", profiles.env);
   assert.deepEqual(original, before);
   assert.deepEqual(result.source.producer.by, {
     principal: "person",
@@ -71,14 +71,16 @@ test("tool author profiles are limited to explicit output fields and leave the i
 });
 
 test("profile failure leaves compatibility authors unchanged and returns no profiles", async (t) => {
-  const db = sqliteD1(t).open();
-  await upsertUserProfile(db, { principal: "person", displayName: "Current" });
-  db.mode = "fail";
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
+  await seedUserProfile(profiles, { principal: "person", displayName: "Current" });
+  t.mock.method(profiles.profiles, "fetch", async () => {
+    throw new Error("profile outage");
+  });
   const original = {
     writers: [{ principal: "person", displayName: "Snapshot" }, { recorded: false }],
     comments: [{ messages: [{ author: { principal: "person", displayName: "Snapshot" } }] }],
   };
-  const projected = await attachToolAuthorProfiles(original, "read_page_changes", db);
+  const projected = await attachToolAuthorProfiles(original, "read_page_changes", profiles.env);
   assert.equal(projected.writers[0].displayName, "Snapshot");
   assert.deepEqual(projected.writers[1], { recorded: false });
   assert.equal(projected.comments[0].messages[0].author.displayName, "Snapshot");
@@ -87,10 +89,10 @@ test("profile failure leaves compatibility authors unchanged and returns no prof
 });
 
 test("presence returns person and agent profiles separately from identity fields", async (t) => {
-  const db = sqliteD1(t).open();
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
   const agentId = formatAgentId(IDENTITY_PROVIDER.AUTHSU, "worker");
-  await upsertUserProfile(db, { principal: "person", displayName: "Current person" });
-  await upsertVerifiedAgentProfile(db, {
+  await seedUserProfile(profiles, { principal: "person", displayName: "Current person" });
+  await seedVerifiedAgentProfile(profiles, {
     agentId,
     ownerPrincipal: "person",
     displayName: "Current agent",
@@ -100,7 +102,7 @@ test("presence returns person and agent profiles separately from identity fields
     agents: [{ principal: "person", displayName: "Old agent owner", actor: { id: "worker" } }],
     progress: [],
   };
-  const projected = await attachToolAuthorProfiles(presence, "read_page_presence", db);
+  const projected = await attachToolAuthorProfiles(presence, "read_page_presence", profiles.env);
   assert.equal(projected.participants[0].displayName, "Old person");
   assert.equal(projected.agents[0].displayName, "Old agent owner");
   assert.equal(projected.agents[0].actor.id, agentId);
@@ -110,11 +112,11 @@ test("presence returns person and agent profiles separately from identity fields
 });
 
 test("the Page host enforces access before projecting HTTP and MCP read authors", async (t) => {
-  const db = sqliteD1(t).open();
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
   const f = await fixture(t, {
-    env: { DB: db, NOTEBOOK_CLOUD_PUBLIC_ORIGIN: "https://pages.invalid" },
+    env: { PROFILES: profiles.namespace, NOTEBOOK_CLOUD_PUBLIC_ORIGIN: "https://pages.invalid" },
   });
-  await upsertUserProfile(db, { principal: f.member, displayName: "Current member" });
+  await seedUserProfile(profiles, { principal: f.member, displayName: "Current member" });
   const baseline = await f.tool("owner", "read_page", { comments: "all" });
   assert.equal(baseline.status, 200);
   assert.equal(baseline.body.comments[0].messages[0].author.displayName, "");

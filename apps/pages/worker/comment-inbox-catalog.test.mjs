@@ -4,7 +4,7 @@ import { catalogFixture, id, owner } from "./catalog-fixture.mjs";
 import { commentInboxExists, listInbox } from "./user-comment-inbox.ts";
 import { IDENTITY_PROVIDER } from "../identity-provider.ts";
 import { formatAgentId } from "../model/agent-id.ts";
-import { upsertUserProfile, upsertVerifiedAgentProfile } from "./principal-profiles-store.ts";
+import { seedUserProfile, seedVerifiedAgentProfile } from "./profiles-fixture.mjs";
 
 // The comment inbox routes on a real Catalog object with SQLite storage.
 
@@ -60,13 +60,13 @@ const push = (n, { revision = 1 } = {}) => ({
 test("inbox profile data covers admitted authors, not rejected shared Pages", async (t) => {
   const w = await inboxWorld(t);
   const agentId = formatAgentId(IDENTITY_PROVIDER.AUTHSU, "legacy-agent");
-  await upsertUserProfile(w.db, { principal: author.principal, displayName: "Current guest" });
-  await upsertVerifiedAgentProfile(w.db, {
+  await seedUserProfile(w.profiles, { principal: author.principal, displayName: "Current guest" });
+  await seedVerifiedAgentProfile(w.profiles, {
     agentId,
     ownerPrincipal: author.principal,
     displayName: "Current agent",
   });
-  await upsertUserProfile(w.db, { principal: "secret", displayName: "Private" });
+  await seedUserProfile(w.profiles, { principal: "secret", displayName: "Private" });
 
   const visible = push(1);
   const agent = { ...author, actor: { id: "legacy-agent" } };

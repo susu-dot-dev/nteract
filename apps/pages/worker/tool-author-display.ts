@@ -1,14 +1,12 @@
 import { normalizeReadAgentId } from "../model/agent-id.ts";
 import { isMap } from "../model/view-record.ts";
-import { resolveProfileDisplays } from "./profile-display.ts";
-
-type PagesD1Database = import("../types/pages.d.ts").PagesD1Database;
+import { resolveProfileDisplays, type ProfilesEnv } from "./profile-display.ts";
 
 /** Only call after the Page host has admitted the read. */
 export async function attachToolAuthorProfiles(
   body: Record<string, unknown>,
   operation: string,
-  db: PagesD1Database | undefined,
+  env: ProfilesEnv | null | undefined,
 ): Promise<Record<string, unknown>> {
   const authors: Record<string, unknown>[] = [];
   const author = (value: unknown) => {
@@ -86,7 +84,7 @@ export async function attachToolAuthorProfiles(
     const actorId = isMap(entry.actor) ? normalizeReadAgentId(entry.actor.id) : null;
     if (actorId) agentIds.push(actorId);
   }
-  const profiles = await resolveProfileDisplays(db, { principals, agentIds }).catch(() => ({
+  const profiles = await resolveProfileDisplays(env, { principals, agentIds }).catch(() => ({
     users: {},
     agents: {},
   }));

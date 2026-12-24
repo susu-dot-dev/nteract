@@ -14,7 +14,7 @@ export type ReadChangesOptions = {
     | ReturnType<typeof import("./history-admission.ts").incompleteHistory>
     | boolean;
   commentsDoc?: A.Doc<Record<string, unknown>> | null;
-  profileDb?: import("../types/pages.d.ts").PagesD1Database;
+  profileEnv?: import("./profiles-client.ts").ProfilesEnv;
   writers?: (
     changes: A.DecodedChange[],
   ) => Promise<
@@ -179,7 +179,7 @@ export async function readChangesTool(
     ...(status === 200 && options.activeNodes),
   };
   if (status === 200)
-    body = await attachToolAuthorProfiles(body, "read_page_changes", options.profileDb);
+    body = await attachToolAuthorProfiles(body, "read_page_changes", options.profileEnv);
   // The MCP transport adds its public Page URL to this JSON envelope.
 
   const fits = (value: unknown) => bytes(value) + 512 <= maxBytes;

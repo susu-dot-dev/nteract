@@ -19,7 +19,7 @@ import {
 import { plainStub } from "./plain-stub.mjs";
 import { headsFor } from "./revisions.ts";
 import { MEMBER_FORMATS } from "../model/document-types.ts";
-import { upsertUserProfile } from "./principal-profiles-store.ts";
+import { createProfilesFixture, seedUserProfile } from "./profiles-fixture.mjs";
 
 const origin = "https://page10.example";
 const resource = `${origin}/mcp`;
@@ -77,7 +77,8 @@ async function fixture(
   t.mock.method(globalThis, "fetch", () =>
     assert.fail("Pages OAuth must not send tokens to an external provider"),
   );
-  const env = { ...environment(), DB: database(t), ...extraEnv };
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
+  const env = { ...environment(), DB: database(t), PROFILES: profiles.namespace, ...extraEnv };
   const verifier = "v".repeat(43);
   const { code } = await issueAuthorizationCode(env, {
     clientId: client,
@@ -365,7 +366,7 @@ test("OAuth whoami is a narrow read-only exception with no private proof or expi
     verifiedEmailDomainBinding: "private-domain-proof",
   };
   const f = await fixture(t, "pages:read", { identity: { ...person, emailProof } });
-  await upsertUserProfile(f.env.DB, {
+  await seedUserProfile(f.env, {
     principal: person.principal,
     displayName: "Current Profile",
   });
@@ -955,7 +956,7 @@ test("a Kilo deployment authenticates its own OAuth tokens and refuses any other
   assert.equal(identity.credentialKind, "oauth");
   assert.equal(identity.canWrite, true);
 
-  await upsertUserProfile(f.env.DB, {
+  await seedUserProfile(f.env, {
     principal: kiloPerson.principal,
     displayName: "Current Kilo",
   });

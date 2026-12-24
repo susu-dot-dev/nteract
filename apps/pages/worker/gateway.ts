@@ -150,9 +150,9 @@ import {
   enrichAccessProfiles,
   parseSubjectProfileRequest,
   resolveVersionedProfileDisplays,
-  withProfileRead,
+  tryReadUserProfile,
 } from "./profile-display.ts";
-import { getUserProfile } from "./principal-profiles-store.ts";
+import { profilesStub } from "./profiles-client.ts";
 import { normalizeReadAgentId } from "../model/agent-id.ts";
 import {
   PREVIEW_MANAGE,
@@ -1459,8 +1459,8 @@ export default {
     assertSessionKeyring(secured);
     await runScheduled(controller, secured);
   },
-  async queue(batch: AuthsuQueueBatch, env: GatewayEnv, ctx?: Context) {
-    await handleAuthsuSyncQueue(batch, env, undefined, ctx);
+  async queue(batch: AuthsuQueueBatch, env: GatewayEnv) {
+    await handleAuthsuSyncQueue(batch, env);
   },
 };
 
@@ -1544,9 +1544,7 @@ const gateway = {
           return response;
         }
         const identity = await authenticate(request, env);
-        const profile = env.DB
-          ? await withProfileRead(getUserProfile(env.DB, identity.principal)).catch(() => null)
-          : null;
+        const profile = await tryReadUserProfile(env, identity.principal);
         return json({
           account: { ...accountIdentity(identity), display_name: profile?.displayName ?? null },
           credential: { kind: identity.credentialKind, can_write: identity.canWrite },
@@ -1602,10 +1600,7 @@ const gateway = {
         } catch (error) {
           if (!isMap(error) || error.status !== 401) throw error;
         }
-        const profile =
-          identity && env.DB
-            ? await withProfileRead(getUserProfile(env.DB, identity.principal)).catch(() => null)
-            : null;
+        const profile = identity ? await tryReadUserProfile(env, identity.principal) : null;
         const response = json(
           identity
             ? {
@@ -2008,10 +2003,8 @@ const gateway = {
             ? [{ principal: a.principal, actorId }]
             : [];
         });
-        const db = env.DB;
-        if ((users.length || admittedActors.length) && (!db || typeof db.prepare !== "function"))
-          throw unavailable();
-        const profiles = await resolveVersionedProfileDisplays(db, {
+        if ((users.length || admittedActors.length) && !profilesStub(env)) throw unavailable();
+        const profiles = await resolveVersionedProfileDisplays(env, {
           principals: users,
           agentIds: admittedActors.map((a) => a.actorId),
         }).catch(() => {

@@ -18,8 +18,7 @@ import { revisionTable } from "./revisions-fixture.mjs";
 import { setSources, sourcesGenesis } from "../model/sources-doc.ts";
 import { ANYWIDGET_MEDIA_TYPE } from "../shared/anywidget-view.ts";
 import { authorOf } from "../model/author.ts";
-import { sqliteD1 } from "../test/sqlite-d1.mjs";
-import { upsertUserProfile } from "./principal-profiles-store.ts";
+import { createProfilesFixture, seedUserProfile } from "./profiles-fixture.mjs";
 function fixture(t, markdown = "# First\n\nKeep this passage.\n\n# Second\n\nOther content.") {
   let doc = A.from(createPageData({ pageId: "read-fixture", title: "Read fixture" }));
   // The heads before the content: a revision the fixture Page has moved past.
@@ -415,8 +414,8 @@ test("a read with only page_id returns every block and thread by id; explicit bo
 
 test("Page and comment reads project current profiles before enforcing their budgets", async (t) => {
   const { doc, comments, revisions } = fixture(t);
-  const db = sqliteD1(t).open();
-  await upsertUserProfile(db, { principal: "user:one", displayName: "Current person" });
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
+  await seedUserProfile(profiles, { principal: "user:one", displayName: "Current person" });
   const stored = A.change(comments, (draft) => {
     const thread = Object.values(draft.threads)[0];
     const message = Object.values(thread.messages)[0];
@@ -424,7 +423,7 @@ test("Page and comment reads project current profiles before enforcing their bud
     message.author.actor = { id: "legacy-agent" };
   });
   const before = A.getHeads(stored);
-  const options = { revisions, commentsDoc: stored, profileDb: db };
+  const options = { revisions, commentsDoc: stored, profileEnv: profiles.env };
   for (const [operation, args] of [
     ["read_page", {}],
     ["read_page", { comments: "all" }],
@@ -441,11 +440,16 @@ test("Page and comment reads project current profiles before enforcing their bud
     Object.values(Object.values(stored.threads)[0].messages)[0].author.displayName,
     "Stored snapshot",
   );
-  const calls = db.calls;
+  const fetchSpy = t.mock.method(profiles.profiles, "fetch");
+  const calls = fetchSpy.mock.callCount();
   await readTool(doc, "list_page_comments", { include_messages: false }, options);
   await readTool(doc, "read_page", { unknown: true }, options);
-  assert.equal(db.calls, calls, "summaries and refused reads do not query authors");
-  await upsertUserProfile(db, { principal: "user:one", displayName: "x".repeat(6000) });
+  assert.equal(
+    fetchSpy.mock.callCount(),
+    calls,
+    "summaries and refused reads do not query authors",
+  );
+  await seedUserProfile(profiles, { principal: "user:one", displayName: "x".repeat(6000) });
   const oversized = await readTool(doc, "list_page_comments", { max_bytes: 4096 }, options);
   assert.equal(oversized.status, 413);
   assert.equal(oversized.body.comments, undefined);
@@ -454,8 +458,8 @@ test("Page and comment reads project current profiles before enforcing their bud
 
 test("source history and view producers use current profiles without changing their records", async (t) => {
   const { doc, revisions } = fixture(t);
-  const db = sqliteD1(t).open();
-  await upsertUserProfile(db, { principal: "user:one", displayName: "Current person" });
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
+  await seedUserProfile(profiles, { principal: "user:one", displayName: "Current person" });
   const assetId = "d".repeat(64);
   const by = {
     principal: "user:one",
@@ -497,7 +501,7 @@ test("source history and view producers use current profiles without changing th
     {
       revisions,
       sourcesDoc,
-      profileDb: db,
+      profileEnv: profiles.env,
       views: { ids: () => ["widget"], doc: () => view },
     },
   );

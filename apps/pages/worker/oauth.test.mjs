@@ -20,7 +20,8 @@ import { structuralConfig } from "../scripts/cloudflare-stage.mjs";
 import { metadataFetchTimeouts } from "./oauth-clients.ts";
 import { FAVICON_LINK } from "../shared/brand-mark.ts";
 import { readAccessToken } from "./oauth-store.ts";
-import { getUserProfile, updateUserProfile } from "./principal-profiles-store.ts";
+import { getUserProfile } from "./profiles-client.ts";
+import { createProfilesFixture, seedUserProfile } from "./profiles-fixture.mjs";
 
 class SqliteD1 {
   constructor() {
@@ -98,6 +99,7 @@ function serve(t, documents) {
   return calls;
 }
 function fixture(t, extra = {}) {
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
   const env = {
     ...structuralConfig().vars,
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
@@ -107,6 +109,7 @@ function fixture(t, extra = {}) {
     NOTEBOOK_CLOUD_OIDC_PRINCIPAL_NAMESPACE: "user:anaconda",
     NOTEBOOK_CLOUD_APP_SESSION_SECRET: "oauth-fixture-secret-".repeat(3),
     DB: new SqliteD1(),
+    PROFILES: profiles.namespace,
     ...extra,
   };
   t.after(() => env.DB.sqlite.close());
@@ -188,8 +191,8 @@ test("renewing the browser session at OAuth consent keeps its private account-me
   const cookie = cookieOf(finish);
   const now = Math.floor(Date.now() / 1000);
   const initial = await readServerAppSession(env, get("/", cookie), now);
-  assert.equal((await getUserProfile(env.DB, initial.principal)).displayName, initial.displayName);
-  await updateUserProfile(env.DB, initial.principal, { displayName: "Old observation" });
+  assert.equal((await getUserProfile(env, initial.principal)).displayName, initial.displayName);
+  await seedUserProfile(env, { principal: initial.principal, displayName: "Old observation" });
   env.DB.sqlite.prepare("UPDATE oidc_server_sessions SET access_expires_at = ?").run(now + 30);
   const screen = await handleOAuth(
     get("/oauth/authorize?" + (await authorization(env)), cookie),
@@ -202,11 +205,11 @@ test("renewing the browser session at OAuth consent keeps its private account-me
   );
   const session = await readServerAppSession(env, get("/", cookie), now);
   assert.equal(await readServerAccountEmail(env, session), "dev@localhost");
-  assert.equal((await getUserProfile(env.DB, session.principal)).displayName, "Old observation");
+  assert.equal((await getUserProfile(env, session.principal)).displayName, "Old observation");
   env.DB.sqlite.prepare("UPDATE oidc_server_sessions SET access_expires_at = ?").run(now + 30);
   const status = await worker.fetch(get("/api/auth/session", cookie), env);
   assert.equal(status.status, 200);
-  assert.equal((await getUserProfile(env.DB, session.principal)).displayName, "Old observation");
+  assert.equal((await getUserProfile(env, session.principal)).displayName, "Old observation");
 });
 
 test("OAuth consent renews a Tailscale browser session from the request's headers", async (t) => {

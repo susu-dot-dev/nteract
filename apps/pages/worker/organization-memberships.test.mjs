@@ -18,6 +18,7 @@ import {
   resetMembershipCache,
 } from "./organization-memberships.ts";
 import { exchangeAuthorizationCode, issueAuthorizationCode } from "./oauth-store.ts";
+import { createProfilesFixture } from "./profiles-fixture.mjs";
 import { invitationMatches } from "./sharing.ts";
 
 const origin = "http://127.0.0.1:9477";
@@ -36,8 +37,10 @@ const principalOf = (account) => `user:kilo:${encodeURIComponent(account.id)}`;
 
 async function fixture(t) {
   const kilo = await startLocalKiloHandoff({ deployments: { [audience]: origin }, secret });
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
   const env = {
     DB: sqliteD1(t).open(),
+    PROFILES: profiles.namespace,
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
     NOTEBOOK_CLOUD_LOCAL_OIDC: "true",
     NOTEBOOK_CLOUD_OIDC_FLOW: "server",
@@ -57,7 +60,7 @@ async function fixture(t) {
     );
   t.after(() => kilo.close());
   resetMembershipCache();
-  return { env, kilo, lines };
+  return { env, kilo, lines, profiles };
 }
 
 const request = (path, headers = {}) => new Request(new URL(path, origin), { headers });

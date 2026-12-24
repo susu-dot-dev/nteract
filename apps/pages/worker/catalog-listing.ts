@@ -46,8 +46,7 @@ import { catalogTitle, pruneTombstonedTrash, trashFields } from "./catalog.ts";
 import { laterTime, validTime } from "./content-activity.ts";
 import { forwarded } from "./gateway-forward.ts";
 import { locationRequest } from "./gateway.ts";
-import { getUserProfile } from "./principal-profiles-store.ts";
-import { withProfileRead } from "./profile-display.ts";
+import { tryReadUserProfile } from "./profile-display.ts";
 import type { CatalogHostEnv } from "./host-env.ts";
 import {
   logCountRepair,
@@ -308,9 +307,7 @@ export async function listPages(
     inTrash: options.inTrash,
     scope: listScope(options),
   };
-  const accountProfile = host.env.DB
-    ? await withProfileRead(getUserProfile(host.env.DB, identity.principal)).catch(() => null)
-    : null;
+  const accountProfile = await tryReadUserProfile(host.env, identity.principal);
   const account = {
     ...accountIdentity(identity),
     display_name: accountProfile?.displayName ?? null,

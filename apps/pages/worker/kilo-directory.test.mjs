@@ -3,11 +3,8 @@ import { test } from "node:test";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import { kiloDirectory } from "./kilo-directory.ts";
 import { DirectoryProtocolError } from "./organization-directory.ts";
-import {
-  getUserProfile,
-  readyPrincipalProfiles,
-  upsertUserProfile,
-} from "./principal-profiles-store.ts";
+import { getUserProfile } from "./profiles-client.ts";
+import { createProfilesFixture, seedUserProfile } from "./profiles-fixture.mjs";
 
 const namespace = "user:kilo-directory";
 const input = {
@@ -17,8 +14,10 @@ const input = {
 };
 
 function fixture(t) {
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
   const env = {
     DB: sqliteD1(t).open(),
+    PROFILES: profiles.namespace,
     PAGES_KILO_APP_URL: "https://kilo.example",
     PAGES_KILO_AUDIENCE: "pages-test",
     PAGES_KILO_EXCHANGE_SECRET: "deployment-secret-0123456789-0123456789",
@@ -26,7 +25,7 @@ function fixture(t) {
   };
   let response = () => Response.json({ members: [] });
   const directory = kiloDirectory(env, { fetcher: async () => response() });
-  return { env, directory, respond: (fn) => (response = fn) };
+  return { env, profiles, directory, respond: (fn) => (response = fn) };
 }
 
 test("Kilo directory accepts only bounded public HTTPS picture URLs", async (t) => {
@@ -74,11 +73,17 @@ test("Kilo directory accepts only bounded public HTTPS picture URLs", async (t) 
 });
 
 test("Kilo directory search and resolve do not write user profiles", async (t) => {
-  const { env, directory, respond } = fixture(t);
+  const { env, profiles, directory, respond } = fixture(t);
   const principal = `${namespace}:person%2Fone`;
   const picture = "https://avatars.example/person.png";
-  await upsertUserProfile(env.DB, { principal, displayName: "Existing", removed: true });
+  await seedUserProfile(profiles, { principal, displayName: "Existing", removed: true });
   const calls = env.DB.calls;
+  const fetchProfiles = profiles.profiles.fetch.bind(profiles.profiles);
+  let profileCalls = 0;
+  t.mock.method(profiles.profiles, "fetch", (request) => {
+    profileCalls++;
+    return fetchProfiles(request);
+  });
   respond(() =>
     Response.json({
       members: [
@@ -108,32 +113,35 @@ test("Kilo directory search and resolve do not write user profiles", async (t) =
     withQuery,
   );
   assert.equal(env.DB.calls, calls);
-  assert.deepEqual(await getUserProfile(env.DB, principal), {
+  assert.equal(profileCalls, 0);
+  assert.deepEqual(await getUserProfile(env, principal), {
     principal,
     displayName: "Existing",
     pictureUrl: null,
     removed: true,
   });
-  assert.equal(await getUserProfile(env.DB, `${namespace}:email`), null);
+  assert.equal(await getUserProfile(env, `${namespace}:email`), null);
 });
 
 test("refused and mismatched Kilo directory answers record no profiles", async (t) => {
   const { env, directory, respond } = fixture(t);
-  await readyPrincipalProfiles(env.DB);
   respond(() => Response.json({ error: "invalid_proof" }, { status: 401 }));
   assert.deepEqual(await directory.search({ ...input, query: "any" }), { refused: "credential" });
   respond(() => Response.json({ members: [{ id: "wrong", name: "Wrong" }] }));
   await assert.rejects(directory.resolve({ ...input, memberId: "wanted" }), DirectoryProtocolError);
-  assert.equal(await getUserProfile(env.DB, `${namespace}:wrong`), null);
+  assert.equal(await getUserProfile(env, `${namespace}:wrong`), null);
 });
 
-test("Kilo directory results do not depend on D1", async (t) => {
-  const { env, directory, respond } = fixture(t);
+test("Kilo directory results do not depend on D1 or PROFILES", async (t) => {
+  const { env, profiles, directory, respond } = fixture(t);
   respond(() => Response.json({ members: [] }));
   assert.deepEqual(await directory.search({ ...input, query: "nobody" }), { members: [] });
   assert.equal(env.DB.calls, 0);
 
   env.DB.mode = "fail";
+  t.mock.method(profiles.profiles, "fetch", () => {
+    throw new Error("PROFILES unavailable");
+  });
   respond(() =>
     Response.json({
       members: [

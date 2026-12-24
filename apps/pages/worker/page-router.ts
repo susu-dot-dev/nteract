@@ -1280,11 +1280,7 @@ export async function run(
         const presence = host
           .activityState()
           .read(pageDocument(loadedPageValue(host.handle, "document handle").doc()));
-        const projected = await attachToolAuthorProfiles(
-          presence,
-          "read_page_presence",
-          host.env.DB,
-        );
+        const projected = await attachToolAuthorProfiles(presence, "read_page_presence", host.env);
         const bytes = new TextEncoder().encode(JSON.stringify(projected)).byteLength;
         return json(bytes <= ACTIVITY_LIMITS.readBytes ? projected : presence);
       }
@@ -1315,7 +1311,7 @@ export async function run(
           sourcesDoc: host.sourcesView(),
           datasetSummary: (assetId) => host.datasetSummary(assetId),
           sourceText: (assetId, maxBytes) => host.sourceText(assetId, maxBytes),
-          profileDb: host.env.DB,
+          profileEnv: host.env,
           views: host.viewReads(),
           revisions: host.revisionTable(),
           writers: (changes) =>
