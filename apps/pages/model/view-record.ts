@@ -1,5 +1,6 @@
 import { catalogDigest } from "../shared/widget-imports.ts";
 import { isExecutableView } from "../shared/anywidget-view.ts";
+import { readAuthor } from "./author.ts";
 // Reading a stored view record (`pages.view`, model/view-doc.ts): the
 // rules a host write keeps, shared by the host, which writes views, and the
 // viewer, which draws them. It imports no spec checker, so the viewer's
@@ -146,7 +147,7 @@ export function readView(
     producer: {
       kind: producer.kind,
       at: producer.at,
-      by: JSON.parse(JSON.stringify(producer.by)),
+      by: readAuthor(JSON.parse(JSON.stringify(producer.by)) as Record<string, unknown>),
     },
   };
 }

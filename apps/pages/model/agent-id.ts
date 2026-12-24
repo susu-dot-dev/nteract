@@ -1,5 +1,11 @@
-import { isIdentityProviderId, type IdentityProviderId } from "../identity-provider.ts";
-import { ACTOR_ID_LIMIT } from "./author.ts";
+import {
+  IDENTITY_PROVIDER,
+  isIdentityProviderId,
+  type IdentityProviderId,
+} from "../identity-provider-id.ts";
+
+/** Maximum stored actor ID length in UTF-16 code units. */
+export const ACTOR_ID_LIMIT = 256;
 
 declare const AGENT_ID_BRAND: unique symbol;
 
@@ -47,4 +53,15 @@ export function parseAgentId(
 
 export function isAgentId(value: unknown): value is AgentId {
   return parseAgentId(value) !== null;
+}
+
+/** Normalize historical actor IDs for display, never for authentication. */
+export function normalizeReadAgentId(value: unknown): AgentId | null {
+  if (typeof value !== "string" || !value || value.length > ACTOR_ID_LIMIT) return null;
+  if (value.startsWith(AGENT_ID_PREFIX)) return isAgentId(value) ? value : null;
+  try {
+    return formatAgentId(IDENTITY_PROVIDER.AUTHSU, value);
+  } catch {
+    return null;
+  }
 }

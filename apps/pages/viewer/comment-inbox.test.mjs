@@ -705,6 +705,40 @@ const answer = (threads, fields = {}) => ({
   ...fields,
 });
 
+test("inbox profiles follow accepted pages, never superseded answers", async () => {
+  const { listing, calls, disconnect } = harness();
+  const profile = (name) => ({ displayName: name, pictureUrl: null, removed: false });
+  listing.load("unread");
+  listing.load("open");
+  calls[0].resolve(
+    answer([row(pageA, "old")], { profiles: { users: { old: profile("Old") }, agents: {} } }),
+  );
+  calls[1].resolve(
+    answer([row(pageA, "new")], {
+      next_before: 10,
+      profiles: { users: { one: profile("One") }, agents: {} },
+    }),
+  );
+  await settle();
+  assert.equal(listing.snapshot().profiles.users.old, undefined);
+  assert.equal(listing.snapshot().profiles.users.one.displayName, "One");
+  listing.more();
+  calls[2].resolve(
+    answer([row(pageB, "later")], { profiles: { users: { two: profile("Two") }, agents: {} } }),
+  );
+  await settle();
+  assert.equal(listing.snapshot().profiles.users.one.displayName, "One");
+  assert.equal(listing.snapshot().profiles.users.two.displayName, "Two");
+  listing.load("resolved");
+  calls[3].resolve(
+    answer([row(pageA, "fresh")], { profiles: { users: { fresh: profile("Fresh") }, agents: {} } }),
+  );
+  await settle();
+  assert.equal(listing.snapshot().profiles.users.one, undefined);
+  assert.equal(listing.snapshot().profiles.users.fresh.displayName, "Fresh");
+  disconnect();
+});
+
 test("the first page shows after it lands, and only a slow one says it is loading", async () => {
   const { listing, calls, scheduler, view, threads, unread } = harness();
   listing.load("unread");

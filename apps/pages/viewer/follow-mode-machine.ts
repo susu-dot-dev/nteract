@@ -134,6 +134,7 @@ type PeerLike = {
   profile?: {
     principal?: string;
     displayName?: string;
+    profileDisplayName?: string | null;
     driver?: string;
     actor?: string | { id?: string } | null;
     agent?: string | null;
@@ -154,8 +155,10 @@ type AgentLike = {
   key: string;
   principal?: string;
   displayName?: string;
+  profileDisplayName?: string | null;
   driver?: string;
   actor?: string | null;
+  profileAgentName?: string | null;
   agent?: string | null;
   icon?: string | null;
   avatar?: string | null;
@@ -384,7 +387,7 @@ export function presenceParticipants({
         driver: agent.driver ?? null,
         agentName: idInfo.agentName,
         icon: idInfo.actor ? null : (agent.icon ?? agent.presence?.icon ?? null),
-        avatar: idInfo.actor ? null : (agent.avatar ?? agent.presence?.avatar ?? null),
+        avatar: agent.avatar ?? null,
         color,
         status,
         isEditing: rawState === "active",

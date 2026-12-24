@@ -1,0 +1,189 @@
+import { identityProvider } from "../identity-provider.ts";
+import { isMap } from "../model/view-record.ts";
+import {
+  getOrganizationProfiles,
+  getUserProfiles,
+  getVerifiedAgentProfiles,
+  type ProfileValues,
+} from "./principal-profiles-store.ts";
+import { ACTOR_ID_LIMIT, type AgentId } from "../model/agent-id.ts";
+import { HttpError } from "./auth.ts";
+
+type PagesEnv = import("../types/pages.d.ts").PagesEnv;
+type PagesD1Database = import("../types/pages.d.ts").PagesD1Database;
+export type SubjectActorRef = { principal: string; actorId: string };
+export const PROFILE_READ_TIMEOUT_MS = 2_500;
+export const SUBJECT_PROFILE_LIMIT = 50;
+const SUBJECT_PRINCIPAL_LIMIT = 512;
+
+/** Stable map key for an authorized `(principal, actorId)` pair. */
+export const actorPairKey = (principal: string, actorId: AgentId): string =>
+  JSON.stringify([principal, actorId]);
+
+/** Validate the request payload shared by `/api/pages/:id/subject-profiles` and `/internal/subject-profiles`. */
+export function parseSubjectProfileRequest(body: unknown): {
+  principals: string[];
+  actors: SubjectActorRef[];
+} {
+  if (
+    !isMap(body) ||
+    !Array.isArray(body.principals) ||
+    body.principals.length > SUBJECT_PROFILE_LIMIT ||
+    !body.principals.every(
+      (p: unknown) => typeof p === "string" && p.length > 0 && p.length <= SUBJECT_PRINCIPAL_LIMIT,
+    ) ||
+    !Array.isArray(body.actors) ||
+    body.actors.length > SUBJECT_PROFILE_LIMIT ||
+    !body.actors.every(
+      (a: unknown) =>
+        isMap(a) &&
+        typeof a.principal === "string" &&
+        a.principal.length > 0 &&
+        a.principal.length <= SUBJECT_PRINCIPAL_LIMIT &&
+        typeof a.actorId === "string" &&
+        a.actorId.length > 0 &&
+        a.actorId.length <= ACTOR_ID_LIMIT,
+    )
+  ) {
+    throw new HttpError(
+      400,
+      `Provide up to ${SUBJECT_PROFILE_LIMIT} principals and ${SUBJECT_PROFILE_LIMIT} actors`,
+      "invalid_arguments",
+    );
+  }
+  return {
+    principals: body.principals as string[],
+    actors: body.actors as SubjectActorRef[],
+  };
+}
+
+/** Extract the D1 database binding from a Pages worker environment when present. */
+export const pagesDb = (env: PagesEnv | null | undefined): PagesD1Database | undefined =>
+  env?.DB && typeof (env.DB as PagesD1Database).prepare === "function"
+    ? (env.DB as PagesD1Database)
+    : undefined;
+
+/** A presentation read must not indefinitely delay an otherwise usable request. */
+export function withProfileRead<T>(work: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    work,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error("Profile read timed out")),
+        PROFILE_READ_TIMEOUT_MS,
+      );
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+/** Call only with identities already admitted by the owning host. */
+export async function resolveProfileDisplays(
+  db: PagesD1Database | undefined,
+  input: { principals: readonly string[]; agentIds: readonly AgentId[] },
+): Promise<{ users: Record<string, ProfileValues>; agents: Record<string, ProfileValues> }> {
+  if (!db || (!input.principals.length && !input.agentIds.length)) return { users: {}, agents: {} };
+  const [users, agents] = await withProfileRead(
+    Promise.all([
+      getUserProfiles(db, input.principals),
+      getVerifiedAgentProfiles(db, input.agentIds),
+    ]),
+  );
+  const display = ({ displayName, pictureUrl, removed }: ProfileValues): ProfileValues => ({
+    displayName,
+    pictureUrl,
+    removed,
+  });
+  return {
+    users: Object.fromEntries(users.map((p) => [p.principal, display(p)])),
+    agents: Object.fromEntries(agents.map((p) => [p.agentId, display(p)])),
+  };
+}
+
+/** Replace display snapshots only after a host has authorized a sharing response. */
+export async function enrichAccessProfiles(env: PagesEnv, response: Response): Promise<Response> {
+  if (!response.ok) return response;
+  const text = await response.text();
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return new Response(text, response);
+  }
+  if (!isMap(body)) return new Response(text, response);
+  const owner = isMap(body.owner) ? body.owner : null;
+  const members = Array.isArray(body.members) ? body.members : null;
+  const memberMap = !members && isMap(body.members) ? body.members : null;
+  // Keep the existing sharing disclosure boundary for bare member grants.
+  const confirmed = (member: Record<string, unknown>) =>
+    (typeof member.displayName === "string" && member.displayName.trim().length > 0) ||
+    (typeof member.email === "string" && member.email.trim().length > 0);
+  const principals = [
+    ...(typeof owner?.principal === "string" ? [owner.principal] : []),
+    ...(members ?? []).flatMap((member) =>
+      isMap(member) && confirmed(member) && typeof member.principal === "string"
+        ? [member.principal]
+        : [],
+    ),
+    ...Object.entries(memberMap ?? {}).flatMap(([principal, member]) =>
+      isMap(member) && confirmed(member) ? [principal] : [],
+    ),
+  ];
+  const options = Array.isArray(body.organizationOptions) ? body.organizationOptions : [];
+  const organization = isMap(body.organizationAccess) ? body.organizationAccess : null;
+  const ids = [
+    ...options.flatMap((option) =>
+      isMap(option) && typeof option.id === "string" ? [option.id] : [],
+    ),
+    ...(typeof organization?.id === "string" ? [organization.id] : []),
+  ];
+  const db = pagesDb(env);
+  const [users, orgs] = db
+    ? await Promise.all([
+        withProfileRead(getUserProfiles(db, principals)).catch(() => []),
+        withProfileRead(getOrganizationProfiles(db, identityProvider(env).id, ids)).catch(() => []),
+      ])
+    : ([[], []] as const);
+  const userProfiles = new Map(users.map((profile) => [profile.principal, profile]));
+  const orgProfiles = new Map(orgs.map((profile) => [profile.organizationId, profile]));
+  const person = (value: Record<string, unknown>, principal: string) => {
+    const { displayName: _name, imageUrl: _image, pictureUrl: _picture, ...rest } = value;
+    const profile = userProfiles.get(principal);
+    return {
+      ...rest,
+      displayName: profile?.displayName?.trim() || null,
+      ...(profile?.pictureUrl && { imageUrl: profile.pictureUrl }),
+    };
+  };
+  const org = (value: Record<string, unknown>) => ({
+    ...value,
+    name:
+      typeof value.id === "string"
+        ? orgProfiles.get(value.id)?.displayName?.trim() || "Organization"
+        : "Organization",
+  });
+  if (owner && typeof owner.principal === "string") body.owner = person(owner, owner.principal);
+  if (members)
+    body.members = members.map((member) =>
+      isMap(member) && typeof member.principal === "string"
+        ? person(member, member.principal)
+        : member,
+    );
+  if (memberMap)
+    body.members = Object.fromEntries(
+      Object.entries(memberMap).map(([principal, member]) => [
+        principal,
+        isMap(member) ? person(member, principal) : member,
+      ]),
+    );
+  if (Array.isArray(body.organizationOptions))
+    body.organizationOptions = options.map((option) => (isMap(option) ? org(option) : option));
+  if (organization) body.organizationAccess = org(organization);
+  const headers = new Headers(response.headers);
+  headers.delete("content-length");
+  return new Response(JSON.stringify(body), {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}

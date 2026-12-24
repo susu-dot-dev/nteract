@@ -21,6 +21,7 @@ import {
   readyPrincipalProfiles,
   updateOrganizationProfile,
   updateUserProfile,
+  upsertUserProfile,
 } from "./principal-profiles-store.ts";
 import { world } from "./projects-fixture.mjs";
 import { newCommentsDoc } from "../model/comments-test-support.mjs";
@@ -726,12 +727,12 @@ test("Kilo sign-in threads image_url into session accountMenu.picture and D1 cac
   assert.equal(body.accountMenu?.picture, picture);
   assert.equal((await lookupProfilePictures(env.DB, [principal])).get(principal), picture);
 
-  // Sign-in when Kilo omits image_url is a clean no-op and keeps the cached directory picture.
+  // Sign-in when Kilo omits image_url is a clean no-op and keeps the stored profile picture.
   const cookieNoField = await signInWith({ ...user });
   const noFieldSession = await (
     await worker.fetch(request("/api/auth/session", { cookie: cookieNoField }), env)
   ).json();
-  assert.equal(noFieldSession.accountMenu?.picture, undefined);
+  assert.equal(noFieldSession.accountMenu?.picture, picture);
   assert.equal((await lookupProfilePictures(env.DB, [principal])).get(principal), picture);
 
   // Sign-in with explicit image_url: null clears the cached picture.
@@ -804,11 +805,19 @@ test("Kilo comment-author-pictures serves cached pictures only for visible comme
     "user:kilo:commenter",
     "https://avatars.example/commenter.png",
   );
+  await upsertUserProfile(pageEnv.DB, {
+    principal: "user:kilo:commenter",
+    pictureUrl: "https://avatars.example/commenter.png",
+  });
   await recordProfilePicture(
     pageEnv.DB,
     "user:kilo:stranger",
     "https://avatars.example/stranger.png",
   );
+  await upsertUserProfile(pageEnv.DB, {
+    principal: "user:kilo:stranger",
+    pictureUrl: "https://avatars.example/stranger.png",
+  });
 
   const res = await worker.fetch(
     new Request(new URL(`/api/pages/${page_id}/comment-author-pictures`, pagesOrigin), {

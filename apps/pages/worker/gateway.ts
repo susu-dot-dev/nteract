@@ -58,7 +58,6 @@ import {
   oidcUserProfileInitializer,
 } from "./browser-account.ts";
 import { logAuthEvent, sessionRowPrincipal } from "./auth-events.ts";
-import { authsuProfilePictures } from "./authsu-profile-pictures.ts";
 import { checkInlineBatchSize } from "../model/sources-doc.ts";
 import { handleMcp } from "../mcp.ts";
 import { withMcpAgent } from "./client-provenance.ts";
@@ -145,12 +144,16 @@ import {
 import { setResponseHeaders } from "./response-headers.ts";
 import { pagesPublicOrigin } from "../shared/public-origin.ts";
 import { ORGANIZATION_MEMBERS_PATH, organizationMembersRoute } from "./organization-members.ts";
+import { handleAgentAvatarRead, handleAgentProfileRoutes } from "./agent-profiles.ts";
 import {
-  handleAgentAvatarRead,
-  handleAgentProfileRoutes,
-  lookupAgentAvatars,
-} from "./agent-profiles.ts";
-import { enrichAccessProfilePictures, lookupProfilePictures } from "./profile-pictures.ts";
+  actorPairKey,
+  enrichAccessProfiles,
+  parseSubjectProfileRequest,
+  resolveProfileDisplays,
+  withProfileRead,
+} from "./profile-display.ts";
+import { getUserProfile, getUserProfiles } from "./principal-profiles-store.ts";
+import { normalizeReadAgentId } from "../model/agent-id.ts";
 import {
   PREVIEW_MANAGE,
   publicPreviewResponse,
@@ -218,7 +221,7 @@ type GatewayEnv = import("./project-content.ts").ProjectContentEnv &
   import("./library-catalog.ts").LibraryCatalogEnv &
   Parameters<typeof handleLocalOidcRequest>[1] &
   Parameters<typeof beginServerOidcLogin>[1] &
-  Parameters<typeof authsuProfilePictures>[0] & {
+  Parameters<typeof import("./authsu-profile-pictures.ts").authsuProfilePictures>[0] & {
     DB?: import("../types/pages.d.ts").PagesD1Database;
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: string;
     PAGES_LIBRARY_ORIGIN?: string;
@@ -457,13 +460,13 @@ async function invoke(
       const response = await env.CATALOGS.getByName(identity.principal).fetch(
         forwarded(request, "/internal/catalog", { operation, arguments: { ...args, read } }),
       );
-      return enrichAccessProfilePictures(env.DB, response);
+      return enrichAccessProfiles(env, response);
     }
     const pageId = requirePageIdArgument(args.page_id);
     const response = await env.PAGES.getByName(pageId).fetch(
       forwarded(request, "/internal/access", { ...args, read }),
     );
-    return enrichAccessProfilePictures(env.DB, response);
+    return enrichAccessProfiles(env, response);
   }
   if (!READ_OPERATIONS.includes(operation)) requireWrite(identity);
   if (call) checkArguments(call, identity);
@@ -1542,8 +1545,11 @@ const gateway = {
           return response;
         }
         const identity = await authenticate(request, env);
+        const profile = env.DB
+          ? await withProfileRead(getUserProfile(env.DB, identity.principal)).catch(() => null)
+          : null;
         return json({
-          account: accountIdentity(identity),
+          account: { ...accountIdentity(identity), display_name: profile?.displayName ?? null },
           credential: { kind: identity.credentialKind, can_write: identity.canWrite },
         });
       }
@@ -1597,11 +1603,18 @@ const gateway = {
         } catch (error) {
           if (!isMap(error) || error.status !== 401) throw error;
         }
+        const profile =
+          identity && env.DB
+            ? await withProfileRead(getUserProfile(env.DB, identity.principal)).catch(() => null)
+            : null;
         const response = json(
           identity
             ? {
-                identity: publicIdentity(identity),
-                ...(await browserAccountMenu(request, env, identity)),
+                identity: {
+                  ...publicIdentity(identity),
+                  displayName: profile?.displayName || "Collaborator",
+                },
+                ...(await browserAccountMenu(request, env, identity, profile)),
                 canWrite: identity.canWrite,
                 expiresAt: identity.expiresAt,
                 // This host serves account-auth.ts, which only a browser
@@ -1921,6 +1934,58 @@ const gateway = {
           }),
         );
       }
+      const subjectProfilesRoute = url.pathname.match(/^\/api\/pages\/([^/]+)\/subject-profiles$/);
+      if (subjectProfilesRoute) {
+        if (request.method !== "POST") throw new HttpError(405, "Use POST");
+        const identity = await authenticate(request, env);
+        if (identity.credentialKind !== "oidc")
+          throw new HttpError(403, "A signed-in browser session is required");
+        const pageId = subjectProfilesRoute[1];
+        if (!validPageId(pageId)) throw new HttpError(400, "Invalid page_id");
+        const parsed = parseSubjectProfileRequest(await readJson(request));
+        const admitted = await env.PAGES.getByName(pageId).fetch(
+          forwarded(request, "/internal/subject-profiles", parsed),
+        );
+        if (!admitted.ok) return admitted;
+        const result = responseRecord(await admitted.json());
+        if (
+          !Array.isArray(result.principals) ||
+          !result.principals.every((p: unknown) => typeof p === "string") ||
+          !Array.isArray(result.actors) ||
+          !result.actors.every(
+            (a: unknown) =>
+              isMap(a) && typeof a.principal === "string" && typeof a.actorId === "string",
+          )
+        )
+          throw new HttpError(502, "Invalid subject list from the Page host");
+        const requestedUsers = new Set(parsed.principals);
+        const requestedPairs = new Set(
+          parsed.actors.flatMap((a) => {
+            const id = normalizeReadAgentId(a.actorId);
+            return id ? [actorPairKey(a.principal, id)] : [];
+          }),
+        );
+        const users = (result.principals as string[]).filter((p) => requestedUsers.has(p));
+        const agentIds = (result.actors as Array<{ principal: string; actorId: string }>).flatMap(
+          (a) => {
+            const id = normalizeReadAgentId(a.actorId);
+            return id && requestedPairs.has(actorPairKey(a.principal, id)) ? [id] : [];
+          },
+        );
+        const profiles = await resolveProfileDisplays(env.DB, {
+          principals: users,
+          agentIds,
+        }).catch(() => {
+          throw new HttpError(
+            503,
+            "Profile lookup is temporarily unavailable",
+            "profile_unavailable",
+          );
+        });
+        const response = json(profiles);
+        response.headers.set("cache-control", "private, no-store");
+        return response;
+      }
       const picturesRoute = url.pathname.match(/^\/api\/pages\/([^/]+)\/comment-author-pictures$/);
       if (picturesRoute) {
         if (request.method !== "POST") throw new HttpError(405, "Use POST");
@@ -1983,17 +2048,17 @@ const gateway = {
               )))
         )
           throw new HttpError(502, "Invalid author list from the Page host");
-        const pictures = env.PAGES_AUTHSU_URL
-          ? await authsuProfilePictures(env, principals)
-          : env.PAGES_KILO_APP_URL
-            ? await lookupProfilePictures(env.DB, principals)
-            : new Map<string, string>();
-        const agentPictures = admittedAgents?.length
-          ? await lookupAgentAvatars(env.DB, admittedAgents)
-          : new Map<string, string>();
+        const profiles = env.DB
+          ? await withProfileRead(getUserProfiles(env.DB, principals)).catch(() => [])
+          : [];
+        const pictures = new Map<string, string>(
+          profiles.flatMap((profile) =>
+            profile.pictureUrl ? [[profile.principal, profile.pictureUrl] as [string, string]] : [],
+          ),
+        );
         return json({
           pictures: Object.fromEntries(pictures),
-          ...(agentPictures.size && { agentPictures: Object.fromEntries(agentPictures) }),
+          ...(hasAgents && { agentPictures: {} }),
         });
       }
       const previewRoute = url.pathname.match(/^\/api\/pages\/([^/]+)\/open-preview$/);
@@ -2096,7 +2161,7 @@ const gateway = {
             new URL(env.NOTEBOOK_CLOUD_PUBLIC_ORIGIN || request.url).origin,
           );
         const response = await env.PAGES.getByName(pageId).fetch(internal);
-        return enrichAccessProfilePictures(env.DB, response);
+        return enrichAccessProfiles(env, response);
       }
       if (ADMISSION_ROUTES.includes(url.pathname)) {
         let identity;

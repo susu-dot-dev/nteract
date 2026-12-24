@@ -2,6 +2,7 @@ import * as A from "@automerge/automerge";
 import { changeHistory, projectReadChanges } from "../model/read-changes.ts";
 import { MAX_READ_BYTES, budgetAdvice } from "./tool-reads.ts";
 import { fitActiveNodes } from "./active-nodes.ts";
+import { attachToolAuthorProfiles } from "./tool-author-display.ts";
 
 export type PageDoc = import("../types/pages.d.ts").PageDoc;
 export type RevisionTable = import("./tool-reads.ts").RevisionTable;
@@ -13,6 +14,7 @@ export type ReadChangesOptions = {
     | ReturnType<typeof import("./history-admission.ts").incompleteHistory>
     | boolean;
   commentsDoc?: A.Doc<Record<string, unknown>> | null;
+  profileDb?: import("../types/pages.d.ts").PagesD1Database;
   writers?: (
     changes: A.DecodedChange[],
   ) => Promise<
@@ -176,6 +178,8 @@ export async function readChangesTool(
     ...common,
     ...(status === 200 && options.activeNodes),
   };
+  if (status === 200)
+    body = await attachToolAuthorProfiles(body, "read_page_changes", options.profileDb);
   // The MCP transport adds its public Page URL to this JSON envelope.
 
   const fits = (value: unknown) => bytes(value) + 512 <= maxBytes;

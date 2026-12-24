@@ -52,8 +52,9 @@ export type ProfileInitializationBatch = {
   organizations?: readonly (OrganizationProfileKey & ProfilePatch)[];
 };
 
-// D1 executes at most 100 statements per batch request.
+// D1 executes at most 100 statements per batch request and binds at most 100 parameters per statement.
 const MAX_BATCH_STATEMENTS = 100;
+const MAX_BOUND_PARAMS = 100;
 export const PRINCIPAL_PROFILES_MIGRATIONS = Object.freeze([
   Object.freeze({
     version: 1,
@@ -394,6 +395,42 @@ async function update<K extends Record<string, string>, E extends object>(
 // Update only patches an existing row and returns null when it is missing.
 export const getUserProfile = (db: PagesD1Database, principal: string) =>
   get(db, users, { principal });
+
+/** Read already-authorized keys in bounded D1 statements, using the same row decoder as get. */
+async function getMany<K extends Record<string, string>, E extends object>(
+  db: PagesD1Database,
+  table: TableSpec<K, E>,
+  column: string,
+  values: readonly string[],
+  prefix: { sql: string; values: string[] } = { sql: "", values: [] },
+): Promise<Array<K & ProfileValues & E>> {
+  const unique = [...new Set(values.filter((value) => value.length > 0))];
+  if (!unique.length) return [];
+  await readyPrincipalProfiles(db);
+  const result: Array<K & ProfileValues & E> = [];
+  const limit = MAX_BOUND_PARAMS - prefix.values.length;
+  for (let start = 0; start < unique.length; start += limit) {
+    const group = unique.slice(start, start + limit);
+    const rows = await db.prepare(
+      `SELECT ${table.selectColumns} FROM ${table.table} WHERE ${prefix.sql}${column} IN (${group.map(() => "?").join(",")})`,
+    ).bind(...prefix.values, ...group).all<Record<string, unknown>>();
+    for (const row of rows.results ?? []) {
+      const decoded = table.decode(row);
+      if (decoded) result.push(decoded);
+    }
+  }
+  return result;
+}
+
+export const getUserProfiles = (db: PagesD1Database, principals: readonly string[]) =>
+  getMany(db, users, "principal", principals);
+export const getVerifiedAgentProfiles = (db: PagesD1Database, ids: readonly AgentId[]) =>
+  getMany(db, agents, "agent_id", ids);
+export const getOrganizationProfiles = (
+  db: PagesD1Database,
+  provider: IdentityProviderId,
+  ids: readonly string[],
+) => getMany(db, organizations, "organization_id", ids, { sql: "provider = ? AND ", values: [provider] });
 export const insertUserProfileIfAbsent = (
   db: PagesD1Database,
   user: UserProfileKey & ProfilePatch,

@@ -24,7 +24,8 @@ import { ListSkeleton } from "./ListSkeleton.tsx";
 // Rows show only while the reading lists them: a new filter's first page, or
 // its failure, shows none of the last filter's. The empty message shows only
 // for a complete reading (comment-inbox-machine.ts).
-import { useEffect, useId, useMemo, useRef } from "react";
+import { useContext, useEffect, useId, useMemo, useRef } from "react";
+import { SubjectProfilesContext } from "./ProfilePicture.tsx";
 import { ArrowLeft, Check, CheckCheck, FileText, MessageSquare } from "lucide-react";
 import { inboxPath, normalizeInboxView } from "../shared/routes.ts";
 import { INBOX_SCREEN_VIEWS, inboxView } from "./comment-inbox-machine.ts";
@@ -175,171 +176,179 @@ export function Inbox({
     };
 
   return (
-    <main className="page-library index-view inbox-view">
-      {onNavigate && (
-        <a href="/" className="index-back-link" onClick={follow(() => onNavigate("pages"))}>
-          <ArrowLeft size={15} aria-hidden="true" /> Pages
-        </a>
-      )}
-      <div className="library-heading inbox-heading">
-        <h1>Inbox</h1>
-        {!view.unavailable && canWrite && (
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="inbox-mark-all"
-            disabled={!view.canMarkAll}
-            aria-busy={view.marking || undefined}
-            onClick={() => onRetry(() => listing.markAll())}
-          >
-            <CheckCheck size={16} aria-hidden="true" /> Mark all read
-          </Button>
+    <SubjectProfilesContext.Provider
+      value={principal && snapshot.principal === principal ? snapshot.profiles : null}
+    >
+      <main className="page-library index-view inbox-view">
+        {onNavigate && (
+          <a href="/" className="index-back-link" onClick={follow(() => onNavigate("pages"))}>
+            <ArrowLeft size={15} aria-hidden="true" /> Pages
+          </a>
         )}
-      </div>
-      {!view.unavailable && (
-        <div className="comments-filters inbox-filters">
-          <div className="comments-segmented" role="tablist" aria-label="Show threads">
-            {INBOX_SCREEN_VIEWS.map((name) => (
-              <button
-                key={name}
-                type="button"
-                role="tab"
-                aria-selected={chosen === name}
-                className="comments-filter"
-                onClick={() => choose(name)}
-              >
-                {FILTER_LABELS[name]}
-                {name === "waiting" && view.rows && view.waiting > 0 && (
-                  <span className="comments-filter-count">{view.waiting}</span>
-                )}
-                {name === "unread" && view.rows && view.unread > 0 && (
-                  <span className="comments-filter-count">{view.unread}</span>
-                )}
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
-      <div className="inbox-body" aria-busy={view.loading || view.refreshing || undefined}>
-        {view.rows && view.partial && (
-          <p className="inbox-notice" role="status">
-            <span>{INBOX_PARTIAL_MESSAGE}</span>
+        <div className="library-heading inbox-heading">
+          <h1>Inbox</h1>
+          {!view.unavailable && canWrite && (
             <Button
               type="button"
               variant="outline"
               size="sm"
-              disabled={view.refreshing}
-              onClick={() => onRetry(() => listing.refresh())}
+              className="inbox-mark-all"
+              disabled={!view.canMarkAll}
+              aria-busy={view.marking || undefined}
+              onClick={() => onRetry(() => listing.markAll())}
             >
-              Retry
+              <CheckCheck size={16} aria-hidden="true" /> Mark all read
             </Button>
-          </p>
+          )}
+        </div>
+        {!view.unavailable && (
+          <div className="comments-filters inbox-filters">
+            <div className="comments-segmented" role="tablist" aria-label="Show threads">
+              {INBOX_SCREEN_VIEWS.map((name) => (
+                <button
+                  key={name}
+                  type="button"
+                  role="tab"
+                  aria-selected={chosen === name}
+                  className="comments-filter"
+                  onClick={() => choose(name)}
+                >
+                  {FILTER_LABELS[name]}
+                  {name === "waiting" && view.rows && view.waiting > 0 && (
+                    <span className="comments-filter-count">{view.waiting}</span>
+                  )}
+                  {name === "unread" && view.rows && view.unread > 0 && (
+                    <span className="comments-filter-count">{view.unread}</span>
+                  )}
+                </button>
+              ))}
+            </div>
+          </div>
         )}
-        {view.slow && (
-          <ListSkeleton variant="inbox" count={3} className="index-status inbox-state" />
-        )}
-        {view.unavailable ? (
-          <p className="muted index-status inbox-state">{INBOX_UNAVAILABLE_MESSAGE}</p>
-        ) : (
-          view.failed && (
-            <p className="index-status inbox-state inbox-failed" role="alert">
-              <span>{failedMessage || "The inbox couldn't load."}</span>
+        <div className="inbox-body" aria-busy={view.loading || view.refreshing || undefined}>
+          {view.rows && view.partial && (
+            <p className="inbox-notice" role="status">
+              <span>{INBOX_PARTIAL_MESSAGE}</span>
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
+                disabled={view.refreshing}
                 onClick={() => onRetry(() => listing.refresh())}
               >
                 Retry
               </Button>
             </p>
-          )
-        )}
-        {view.unlisted > 0 && (
-          <p className="muted index-status inbox-state">
-            {unlistedMessage(view.unlisted, canWrite)}
-          </p>
-        )}
-        {view.unsettled && (
-          <p className="inbox-notice inbox-changed" role="status">
-            <span>{INBOX_CHANGED_MESSAGE}</span>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={view.refreshing}
-              onClick={() => onRetry(() => listing.refresh())}
-            >
-              Retry
-            </Button>
-          </p>
-        )}
-        {view.complete && groups.length === 0 && view.unlisted === 0 && !view.unsettled && (
-          <ListingEmptyState
-            state={view.partial || view.refreshing ? null : "unread"}
-            className="inbox-state"
-          >
-            {INBOX_EMPTY[chosen]}
-            {chosen === "waiting" && view.unread > view.waiting && (
-              <>
-                {" "}
-                <a
-                  className="inbox-other-unread"
-                  href={inboxPath("unread")}
-                  onClick={follow(() => choose("unread"))}
+          )}
+          {view.slow && (
+            <ListSkeleton variant="inbox" count={3} className="index-status inbox-state" />
+          )}
+          {view.unavailable ? (
+            <p className="muted index-status inbox-state">{INBOX_UNAVAILABLE_MESSAGE}</p>
+          ) : (
+            view.failed && (
+              <p className="index-status inbox-state inbox-failed" role="alert">
+                <span>{failedMessage || "The inbox couldn't load."}</span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => onRetry(() => listing.refresh())}
                 >
-                  {otherUnreadMessage(view.unread - view.waiting)}
-                </a>
-              </>
-            )}
-          </ListingEmptyState>
-        )}
-        {(view.rows ? groups : NO_GROUPS).map((group, index) => (
-          <section
-            key={group.pageId}
-            className="inbox-group"
-            aria-labelledby={`${prefix}-page-${index}`}
-          >
-            <h2 className="inbox-group-heading">
-              <FileText size={15} className="inbox-group-icon" aria-hidden="true" />
-              <a
-                id={`${prefix}-page-${index}`}
-                href={group.href}
-                onClick={follow(() => onOpen(group.pageId, { slug: group.slug }))}
+                  Retry
+                </Button>
+              </p>
+            )
+          )}
+          {view.unlisted > 0 && (
+            <p className="muted index-status inbox-state">
+              {unlistedMessage(view.unlisted, canWrite)}
+            </p>
+          )}
+          {view.unsettled && (
+            <p className="inbox-notice inbox-changed" role="status">
+              <span>{INBOX_CHANGED_MESSAGE}</span>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={view.refreshing}
+                onClick={() => onRetry(() => listing.refresh())}
               >
-                {group.title}
-              </a>
-              <span className="inbox-group-count" aria-hidden="true">
-                {group.truncated ? `${group.rows.length}+` : group.rows.length}
-              </span>
-            </h2>
-            <ul className="inbox-list" aria-label={group.title}>
-              {group.rows.map((row) => {
-                const shownRow = inboxRow(row);
-                return (
-                  <li key={shownRow.key}>
-                    <InboxThreadRow row={shownRow} now={now} onFollow={followRow(row, shownRow)} />
-                  </li>
-                );
-              })}
-            </ul>
-            {group.truncated && (
-              <p className="inbox-more-threads">
-                This Page has more threads.{" "}
+                Retry
+              </Button>
+            </p>
+          )}
+          {view.complete && groups.length === 0 && view.unlisted === 0 && !view.unsettled && (
+            <ListingEmptyState
+              state={view.partial || view.refreshing ? null : "unread"}
+              className="inbox-state"
+            >
+              {INBOX_EMPTY[chosen]}
+              {chosen === "waiting" && view.unread > view.waiting && (
+                <>
+                  {" "}
+                  <a
+                    className="inbox-other-unread"
+                    href={inboxPath("unread")}
+                    onClick={follow(() => choose("unread"))}
+                  >
+                    {otherUnreadMessage(view.unread - view.waiting)}
+                  </a>
+                </>
+              )}
+            </ListingEmptyState>
+          )}
+          {(view.rows ? groups : NO_GROUPS).map((group, index) => (
+            <section
+              key={group.pageId}
+              className="inbox-group"
+              aria-labelledby={`${prefix}-page-${index}`}
+            >
+              <h2 className="inbox-group-heading">
+                <FileText size={15} className="inbox-group-icon" aria-hidden="true" />
                 <a
+                  id={`${prefix}-page-${index}`}
                   href={group.href}
                   onClick={follow(() => onOpen(group.pageId, { slug: group.slug }))}
                 >
-                  Open the Page
+                  {group.title}
                 </a>
-              </p>
-            )}
-          </section>
-        ))}
-        <InboxFooter view={view} listing={listing} onRetry={onRetry} />
-      </div>
-    </main>
+                <span className="inbox-group-count" aria-hidden="true">
+                  {group.truncated ? `${group.rows.length}+` : group.rows.length}
+                </span>
+              </h2>
+              <ul className="inbox-list" aria-label={group.title}>
+                {group.rows.map((row) => {
+                  const shownRow = inboxRow(row);
+                  return (
+                    <li key={shownRow.key}>
+                      <InboxThreadRow
+                        row={shownRow}
+                        now={now}
+                        onFollow={followRow(row, shownRow)}
+                      />
+                    </li>
+                  );
+                })}
+              </ul>
+              {group.truncated && (
+                <p className="inbox-more-threads">
+                  This Page has more threads.{" "}
+                  <a
+                    href={group.href}
+                    onClick={follow(() => onOpen(group.pageId, { slug: group.slug }))}
+                  >
+                    Open the Page
+                  </a>
+                </p>
+              )}
+            </section>
+          ))}
+          <InboxFooter view={view} listing={listing} onRetry={onRetry} />
+        </div>
+      </main>
+    </SubjectProfilesContext.Provider>
   );
 }
 
@@ -403,7 +412,8 @@ function InboxThreadRow({
   now: number;
   onFollow: () => void;
 }) {
-  const who = attribution(row.author);
+  const profiles = useContext(SubjectProfilesContext);
+  const who = attribution(row.author, profiles);
   const byline = bylineParts(who);
   const hasMeta = Boolean(row.quote || row.resolved);
   const rowStyle: InboxRowStyle = { "--rail": who.color };

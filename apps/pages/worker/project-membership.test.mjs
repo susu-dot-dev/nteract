@@ -616,7 +616,7 @@ test("Project sharing output hides tombstones and internal ACL fields including 
     nonce: w.key(),
   };
   const added = await w.call("owner", "manage_project_access", args);
-  assert.deepEqual(added.body.members[w.member], { role: "viewer" });
+  assert.deepEqual(added.body.members[w.member], { role: "viewer", displayName: null });
   const removal = {
     ...args,
     role: null,

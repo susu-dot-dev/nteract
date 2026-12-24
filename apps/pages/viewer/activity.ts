@@ -15,6 +15,7 @@ import { normalizeIconName } from "../model/icon-catalog.ts";
 import { normalizeAgentAvatarPath } from "../shared/agent-avatars.ts";
 import { monotonicNow } from "./monotonic.ts";
 import { actorIdOf, agentDisplayName } from "./agent-identity.ts";
+import { normalizeReadAgentId } from "../model/agent-id.ts";
 
 export { actorIdOf, agentDisplayName } from "./agent-identity.ts";
 
@@ -420,8 +421,10 @@ export function activityIdentity(
   identity:
     | {
         displayName?: string | null;
+        profileDisplayName?: string | null;
         driver?: string | null;
         actor?: string | { id?: string } | null;
+        profileAgentName?: string | null;
       }
     | null
     | undefined,
@@ -433,11 +436,14 @@ export function activityIdentity(
   delegated: boolean;
   label: string;
 } {
-  const name = identity?.displayName?.trim() || "Collaborator";
+  const name = identity?.profileDisplayName?.trim() || "Collaborator";
   const driver = identity?.driver?.trim();
-  const actor = typeof identity?.actor === "string" ? identity.actor || null : actorIdOf(identity);
+  const actor =
+    typeof identity?.actor === "string"
+      ? normalizeReadAgentId(identity.actor)
+      : actorIdOf(identity);
   if (actor) {
-    const agentName = agentDisplayName(actor);
+    const agentName = identity?.profileAgentName?.trim() || agentDisplayName(actor);
     return {
       name,
       driver,
@@ -467,13 +473,15 @@ export function presenceLabel(
   identity:
     | {
         displayName?: string | null;
+        profileDisplayName?: string | null;
         driver?: string | null;
         actor?: string | { id?: string } | null;
+        profileAgentName?: string | null;
       }
     | null
     | undefined,
 ): string {
-  const { name, driver, agentName, delegated } = activityIdentity(identity);
+  const { name, agentName, delegated, driver } = activityIdentity(identity);
   if (agentName) return `${agentName} · ${name}`;
   return delegated ? `${name} · ${driver}` : name;
 }
@@ -596,15 +604,14 @@ export type ThreadActivityLine = {
   stale: boolean;
 };
 
-function commentActorLabel(item: ActivityThreadItem): string {
-  // Always derive the displayed principal from host-verified actor or
-  // authenticated account displayName, paired with the delegated driver when
-  // distinct from the generic API label.
-  if (item.actor) return agentDisplayName(item.actor);
-  const info = activityIdentity(item);
-  if (info.delegated && info.driver && info.driver !== "API")
-    return `${info.name} · ${info.driver}`;
-  return info.name;
+function commentActorLabel(
+  item: ActivityThreadItem,
+  profiles?: import("./comment-author-pictures.ts").SubjectProfiles | null,
+): string {
+  const actor = normalizeReadAgentId(item.actor);
+  if (actor) return profiles?.agents[actor]?.displayName?.trim() || "Agent";
+  if (item.driver && item.driver.toLowerCase() !== "browser") return "Agent";
+  return profiles?.users[item.principal]?.displayName?.trim() || "Collaborator";
 }
 
 const STATE_VERB: Record<CommentActivityState, string> = {
@@ -622,6 +629,7 @@ export function threadActivityLines(
   session: Pick<ActivitySessionLike, "now" | "threadActivity" | "commentTypingPeers">,
   threadId: string,
   now: number = sessionNow(session),
+  profiles?: import("./comment-author-pictures.ts").SubjectProfiles | null,
 ): ThreadActivityLine[] {
   const lines: ThreadActivityLine[] = [];
   const agents = [...(session.threadActivity?.values() ?? [])]
@@ -631,7 +639,7 @@ export function threadActivityLines(
     const freshness = commentActivityFreshness(item, now);
     if (freshness === "expired") continue;
     const stale = freshness === "stale";
-    const who = commentActorLabel(item);
+    const who = commentActorLabel(item, profiles);
     const base = item.message ? `${who} — ${item.message}` : `${who} ${STATE_VERB[item.state]}`;
     lines.push({
       key: `agent:${item.activity_id}`,
@@ -648,7 +656,10 @@ export function threadActivityLines(
     const dedupeKey = item.profile.principal ?? item.displayName;
     if (seenPeers.has(dedupeKey)) continue;
     seenPeers.add(dedupeKey);
-    peerNames.push(item.displayName);
+    peerNames.push(
+      (item.profile.principal && profiles?.users[item.profile.principal]?.displayName?.trim()) ||
+        "Collaborator",
+    );
   }
   if (peerNames.length === 1) {
     lines.push({

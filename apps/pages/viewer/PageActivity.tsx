@@ -1,9 +1,8 @@
 import { useContext, useEffect, useState } from "react";
 import { ChevronDown } from "lucide-react";
 import "./page-outline.css";
-import { normalizeAgentAvatarPath } from "../shared/agent-avatars.ts";
-import { AgentIcon, AgentMark, agentIconFor, agentMarkFor, markHasTile } from "./AgentMark.tsx";
-import { CommentAuthorPictures, ProfilePicture } from "./ProfilePicture.tsx";
+import { normalizeReadAgentId } from "../model/agent-id.ts";
+import { SubjectProfilesContext, ProfilePicture } from "./ProfilePicture.tsx";
 import { activityIdentity, pageActivity, progressPassages } from "./activity.ts";
 import { presenceParticipants, type PresenceParticipant } from "./follow-mode-machine.ts";
 
@@ -11,7 +10,9 @@ export type { PresenceParticipant };
 
 export type ActivityIdentityInput = {
   displayName?: string;
+  profileDisplayName?: string | null;
   driver?: string;
+  profileAgentName?: string | null;
   agent?: string | null;
   [key: string]: unknown;
 };
@@ -25,6 +26,7 @@ export type ActivityAgent = {
   displayName?: string;
   driver?: string;
   actor?: string | null;
+  profileAgentName?: string | null;
   agent?: string | null;
   icon?: string | null;
   avatar?: string | null;
@@ -56,13 +58,10 @@ export type ActivitySession = import("./activity.ts").ActivitySessionLike & {
 const MAX_VISIBLE_AVATARS = 4;
 
 function Identity({ identity }: { identity: ActivityIdentityInput }) {
-  const { name, driver, delegated } = activityIdentity(identity);
+  const { name, driver, delegated, agentName } = activityIdentity(identity);
   return (
     <div className="activity-identity">
-      <strong>
-        {delegated ? driver : name}
-        {identity.agent ? ` · ${identity.agent}` : ""}
-      </strong>
+      <strong>{delegated ? (agentName ?? driver) : name}</strong>
       {delegated && <span className="muted">on behalf of {name}</span>}
     </div>
   );
@@ -94,6 +93,7 @@ export function usePageActivity(
   participants: PresenceParticipant[];
   count: number;
   passages: ActivityPassage[];
+  profiles: import("./comment-author-pictures.ts").SubjectProfiles | null;
 } {
   const [, update] = useState(0);
   useEffect(() => {
@@ -111,11 +111,34 @@ export function usePageActivity(
       : undefined;
   }, [session, resolveSelections]);
 
-  const { agents, peers }: { agents: ActivityAgent[]; peers: ActivityPeer[] } = pageActivity(
-    session,
-    session.now(),
-    { resolveSelections },
-  );
+  const { agents: rawAgents, peers: rawPeers }: { agents: ActivityAgent[]; peers: ActivityPeer[] } =
+    pageActivity(session, session.now(), { resolveSelections });
+
+  const profiles = useContext(SubjectProfilesContext);
+  const agents = rawAgents.map((agent) => {
+    const actor = normalizeReadAgentId(agent.actor);
+    return {
+      ...agent,
+      profileDisplayName:
+        (agent.principal && profiles?.users[agent.principal]?.displayName) || "Collaborator",
+      profileAgentName: actor ? profiles?.agents[actor]?.displayName : null,
+      agent: null,
+      icon: null,
+      avatar: actor ? profiles?.agents[actor]?.pictureUrl : null,
+      driver: actor ? agent.driver : "Agent",
+    };
+  });
+  const peers = rawPeers.map((peer) => ({
+    ...peer,
+    profile: {
+      ...peer.profile,
+      profileDisplayName:
+        (typeof peer.profile?.principal === "string" &&
+          profiles?.users[peer.profile.principal]?.displayName) ||
+        "Collaborator",
+      driver: "Browser",
+    },
+  }));
 
   const passages: ActivityPassage[] = resolveSelections ? progressPassages(session) : [];
   const participants = presenceParticipants({ agents, peers, passages, doc: session.doc ?? null });
@@ -125,6 +148,7 @@ export function usePageActivity(
     participants,
     count: agents.length + peers.length,
     passages,
+    profiles,
   };
 }
 
@@ -246,17 +270,9 @@ function PresenceAvatarButton({
   onToggleFollow?: (participant: PresenceParticipant) => void;
 }) {
   const [failedAvatar, setFailedAvatar] = useState<string | null>(null);
-  const rawAvatar =
-    participant.kind === "agent" ? normalizeAgentAvatarPath(participant.avatar) : null;
+  const rawAvatar = participant.kind === "agent" ? participant.avatar : null;
   const avatar = rawAvatar && rawAvatar !== failedAvatar ? rawAvatar : null;
-  const fallbackIcon = participant.kind === "agent" ? agentIconFor(participant.icon) : null;
-  const fallbackMark =
-    participant.kind === "agent" || participant.driver
-      ? (agentMarkFor(participant.driver) ?? agentMarkFor(participant.agentName))
-      : null;
-  const icon = avatar ? null : fallbackIcon;
-  const mark = avatar || icon ? null : fallbackMark;
-  const isAgent = participant.kind === "agent" || fallbackMark !== null;
+  const isAgent = participant.kind === "agent";
   const style = {
     "--peer-color": participant.color.background,
     "--peer-fg": participant.color.foreground,
@@ -266,21 +282,14 @@ function PresenceAvatarButton({
     ? `Stop following ${participant.name}`
     : `Follow ${participant.name} (${participant.status})`;
 
-  const avatarFallback = fallbackIcon ? (
-    <AgentIcon icon={fallbackIcon} size={14} />
-  ) : fallbackMark ? (
-    <AgentMark mark={fallbackMark} size={markHasTile(fallbackMark) ? 20 : 14} />
-  ) : (
-    <span className="presence-avatar-initials">{participant.initials}</span>
-  );
+  const avatarFallback = <span className="presence-avatar-initials">{participant.initials}</span>;
 
   return (
     <button
       type="button"
       className={[
         "presence-avatar",
-        avatar ? "is-agent-avatar" : icon ? "is-agent-icon" : isAgent ? "is-agent" : "",
-        mark && markHasTile(mark) ? "has-own-tile" : "",
+        avatar ? "is-agent-avatar" : isAgent ? "is-agent" : "",
         following ? "is-following" : "",
       ]
         .filter(Boolean)
@@ -298,10 +307,6 @@ function PresenceAvatarButton({
           fallback={avatarFallback}
           onError={() => setFailedAvatar(avatar)}
         />
-      ) : icon ? (
-        <AgentIcon icon={icon} size={14} />
-      ) : mark ? (
-        <AgentMark mark={mark} size={markHasTile(mark) ? 20 : 14} />
       ) : (
         <ProfilePicture
           imageUrl={picture}
@@ -345,7 +350,6 @@ export function PageActivity({
 }) {
   const [overflowOpen, setOverflowOpen] = useState(false);
   const activity = usePageActivity(session, true);
-  const pictures = useContext(CommentAuthorPictures);
   const { count, participants } = activity;
 
   useEffect(() => {
@@ -372,7 +376,7 @@ export function PageActivity({
           following={followingKey === participant.key}
           picture={
             participant.principal && participant.kind === "peer"
-              ? pictures?.get(participant.principal)
+              ? activity.profiles?.users[participant.principal]?.pictureUrl
               : null
           }
           onToggleFollow={onToggleFollow}

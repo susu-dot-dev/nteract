@@ -10,7 +10,7 @@ import { createAuthFixture } from "../auth-fixtures.mjs";
 import { MEMBER_FORMATS } from "../model/document-types.ts";
 import { Storage, pageId } from "./trash-fixture.mjs";
 import { derivedDocUuid, derivedDocumentId } from "./comments-store.ts";
-import { SOURCE_HISTORY_LIMIT, WRITER_LIMITS, deletedSource } from "../model/sources-doc.ts";
+import { SOURCE_HISTORY_LIMIT, deletedSource } from "../model/sources-doc.ts";
 import { SOURCES_MODULE } from "./document-modules.ts";
 import { DEFAULT_READ_BYTES } from "./tool-reads.ts";
 import { Page } from "./index.ts";
@@ -449,8 +449,8 @@ test("a retried set_source replays its receipt without a second revision or asse
 test("each source write stores its writer and time, and the read returns them as history", async (t) => {
   const h = await sourcesHost(t);
   const principal = `user:anaconda-fixture:${h.auth.subject}`;
-  // The fixture account's display name.
-  const displayName = "Fixture Person";
+  // Stored source history omits person display snapshots; UI resolves from D1.
+  const displayName = "";
   const loader = { name: "Loader", model: "m-1" };
   const create = await h.setSource(h.host, [usage()], {}, agentHeader(loader));
   assert.equal(create.status, 200, JSON.stringify(create.body));
@@ -548,7 +548,7 @@ test("a full history at the longest attribution reads inside the default read bu
   assert.equal(read.status, 200, JSON.stringify(read.body).slice(0, 300));
   const { source } = read.body;
   assert.equal(source.history.length, SOURCE_HISTORY_LIMIT);
-  assert.equal(source.producer.by.displayName.length, WRITER_LIMITS.displayName);
+  assert.equal(source.producer.by.displayName, "");
   assert.ok(
     source.history.every((state) => state.by.displayName === source.producer.by.displayName),
   );
@@ -894,7 +894,7 @@ test("stored usage tables follow or pin in place; deletion is fenced, durable an
   const tombstone = deletedSource(h.host.sourcesView(), "usage");
   assert.deepEqual(tombstone.by, {
     principal: `user:anaconda-fixture:${h.auth.subject}`,
-    displayName: "Fixture Person",
+    displayName: "",
     driver: "ChatGPT",
   });
   assert.ok(Date.parse(tombstone.at) >= before && Date.parse(tombstone.at) <= Date.now());

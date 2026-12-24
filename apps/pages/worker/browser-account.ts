@@ -13,12 +13,15 @@ import { authsuIssuer } from "./authsu-config.ts";
 import { recordOidcEvent } from "./auth-events.ts";
 import {
   insertProfilesIfAbsent,
+  getOrganizationProfiles,
   type OrganizationProfileKey,
+  type ProfileValues,
   type ProfilePatch,
   type UserProfileKey,
 } from "./principal-profiles-store.ts";
 import { holdUntilSettled, type WaitUntilContext } from "./request-hold.ts";
 import { rememberedServerAppSession } from "./session-memo.ts";
+import { pagesDb, withProfileRead } from "./profile-display.ts";
 
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
 export type PagesIdentity = import("../types/pages.d.ts").PagesIdentity;
@@ -208,22 +211,28 @@ export async function browserAccountMenu(
   request: Request,
   env: PagesEnv,
   identity: BrowserAccountIdentity,
+  profile: ProfileValues | null,
 ): Promise<BrowserAccountMenuResult> {
   if (identity.credentialKind !== "oidc") return {};
-  // Older membership rows stored the id as a placeholder; newer exchanges leave unnamed orgs empty.
-  const names = (identity.organizations ?? [])
-    .filter(
-      (org): org is PagesOrganizationLease & { name: string } =>
-        typeof org.name === "string" &&
-        org.name.length > 0 &&
-        org.name !== org.id &&
-        !org.name.includes("@"),
-    )
-    .map(({ name }) => name);
+  const db = pagesDb(env);
+  const organizations = db
+    ? await withProfileRead(
+        getOrganizationProfiles(
+          db,
+          identityProvider(env).id,
+          (identity.organizations ?? []).map((org) => org.id),
+        ),
+      ).catch(() => [])
+    : [];
+  const byId = new Map(organizations.map((org) => [org.organizationId, org.displayName?.trim()]));
+  const names = (identity.organizations ?? []).flatMap((org) => {
+    const name = byId.get(org.id);
+    return name ? [name] : [];
+  });
   const menu: NonNullable<BrowserAccountMenuResult["accountMenu"]> = {};
   const links = configuredLinks(env.PAGES_ACCOUNT_LINKS);
   if (links.length) menu.links = links;
-  if (identity.avatarUrl) menu.picture = identity.avatarUrl;
+  if (profile?.pictureUrl) menu.picture = profile.pictureUrl;
   if (names.length) menu.organizations = names;
   else {
     const session = await rememberedServerAppSession(env, request);

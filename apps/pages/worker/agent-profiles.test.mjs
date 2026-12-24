@@ -637,7 +637,5 @@ test("authenticate resolves registered agentAvatar and fallback icon, and commen
   });
   assert.equal(picsRes.status, 200);
   const picsBody = await picsRes.json();
-  assert.deepEqual(picsBody.agentPictures, {
-    [agentPictureKey(f.principal, "Voice Scribe")]: avatarUrl,
-  });
+  assert.deepEqual(picsBody.agentPictures, {});
 });

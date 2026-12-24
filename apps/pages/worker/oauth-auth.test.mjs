@@ -19,6 +19,7 @@ import {
 import { plainStub } from "./plain-stub.mjs";
 import { headsFor } from "./revisions.ts";
 import { MEMBER_FORMATS } from "../model/document-types.ts";
+import { upsertUserProfile } from "./principal-profiles-store.ts";
 
 const origin = "https://page10.example";
 const resource = `${origin}/mcp`;
@@ -364,6 +365,10 @@ test("OAuth whoami is a narrow read-only exception with no private proof or expi
     verifiedEmailDomainBinding: "private-domain-proof",
   };
   const f = await fixture(t, "pages:read", { identity: { ...person, emailProof } });
+  await upsertUserProfile(f.env.DB, {
+    principal: person.principal,
+    displayName: "Current Profile",
+  });
   assert.deepEqual(
     (await readAccessToken(f.env, f.tokens.access_token, { resource })).identity.emailProof,
     emailProof,
@@ -372,7 +377,7 @@ test("OAuth whoami is a narrow read-only exception with no private proof or expi
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("cache-control"), "no-store");
   assert.deepEqual(await response.json(), {
-    account: { principal: person.principal, display_name: person.displayName },
+    account: { principal: person.principal, display_name: "Current Profile" },
     credential: { kind: "oauth", can_write: false },
   });
   assert.equal((await worker.fetch(request("/whoami", f.tokens.access_token), f.env)).status, 405);
@@ -950,10 +955,14 @@ test("a Kilo deployment authenticates its own OAuth tokens and refuses any other
   assert.equal(identity.credentialKind, "oauth");
   assert.equal(identity.canWrite, true);
 
+  await upsertUserProfile(f.env.DB, {
+    principal: kiloPerson.principal,
+    displayName: "Current Kilo",
+  });
   const whoami = await worker.fetch(request("/whoami", f.tokens.access_token, {}, "GET"), f.env);
   assert.equal(whoami.status, 200, await whoami.clone().text());
   const { account, credential } = await whoami.json();
-  assert.deepEqual(account, { principal: kiloPerson.principal, display_name: "Kilo Person" });
+  assert.deepEqual(account, { principal: kiloPerson.principal, display_name: "Current Kilo" });
   assert.equal(credential.kind, "oauth");
 
   const call = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_pages" } };

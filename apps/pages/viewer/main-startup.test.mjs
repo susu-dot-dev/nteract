@@ -2269,8 +2269,16 @@ test("the account menu shows memberships and keeps a personal email in the name'
   identity.displayName = accountMenu.email;
   accountMenu = undefined;
   await sessionCheck();
-  assert.equal(name().textContent, "Your account");
+  assert.equal(name().textContent, "person@example.test");
   assert.equal(name().hasAttribute("title"), false);
+
+  identity.displayName = "user%40example.test";
+  await sessionCheck();
+  assert.equal(name().textContent, "user%40example.test");
+  identity.displayName = "";
+  accountMenu = { email: "person@example.test" };
+  await sessionCheck();
+  assert.equal(name().textContent, "Your account", "email is not a fallback name");
 });
 
 test("a host that doesn't advertise account controls offers no Connected agents", async (t) => {

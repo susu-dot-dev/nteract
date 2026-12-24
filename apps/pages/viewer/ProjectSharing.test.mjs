@@ -202,7 +202,8 @@ test("owner shares Project by email with revision fencing; members never fetch t
       ),
     );
     assert.equal(document.querySelector('[aria-label="Pending access"]'), null);
-    assert.ok(document.querySelector('select[aria-label="Role for person@example.com"]'));
+    assert.ok(document.querySelector('select[aria-label^="Role for Account "]'));
+    assert.equal(document.querySelector('select[aria-label="Role for person@example.com"]'), null);
     await act(async () =>
       root.render(
         createElement(ProjectSharing, {

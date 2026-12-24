@@ -5,7 +5,8 @@ import type { HostEnv } from "./host-env.ts";
 import type { ActiveNodes } from "./active-nodes.ts";
 import { withPagesSecrets } from "./sts-secrets.ts";
 import { pageDocument, commentsDocument } from "./page-document.ts";
-import { isMap } from "../model/view-record.ts";
+import { isMap, readView, type ViewRecordDoc } from "../model/view-record.ts";
+import { normalizeReadAgentId } from "../model/agent-id.ts";
 import { validateCreateInput } from "./page-request.ts";
 import { standardImports } from "../shared/widget-imports.ts";
 import { generateAutomergeUrl, interpretAsDocumentId } from "../shared/automerge-url.ts";
@@ -20,7 +21,6 @@ import { atOperation, refusingOperation, withRefusal } from "../model/edit-refus
 import { insertOperation } from "../model/node-registry.ts";
 import { isAgentAuthor } from "../model/comment-actor.ts";
 import { agentPictureKey, agentProfileLabel, agentProfileSlug } from "../shared/agent-avatars.ts";
-import { withRegisteredAgentProfile } from "./agent-profiles-store.ts";
 import { commentThreads } from "../model/comments-doc.ts";
 import { listSources, readSource } from "../model/sources-doc.ts";
 import { commentsDocUuid, commentsDocumentId, derivedDocumentId } from "./comments-store.ts";
@@ -96,8 +96,11 @@ import { BLOCK_STATS_ROUTE, blockStatsEnabled } from "./block-stats.ts";
 import { readTool } from "./tool-reads.ts";
 import type { RoomReadProjection } from "../model/room-read-projection.ts";
 import { readChangesTool } from "./tool-changes.ts";
+import { changeHistory } from "../model/read-changes.ts";
 import { resolveWriters } from "./host-writers.ts";
-import type { PageActivity } from "./page-activity.ts";
+import { ACTIVITY_LIMITS, type PageActivity } from "./page-activity.ts";
+import { attachToolAuthorProfiles } from "./tool-author-display.ts";
+import { actorPairKey, parseSubjectProfileRequest } from "./profile-display.ts";
 import { discussionOf, publicTrash } from "./trash.ts";
 import {
   type LifecycleResponse,
@@ -312,6 +315,115 @@ function firstPreviewView(nodes: unknown[]): string | undefined {
     if (nested) return nested;
   }
   return undefined;
+}
+
+/** Admit only principals and `(principal, actorId)` pairs that actually appear on this Page. */
+async function admitSubjectProfiles(
+  host: PageRouterHost,
+  request: Request,
+): Promise<{ principals: string[]; actors: Array<{ principal: string; actorId: string }> }> {
+  const { principals, actors } = parseSubjectProfileRequest(await pageArguments(request));
+  const wanted = new Set<string>(principals);
+  const pairs = new Set<string>();
+  for (const pair of actors) {
+    const actorId = normalizeReadAgentId(pair.actorId);
+    if (actorId) pairs.add(actorPairKey(pair.principal, actorId));
+  }
+  const admittedUsers = new Set<string>();
+  const admittedActors = new Map<string, { principal: string; actorId: string }>();
+  const admit = (value: unknown) => {
+    if (!isMap(value) || typeof value.principal !== "string") return;
+    if (wanted.has(value.principal)) admittedUsers.add(value.principal);
+    const actorId = isMap(value.actor) ? normalizeReadAgentId(value.actor.id) : null;
+    const key = actorId && actorPairKey(value.principal, actorId);
+    if (actorId && key && pairs.has(key)) {
+      admittedActors.set(key, { principal: value.principal, actorId });
+    }
+  };
+  const complete = () => wanted.size === admittedUsers.size && pairs.size === admittedActors.size;
+  const result = () => ({
+    principals: [...admittedUsers].sort(),
+    actors: [...admittedActors.values()],
+  });
+  if (complete()) return result();
+
+  for (const profile of Object.values(host.profiles())) admit(profile);
+  const activity = host.activityState().snapshot();
+  for (const entry of [...activity.agents, ...activity.progress, ...activity.thread_activity]) {
+    admit(entry);
+  }
+  if (complete()) return result();
+
+  await host.loadComments();
+  for (const thread of Object.values(commentThreads(host.commentsView()))) {
+    for (const message of Object.values(thread.messages)) {
+      if (!message.deletedAt) admit(message.author);
+    }
+  }
+  if (complete()) return result();
+
+  try {
+    const sources = host.sourcesView();
+    for (const { source_id } of listSources(sources)) {
+      const source = readSource(sources, source_id);
+      admit(source.producer.by);
+      for (const entry of source.history) admit(entry.by);
+    }
+  } catch {
+    // A damaged source must not prevent other visible authors resolving.
+  }
+  if (complete()) return result();
+
+  for (const viewId of Object.keys(host.viewDocumentIds())) {
+    try {
+      const view = readView(host.viewDoc(viewId) as unknown as ViewRecordDoc | undefined, viewId);
+      if (view) admit(view.producer.by);
+    } catch {
+      // Keep other profile scopes available if this view is unreadable.
+    }
+  }
+  if (complete()) return result();
+
+  // A stored writer or actor claim alone is not evidence of a Page edit.
+  // Resolve only changes present in the loaded document, within the same
+  // bound used for change attribution. An unavailable history admits none.
+  if (host.handle && host.plain) {
+    try {
+      const history = changeHistory(pageDocument(host.handle.doc()), []);
+      if (history?.changes) {
+        const plain = host.plain;
+        const changes = history.changes;
+        // Resolve each distinct writer at most once, starting with the
+        // newest changes, and stop as soon as every requested reference is
+        // admitted. This avoids reading every historical writer for each
+        // profile lookup on a busy Page.
+        const candidates = new Map<string, (typeof changes)[number]>();
+        for (let index = changes.length - 1; index >= 0; index--) {
+          const change = changes[index];
+          const hosted = plain.hostActorPrefix && change.actor.startsWith(plain.hostActorPrefix);
+          const key = hosted ? `host:${change.author ?? ""}` : `sync:${change.actor}`;
+          if (!candidates.has(key)) candidates.set(key, change);
+        }
+        const distinct = [...candidates.values()];
+        for (let offset = 0; offset < distinct.length; offset += 16) {
+          const batch = distinct.slice(offset, offset + 16);
+          const writerOf = await resolveWriters(
+            {
+              storage: host.ctx.storage,
+              prefix: plain.hostActorPrefix,
+              claim: (actor) => plain.claim(actor),
+            },
+            batch,
+          );
+          for (const change of batch) admit(writerOf(change));
+          if (complete()) break;
+        }
+      }
+    } catch {
+      // History or its writer records are unavailable; retain other scopes.
+    }
+  }
+  return result();
 }
 
 export async function run(
@@ -717,7 +829,7 @@ export async function run(
     // stands for a minter, never a person accepting an invitation. An
     // index report still owed waits for the next request of another kind.
     if (
-      !["/api/sync", "/api/saved"].includes(url.pathname) &&
+      !["/api/sync", "/api/saved", "/internal/subject-profiles"].includes(url.pathname) &&
       !RENDER_HOST_PATHS.includes(url.pathname)
     ) {
       await host.repairIndex();
@@ -751,6 +863,13 @@ export async function run(
     if (unopened && !RECORD_ROUTES.includes(url.pathname)) throw unopened;
     if (!unqueued && host.metadata?.memberListing === 1 && host.hasTitleDrift())
       await host.withdrawListing();
+    if (url.pathname === "/internal/subject-profiles") {
+      if (request.method !== "POST" || identity.credentialKind !== "oidc")
+        throw new HttpError(403, "A signed-in browser session is required");
+      if (!loadedPageValue(host.policy, "access policy").account(identity).canRead)
+        throw new HttpError(403, "Document access denied");
+      return json(await admitSubjectProfiles(host, request));
+    }
     if (url.pathname === "/internal/comment-authors") {
       const { principals = [], agents = [] } = await pageArguments(request);
       if (
@@ -773,9 +892,7 @@ export async function run(
       }
       const authors: string[] = [];
       const agentAuthors: Array<{ principal: string; agent: string }> = [];
-      const needHumans =
-        wantedPrincipals.size > 0 &&
-        Boolean(host.env.PAGES_AUTHSU_URL || host.env.PAGES_KILO_APP_URL);
+      const needHumans = wantedPrincipals.size > 0;
       const needAgents = wantedAgents.size > 0;
       if (needHumans || needAgents) {
         await host.loadComments();
@@ -1134,11 +1251,12 @@ export async function run(
           throw new HttpError(400, "Invalid presence arguments");
         // Who is on the Page, resolved against it now. It names no revision
         // and writes nothing; read_page names the revision an edit uses.
-        return json(
-          host
-            .activityState()
-            .read(pageDocument(loadedPageValue(host.handle, "document handle").doc())),
-        );
+        const presence = host
+          .activityState()
+          .read(pageDocument(loadedPageValue(host.handle, "document handle").doc()));
+        const projected = await attachToolAuthorProfiles(presence, "read_page_presence", host.env.DB);
+        const bytes = new TextEncoder().encode(JSON.stringify(projected)).byteLength;
+        return json(bytes <= ACTIVITY_LIMITS.readBytes ? projected : presence);
       }
       if (
         body.operation === "read_page" &&
@@ -1167,6 +1285,7 @@ export async function run(
           sourcesDoc: host.sourcesView(),
           datasetSummary: (assetId) => host.datasetSummary(assetId),
           sourceText: (assetId, maxBytes) => host.sourceText(assetId, maxBytes),
+          profileDb: host.env.DB,
           views: host.viewReads(),
           revisions: host.revisionTable(),
           writers: (changes) =>
@@ -1214,9 +1333,8 @@ export async function run(
           // Browser edits can land while the revision is named. Capture the
           // targets on the revision the agent read; cursors carry them forward.
           const heads = result.heads;
-          const presenceIdentity = await withRegisteredAgentProfile(identity, host.env.DB);
           host.publishAgentPresence(
-            presenceIdentity,
+            identity,
             "read",
             (doc: A.Doc<import("../types/pages.d.ts").PageDoc>) =>
               readTargets(A.view(doc, heads), body.arguments ?? {}, result.body),
@@ -1236,13 +1354,12 @@ export async function run(
       if (body.operation === "report_comment_activity") {
         loadedPageValue(host.policy, "access policy").account(identity, "comment");
         const commentsDoc = host.commentsView();
-        const presenceIdentity = await withRegisteredAgentProfile(identity, host.env.DB);
         return json(
           host
             .activityState()
             .reportCommentActivity(
               commentsDoc ? commentsDocument(commentsDoc) : null,
-              presenceIdentity,
+              identity,
               body.arguments,
             ),
         );
@@ -1273,13 +1390,12 @@ export async function run(
         // The targets' revision resolves before the snapshot it is checked in.
         const heads =
           revision === undefined ? undefined : await headsFor(host.ctx.storage, PAGE_DOC, revision);
-        const presenceIdentity = await withRegisteredAgentProfile(identity, host.env.DB);
         return json(
           host
             .activityState()
             .report(
               pageDocument(loadedPageValue(host.handle, "document handle").doc()),
-              presenceIdentity,
+              identity,
               body.arguments,
               heads,
             ),
@@ -1342,6 +1458,7 @@ export async function run(
       const presence: {
         caret?: ReturnType<typeof writeTargets>;
         heads?: string[];
+        changeHashes?: string[];
         commentHeads?: string[];
       } = {};
 
@@ -1511,22 +1628,23 @@ export async function run(
         }),
         flush: () => host.flush(),
         onHeads: (heads) => (presence.heads = heads),
+        onChangeHashes: (hashes) => (presence.changeHashes = hashes),
       });
       host.cacheTitle();
-      loadedPageValue(host.handle, "document handle").broadcast({
+      if (presence.changeHashes?.length) loadedPageValue(host.handle, "document handle").broadcast({
         kind: "tool-edit",
         identity: {
           ...publicIdentity(identity),
           ...("agent" in identity && identity.agent && { agent: identity.agent }),
           ...("session" in identity && identity.session && { session: identity.session }),
         },
-        heads: presence.heads,
+        heads: presence.changeHashes,
+        change_hashes: true,
       });
       const caret = presence.caret;
       if (caret) {
-        const presenceIdentity = await withRegisteredAgentProfile(identity, host.env.DB);
         host.publishAgentPresence(
-          presenceIdentity,
+          identity,
           "write",
           () =>
             caret.map((target) =>

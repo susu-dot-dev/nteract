@@ -481,6 +481,7 @@ function shippedFiles(root = app) {
 }
 // Each entry says why the file names the provider and what would remove it.
 const NAMES_THE_PROVIDER = new Map([
+  ["identity-provider-id.ts", "the provider id enum"],
   ["identity-provider.ts", "the description itself"],
   [
     "auth-fixtures.mjs",

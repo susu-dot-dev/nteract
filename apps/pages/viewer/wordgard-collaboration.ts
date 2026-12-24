@@ -5,15 +5,14 @@ import { rangeHighlights } from "./range-highlights.ts";
 import { selectedEmbedLabel, selectionContext } from "../model/comments.ts";
 import { isBlankBlock } from "../model/richtext-format.ts";
 import { resolvePeerSelection } from "../model/presence.ts";
-import {
-  activityIdentity,
-  agentKey,
-  agentStateAt,
-  newestProgressFirst,
-  progressPassages,
-} from "./activity.ts";
+import { agentKey, agentStateAt, newestProgressFirst, progressPassages } from "./activity.ts";
 import { monotonicNow } from "./monotonic.ts";
 import { presenceColor } from "./presence-color.ts";
+import {
+  agentSubjectDisplayName,
+  subjectDisplayName,
+  type SubjectProfiles,
+} from "./comment-author-pictures.ts";
 
 export type WGDoc = import("wordgard/doc").Plot.Doc;
 export type ChangeSet = import("wordgard/doc").ChangeSet;
@@ -276,6 +275,7 @@ export function createWordgardCollaboration({
   getThreads = () => [],
   getTarget = () => null,
   getDraft = () => null,
+  getProfiles = () => null,
   // The replica's monotonic clock, which stamps its peers' `at`.
   now = () => replica.now?.() ?? monotonicNow(),
 }: {
@@ -290,6 +290,7 @@ export function createWordgardCollaboration({
     | null
     | undefined;
   getDraft?: () => { target?: CommentAnchor | null } | null | undefined;
+  getProfiles?: () => SubjectProfiles | null;
   now?: () => number;
 }) {
   const visiblePeers: Map<string, CachedPeerRecord> = new Map();
@@ -354,8 +355,8 @@ export function createWordgardCollaboration({
             from: Math.min(from, to),
             to: Math.max(from, to),
             caret: peer.value.backward ? from : to,
-            displayName: latest.displayName || "Collaborator",
-            color: presenceColor(latest.profile?.principal ?? session, latest.profile?.driver),
+            displayName: subjectDisplayName(getProfiles(), peer.profile?.principal),
+            color: presenceColor(peer.profile?.principal ?? session, peer.profile?.driver),
           };
         } catch {
           return null;
@@ -402,25 +403,18 @@ export function createWordgardCollaboration({
     }
     for (const agent of replica.agentPresence?.values() ?? []) {
       if (agent.until <= at) continue;
-      const identity = activityIdentity(agent);
       const message = messages.get(agentKey(agent))?.message ?? "";
       // The state on this clock: a published "active" record may have faded
       // since, with no new roster to say so. Opacity and the select beat
       // both follow it, so a target that attaches late never fills an idle
       // caret.
       const state = agentStateAt(agent, at);
+      const name = agentSubjectDisplayName(getProfiles(), agent.principal, agent.actor);
       const base = {
         session: `agent:${agent.agent_id}`,
-        // Verified actor: "Agent 019e2a · Kyle". Client-declared: "Kyle's Kilo · release agent".
-        displayName: identity.agentName
-          ? `${identity.agentName} · ${identity.name}`
-          : [`${identity.name}'s ${identity.driver}`, agent.agent].filter(Boolean).join(" · "),
+        displayName: name,
         tag: "agent",
-        title: identity.agentName
-          ? identity.label
-          : agent.agent
-            ? `${identity.label} (${agent.agent})`
-            : identity.label,
+        title: name,
         color: agent.actor
           ? presenceColor(agent.principal, agent.actor, undefined, agent.session)
           : presenceColor(agent.principal, agent.driver, agent.agent, agent.session),
@@ -590,7 +584,7 @@ export function createWordgardCollaboration({
       if (from === null || to === null) continue;
       add(from, to, {
         class: "agent-progress-passage",
-        title: `${activityIdentity(passage.progress).label}: ${passage.progress.message}`,
+        title: `${agentSubjectDisplayName(getProfiles(), passage.progress.principal, passage.progress.actor)}: ${passage.progress.message}`,
         "data-progress-id": passage.progress.progress_id,
         "data-progress-target": String(passage.index),
       });
@@ -653,6 +647,11 @@ export function createWordgardCollaboration({
             ? replica.actorIdentity?.(mark.actor)
             : null;
         const who = tool ?? person;
+        const name = tool
+          ? subjectDisplayName(getProfiles(), tool.principal, tool.actor ?? undefined)
+          : person
+            ? subjectDisplayName(getProfiles(), person.principal)
+            : null;
         const color = tool
           ? tool.actor
             ? presenceColor(tool.principal, tool.actor, undefined, tool.session)
@@ -665,11 +664,10 @@ export function createWordgardCollaboration({
           class: "remote-edit",
           // An unattested range never borrows a name: the host's actor would
           // name whichever agent edited last.
-          title: who
-            ? who.actor
-              ? `Edited by ${activityIdentity(who).agentName} · ${who.displayName || "Collaborator"}`
-              : `Edited by ${[who.displayName, who.driver, who.agent].filter(Boolean).join(" · ")}`
-            : "Edited by a collaborator",
+          title:
+            name && name !== "Collaborator" && name !== "Agent"
+              ? `Edited by ${name}`
+              : "Edited by a collaborator",
           ...(who?.principal && color ? { style: `--peer-color: ${color.background}` } : {}),
         };
         for (const [start, end] of unclaimed(from, to, claimed)) add(start, end, attributes);

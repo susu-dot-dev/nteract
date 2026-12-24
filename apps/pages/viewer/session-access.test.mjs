@@ -130,8 +130,8 @@ test("the recovery Markdown lists comments and replies the host never acknowledg
   const [body, unsent] = markdown.split("\n---\n");
   assert.match(body, /^# Unsynced local draft/);
   assert.match(unsent, /## Unsent comments/);
-  assert.match(unsent, /\*\*Writer\*\* · reply · .*\n\n> Reply typed offline/);
-  assert.match(unsent, /\*\*Writer\*\* · comment · .*\n\n> New thread typed offline/);
+  assert.match(unsent, /\*\*Collaborator\*\* · reply · .*\n\n> Reply typed offline/);
+  assert.match(unsent, /\*\*Collaborator\*\* · comment · .*\n\n> New thread typed offline/);
   assert.doesNotMatch(unsent, /Already on the server/, "acknowledged comments are not repeated");
   // Once the host acknowledges everything, the section disappears.
   session.savedCommentHeads = A.getHeads(comments);

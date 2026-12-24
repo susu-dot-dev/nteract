@@ -57,6 +57,7 @@ import { isTransientFailure, isUnansweredFailure, request } from "./request.ts";
 import { connectUrl, requestConnect } from "./early-session.ts";
 import { PAGE_RECONNECTING, SAVE_UNCONFIRMED } from "./alerts.ts";
 import { monotonicNow } from "./monotonic.ts";
+import { normalizeReadAgentId } from "../model/agent-id.ts";
 import { activitySnapshot, actorIdOf, agentDisplayName, presenceLabel } from "./activity.ts";
 import { COMMENT_ACTIVITY, validatePeerCommentTyping } from "../model/comment-activity.ts";
 import { Store } from "./store.ts";
@@ -202,7 +203,7 @@ function profileFields(value: unknown): value is ToolIdentity {
       plainObject(value.actor))
   );
 }
-type ToolHint = { heads: string[]; identity?: ToolIdentity };
+type ToolHint = { heads: string[]; identity?: ToolIdentity; changeHashes: boolean };
 type Authentication = Pick<
   import("./browser-session.ts").BrowserSessionValue,
   "identity" | "canWrite"
@@ -3654,6 +3655,7 @@ export class PageSession {
         this.toolHints.push({
           heads: message.heads,
           identity: profileFields(message.identity) ? message.identity : undefined,
+          changeHashes: message.change_hashes === true,
         });
         this.toolHints = this.toolHints.slice(-64);
         this.resolveToolHints();
@@ -3716,19 +3718,19 @@ export class PageSession {
     this.notify(this.presenceObservers);
   }
   resolveToolHints() {
+    let changed = false;
     this.toolHints = this.toolHints.filter((message) => {
       let pending = false;
       const actor =
         typeof message.identity?.actor === "string"
-          ? message.identity.actor || null
+          ? normalizeReadAgentId(message.identity.actor) ?? (message.identity.actor || null)
           : actorIdOf(message.identity);
-      const display = actor
-        ? `${agentDisplayName(actor)} · ${message.identity?.displayName || "Collaborator"}`
-        : [message.identity?.displayName, message.identity?.driver].filter(Boolean).join(" · ");
+      const display = actor ? agentDisplayName(actor) : "Collaborator";
       for (const head of message.heads) {
         try {
           const meta = A.inspectChange(present(this.doc, "Page document"), head);
           if (meta && display) {
+            if (!message.changeHashes) continue;
             this.actorNames.set(meta.actor, display);
             const who = {
               principal: message.identity?.principal,
@@ -3742,7 +3744,11 @@ export class PageSession {
                   ? message.identity.session
                   : null,
             };
-            this.changeIdentities.set(head, who);
+            const previous = this.changeIdentities.get(head);
+            if (JSON.stringify(previous) !== JSON.stringify(who)) {
+              this.changeIdentities.set(head, who);
+              changed = true;
+            }
             if (this.changeIdentities.size > 512)
               this.changeIdentities.delete(
                 present(this.changeIdentities.keys().next().value, "oldest identity"),
@@ -3754,6 +3760,7 @@ export class PageSession {
       }
       return pending;
     });
+    if (changed) this.notify(this.presenceObservers);
   }
   /** Start a receipt for the current heads. `edit` when a local edit moved
    * them; remote changes, reconnects and retries only sync. */

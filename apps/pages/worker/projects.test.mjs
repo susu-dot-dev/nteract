@@ -2308,7 +2308,7 @@ test("a shared parent's hidden children never show through pagination", async (t
     principal: w.member,
     account: {
       principal: w.member,
-      display_name: "Fixture Person",
+      display_name: null,
       email: "fixture@example.invalid",
     },
   });

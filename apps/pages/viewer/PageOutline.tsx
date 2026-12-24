@@ -12,9 +12,9 @@ import {
   type PageOutlineItem,
 } from "../model/page-outline.ts";
 import { anchorFragment, writeRoute } from "../shared/routes.ts";
-import { normalizeAgentAvatarPath } from "../shared/agent-avatars.ts";
 import { AgentIcon, AgentMark, agentIconFor, agentMarkFor, markHasTile } from "./AgentMark.tsx";
 import { ProfilePicture } from "./ProfilePicture.tsx";
+import type { SubjectProfiles } from "./comment-author-pictures.ts";
 import { anchorFromHash, headingElement } from "./heading-links.ts";
 import {
   usePageActivity,
@@ -48,10 +48,12 @@ export function outlineItemElement(
 
 function OutlinePresencePips({
   peers,
+  profiles,
   followingKey,
   onToggleFollow,
 }: {
   peers: readonly PresenceParticipant[];
+  profiles: SubjectProfiles | null;
   followingKey?: string | null;
   onToggleFollow?: (participant: PresenceParticipant) => void;
 }) {
@@ -61,7 +63,12 @@ function OutlinePresencePips({
     <span className="page-outline-pips">
       {peers.map((p) => {
         const isFollowing = followingKey === p.key;
-        const rawAvatar = p.kind === "agent" ? normalizeAgentAvatarPath(p.avatar) : null;
+        const rawAvatar =
+          p.kind === "agent"
+            ? p.avatar
+            : p.principal
+              ? profiles?.users[p.principal]?.pictureUrl
+              : null;
         const avatar = rawAvatar && !failedAvatars.has(rawAvatar) ? rawAvatar : null;
         const fallbackIcon = p.kind === "agent" ? agentIconFor(p.icon) : null;
         const fallbackMark =
@@ -85,7 +92,7 @@ function OutlinePresencePips({
             className={[
               "page-outline-pip",
               isAgent ? "is-agent" : "",
-              avatar ? "is-agent-avatar" : "",
+              avatar ? "has-avatar" : "",
               mark ? "has-mark" : "",
               mark && markHasTile(mark) ? "has-own-tile" : "",
               isFollowing ? "is-following" : "",
@@ -145,7 +152,7 @@ export function PageOutline({
     return session.observeChange(() => setDocTick((n) => n + 1));
   }, [session]);
 
-  const { participants } = usePageActivity(session, true);
+  const { participants, profiles } = usePageActivity(session, true);
 
   const items = useMemo(() => {
     void docTick;
@@ -329,6 +336,7 @@ export function PageOutline({
                 </a>
                 <OutlinePresencePips
                   peers={here}
+                  profiles={profiles}
                   followingKey={followingKey}
                   onToggleFollow={onToggleFollow}
                 />

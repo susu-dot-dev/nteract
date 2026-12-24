@@ -40,7 +40,7 @@ test("whoami returns only verified self-account data and credential capability",
     assert.deepEqual(await response.json(), {
       account: {
         principal: `user:anaconda-fixture:${fixture.subject}`,
-        display_name: "Fixture Person",
+        display_name: null,
         email: "fixture@example.invalid",
       },
       credential: { kind: "api-key", can_write: canWrite },
@@ -297,8 +297,8 @@ test("API-key invitation identity comes from provider whoami and configured name
   const projection = await response.json();
   assert.deepEqual(projection.identity, {
     principal: identity.principal,
-    displayName: identity.displayName,
-    driver: "ChatGPT",
+    displayName: "Collaborator",
+    driver: identity.driver,
   });
   for (const privateField of [
     "verifiedEmail",

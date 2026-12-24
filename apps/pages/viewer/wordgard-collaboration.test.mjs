@@ -63,6 +63,7 @@ function harness(doc) {
   const changeIdentities = new Map();
   const actorProfiles = new Map();
   const attestedChanges = new Map();
+  const profiles = { users: {}, agents: {} };
   const replica = {
     doc,
     peers: new Map(),
@@ -95,12 +96,14 @@ function harness(doc) {
     getCurrent: () => current(replica.doc),
     getThreads: () => projectComments(replica.doc),
     getTarget: () => target,
+    getProfiles: () => profiles,
     now: () => time,
   });
   return {
     changeIdentities,
     actorProfiles,
     attestedChanges,
+    profiles,
     replica,
     editor,
     collaboration,
@@ -224,18 +227,25 @@ test("presence holds a causal cursor while newer heads are pending, then follows
     value: { ...presence(h.replica.doc, at, at + 5), name: "Untrusted" },
     at: 1000,
     displayName: "Kyle Kelley · Browser",
+    profile: { principal: "user:kyle", driver: "Browser" },
   });
+  assert.equal(
+    h.collaboration.carets()[0].displayName,
+    "Collaborator",
+    "snapshot names are ignored",
+  );
+  h.profiles.users["user:kyle"] = { displayName: "Kyle", pictureUrl: null, removed: false };
   const first = h.collaboration.carets();
   assert.equal(first.length, 1);
   assert.equal(first[0].session, "peer");
-  assert.equal(first[0].displayName, "Kyle Kelley · Browser");
+  assert.equal(first[0].displayName, "Kyle");
   assert.equal(first[0].position, current(h.replica.doc).map.amToWg[at + 5]);
   assert.ok(
     entries(h.collaboration.ranges())[0].value.eq(
       Decoration.Range.wrapper("span", {
         attributes: {
           class: "peer-selection",
-          title: "Kyle Kelley · Browser",
+          title: "Kyle",
           style: `--peer-color: ${first[0].color.background}`,
         },
       }),
@@ -248,6 +258,7 @@ test("presence holds a causal cursor while newer heads are pending, then follows
     value: presence(remote, at + 4, at + 9),
     at: 1100,
     displayName: "Kyle Kelley · Browser",
+    profile: { principal: "user:kyle", driver: "Browser" },
   });
   assert.equal(
     h.collaboration.carets()[0].position,
@@ -455,7 +466,7 @@ test("agent progress decorates anchored Wordgard text without publishing a caret
       Decoration.Range.wrapper("span", {
         attributes: {
           class: "agent-progress-passage",
-          title: "ChatGPT on behalf of Kyle: Reviewing this passage",
+          title: "Agent: Reviewing this passage",
           "data-progress-id": "agent",
           "data-progress-target": "0",
         },
@@ -500,9 +511,9 @@ test("an agent write fills the changed text, then collapses to a labeled caret",
   const map = current(doc).map;
   let [caret] = h.collaboration.carets();
   assert.equal(caret.type, "caret");
-  assert.equal(caret.displayName, "Kyle Kelley's Kilo");
+  assert.equal(caret.displayName, "Agent");
   assert.equal(caret.tag, "agent");
-  assert.equal(caret.title, "Kilo on behalf of Kyle Kelley");
+  assert.equal(caret.title, "Agent");
   assert.equal(caret.position, map.amToWg[at + "Tuesday morning".length]);
   let fills = entries(h.collaboration.ranges()).filter((e) =>
     (e.value.elt.attrs[e.value.elt.attrs.indexOf("class") + 1] ?? "").includes("agent-selection"),
@@ -613,7 +624,7 @@ test("reading shows a margin bar per passage, fills search hits, and labels once
   assert.deepEqual(
     bars.map((bar) => [bar.type, bar.label]),
     [
-      ["bar", "Kyle Kelley's Kilo is reading"],
+      ["bar", "Agent is reading"],
       ["bar", ""],
     ],
   );
@@ -645,8 +656,8 @@ test("a session label follows the account and harness", () => {
     ["a", agent(doc, [{ kind: "block", block_id: "first" }], { agent: "release agent" })],
   ]);
   const [dot] = h.collaboration.carets();
-  assert.equal(dot.displayName, "Kyle Kelley's Kilo · release agent");
-  assert.equal(dot.title, "Kilo on behalf of Kyle Kelley (release agent)");
+  assert.equal(dot.displayName, "Agent");
+  assert.equal(dot.title, "Agent");
 });
 
 test("an agent's newest progress message rides on its caret", () => {
@@ -677,7 +688,7 @@ test("an agent's newest progress message rides on its caret", () => {
   ]);
   const [dot] = h.collaboration.carets();
   assert.equal(dot.message, "Fixing the table");
-  assert.equal(dot.title, "Kilo on behalf of Kyle Kelley (release agent): Fixing the table");
+  assert.equal(dot.title, "Agent: Fixing the table");
   h.replica.agentProgress = new Map();
   assert.equal(h.collaboration.carets()[0].message, "");
 });
@@ -728,13 +739,34 @@ test("the edit underline takes the editor's caret color only from a host-atteste
     displayName: "Kyle Kelley",
     driver: "Kilo",
     agent: "rich text",
+    actor: "old-agent-id",
   });
+  assert.equal(
+    marks(h)[0].title,
+    "Edited by a collaborator",
+    "snapshot names do not name tool edits",
+  );
+  h.profiles.users["user:kyle"] = { displayName: "Kyle", pictureUrl: null, removed: false };
+  assert.equal(marks(h)[0].title, "Edited by Agent · Kyle");
+  h.profiles.agents["agent:authsu:old-agent-id"] = {
+    displayName: "Editor",
+    pictureUrl: null,
+    removed: false,
+  };
   const [mark] = marks(h);
   assert.equal(
     mark.style,
-    `--peer-color: ${presenceColor("user:kyle", "Kilo", "rich text").background}`,
+    `--peer-color: ${presenceColor("user:kyle", "old-agent-id", undefined, undefined).background}`,
   );
-  assert.equal(mark.title, "Edited by Kyle Kelley · Kilo · rich text");
+  assert.equal(mark.title, "Edited by Editor · Kyle");
+});
+
+test("a tool edit without an agent actor uses the person's profile", () => {
+  const h = harness(fixture("Hello world"));
+  const [hash] = batch(h, [["a1".repeat(16), (d, path) => A.splice(d, path, 0, 0, "new ")]]);
+  h.changeIdentities.set(hash, { principal: "user:person", driver: "API" });
+  h.profiles.users["user:person"] = { displayName: "Person", pictureUrl: null, removed: false };
+  assert.equal(marks(h)[0].title, "Edited by Person");
 });
 
 test("a person's edit is named only for a change hash the host attested to its actor", async () => {
@@ -752,11 +784,13 @@ test("a person's edit is named only for a change hash the host attested to its a
   h.attestedChanges.set(hash, "d2".repeat(16));
   assert.deepEqual(seen(), neutral, "a hash attested to another actor: neutral");
   h.attestedChanges.set(hash, actor);
+  assert.equal(seen()[0].title, "Edited by a collaborator", "actor snapshot names are ignored");
+  h.profiles.users["user:ana"] = { displayName: "Ana", pictureUrl: null, removed: false };
   // The same key as the caret: presenceColor(principal, driver).
   assert.deepEqual(seen(), [
     {
       style: `--peer-color: ${presenceColor("user:ana", "Browser").background}`,
-      title: "Edited by Ana · Browser",
+      title: "Edited by Ana",
     },
   ]);
   // A retraction removes the profile and the actor's hashes.
@@ -777,6 +811,7 @@ test("typing into text that just arrived takes those characters out of the earli
   const [typed] = batch(h, [[actor, (d, path) => A.splice(d, path, at, 0, " still here")]]);
   h.actorProfiles.set(actor, { principal: "user:ana", displayName: "Ana", driver: "Browser" });
   h.attestedChanges.set(typed, actor);
+  h.profiles.users["user:ana"] = { displayName: "Ana", pictureUrl: null, removed: false };
   const found = marks(h);
   // Editor positions equal Automerge text offsets in the first paragraph.
   const text = h.replica.doc.blocks.first.richText;
@@ -792,7 +827,7 @@ test("typing into text that just arrived takes those characters out of the earli
       {
         ...insertion,
         style: `--peer-color: ${presenceColor("user:ana", "Browser").background}`,
-        title: "Edited by Ana · Browser",
+        title: "Edited by Ana",
       },
     ],
   );

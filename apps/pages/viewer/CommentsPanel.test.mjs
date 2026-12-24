@@ -1170,7 +1170,7 @@ test("thread view renders typing/thinking/stale activity and emits browser typin
         principal: "user:kyle",
         displayName: "Kyle",
         driver: "Chalkie",
-        actor: "agent:chalkie",
+        actor: "agent:authsu:chalkie",
         agent: null,
         session: null,
         state: "computing",
@@ -1196,7 +1196,7 @@ test("thread view renders typing/thinking/stale activity and emits browser typin
 
   await f.open("next");
   const lines = [...f.view().querySelectorAll(".thread-activity-line")].map((el) => el.textContent);
-  assert.deepEqual(lines, ["Agent agent: — querying RPTTF schedule", "Alice is typing…"]);
+  assert.deepEqual(lines, ["Agent — querying RPTTF schedule", "Collaborator is typing…"]);
 
   // Typing in the reply composer emits thread_id; cancelling clears with null.
   await f.click(f.view().querySelector(".thread-reply-button"));

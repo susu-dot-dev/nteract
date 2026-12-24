@@ -426,7 +426,7 @@
   border-radius: 30%;
 }
 
-.page-outline-pip.is-agent-avatar {
+.page-outline-pip.has-avatar {
   background: var(--card);
   padding: 0;
   overflow: hidden;

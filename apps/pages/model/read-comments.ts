@@ -3,6 +3,7 @@ import { commentBodyProjection } from "./comment-content.ts";
 import { addressIndex, nodeAddressAt, nodeAt, resolveAddressFor } from "./addresses.ts";
 import { blockReads, type BlockReads } from "./block-reads.ts";
 import { normalizeIconName } from "./icon-catalog.ts";
+import { actorOf, normalizedActor } from "./author.ts";
 
 export type PageAutomergeDoc = import("@automerge/automerge/slim").Doc<
   import("../types/pages.d.ts").PageDoc
@@ -106,8 +107,8 @@ const strings = (value: unknown, keys: readonly string[]): Record<string, string
  * `{ actor: { id } }`, or nothing. The host set it from the verified
  * credential. */
 function actorLabel(actor: unknown): { actor?: { id: string } } {
-  const id = actor && typeof actor === "object" ? (actor as Record<string, unknown>).id : undefined;
-  return typeof id === "string" && id ? { actor: { id } } : {};
+  const raw = actorOf(actor);
+  return raw ? { actor: normalizedActor(raw) } : {};
 }
 
 /**

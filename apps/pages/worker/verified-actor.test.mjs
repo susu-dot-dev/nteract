@@ -29,9 +29,9 @@ test("authorOf prefers verified actor over client-asserted agent, and keeps agen
   );
   assert.deepEqual(verified, {
     principal: "user:authsu:ada",
-    displayName: "Ada",
+    displayName: "",
     driver: "Agent",
-    actor: { id: "agent-019e2a99" },
+    actor: { id: "agent:authsu:agent-019e2a99" },
   });
   assert.equal("agent" in verified, false);
 
@@ -45,7 +45,7 @@ test("authorOf prefers verified actor over client-asserted agent, and keeps agen
   );
   assert.deepEqual(asserted, {
     principal: "user:kilo:ada",
-    displayName: "Ada",
+    displayName: "",
     driver: "Kilo",
     agent: { name: "release agent", model: "claude-opus" },
   });
@@ -96,9 +96,9 @@ test("synced comment changes cannot carry author.actor, while host comments stor
   assert.equal(threads.length, 1);
   assert.deepEqual(threads[0].messages[0].author, {
     principal: "user:authsu:ada",
-    displayName: "Ada",
+    displayName: "",
     driver: "Agent",
-    actor: { id: "019e2a999999" },
+    actor: { id: "agent:authsu:019e2a999999" },
   });
 
   // A peer attempting to sync a comment carrying author.actor is refused.
@@ -156,7 +156,10 @@ test("sources-doc validates and preserves both actor and agent writers", () => {
       { mediaTypes, by: byActor, at: "2026-12-08T00:00:00.000Z" },
     );
   });
-  assert.deepEqual(readSource(doc, "s1")?.producer.by, byActor);
+  assert.deepEqual(readSource(doc, "s1")?.producer.by, {
+    ...byActor,
+    actor: { id: "agent:authsu:019e2a999999" },
+  });
 
   const byAgent = {
     principal: "user:kilo:ada",
@@ -240,7 +243,7 @@ test("PageActivity separates verified actors by actor.id and rejects malformed a
   assert.notEqual(keys[0], keys[1]);
 });
 
-test("viewer attribution and activity display verified actors as Agent <prefix> and keep client labels as fallback", () => {
+test("viewer attribution uses profile names and never promotes client agent labels", () => {
   const verifiedAuthor = {
     principal: "user:authsu:ada",
     displayName: "Ada Lovelace",
@@ -252,15 +255,24 @@ test("viewer attribution and activity display verified actors as Agent <prefix> 
     actorKey(verifiedAuthor),
     actorKey({ ...verifiedAuthor, actor: { id: "019e2b000000" } }),
   );
-  const attr = attribution(verifiedAuthor);
+  const profiles = {
+    users: {
+      "user:authsu:ada": { displayName: "Ada Lovelace", pictureUrl: null, removed: false },
+      "user:kilo:ada": { displayName: "Ada Lovelace", pictureUrl: null, removed: false },
+    },
+    agents: {
+      "agent:authsu:019e2a999999": { displayName: "Reviewer", pictureUrl: null, removed: false },
+    },
+  };
+  const attr = attribution(verifiedAuthor, profiles);
   assert.equal(attr.agent, true);
-  assert.equal(attr.name, "Agent 019e2a");
-  assert.equal(attr.label, "Agent 019e2a on behalf of Ada Lovelace");
-  assert.equal(bylineText(verifiedAuthor), "Agent 019e2a for Ada");
+  assert.equal(attr.name, "Reviewer");
+  assert.equal(attr.label, "Reviewer on behalf of Ada Lovelace");
+  assert.equal(bylineText(verifiedAuthor), "Agent for Collaborator");
 
   assert.equal(
     presenceLabel({ displayName: "Ada Lovelace", driver: "Agent", actor: { id: "019e2a999999" } }),
-    "Agent 019e2a · Ada Lovelace",
+    "Agent · Collaborator",
   );
   assert.equal(
     activityIdentity({
@@ -268,20 +280,20 @@ test("viewer attribution and activity display verified actors as Agent <prefix> 
       driver: "Agent",
       actor: { id: "019e2a999999" },
     }).label,
-    "Agent 019e2a on behalf of Ada Lovelace",
+    "Agent on behalf of Collaborator",
   );
 
-  // Fallback without verified actor preserves existing client-provenance display.
+  // A client label is metadata, not a verified profile identifier.
   const kiloAuthor = {
     principal: "user:kilo:ada",
     displayName: "Ada Lovelace",
     driver: "Kilo",
     agent: { name: "Reviewer", model: "claude-opus" },
   };
-  const kiloAttr = attribution(kiloAuthor);
+  const kiloAttr = attribution(kiloAuthor, profiles);
   assert.equal(kiloAttr.agent, true);
-  assert.equal(kiloAttr.name, "Reviewer");
-  assert.equal(kiloAttr.via, "Kilo");
+  assert.equal(kiloAttr.name, "Agent");
+  assert.equal(kiloAttr.via, null);
   assert.equal(kiloAttr.model, "claude-opus");
-  assert.equal(bylineText(kiloAuthor), "Reviewer via Kilo for Ada");
+  assert.equal(bylineText(kiloAuthor), "Agent for Collaborator");
 });

@@ -472,7 +472,13 @@ test("list_page_comments without a Page is the agent's queue: open threads a per
     "url",
   ]);
   assert.equal(row.url, `https://pages.invalid/p/${pageId}/Plan?thread=asked`);
-  assert.deepEqual(Object.keys(queue.body).sort(), ["cursor", "next_before", "partial", "threads"]);
+  assert.deepEqual(Object.keys(queue.body).sort(), [
+    "cursor",
+    "next_before",
+    "partial",
+    "profiles",
+    "threads",
+  ]);
   // The read keeps no marks: the person's own inbox is as it was.
   assert.deepEqual(ids(await list("owner")), unread);
   assert.equal(unread.includes("asked"), true);

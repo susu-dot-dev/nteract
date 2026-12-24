@@ -2,6 +2,8 @@ import katex from "katex";
 import type { MermaidEquation } from "@nteract/mermaid-renderer";
 import { KATEX_STRICT, prepareDisplayTex } from "../model/math-display.ts";
 
+export { katex };
+
 // Pele measures in CSS pixels. Measure the same native MathML node we display.
 export function diagramMath(tex: string, size: number, document: Document): MermaidEquation | null {
   const probe = document.createElement("span");

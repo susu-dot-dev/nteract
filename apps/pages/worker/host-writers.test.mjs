@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as A from "@automerge/automerge";
 import { cbor } from "../shared/cbor.ts";
-import { WRITER_LIMITS } from "../model/author.ts";
+import { WRITER_LIMITS, boundedWriter } from "../model/author.ts";
 import { MemoryByteStore } from "../sync/doc-store.ts";
 import { SyncHost } from "../sync/host.ts";
 import {
@@ -37,13 +37,13 @@ class Storage {
 test("a writer record is the authorOf shape, and its id follows its content, not its key order", async () => {
   assert.deepEqual(hostWriter(identity, { name: "Rel", model: "m-1" }), {
     principal: identity.principal,
-    displayName: "Writer",
+    displayName: "",
     driver: "Kilo",
     agent: { name: "Rel", model: "m-1" },
   });
   assert.deepEqual(hostWriter(identity), {
     principal: identity.principal,
-    displayName: "Writer",
+    displayName: "",
     driver: "Kilo",
   });
   const id = await writerId(hostWriter(identity, { name: "Rel", model: "m-1" }));
@@ -61,7 +61,7 @@ test("a writer record is the authorOf shape, and its id follows its content, not
 test("an oversized display name is cut to WRITER_LIMITS before it is hashed or stored", async () => {
   // 199 units then a surrogate pair: the cut never keeps half of it.
   const long = { ...identity, displayName: "n".repeat(199) + "😀" + "x".repeat(5000) };
-  const writer = hostWriter(long, { name: "Rel" });
+  const writer = boundedWriter({ ...long, agent: { name: "Rel" } });
   assert.equal(writer.displayName, "n".repeat(199));
   const storage = new Storage();
   const first = await recordWriter(storage, writer);
@@ -69,11 +69,11 @@ test("an oversized display name is cut to WRITER_LIMITS before it is hashed or s
   const stored = cbor.decode(new Uint8Array(storage.values.get(WRITER_PREFIX + first.id)));
   assert.ok(stored.displayName.length <= WRITER_LIMITS.displayName);
   // The same caller, however long its name, maps to one id.
-  const again = await recordWriter(storage, hostWriter(long, { name: "Rel" }));
+  const again = await recordWriter(storage, boundedWriter({ ...long, agent: { name: "Rel" } }));
   assert.deepEqual(again, { id: first.id, writes: {} });
   assert.equal(
     await writerId(
-      hostWriter({ ...long, displayName: long.displayName + "more" }, { name: "Rel" }),
+      boundedWriter({ ...long, displayName: long.displayName + "more", agent: { name: "Rel" } }),
     ),
     first.id,
   );
@@ -92,6 +92,25 @@ test("a writer is recorded once; a different record under its id is refused", as
     [WRITER_PREFIX + first.id]: new Uint8Array(cbor.encode(hostWriter(identity))),
   });
   await assert.rejects(recordWriter(storage, writer), { code: "writer_conflict" });
+});
+
+test("decoded host writer actors are normalized without changing stored CBOR or its identity", async () => {
+  const storage = new Storage();
+  const raw = { principal: "u", displayName: "Old", driver: "Agent", actor: { id: "legacy" } };
+  const { id, writes } = await recordWriter(storage, raw);
+  await storage.put(writes);
+  const before = storage.values.get(WRITER_PREFIX + id);
+  const change = { actor: prefix + "a", author: id };
+  const lookup = await resolveWriters({ storage, prefix }, [change]);
+  assert.deepEqual(lookup(change), { ...raw, actor: { id: "agent:authsu:legacy" }, via: "tool" });
+  assert.deepEqual(storage.values.get(WRITER_PREFIX + id), before);
+  assert.deepEqual(await recordWriter(storage, raw), { id, writes: {} });
+  const invalid = { ...raw, actor: { id: "agent:unknown:x" } };
+  const recorded = await recordWriter(storage, invalid);
+  await storage.put(recorded.writes);
+  const invalidChange = { actor: prefix + "b", author: recorded.id };
+  const read = await resolveWriters({ storage, prefix }, [invalidChange]);
+  assert.equal(read(invalidChange).actor.id, "agent:unknown:x");
 });
 
 test("resolveWriters believes an author only under the host prefix, and reads each writer once", async () => {

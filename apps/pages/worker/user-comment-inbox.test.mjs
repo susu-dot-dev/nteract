@@ -189,6 +189,20 @@ test("rows order by arrival, and a row moves only when its newest message change
   assert.deepEqual(ids({ before: first.threads.at(-1).activity_seq }), ["new"]);
 });
 
+test("reprojecting a verified actor preserves the read mark and arrival order", (t) => {
+  const { storage, apply, list } = inbox(t);
+  apply(push(PAGE, 1, [thread("a", "m1", person(OTHER))]));
+  markInboxRead(storage, { pageId: PAGE, marks: [{ thread_id: "a", message_id: "m1" }] });
+  const before = list({ view: "open" }).threads[0];
+  const verified = { ...person(OTHER), actor: { id: "legacy-agent" } };
+  apply(push(PAGE, 2, [thread("a", "m1", verified)]));
+  const after = list({ view: "open" }).threads[0];
+  assert.equal(after.activity_seq, before.activity_seq);
+  assert.equal(after.unread, false);
+  assert.deepEqual(after.last.author.actor, { id: "agent:authsu:legacy-agent" });
+  assert.deepEqual(after.actors[0].actor, { id: "agent:authsu:legacy-agent" });
+});
+
 test("views filter by status, and agents see open threads a person spoke last in", (t) => {
   const { apply, ids } = inbox(t);
   apply(

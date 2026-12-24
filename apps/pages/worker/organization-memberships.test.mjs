@@ -905,13 +905,18 @@ test("only the browser session reads the account menu: a bearer credential gets 
   for (const account of [member, personal]) {
     const cookie = await browserSignIn(env, kilo, account);
     const browser = await authenticate(request("/api/auth/session", { cookie }), env);
-    const shown = await browserAccountMenu(request("/", { cookie }), env, browser);
+    const shown = await browserAccountMenu(request("/", { cookie }), env, browser, null);
     assert.ok(shown.accountMenu.organizations || shown.accountMenu.email);
     // The same person's identity under any other credential, beside the same
     // cookie: the menu answers the credential kind, not the principal.
     for (const credentialKind of ["oauth", "kilo-token", "api-key"])
       assert.deepEqual(
-        await browserAccountMenu(request("/", { cookie }), env, { ...browser, credentialKind }),
+        await browserAccountMenu(
+          request("/", { cookie }),
+          env,
+          { ...browser, credentialKind },
+          null,
+        ),
         {},
       );
     // Tokens scoped to the agent routes are refused before the session answer.

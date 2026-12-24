@@ -3,6 +3,7 @@ import { Notice } from "@/components/ui/notice";
 import { EmptyStateArt } from "./EmptyStateArt.tsx";
 import { editorErrorMessage } from "./error-message.ts";
 import {
+  useContext,
   useEffect,
   useLayoutEffect,
   useReducer,
@@ -10,6 +11,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { SubjectProfilesContext } from "./ProfilePicture.tsx";
 import {
   Check,
   ChevronDown,
@@ -1349,6 +1351,7 @@ function ThreadView({
 }) {
   const messages = thread.messages.filter((message) => !message.deletedAt);
   const [first, ...replies] = messages;
+  const profiles = useContext(SubjectProfilesContext);
   const { title } = threadTitle(first?.body);
   const canReply = session.canComment && thread.state === "open";
   // A typed reply that can't be sent (edits paused, access lost, or the
@@ -1378,7 +1381,7 @@ function ThreadView({
     });
     return () => cancelAnimationFrame(frame);
   }, [replying, replyRequest]);
-  const activityLines = threadActivityLines(session, thread.id);
+  const activityLines = threadActivityLines(session, thread.id, undefined, profiles);
   return (
     <div className="thread-view" data-thread-id={thread.id} tabIndex={-1}>
       <div className="thread-view-scroll">
@@ -1545,7 +1548,7 @@ function ThreadView({
               <span>
                 {hasDraft(value)
                   ? "Continue reply"
-                  : `Reply to ${attribution(messages.at(-1)?.author).name}…`}
+                  : `Reply to ${attribution(messages.at(-1)?.author, profiles).name}…`}
               </span>
               <kbd aria-hidden="true">R</kbd>
             </button>

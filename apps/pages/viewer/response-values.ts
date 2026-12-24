@@ -58,3 +58,36 @@ function isSharingAccess(value: unknown): value is SharingAccessValue {
   );
 }
 export const sharingAccessResponse = checked(isSharingAccess);
+
+export type SubjectProfile = {
+  displayName: string | null;
+  pictureUrl: string | null;
+  removed: boolean;
+};
+export type SubjectProfiles = {
+  users: Record<string, SubjectProfile>;
+  agents: Record<string, SubjectProfile>;
+};
+
+export function readProfiles(value: unknown): SubjectProfiles {
+  const users: Record<string, SubjectProfile> = Object.create(null);
+  const agents: Record<string, SubjectProfile> = Object.create(null);
+  if (!isResponseObject(value)) return { users, agents };
+  for (const [source, target] of [
+    [value.users, users],
+    [value.agents, agents],
+  ] as const) {
+    if (!isResponseObject(source)) continue;
+    for (const [key, profile] of Object.entries(source)) {
+      if (!isResponseObject(profile) || typeof profile.removed !== "boolean") continue;
+      if (!(profile.displayName === null || typeof profile.displayName === "string")) continue;
+      if (!(profile.pictureUrl === null || typeof profile.pictureUrl === "string")) continue;
+      target[key] = {
+        displayName: profile.displayName,
+        pictureUrl: profile.pictureUrl,
+        removed: profile.removed,
+      };
+    }
+  }
+  return { users, agents };
+}

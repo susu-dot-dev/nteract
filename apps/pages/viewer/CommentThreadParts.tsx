@@ -2,6 +2,8 @@
 // anchor chip, a message body and runs of replies. Display only.
 import { ListChecks, Table, Text, Unlink } from "lucide-react";
 import { CommentContent } from "./CommentRichText.tsx";
+import { useContext } from "react";
+import { SubjectProfilesContext } from "./ProfilePicture.tsx";
 import { Avatar, useNow } from "./CommentAvatar.tsx";
 import {
   attribution,
@@ -36,7 +38,8 @@ export { Avatar, useNow };
  * tooltip. Agent and model are client assertions, drawn as text.
  */
 export function MessageAuthor({ message, now }: { message: ThreadMessage; now?: number }) {
-  const who = attribution(message.author);
+  const profiles = useContext(SubjectProfilesContext);
+  const who = attribution(message.author, profiles);
   const byline = bylineParts(who);
   const time = message.createdAt ? fullTime(message.createdAt) : "";
   const title = [time ? `${who.label} · ${time}` : who.label, modelNote(who)]

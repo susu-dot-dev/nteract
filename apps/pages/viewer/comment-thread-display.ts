@@ -7,6 +7,7 @@ import { orderedBlockIds } from "../model/order.ts";
 import { markerParents } from "../model/richtext-format.ts";
 import { actorIdOf, agentDisplayName } from "./agent-identity.ts";
 import { presenceColor } from "./presence-color.ts";
+import type { SubjectProfiles } from "./comment-author-pictures.ts";
 
 export type CommentAuthor =
   | {
@@ -124,6 +125,8 @@ export function threadTitle(markdown: unknown): { title: string; lead: boolean }
 }
 
 const firstName = (name: string) => name.split(/\s+/)[0] || name;
+const label = (value: unknown): string | null =>
+  typeof value === "string" && value.trim() ? value.trim() : null;
 
 export function initials(name: unknown): string {
   const words = String(name ?? "")
@@ -135,34 +138,25 @@ export function initials(name: unknown): string {
   return (words[0][0] + words[words.length - 1][0]).toUpperCase();
 }
 
-/**
- * A label the client asserted, as text for display, or null. Stored labels
- * are untrusted: only a non-empty string survives, and callers render it as
- * text, never as HTML or a link.
- */
-const label = (value: unknown): string | null =>
-  typeof value === "string" && value.trim() ? value.trim() : null;
-
-/**
- * Who wrote a message. A person writes from the Browser; any other driver is
- * an agent acting for the principal it signed in as. The color matches that
- * participant's live caret.
- *
- * When the agent said its own name (`author.agent.name`), that name leads and
- * the driver follows as `via`, unless the two are the same name: "Kilo via
- * Kilo" says nothing twice. The model is shown as reported by the client.
- */
-export function attribution(author: CommentAuthor): CommentAttribution {
-  const person = author?.displayName?.trim() || "Collaborator";
+/** Render host-accepted identities using only the reader's profile response. */
+export function attribution(
+  author: CommentAuthor,
+  profiles?: SubjectProfiles | null,
+): CommentAttribution {
+  const person =
+    (author?.principal && profiles?.users[author.principal]?.displayName?.trim()) || "Collaborator";
   const actor = actorIdOf(author);
   const driver = actor ? "" : author?.driver?.trim() || "";
   const agent = Boolean(actor) || isAgentAuthor(author);
-  const agentName = actor ? agentDisplayName(actor) : agent ? label(author?.agent?.name) : null;
+  const agentName = actor
+    ? profiles?.agents[actor]?.displayName?.trim() || agentDisplayName(actor)
+    : agent
+      ? "Agent"
+      : null;
   const model = actor || !agent ? null : label(author?.agent?.model);
-  const icon = actor || !agent ? null : label(author?.agent?.icon);
-  const name = agentName ?? (agent ? driver : person);
-  const via =
-    !actor && agentName && agentName.toLowerCase() !== driver.toLowerCase() ? driver : null;
+  const icon = null;
+  const name = agentName ?? person;
+  const via = null;
   const { background, foreground } = presenceColor(author?.principal, actor ?? driver);
   return {
     agent,
@@ -179,7 +173,7 @@ export function attribution(author: CommentAuthor): CommentAttribution {
     foreground,
     key: actor
       ? `${author?.principal ?? ""}/${actor}`
-      : `${author?.principal ?? ""}/${driver.toLowerCase()}/${agent ? "" : person}${agentName ? `/${agentName}` : ""}`,
+      : `${author?.principal ?? ""}/${driver.toLowerCase()}/${agent ? "" : person}${agent && label(author?.agent?.name) ? `/${label(author?.agent?.name)}` : ""}`,
   };
 }
 

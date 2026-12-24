@@ -12,6 +12,7 @@ import { readView, viewSummary } from "../model/view-doc.ts";
 import { validViewId, viewType } from "../shared/views.ts";
 import { presenceFor } from "./read-presence.ts";
 import { fitActiveNodes } from "./active-nodes.ts";
+import { attachToolAuthorProfiles } from "./tool-author-display.ts";
 
 export type PageDoc = import("../types/pages.d.ts").PageDoc;
 export type SourcesDoc = import("../types/pages.d.ts").SourcesDoc;
@@ -56,6 +57,7 @@ export type ReadToolOptions = {
   views?: ViewReads | null;
   datasetSummary?: (assetId: string) => Promise<DatasetSummary | null>;
   sourceText?: (assetId: string, maxBytes: number) => Promise<SourceText | null>;
+  profileDb?: import("../types/pages.d.ts").PagesD1Database;
 };
 
 export const DEFAULT_READ_BYTES = 128 * 1024;
@@ -354,6 +356,7 @@ export async function readTool(
     viewSnapshot,
     datasetSummary,
     sourceText,
+    profileDb,
   }: ReadToolOptions = {} as ReadToolOptions,
 ): Promise<{ status: number; body: Record<string, unknown>; heads: string[] }> {
   // Capture every owner before the first await. These versions are a read
@@ -542,6 +545,7 @@ export async function readTool(
     ...common,
     ...(operation === "read_page" && status === 200 && activeNodes),
   };
+  if (status === 200) body = await attachToolAuthorProfiles(body, operation, profileDb);
   if (legacy) return { status, body, heads };
   // Reserve room for the public URL added by the MCP transport.
 

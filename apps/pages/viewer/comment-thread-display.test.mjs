@@ -59,16 +59,29 @@ test("plain text drops Markdown syntax but keeps words", () => {
 });
 
 test("people and agents read differently, with the full form kept for tooltips", () => {
-  const person = attribution({ principal: "a:1", displayName: "Ada Lovelace", driver: "Browser" });
+  const profiles = {
+    users: {
+      "a:1": { displayName: "Ada Lovelace", pictureUrl: null, removed: false },
+      "a:2": { displayName: "Kyle Kelley", pictureUrl: null, removed: false },
+    },
+    agents: {},
+  };
+  const person = attribution(
+    { principal: "a:1", displayName: "Old snapshot", driver: "Browser" },
+    profiles,
+  );
   assert.equal(person.agent, false);
   assert.equal(person.name, "Ada Lovelace");
   assert.equal(person.label, "Ada Lovelace");
   assert.equal(person.initials, "AL");
   assert.match(person.color, /^#/);
-  const agent = attribution({ principal: "a:2", displayName: "Kyle Kelley", driver: "Kilo" });
+  const agent = attribution(
+    { principal: "a:2", displayName: "Old snapshot", driver: "Kilo" },
+    profiles,
+  );
   assert.deepEqual(
     [agent.agent, agent.name, agent.onBehalfOf, agent.label, agent.personInitials],
-    [true, "Kilo", "Kyle", "Kilo on behalf of Kyle Kelley", "KK"],
+    [true, "Agent", "Kyle", "Agent on behalf of Kyle Kelley", "KK"],
   );
   assert.equal(attribution(undefined).name, "Collaborator");
   assert.equal(initials("claude-code"), "CC");
@@ -242,64 +255,43 @@ test("replyAuthors lists distinct repliers, newest first", async () => {
   );
 });
 
-test("an agent's own name leads the byline, with the harness after via", () => {
-  const base = { principal: "a:2", displayName: "Kyle Kelley", driver: "Kilo" };
-  assert.equal(bylineText(base), "Kilo for Kyle");
+test("only current profile tables supply author names", () => {
+  const author = {
+    principal: "a:2",
+    displayName: "Stale",
+    driver: "Kilo",
+    actor: { id: "old-id" },
+    agent: { name: "Spoof", model: "gpt-5" },
+  };
+  const profiles = {
+    users: { "a:2": { displayName: "Kyle Kelley", pictureUrl: null, removed: false } },
+    agents: {
+      "agent:authsu:old-id": { displayName: "Reviewer", pictureUrl: null, removed: false },
+    },
+  };
+  const who = attribution(author, profiles);
+  assert.equal(who.label, "Reviewer on behalf of Kyle Kelley");
+  assert.equal(modelLabel(who), null);
+  assert.equal(modelNote(who), null);
+  assert.equal(bylineText(author), "Agent for Collaborator");
+});
+
+test("client-reported model remains metadata, not an agent profile name", () => {
+  const base = { principal: "a:2", displayName: "Old", driver: "Kilo" };
+  const named = attribution({ ...base, agent: { name: "Untrusted", model: "gpt-5" } });
+  assert.equal(named.name, "Agent");
+  assert.equal(modelLabel(named), "gpt-5");
+  assert.equal(modelNote(named), "Model reported by the client: gpt-5");
+  assert.equal(modelLabel(attribution(base)), null);
   assert.equal(
-    bylineText({ ...base, agent: { name: "release agent" } }),
-    "release agent via Kilo for Kyle",
+    modelLabel(attribution({ ...base, driver: "Browser", agent: { model: "m" } })),
+    null,
   );
-  const both = attribution({ ...base, agent: { name: "release agent", model: "gpt-5" } });
-  assert.equal(
-    bylineText({ ...base, agent: { name: "release agent", model: "gpt-5" } }),
-    "release agent via Kilo for Kyle",
-  );
-  assert.equal(both.label, "release agent via Kilo on behalf of Kyle Kelley");
-  assert.equal(modelNote(both), "Model reported by the client: gpt-5");
-  assert.equal(modelNote(attribution(base)), null);
-  // A model alone changes only the tooltip.
-  const modelOnly = { ...base, agent: { model: "gpt-5" } };
-  assert.equal(bylineText(modelOnly), "Kilo for Kyle");
-  assert.equal(modelNote(attribution(modelOnly)), "Model reported by the client: gpt-5");
-  // A person's byline ignores any agent field; labels stay plain strings.
-  const person = { principal: "a:1", displayName: "Ada Lovelace", driver: "Browser" };
-  assert.equal(bylineText({ ...person, agent: { name: "x" } }), "Ada Lovelace");
-  assert.equal(bylineText({ ...base, agent: { name: 7, model: {} } }), "Kilo for Kyle");
-  const markup = attribution({ ...base, agent: { name: "<img src=x onerror=1>" } });
-  assert.equal(markup.name, "<img src=x onerror=1>");
-  // Different agent names under one account and harness are different authors.
+  const long = "m".repeat(120);
+  assert.equal(modelLabel(attribution({ ...base, agent: { model: long } })), long);
   assert.notEqual(
     attribution({ ...base, agent: { name: "A" } }).key,
     attribution({ ...base, agent: { name: "B" } }).key,
+    "distinct unverified session labels still group separately without being rendered",
   );
-});
-
-test("an agent named for its own harness shows the name once", () => {
-  const base = { principal: "a:2", displayName: "Kyle Kelley", driver: "Kilo" };
-  for (const name of ["Kilo", "kilo", " KILO "]) {
-    const who = attribution({ ...base, agent: { name, model: "claude-opus-5.5" } });
-    assert.equal(who.via, null);
-    assert.equal(bylineText({ ...base, agent: { name } }), `${name.trim()} for Kyle`);
-    assert.equal(who.label, `${name.trim()} on behalf of Kyle Kelley`);
-  }
-  assert.equal(
-    bylineText({ ...base, agent: { name: "Kilo reviewer" } }),
-    "Kilo reviewer via Kilo for Kyle",
-  );
-});
-
-test("the model shows as a byline label only when the client asserted one", () => {
-  const base = { principal: "a:2", displayName: "Kyle Kelley", driver: "Kilo" };
-  assert.equal(
-    modelLabel(attribution({ ...base, agent: { name: "Rev", model: "gpt-5" } })),
-    "gpt-5",
-  );
-  assert.equal(modelLabel(attribution({ ...base, agent: { name: "Rev" } })), null);
-  assert.equal(modelLabel(attribution(base)), null);
-  // A person's message never shows an asserted model.
-  const person = { principal: "a:1", displayName: "Ada", driver: "Browser", agent: { model: "m" } };
-  assert.equal(modelLabel(attribution(person)), null);
-  // The long value stays whole in data; CSS truncates it.
-  const long = "m".repeat(120);
-  assert.equal(modelLabel(attribution({ ...base, agent: { model: long } })), long);
 });

@@ -101,6 +101,8 @@ import {
 import { locationScanMemo } from "./catalog-scan-memo.ts";
 import { projectReads } from "./project-read-memo.ts";
 import { boundedMap } from "./bounded-map.ts";
+import { normalizeReadAgentId, type AgentId } from "../model/agent-id.ts";
+import { resolveProfileDisplays } from "./profile-display.ts";
 import { lifecycleRoutes } from "./gateway.ts";
 import {
   PROJECT_CHANGES,
@@ -1328,17 +1330,30 @@ export class Catalog {
         if (mark.page_id !== undefined) requirePageIdArgument(mark.page_id);
         return json(markInbox({ storage, principal, args: mark }));
       }
-      return json({
-        ...(await readInbox({
-          storage,
-          principal,
-          args,
-          confirm: (pageId) => this.confirmInboxPage(request, pageId),
-          map: boundedMap,
-          concurrency: sharedCheckBounds.concurrency,
-        })),
+      const inbox = await readInbox({
+        storage,
         principal,
+        args,
+        confirm: (pageId) => this.confirmInboxPage(request, pageId),
+        map: boundedMap,
+        concurrency: sharedCheckBounds.concurrency,
       });
+      // Only rows that passed Page admission may disclose their authors.
+      const principals = new Set<string>();
+      const agentIds = new Set<AgentId>();
+      for (const row of inbox.threads) {
+        for (const author of [...row.actors, row.last.author]) {
+          if (!author.principal) continue;
+          principals.add(author.principal);
+          const actorId = normalizeReadAgentId(author.actor?.id);
+          if (actorId) agentIds.add(actorId);
+        }
+      }
+      const profiles = await resolveProfileDisplays(this.env.DB, {
+        principals: [...principals],
+        agentIds: [...agentIds],
+      }).catch(() => ({ users: {}, agents: {} }));
+      return json({ ...inbox, principal, profiles });
     } catch (error) {
       const refused = inboxRefusal(error);
       if (refused) return refused;

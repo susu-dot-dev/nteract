@@ -46,6 +46,7 @@ import {
 import { Store } from "./store.ts";
 import { pageLinkPath, pageTitleSlug } from "../shared/routes.ts";
 import { plainText, threadPreview, threadTitle } from "./comment-thread-display.ts";
+import { readProfiles, type SubjectProfiles } from "./response-values.ts";
 
 export type InboxState = import("./comment-inbox-machine.ts").InboxState;
 export type InboxEvent = import("./comment-inbox-machine.ts").InboxEvent;
@@ -57,6 +58,7 @@ export type InboxAuthor = {
   principal: string;
   displayName: string;
   driver: string;
+  actor?: { id?: string } | null;
   agent?: InboxAgent;
 };
 /** One row of list_comment_inbox (worker/comment-inbox-read.ts). */
@@ -76,7 +78,12 @@ export type InboxRow = {
   activity_seq: number;
   unread: boolean;
 };
-export type InboxSnapshot = { state: InboxState; rows: readonly InboxRow[] };
+export type InboxSnapshot = {
+  state: InboxState;
+  rows: readonly InboxRow[];
+  profiles: SubjectProfiles;
+  principal: string | null;
+};
 
 /** Rows per list_comment_inbox request. */
 export const INBOX_PAGE_SIZE = 50;
@@ -88,7 +95,7 @@ export const OTHER_ACCOUNT_MESSAGE = "Another account answered. Checking who is 
 export const NO_ACCOUNT_MESSAGE = "Sign in to mark the inbox read.";
 
 const NO_ROWS = Object.freeze([] as InboxRow[]);
-const NO_ANSWER = Object.freeze({ rows: NO_ROWS, waiting: null });
+const NO_ANSWER = Object.freeze({ rows: NO_ROWS, waiting: null, profiles: readProfiles(null) });
 
 /** Appended rows keep the first occurrence of each thread. A row that moved
  * up during a read is on no later page, so a repeat is rare. */
@@ -122,7 +129,7 @@ function reply(start: (signal: AbortSignal) => Promise<unknown>, { abortable = t
 }
 
 export class InboxListing {
-  store = new Store({ state: inboxMachine.initial, rows: NO_ROWS } as InboxSnapshot);
+  store: Store<InboxSnapshot>;
   #call;
   #principal;
   #report;
@@ -134,7 +141,10 @@ export class InboxListing {
   #delay;
   /** Answers the machine has not shown yet, by request key. */
 
-  #answers: Map<string, { rows: readonly InboxRow[]; waiting: number | null }> = new Map();
+  #answers: Map<
+    string,
+    { rows: readonly InboxRow[]; waiting: number | null; profiles: SubjectProfiles }
+  > = new Map();
 
   #reads: Subject<InboxEffect & { type: "fetch" }> = new Subject();
 
@@ -177,6 +187,12 @@ export class InboxListing {
   ) {
     this.#call = call;
     this.#principal = principal;
+    this.store = new Store({
+      state: inboxMachine.initial,
+      rows: NO_ROWS,
+      profiles: readProfiles(null),
+      principal,
+    });
     this.#report = report;
     this.#onUnread = onUnread;
     this.#onUnavailable = onUnavailable;
@@ -265,11 +281,17 @@ export class InboxListing {
         this.#waits.next(effect.key);
         return;
       case "show": {
-        const { rows, waiting } = this.#answers.get(effect.key) ?? NO_ANSWER;
+        const { rows, waiting, profiles } = this.#answers.get(effect.key) ?? NO_ANSWER;
         this.#answers.delete(effect.key);
         this.store.update((current: InboxSnapshot) => ({
           ...current,
           rows: effect.append ? appendRows(current.rows, rows) : rows,
+          profiles: effect.append
+            ? {
+                users: { ...current.profiles.users, ...profiles.users },
+                agents: { ...current.profiles.agents, ...profiles.agents },
+              }
+            : profiles,
         }));
         if (waiting !== null) this.#onUnread(waiting);
         return;
@@ -299,7 +321,11 @@ export class InboxListing {
             return;
           }
           const page = answerPage(answer);
-          this.#answers.set(key, { rows: page.rows, waiting: unreadWaiting(answer) });
+          this.#answers.set(key, {
+            rows: page.rows,
+            waiting: unreadWaiting(answer),
+            profiles: readProfiles(inboxField(answer, "profiles")),
+          });
           subscriber.next({ type: "loaded", key, ...page.event });
           // An answer the machine refused never shows.
           this.#answers.delete(key);

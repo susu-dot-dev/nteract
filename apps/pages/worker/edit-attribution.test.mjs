@@ -432,7 +432,7 @@ test("on authsu an edit is attributed to the verified actor only, whatever the c
   assert.equal(read.writers.length, 2);
   const [byAgent, byPerson] = read.writers;
   assert.equal(byAgent.principal, owner);
-  assert.deepEqual(byAgent.actor, { id: "agent-7" });
+  assert.deepEqual(byAgent.actor, { id: "agent:authsu:agent-7" });
   assert.equal(byAgent.driver, "Agent");
   assert.equal(byPerson.principal, owner);
   assert.equal(byPerson.driver, "API");
@@ -453,7 +453,7 @@ test("a browser edit reads back with the principal its actor claim names", async
   await until(() => f.host.handle.doc().title === "From the browser");
   const read = await changesSince(f, r0);
   assert.deepEqual(writersOf(read, read.title_written_by), [
-    { principal: owner, displayName: "Fixture Person", driver: "Browser", via: "sync" },
+    { principal: owner, displayName: "", driver: "Browser", via: "sync" },
   ]);
 });
 
@@ -557,7 +557,7 @@ test("nothing a browser sends sets or overrides a host edit's writer", async (t)
   A.free(own);
   const read = await changesSince(f, r1);
   assert.deepEqual(writersOf(read, read.title_written_by), [
-    { principal: member, displayName: "Member", driver: "Browser", via: "sync" },
+    { principal: member, displayName: "", driver: "Browser", via: "sync" },
   ]);
   // And the agent's edit keeps its writer.
   const all = await changesSince(f, r0);
@@ -646,6 +646,75 @@ test("an edit that changes nothing stores no writer record", async (t) => {
   assert.equal((await f.storage.list({ prefix: WRITER_PREFIX })).size, 0);
 });
 
+test("tool edit broadcasts only new hashes, never a no-op or a replayed frontier", async (t) => {
+  const f = await fixture(t);
+  const events = [];
+  t.mock.method(f.host.handle, "broadcast", (event) => {
+    if (event.kind === "tool-edit") events.push(event);
+  });
+  const before = A.clone(f.host.handle.doc());
+  const concurrent = A.change(A.clone(before), (draft) => {
+    draft.concurrent = true;
+  });
+  const base = await revision(f);
+  const args = {
+    revision: base,
+    nonce: "broadcast-once",
+    operations: [{ op: "set_title", title: "Written" }],
+  };
+  assert.equal((await tool(f, "edit_page", args)).status, 200);
+  const hashes = A.getChangesSince(f.host.handle.doc(), A.getHeads(before)).map(
+    (bytes) => A.decodeChange(bytes).hash,
+  );
+  assert.equal(hashes.length, 1);
+  assert.equal(events.length, 1);
+  assert.deepEqual(events[0].heads, hashes);
+  assert.equal(events[0].change_hashes, true);
+  await f.host.handle.update((doc) => A.applyChanges(doc, A.getChanges(before, concurrent))[0]);
+  assert.equal(A.getHeads(f.host.handle.doc()).length, 2);
+  assert.equal((await tool(f, "edit_page", args)).status, 200);
+  const noop = {
+    revision: await revision(f),
+    nonce: "broadcast-noop",
+    operations: [{ op: "set_title", title: "Written" }],
+  };
+  assert.equal((await tool(f, "edit_page", noop)).status, 200);
+  assert.equal(events.length, 1);
+  A.free(before);
+  A.free(concurrent);
+});
+
+test("a failed completion barrier emits no hint, and a completed retry emits none", async (t) => {
+  const f = await fixture(t);
+  const events = [];
+  t.mock.method(f.host.handle, "broadcast", (event) => {
+    if (event.kind === "tool-edit") events.push(event);
+  });
+  const put = f.storage.put.bind(f.storage);
+  const sync = f.storage.sync.bind(f.storage);
+  let failBarrier = false;
+  t.mock.method(f.storage, "put", async (key, value) => {
+    await put(key, value);
+    if (typeof key === "string" && value?.pending === false) failBarrier = true;
+  });
+  t.mock.method(f.storage, "sync", async () => {
+    if (failBarrier) {
+      failBarrier = false;
+      throw new Error("completion barrier failed");
+    }
+    await sync();
+  });
+  const args = {
+    revision: await revision(f),
+    nonce: "barrier",
+    operations: [{ op: "set_title", title: "Durable" }],
+  };
+  assert.equal((await tool(f, "edit_page", args)).status, 500);
+  assert.equal(events.length, 0);
+  assert.equal((await tool(f, "edit_page", args)).status, 200);
+  assert.equal(events.length, 0);
+});
+
 test("a browser change that replaces the blocks map is attributed to every block it removes", async (t) => {
   const f = await fixture(t);
   const r0 = await revision(f);
@@ -659,7 +728,7 @@ test("a browser change that replaces the blocks map is attributed to every block
   assert.ok(read.changes.every((change) => change.change === "deleted"));
   for (const change of read.changes)
     assert.deepEqual(writersOf(read, change.written_by), [
-      { principal: owner, displayName: "Replacer", driver: "Browser", via: "sync" },
+      { principal: owner, displayName: "", driver: "Browser", via: "sync" },
     ]);
 });
 
@@ -673,6 +742,10 @@ test("an edit whose history append failed keeps its writer when its retry replay
   };
   let failures = 2;
   const puts = [];
+  const events = [];
+  t.mock.method(f.host.handle, "broadcast", (event) => {
+    if (event.kind === "tool-edit") events.push(event);
+  });
   const put = f.storage.put.bind(f.storage);
   t.mock.method(f.storage, "put", async (key, value) => {
     puts.push(typeof key === "object" ? Object.keys(key) : [key]);
@@ -688,6 +761,7 @@ test("an edit whose history append failed keeps its writer when its retry replay
   });
   const first = await tool(f, "edit_page", args, { agent: { name: "Rel", model: "m-1" } });
   assert.equal(first.status, 500);
+  assert.equal(events.length, 0);
   const entry = await f.storage.get(
     await operationKey({ nonce: "pending" }, { principal: owner }, "page"),
   );
@@ -706,6 +780,11 @@ test("an edit whose history append failed keeps its writer when its retry replay
   );
   const retry = await tool(f, "edit_page", args, { agent: { name: "Rel", model: "m-1" } });
   assert.equal(retry.status, 200, JSON.stringify(retry.body));
+  assert.deepEqual(
+    events.map((event) => event.heads),
+    [entry.changes.map((bytes) => A.decodeChange(bytes).hash)],
+  );
+  assert.equal(events[0].change_hashes, true);
   // A restarted host reads the same writer.
   await f.host.plain.close();
   f.host = f.page();
@@ -893,6 +972,7 @@ test("concurrent mutations by one writer from the same heads get distinct actors
   let release;
   const gate = new Promise((resolve) => (release = resolve));
   const built = [];
+  const notified = new Map();
   const identity = { principal: owner, displayName: "Fixture", driver: "API" };
   const mutate = (field) =>
     documentMutation({
@@ -903,6 +983,7 @@ test("concurrent mutations by one writer from the same heads get distinct actors
       args: { revision: base, nonce: `concurrent-${field}` },
       identity,
       agent: { name: "Rel" },
+      onChangeHashes: (hashes) => notified.set(field, hashes),
       apply: (doc) => {
         built.push(field);
         doc[field] = true;
@@ -918,6 +999,14 @@ test("concurrent mutations by one writer from the same heads get distinct actors
   await Promise.all(runs);
   const changes = A.getChangesSince(host.handle.doc(), heads).map(A.decodeChange);
   assert.equal(changes.length, 4);
+  assert.equal(notified.size, 4);
+  assert.deepEqual(
+    [...notified.values()].flat().sort(),
+    changes.map((change) => change.hash).sort(),
+  );
+  assert.ok(
+    [...notified.values()].every((hashes) => hashes.length === 1 && !heads.includes(hashes[0])),
+  );
   assert.equal(new Set(changes.map((c) => c.actor)).size, 4);
   // Main's actor shape: the host prefix and 8 random bytes.
   assert.ok(
@@ -953,7 +1042,7 @@ test("a removed member's past edits stay attributed to them", async (t) => {
   );
   assert.equal(writersOf(read, read.changes[0].written_by)[0].agent.name, "Helper");
   assert.deepEqual(writersOf(read, read.title_written_by), [
-    { principal: member, displayName: "Member", driver: "Browser", via: "sync" },
+    { principal: member, displayName: "", driver: "Browser", via: "sync" },
   ]);
 });
 

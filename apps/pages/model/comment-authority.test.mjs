@@ -202,6 +202,45 @@ test("a forged author on a new thread or reply is refused", () => {
   );
 });
 
+test("peer admission accepts an empty display name but still rejects forged actors and authors", () => {
+  const { doc } = seed();
+  const emptyAuthor = (principal) => ({ principal, displayName: "", driver: "Browser" });
+  const add = (d, overrides = {}) => {
+    d.threads.newthread = {
+      target: { kind: "block", blockId: "b1" },
+      author: { ...emptyAuthor(BOB), ...overrides.threadAuthor },
+      createdAt: now(),
+      status: { value: "open", at: now() },
+      messages: {
+        m1: {
+          richText: "hello",
+          author: { ...emptyAuthor(BOB), ...overrides.messageAuthor },
+          createdAt: now(),
+          deletedAt: null,
+        },
+      },
+    };
+  };
+  assert.equal(admit(doc, BOB, "editor", (d) => add(d)).ok, true);
+  assert.equal(
+    admit(doc, BOB, "editor", (d) =>
+      applyComment(d, { block_id: "b1", body: "via helper" }, who(BOB), null, {
+        page,
+        role: "editor",
+      }),
+    ).ok,
+    true,
+  );
+  const forgedActor = admit(doc, BOB, "editor", (d) =>
+    add(d, { threadAuthor: { actor: { id: "agent:authsu:x" } } }),
+  );
+  assert.equal(forgedActor.reason.code, REJECTION.INVALID_VALUE);
+  const forgedAuthor = admit(doc, BOB, "editor", (d) =>
+    add(d, { messageAuthor: { principal: ALICE } }),
+  );
+  assert.equal(forgedAuthor.reason.code, REJECTION.AUTHOR_MISMATCH);
+});
+
 test("author and createdAt are immutable, even for the author", () => {
   const { doc, ids } = seed();
   const result = admit(doc, BOB, "commenter", (d) => {

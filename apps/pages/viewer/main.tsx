@@ -17,9 +17,9 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useCommentAuthorPictures } from "./comment-author-pictures.ts";
+import type { SubjectProfiles } from "./comment-author-pictures.ts";
 import { sharingAvailable } from "./sharing-access.ts";
-import { CommentAuthorPictures, ViewerProfile } from "./ProfilePicture.tsx";
+import { SubjectProfilesContext, SubjectProfileScope, ViewerProfile } from "./ProfilePicture.tsx";
 import { isUnansweredFailure, observeSignedOut, request, tool } from "./request.ts";
 import {
   PAGE_RECONNECTING,
@@ -1416,13 +1416,22 @@ function App() {
       });
     }
   }
-  const authorPictures = useCommentAuthorPictures(
+  const profilePageId =
     session && sharingAvailable(session) && session.identity?.principal === account?.principal
       ? session.pageId
-      : undefined,
-    account?.principal,
-    threads,
-  );
+      : undefined;
+  const [authorProfilesState, setAuthorProfilesState] = useState<{
+    pageId: string;
+    reader: string;
+    profiles: SubjectProfiles;
+  } | null>(null);
+  const authorProfiles =
+    profilePageId &&
+    account?.principal &&
+    authorProfilesState?.pageId === profilePageId &&
+    authorProfilesState.reader === account.principal
+      ? authorProfilesState.profiles
+      : null;
   // The Project whose content is open. A link to it there is no Project link
   // (current-page.ts); in an ordinary Page of the Project it still is.
   // projectOpen alone: it's set with the placement that finds the content and
@@ -2520,6 +2529,15 @@ function App() {
           onOpenRoute={openRoute}
         />
       )}
+      {editorModule?.PageSubjectProfiles && profilePageId && account?.principal && (
+        <editorModule.PageSubjectProfiles
+          pageId={profilePageId}
+          reader={account.principal}
+          session={session}
+          threads={threads}
+          onProfiles={setAuthorProfilesState}
+        />
+      )}
     </div>
   );
   // Page blocks and comments read what's open, whose own links get no glyph.
@@ -2527,9 +2545,17 @@ function App() {
     <CurrentPage.Provider value={session?.pageId ?? null}>
       <CurrentProject.Provider value={currentProjectId}>
         <ViewerProfile.Provider value={menuAccount}>
-          <CommentAuthorPictures.Provider value={authorPictures}>
-            {body}
-          </CommentAuthorPictures.Provider>
+          <SubjectProfileScope.Provider
+            value={
+              profilePageId && account?.principal
+                ? { pageId: profilePageId, reader: account.principal }
+                : null
+            }
+          >
+            <SubjectProfilesContext.Provider value={authorProfiles}>
+              {body}
+            </SubjectProfilesContext.Provider>
+          </SubjectProfileScope.Provider>
         </ViewerProfile.Provider>
       </CurrentProject.Provider>
     </CurrentPage.Provider>

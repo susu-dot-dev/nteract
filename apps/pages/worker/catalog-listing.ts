@@ -46,6 +46,8 @@ import { catalogTitle, pruneTombstonedTrash, trashFields } from "./catalog.ts";
 import { laterTime, validTime } from "./content-activity.ts";
 import { forwarded } from "./gateway-forward.ts";
 import { locationRequest } from "./gateway.ts";
+import { getUserProfile } from "./principal-profiles-store.ts";
+import { withProfileRead } from "./profile-display.ts";
 import type { CatalogHostEnv } from "./host-env.ts";
 import {
   logCountRepair,
@@ -306,6 +308,13 @@ export async function listPages(
     inTrash: options.inTrash,
     scope: listScope(options),
   };
+  const accountProfile = host.env.DB
+    ? await withProfileRead(getUserProfile(host.env.DB, identity.principal)).catch(() => null)
+    : null;
+  const account = {
+    ...accountIdentity(identity),
+    display_name: accountProfile?.displayName ?? null,
+  };
   // Every item is a Page today; other kinds list nothing until they exist.
   if (options.kind && options.kind !== "page")
     return json({
@@ -314,7 +323,7 @@ export async function listPages(
       next_cursor: null,
       quota,
       principal: identity.principal,
-      account: accountIdentity(identity),
+      account,
     });
   // A position in this sort's shape (positionOf); the scan and the next
   // cursor keep that shape. `pinned` is the source that issued the cursor,
@@ -450,7 +459,7 @@ export async function listPages(
       : null,
     quota,
     principal: identity.principal,
-    account: accountIdentity(identity),
+    account,
     ...(options.tags && { tag_filter: options.tags.canonical }),
   });
   response.headers.set("x-pages-catalog-source", result.source);

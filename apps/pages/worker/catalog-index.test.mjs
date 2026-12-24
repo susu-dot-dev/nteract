@@ -772,12 +772,15 @@ test("listing falls back to Catalog entries when D1 fails or is slow", async (t)
   assert.equal(await storage.get("host/index/dirty"), undefined);
 });
 
-test("index disabled: no D1 access and the bare call keeps the legacy fields", async (t) => {
+test("index disabled: no catalog index D1 tables and the bare call keeps the legacy fields", async (t) => {
   const f = await catalogFixture(t, { index: null });
   await f.catalog(owner).ctx.storage.put(`page/${id(1)}`, { page_id: id(1), title: "Legacy" });
   const result = await f.list(owner);
   assert.equal(result.source, "catalog");
-  assert.equal(f.db.calls, 0);
+  assert.deepEqual(
+    f.db.sqlite.prepare("SELECT name FROM sqlite_master WHERE name LIKE 'pages_catalog_%'").all(),
+    [],
+  );
   // Every row carries content_updated_at, null until its Page reports one.
   assert.deepEqual(result.body.pages, [
     { page_id: id(1), title: "Legacy", content_updated_at: null },

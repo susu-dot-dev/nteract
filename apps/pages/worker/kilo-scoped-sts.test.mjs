@@ -165,7 +165,7 @@ test("a deployment without the Kilo exchange secret serves health, signs in, exc
   assert.equal(found.status, 200, JSON.stringify(body));
   assert.deepEqual(
     body.members.map(({ name }) => name),
-    ["Tess Teammate"],
+    ["Collaborator"],
   );
   assert.equal(kilo.memberCalls().at(-1).authorization, `Bearer ${SERVICE_TOKENS[MEMBERS_SCOPE]}`);
   assert.equal(await getUserProfile(env.DB, "user:kilo:teammate-1"), null);

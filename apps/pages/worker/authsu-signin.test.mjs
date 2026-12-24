@@ -36,7 +36,13 @@ import { memberSearchAvailable, searchOrganizationMembers } from "./organization
 import { handleOAuth } from "./oauth.ts";
 import { authenticate } from "./auth.ts";
 import { authsuProfilePictures } from "./authsu-profile-pictures.ts";
-import { getUserProfile, upsertUserProfile } from "./principal-profiles-store.ts";
+import {
+  getUserProfile,
+  upsertUserProfile,
+  upsertVerifiedAgentProfile,
+} from "./principal-profiles-store.ts";
+import { IDENTITY_PROVIDER } from "../identity-provider.ts";
+import { formatAgentId } from "../model/agent-id.ts";
 import {
   AUTHSU_GRANT_CREDENTIAL,
   AUTHSU_ORGANIZATION_NAME,
@@ -1658,9 +1664,17 @@ test("comment pictures are limited to readable Pages and their visible human aut
   const page = created.data.page_id;
   const pictures = (cookie, principals) =>
     call(cookie, `/api/pages/${page}/comment-author-pictures`, { principals });
+  const profiles = (cookie, body, headers) =>
+    call(cookie, `/api/pages/${page}/subject-profiles`, body, headers);
   const who = principalFor(person);
   const asked = [who, principalFor(second)];
   assert.equal((await pictures(null, asked)).status, 401);
+  assert.equal((await profiles(null, { principals: asked, actors: [] })).status, 401);
+  assert.equal(
+    (await profiles(owner, { principals: asked, actors: [] }, { origin: "https://other.invalid" }))
+      .status,
+    403,
+  );
   assert.equal((await pictures(reader, [])).status, 403);
   assert.equal((await pictures(owner, Array(51).fill(who))).status, 400);
   assert.deepEqual((await pictures(owner, asked)).data, { pictures: {} });
@@ -1794,9 +1808,32 @@ test("comment pictures are limited to readable Pages and their visible human aut
   const called = (await agentComment.json()).result;
   assert.ok(agentComment.status === 200 && !called.isError, JSON.stringify(called));
   const byAgent = authorsStored().find((author) => author.actor) ?? authorsStored().at(-1);
-  assert.deepEqual(byAgent.actor, { id: "agent-7" });
+  const agentId = formatAgentId(IDENTITY_PROVIDER.AUTHSU, "agent-7");
+  assert.deepEqual(byAgent.actor, { id: agentId });
   assert.equal(byAgent.driver, "Agent");
   assert.equal(Object.hasOwn(byAgent, "agent"), false, "no client label is stored");
+  await upsertVerifiedAgentProfile(w.env.DB, {
+    agentId,
+    ownerPrincipal: who,
+    displayName: "Profile agent",
+    pictureUrl: `${f.authsu.origin}/api/pictures/agent`,
+  });
+  const scoped = await profiles(reader, {
+    principals: asked,
+    actors: [
+      { principal: who, actorId: agentId },
+      { principal: principalFor(second), actorId: agentId },
+    ],
+  });
+  assert.equal(scoped.status, 200);
+  assert.equal(scoped.data.users[who].pictureUrl, picture);
+  assert.equal(scoped.data.users[principalFor(second)], undefined);
+  assert.equal(scoped.data.agents[agentId].displayName, "Profile agent");
+  const forged = await profiles(reader, {
+    principals: [],
+    actors: [{ principal: principalFor(second), actorId: agentId }],
+  });
+  assert.deepEqual(forged.data, { users: {}, agents: {} });
   assert.deepEqual((await pictures(reader, asked)).data, { pictures: {} });
   const human = await comment(add);
   assert.equal(human.status, 200, JSON.stringify(human.data));
@@ -1927,6 +1964,10 @@ async function exchangedSubject(f) {
 
 test("sign-in stores one grant for the person and exchanges nothing", async (t) => {
   const f = await directoryFixture(t);
+  await upsertUserProfile(f.env.DB, {
+    principal: principalFor(colleague),
+    displayName: "Profile Dana",
+  });
   const cookie = await signInWithOrg(f);
   // The token exchange waits for a first search: sign-in makes none.
   assert.equal(exchangesOf(f).length, 0);
@@ -1962,7 +2003,7 @@ test("sign-in stores one grant for the person and exchanges nothing", async (t) 
   assert.equal(answer.status, 200);
   assert.deepEqual(
     (await answer.json()).members.map((m) => m.name),
-    ["Dana Cruz"],
+    ["Profile Dana"],
   );
   const [asked] = exchangesOf(f);
   assert.equal(exchangesOf(f).length, 1);
@@ -2042,6 +2083,10 @@ test("a wrong client secret leaves member search refused and sign-in intact", as
 
 test("member search works from an agent request with no browser renewal for hours", async (t) => {
   const f = await directoryFixture(t);
+  await upsertUserProfile(f.env.DB, {
+    principal: principalFor(colleague),
+    displayName: "Profile Dana",
+  });
   let clock = Date.now();
   t.mock.method(Date, "now", () => clock);
   const cookie = await signInWithOrg(f);
@@ -2068,7 +2113,7 @@ test("member search works from an agent request with no browser renewal for hour
   });
   assert.deepEqual(
     found.members.map((m) => m.name),
-    ["Dana Cruz"],
+    ["Profile Dana"],
   );
   assert.equal(refreshesOf(f).length, 1, "one refresh of the person's grant");
   assert.equal(exchangesOf(f).length, before + 1);

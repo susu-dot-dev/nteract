@@ -36,6 +36,7 @@ const message = () => ({
 test("activity uses server-relative expiry and keeps only presentation fields", () => {
   const snapshot = activitySnapshot(message(), 500);
   assert.equal(snapshot.progress.get("agent-one").until, 60500);
+  assert.equal(snapshot.progress.get("agent-one").displayName, "Kyle Kelley");
   assert.equal(JSON.stringify([...snapshot.progress]).includes("must-not-leak"), false);
   const expired = message();
   expired.observed_at = "2026-10-28T00:02:00Z";
@@ -65,25 +66,44 @@ test("activity uses server-relative expiry and keeps only presentation fields", 
 
 test("activity keeps account attribution explicit without calling browser selections typing", () => {
   assert.equal(
-    activityIdentity({ displayName: "Kyle Kelley", driver: "ChatGPT" }).label,
+    activityIdentity({ profileDisplayName: "Kyle Kelley", driver: "ChatGPT" }).label,
     "ChatGPT on behalf of Kyle Kelley",
   );
   assert.equal(
-    activityIdentity({ displayName: "Kyle Kelley", driver: "Browser" }).label,
+    activityIdentity({ profileDisplayName: "Kyle Kelley", driver: "Browser" }).label,
     "Kyle Kelley",
   );
   assert.equal(activityIdentity({}).label, "Collaborator");
+  assert.equal(
+    activityIdentity({ displayName: "Snapshot Name", driver: "Browser" }).label,
+    "Collaborator",
+  );
+  assert.equal(
+    activityIdentity({
+      actor: "agent:authsu:one",
+      profileAgentName: "Helper",
+      profileDisplayName: "Kyle Kelley",
+    }).label,
+    "Helper on behalf of Kyle Kelley",
+  );
 });
 
-test("a person in the browser is presented by name; other clients keep their label", () => {
-  assert.equal(presenceLabel({ displayName: "Kyle Kelley", driver: "Browser" }), "Kyle Kelley");
-  assert.equal(presenceLabel({ displayName: "Kyle Kelley", driver: " browser " }), "Kyle Kelley");
-  assert.equal(presenceLabel({ displayName: "Kyle Kelley" }), "Kyle Kelley");
+test("presence labels use profile names and a neutral label for other clients", () => {
   assert.equal(
-    presenceLabel({ displayName: "Kyle Kelley", driver: "Mobile" }),
+    presenceLabel({ profileDisplayName: "Kyle Kelley", driver: "Browser" }),
+    "Kyle Kelley",
+  );
+  assert.equal(
+    presenceLabel({ profileDisplayName: "Kyle Kelley", driver: " browser " }),
+    "Kyle Kelley",
+  );
+  assert.equal(presenceLabel({ profileDisplayName: "Kyle Kelley" }), "Kyle Kelley");
+  assert.equal(
+    presenceLabel({ profileDisplayName: "Kyle Kelley", driver: "Mobile" }),
     "Kyle Kelley · Mobile",
   );
   assert.equal(presenceLabel({ driver: "Browser" }), "Collaborator");
+  assert.equal(presenceLabel({ displayName: "Snapshot Name", driver: "Browser" }), "Collaborator");
 });
 
 test("a closed activity count does not read or project the document", () => {
@@ -407,7 +427,7 @@ test("thread_activity parses stale/expiry times and formats agent states, messag
           principal: "user:kyle",
           displayName: "Kyle",
           driver: "Chalkie",
-          actor: { id: "agent:chalkie" },
+          actor: { id: "agent:authsu:chalkie" },
           agent: "spoofed-agent",
           state: "computing",
           message: "querying scc-rpttf-panel",
@@ -477,27 +497,45 @@ test("thread_activity parses stale/expiry times and formats agent states, messag
     ],
   ]);
   const session = { threadActivity: snapshot.threadActivity, commentTypingPeers: peers };
-  // Active: verified actor uses agentDisplayName; non-actor uses authenticated displayName (not self-asserted agent).
+  const profile = (displayName) => ({ displayName, pictureUrl: null, removed: false });
+  const profiles = {
+    users: { "user:alice": profile("Alice"), "user:bob": profile("Bob") },
+    agents: { "agent:authsu:chalkie": profile("Chalkie") },
+  };
+  // Verified actors use profiles; unverified client labels stay neutral.
   assert.deepEqual(
-    threadActivityLines(session, "t1", 10_000).map((line) => [line.kind, line.text, line.stale]),
-    [
-      ["agent", "Agent agent: — querying scc-rpttf-panel", false],
-      ["agent", "Pat is searching…", false],
-      ["agent", "Kyle · Chalkie is thinking…", false],
-      ["peer", "Alice and Bob are typing…", false],
-    ],
-  );
-  // After 45s without update: all agents are stale, human typing expired at +12s.
-  assert.deepEqual(
-    threadActivityLines(session, "t1", 10_000 + 45_000).map((line) => [
+    threadActivityLines(session, "t1", 10_000, profiles).map((line) => [
       line.kind,
       line.text,
       line.stale,
     ]),
     [
-      ["agent", "Agent agent: — querying scc-rpttf-panel (no recent update)", true],
-      ["agent", "Pat is searching… (no recent update)", true],
-      ["agent", "Kyle · Chalkie is thinking… (no recent update)", true],
+      ["agent", "Chalkie — querying scc-rpttf-panel", false],
+      ["agent", "Agent is searching…", false],
+      ["agent", "Agent is thinking…", false],
+      ["peer", "Alice and Bob are typing…", false],
+    ],
+  );
+  assert.deepEqual(
+    threadActivityLines(session, "t1", 10_000).map((line) => line.text),
+    [
+      "Agent — querying scc-rpttf-panel",
+      "Agent is searching…",
+      "Agent is thinking…",
+      "Collaborator and Collaborator are typing…",
+    ],
+  );
+  // After 45s without update: all agents are stale, human typing expired at +12s.
+  assert.deepEqual(
+    threadActivityLines(session, "t1", 10_000 + 45_000, profiles).map((line) => [
+      line.kind,
+      line.text,
+      line.stale,
+    ]),
+    [
+      ["agent", "Chalkie — querying scc-rpttf-panel (no recent update)", true],
+      ["agent", "Agent is searching… (no recent update)", true],
+      ["agent", "Agent is thinking… (no recent update)", true],
     ],
   );
   // After 5 minutes: expired and cleared.
@@ -585,7 +623,7 @@ test("activity snapshots keep canonical agent icons, drop invalid ones, and supp
   );
   assert.equal(merged.find((item) => item.agent === "Voice Scribe").icon, "mic");
   assert.equal(merged.find((item) => item.agent === "Chalkie").icon, "graduation-cap");
-  assert.equal(merged.find((item) => item.actor === "agent-7").icon, null);
+  assert.equal(merged.find((item) => item.actor === "agent:authsu:agent-7").icon, null);
 
   // Live presence clearing its icon overrides an older progress lease's icon.
   const clearedSnap = activitySnapshot(
@@ -706,5 +744,5 @@ test("activity snapshots keep canonical agent icons, drop invalid ones, and supp
   );
   assert.equal(avatarMerged.find((item) => item.agent === "Voice Scribe").avatar, validAvatar);
   assert.equal(avatarMerged.find((item) => item.agent === "Chalkie").avatar, validAvatar);
-  assert.equal(avatarMerged.find((item) => item.actor === "agent-7").avatar, null);
+  assert.equal(avatarMerged.find((item) => item.actor === "agent:authsu:agent-7").avatar, null);
 });

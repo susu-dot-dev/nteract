@@ -60,7 +60,7 @@
  * shows one confirms the account's access with the Page host first, as
  * search does for a shared hit. This module confirms nothing.
  */
-import { WRITER_LIMITS } from "../model/author.ts";
+import { actorOf, normalizedActor, WRITER_LIMITS } from "../model/author.ts";
 import { isAgentAuthor } from "../model/comment-actor.ts";
 import { normalizeIconName } from "../model/icon-catalog.ts";
 import { MAX_PAGE_TITLE } from "../shared/page-title.ts";
@@ -285,11 +285,14 @@ function validateRevisions(value: unknown): Revisions {
  */
 function validAuthor(author: unknown): InboxAuthor {
   const agent = isRecord(author) ? author.agent : undefined;
+  const raw = isRecord(author) && author.actor !== undefined ? actorOf(author.actor) : undefined;
+  const actor = raw && normalizedActor(raw);
   if (
     !isRecord(author) ||
     !isText(author.principal, PRINCIPAL_MAX) ||
     !isText(author.displayName, WRITER_LIMITS.displayName) ||
     !isText(author.driver, WRITER_LIMITS.driver) ||
+    (author.actor !== undefined && !raw) ||
     (agent !== undefined &&
       (!isRecord(agent) ||
         (agent.name !== undefined && !isText(agent.name, WRITER_LIMITS.agentName)) ||
@@ -303,13 +306,15 @@ function validAuthor(author: unknown): InboxAuthor {
     principal: author.principal,
     displayName: author.displayName,
     driver: author.driver,
-    ...(agent && {
-      agent: {
-        ...(typeof agent.name === "string" && { name: agent.name }),
-        ...(typeof agent.model === "string" && { model: agent.model }),
-        ...(typeof agent.icon === "string" && { icon: agent.icon }),
-      },
-    }),
+    ...(actor && { actor }),
+    ...(!actor &&
+      agent && {
+        agent: {
+          ...(typeof agent.name === "string" && { name: agent.name }),
+          ...(typeof agent.model === "string" && { model: agent.model }),
+          ...(typeof agent.icon === "string" && { icon: agent.icon }),
+        },
+      }),
   };
 }
 

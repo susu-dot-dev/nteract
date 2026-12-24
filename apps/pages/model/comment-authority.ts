@@ -266,7 +266,10 @@ function validateAuthor(
   for (const key of ["displayName", "driver"])
     if (own(author, key) && scalar(author[key]) === undefined)
       reject(REJECTION.INVALID_VALUE, `author.${key} must be a string`, where);
-  if (!boundedString(author.displayName ?? "-", 256) || !boundedString(author.driver ?? "-", 128))
+  if (
+    (scalar(author.displayName ?? "-")?.length ?? Infinity) > 256 ||
+    !boundedString(author.driver ?? "-", 128)
+  )
     reject(REJECTION.INVALID_VALUE, "author labels are too long", where);
 }
 

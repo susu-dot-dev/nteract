@@ -48,6 +48,36 @@ const write = (doc, operations, by = OWNER, at = AT) =>
   });
 const initial = () => write(A.clone(sourcesGenesis(uuid)), [op()]);
 
+test("source reads normalize actors only after checking raw history and preserve writes", () => {
+  const legacy = { principal: "u", displayName: "Old", driver: "Agent", actor: { id: "legacy" } };
+  let doc = write(A.clone(sourcesGenesis(uuid)), [op()], legacy);
+  const heads = A.getHeads(doc);
+  const projected = readSource(doc, "usage");
+  assert.equal(projected.producer.by.actor.id, "agent:authsu:legacy");
+  assert.equal(projected.history[0].by.actor.id, "agent:authsu:legacy");
+  assert.equal(doc.sources.usage.producer.by.actor.id, "legacy");
+  assert.deepEqual(A.getHeads(doc), heads);
+  doc = write(doc, [op({ source_revision: "1" })], legacy);
+  assert.equal(doc.sources.usage.history[0].by.actor.id, "legacy");
+  assert.equal(doc.sources.usage.history[1].by.actor.id, "legacy");
+  const mismatch = A.change(A.clone(doc), (draft) => {
+    draft.sources.usage.producer.by.actor.id = "agent:authsu:legacy";
+  });
+  assert.throws(() => readSource(mismatch, "usage"), { code: "invalid_source" });
+  const malformed = A.change(A.clone(doc), (draft) => {
+    draft.sources.usage.producer.by.actor.id = "agent:unknown:x";
+    draft.sources.usage.history[1].by.actor.id = "agent:unknown:x";
+  });
+  assert.equal(readSource(malformed, "usage").producer.by.actor.id, "agent:unknown:x");
+  const deleted = write(
+    doc,
+    [{ op: "delete_source", source_id: "usage", source_revision: "2" }],
+    legacy,
+  );
+  assert.equal(deletedSource(deleted, "usage").by.actor.id, "agent:authsu:legacy");
+  assert.equal(deleted.sources.usage.by.actor.id, "legacy");
+});
+
 test("retired IDs are bounded without preventing an existing source's update or deletion", () => {
   const doc = { sources: { ...initial().sources } };
   for (let i = 1; i < MAX_SOURCE_IDS; i++) doc.sources[`retired_${i}`] = { deleted: true };
@@ -74,7 +104,7 @@ test("a delete records the batch's time and writer in the tombstone", () => {
   );
   const by = {
     principal: "user:test:editor",
-    displayName: "Owner",
+    displayName: "",
     driver: "MCP",
     agent: { name: "Claude", model: "opus" },
   };
@@ -139,7 +169,7 @@ test("the genesis is a pure function of the document id", () => {
 
 test("create, rename and refresh mint one revision per write and survive save and load", () => {
   let doc = initial();
-  const owner = { principal: "user:test:owner", displayName: "Owner", driver: "MCP" };
+  const owner = { principal: "user:test:owner", displayName: "", driver: "MCP" };
   assert.deepEqual(readSource(doc, "usage"), {
     source_id: "usage",
     name: "Tool usage",
@@ -173,7 +203,7 @@ test("create, rename and refresh mint one revision per write and survive save an
   const loaded = A.load(A.save(doc));
   const releaser = {
     principal: "user:b",
-    displayName: "Owner",
+    displayName: "",
     driver: "MCP",
     agent: { name: "Release bot", model: "m-1" },
   };
@@ -231,13 +261,13 @@ test("a write records the media type it is given, not one the caller names", () 
 });
 
 test("a writer's display name is cut to its bound; over-long driver and agent labels are refused", () => {
-  const long = authorOf({ principal: "user:long", displayName: "x".repeat(6000), driver: "MCP" });
+  const long = { principal: "user:long", displayName: "x".repeat(6000), driver: "MCP" };
   let doc = write(A.clone(sourcesGenesis(uuid)), [op()], long);
   const stored = readSource(doc, "usage");
   assert.equal(stored.producer.by.displayName, "x".repeat(WRITER_LIMITS.displayName));
   assert.deepEqual(stored.history[0].by, stored.producer.by);
   // A cut never leaves half a surrogate pair.
-  const astral = authorOf({ principal: "p", displayName: `${"x".repeat(199)}😀`, driver: "MCP" });
+  const astral = { principal: "p", displayName: `${"x".repeat(199)}😀`, driver: "MCP" };
   doc = write(doc, [op({ source_revision: "1" })], astral);
   assert.equal(readSource(doc, "usage").producer.by.displayName, "x".repeat(199));
   for (const by of [

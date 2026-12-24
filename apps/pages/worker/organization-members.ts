@@ -2,7 +2,7 @@
  *
  * A person who shares a Page or a Project types part of a name; Pages asks
  * the deployment's organization directory (organization-directory.ts) for
- * that organization's members and shows provider-supplied names and avatars,
+ * that organization's members and shows their Pages profile names and avatars,
  * without a separate email field.
  * Granting a pick asks the directory again by id
  * (`resolveOrganizationMember`), and the grant names the account the
@@ -36,6 +36,8 @@ import {
   organizationDirectory,
   organizationProof,
 } from "./organization-memberships.ts";
+import { getUserProfiles, insertUserProfileIfAbsent } from "./principal-profiles-store.ts";
+import { pagesDb, withProfileRead } from "./profile-display.ts";
 import { recordProfilePicture } from "./profile-pictures.ts";
 
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
@@ -201,7 +203,7 @@ export async function searchOrganizationMembers(
   members: Array<{
     id: string;
     name: string;
-    image_url: string | null | undefined;
+    image_url: string | null;
     account_id?: string;
   }>;
 }> {
@@ -209,15 +211,26 @@ export async function searchOrganizationMembers(
   const { directory, input } = await searchContext(env, identity, args?.organization_id, now);
   const answer = await askDirectory(() => directory.search({ ...input, query }));
   if (answer.refused) throw directoryRefusal(answer.refused);
+  const candidates = answer.members
+    .map((member) => ({ member, principal: directory.memberPrincipal(member.id) }))
+    .filter(({ principal }) => principal !== identity.principal);
+  const db = pagesDb(env);
+  const profiles = db
+    ? await withProfileRead(
+        getUserProfiles(
+          db,
+          candidates.map(({ principal }) => principal),
+        ),
+      ).catch(() => [])
+    : [];
+  const byPrincipal = new Map(profiles.map((profile) => [profile.principal, profile]));
   return {
-    members: answer.members
-      .filter(({ id }) => directory.memberPrincipal(id) !== identity.principal)
-      .map(({ id, name, imageUrl, accountId }) => ({
-        id,
-        name,
-        image_url: imageUrl,
-        ...(accountId && { account_id: accountId }),
-      })),
+    members: candidates.map(({ member: { id, accountId }, principal }) => ({
+      id,
+      name: byPrincipal.get(principal)?.displayName?.trim() || "Collaborator",
+      image_url: byPrincipal.get(principal)?.pictureUrl || null,
+      ...(accountId && { account_id: accountId }),
+    })),
   };
 }
 
@@ -243,13 +256,19 @@ export async function resolveOrganizationMember(
       MEMBER_NOT_FOUND,
     );
   const principal = directory.memberPrincipal(answer.member.id);
-  if (directory.provider === "kilo" && answer.member.imageUrl) {
-    await recordProfilePicture(
-      env.DB as import("../types/pages.d.ts").PagesD1Database | undefined,
-      principal,
-      answer.member.imageUrl,
-      now,
-    );
+  const db = pagesDb(env);
+  if (directory.provider === "kilo") {
+    if (answer.member.imageUrl) {
+      await recordProfilePicture(db, principal, answer.member.imageUrl, now);
+    }
+    const trimmedName = answer.member.name.trim() || null;
+    if (db && (trimmedName || answer.member.imageUrl)) {
+      await insertUserProfileIfAbsent(db, {
+        principal,
+        ...(trimmedName && { displayName: trimmedName }),
+        ...(answer.member.imageUrl && { pictureUrl: answer.member.imageUrl }),
+      }).catch(() => false);
+    }
   }
   return {
     principal,

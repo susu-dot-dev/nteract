@@ -850,7 +850,11 @@ test("publicIdentity carries the verified actor, so an author built from it name
   const agent = { ...person, driver: "Agent", actor: { id: "agent-7" } };
   assert.deepEqual(publicIdentity(person), person);
   assert.deepEqual(publicIdentity(agent), agent);
-  assert.deepEqual(authorOf(publicIdentity(agent), { name: "client says" }), agent);
+  assert.deepEqual(authorOf(publicIdentity(agent), { name: "client says" }), {
+    ...agent,
+    displayName: "",
+    actor: { id: "agent:authsu:agent-7" },
+  });
   // A present actor that is not { id } is refused, never dropped.
   for (const actor of [{}, { id: "" }, null, "agent-7"])
     assert.throws(() => publicIdentity({ ...person, actor }), {

@@ -31,7 +31,12 @@ after(() => {
 });
 const require = createRequire(import.meta.url);
 const bundle = await build({
-  entryPoints: [fileURLToPath(new URL("./PageControls.tsx", import.meta.url))],
+  stdin: {
+    contents:
+      'export { PageControls } from "./PageControls.tsx"; export { SubjectProfilesContext } from "./ProfilePicture.tsx";',
+    resolveDir: fileURLToPath(new URL(".", import.meta.url)),
+    loader: "ts",
+  },
   bundle: true,
   write: false,
   platform: "node",
@@ -50,14 +55,14 @@ const bundle = await build({
     },
   ],
 });
-const { PageControls } = await import(
+const { PageControls, SubjectProfilesContext } = await import(
   `data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].contents).toString("base64")}`
 );
 const { createElement, act } = await import("react");
 const { createRoot } = await import("react-dom/client");
 
 const AGENT_MESSAGE = "Checking the shared passage";
-function session({ agents = 1, icon = null, avatar = null } = {}) {
+function session({ agents = 1, icon = null, avatar = null, actor = null } = {}) {
   const progress = new Map();
   for (let index = 0; index < agents; index++)
     progress.set(`progress-${index}`, {
@@ -66,6 +71,7 @@ function session({ agents = 1, icon = null, avatar = null } = {}) {
       displayName: "Ada",
       driver: "Codex",
       agent: `agent ${index}`,
+      actor: typeof actor === "function" ? actor(index) : actor,
       icon,
       avatar,
       session: null,
@@ -89,7 +95,10 @@ function session({ agents = 1, icon = null, avatar = null } = {}) {
   };
 }
 
-async function fixture(t, { phone, agents = 1, icon = null, avatar = null } = {}) {
+async function fixture(
+  t,
+  { phone, agents = 1, icon = null, avatar = null, actor = null, profiles = null } = {},
+) {
   globalThis.fetch = async () =>
     Response.json({
       owner: { principal: "account-a", displayName: "account-a owner" },
@@ -106,13 +115,17 @@ async function fixture(t, { phone, agents = 1, icon = null, avatar = null } = {}
     { key: "copy-link", label: "Copy link", run: () => ran.push("copy-link") },
     { key: "trash", label: "Move to Trash", danger: true, run: () => ran.push("trash") },
   ];
-  const current = session({ agents, icon, avatar });
+  const current = session({ agents, icon, avatar, actor });
   const render = (phone) =>
     root.render(
       createElement(
-        PageControls,
-        { phone, session: current, actions, onReveal: () => {} },
-        createElement("button", { "aria-label": "Comments" }, "Comments"),
+        SubjectProfilesContext.Provider,
+        { value: profiles },
+        createElement(
+          PageControls,
+          { phone, session: current, actions, onReveal: () => {} },
+          createElement("button", { "aria-label": "Comments" }, "Comments"),
+        ),
       ),
     );
   await act(() => render(phone));
@@ -264,7 +277,15 @@ test("choosing Share opens the sharing panel; Escape closes it and returns to â‹
 });
 
 test("choosing Activity shows the agents and their progress; Escape returns to â‹¯", async (t) => {
-  const f = await fixture(t, { phone: true });
+  const actorId = "agent:authsu:agent-0";
+  const f = await fixture(t, {
+    phone: true,
+    actor: actorId,
+    profiles: {
+      users: { "account-a": { displayName: "Ada", pictureUrl: null, removed: false } },
+      agents: { [actorId]: { displayName: "Reviewer", pictureUrl: null, removed: false } },
+    },
+  });
   await f.open();
   await f.click(f.item("Activity, 1 active session"));
   assert.equal(f.menu(), null);
@@ -272,7 +293,8 @@ test("choosing Activity shows the agents and their progress; Escape returns to â
   assert.ok(panel, "Activity opens the activity panel");
   assert.match(panel.textContent, /Page activity/);
   assert.match(panel.textContent, new RegExp(AGENT_MESSAGE));
-  assert.match(panel.textContent, /Codex Â· agent 0/);
+  assert.match(panel.textContent, /Reviewer/);
+  assert.match(panel.textContent, /on behalf of Ada/);
   assert.equal(document.activeElement, panel);
   await f.key("Escape");
   assert.equal(f.container.querySelector('[role="dialog"]'), null);
@@ -466,26 +488,32 @@ test("desktop to phone with Share open and its button blurred leaves focus on th
   assert.equal(document.activeElement, f.outside);
 });
 
-test("presence avatar renders a custom persona icon inside a colored agent squircle", async (t) => {
+test("presence avatar falls back to agent initials when no profile picture is present", async (t) => {
   const f = await fixture(t, { phone: false, agents: 1, icon: "mic" });
-  const avatar = f.container.querySelector(".presence-avatar.is-agent-icon");
-  assert.ok(avatar, "avatar uses the colored agent icon class");
-  assert.equal(avatar.classList.contains("is-agent"), false);
-  assert.ok(avatar.querySelector(".agent-icon-mic"), "renders the Lucide mic SVG");
-  assert.equal(
-    avatar.querySelector(".agent-mark"),
-    null,
-    "persona icon replaces driver brand mark",
-  );
+  const avatar = f.container.querySelector(".presence-avatar.is-agent");
+  assert.ok(avatar, "avatar uses the agent class");
+  assert.ok(avatar.querySelector(".presence-avatar-initials"), "renders fallback initials");
+  assert.equal(avatar.querySelector(".agent-icon-mic"), null, "ignores legacy persona icon");
+  assert.equal(avatar.querySelector(".agent-mark"), null, "ignores legacy brand mark");
 });
 
-test("presence avatar renders a registered agent avatar over persona icons and brand marks", async (t) => {
+test("presence avatar renders a D1 agent profile picture over initials", async (t) => {
+  const actorId = "agent:authsu:agent-0";
   const avatarPath = `/api/agent-avatars/av_${"A".repeat(22)}`;
-  const f = await fixture(t, { phone: false, agents: 1, icon: "mic", avatar: avatarPath });
+  const f = await fixture(t, {
+    phone: false,
+    agents: 1,
+    actor: actorId,
+    icon: "mic",
+    profiles: {
+      users: {},
+      agents: { [actorId]: { displayName: "Reviewer", pictureUrl: avatarPath, removed: false } },
+    },
+  });
   const avatar = f.container.querySelector(".presence-avatar.is-agent-avatar");
   assert.ok(avatar, "avatar uses the agent avatar class");
   const img = avatar.querySelector("img.presence-avatar-img");
-  assert.ok(img, "renders the registered avatar image");
+  assert.ok(img, "renders the D1 agent profile picture");
   assert.equal(img.getAttribute("src"), avatarPath);
   assert.equal(avatar.querySelector(".agent-icon-mic"), null);
 });

@@ -7,8 +7,11 @@ import {
   PRINCIPAL_PROFILES_MIGRATIONS,
   compareAndSetProfile,
   getVerifiedAgentProfile,
+  getVerifiedAgentProfiles,
   getOrganizationProfile,
+  getOrganizationProfiles,
   getUserProfile,
+  getUserProfiles,
   insertProfilesIfAbsent,
   insertVerifiedAgentProfileIfAbsent,
   insertOrganizationProfileIfAbsent,
@@ -818,4 +821,51 @@ test("CAS reads and writes hold cold schema setup on ctx.waitUntil", async (t) =
     true,
   );
   assert.equal(holds.length, 0);
+});
+
+test("batch profile reads deduplicate keys, batch past D1 parameter limits, skip empty input, and isolate org providers", async (t) => {
+  const db = sqliteD1(t).open();
+  assert.deepEqual(await getUserProfiles(db, []), []);
+  assert.deepEqual(await getUserProfiles(db, [""]), []);
+  assert.deepEqual(await getVerifiedAgentProfiles(db, []), []);
+  assert.deepEqual(await getOrganizationProfiles(db, IDENTITY_PROVIDER.AUTHSU, []), []);
+  assert.equal(db.calls, 0, "empty batch reads do not touch D1");
+
+  const principals = Array.from({ length: 105 }, (_, i) => `user:batch:${i}`);
+  const agentIds = Array.from({ length: 105 }, (_, i) =>
+    formatAgentId(IDENTITY_PROVIDER.AUTHSU, `bot-${i}`),
+  );
+  await insertProfilesIfAbsent(db, {
+    users: principals.map((principal, i) => ({ principal, displayName: `User ${i}` })),
+    agents: agentIds.map((agentId, i) => ({
+      agentId,
+      ownerPrincipal: principals[i],
+      displayName: `Bot ${i}`,
+    })),
+    organizations: [
+      { provider: IDENTITY_PROVIDER.AUTHSU, organizationId: "org-shared", displayName: "Authsu Org" },
+      { provider: IDENTITY_PROVIDER.KILO, organizationId: "org-shared", displayName: "Kilo Org" },
+    ],
+  });
+
+  const users = await getUserProfiles(db, [...principals, principals[0], ""]);
+  assert.equal(users.length, 105);
+  assert.equal(users.find((u) => u.principal === "user:batch:104")?.displayName, "User 104");
+
+  const agents = await getVerifiedAgentProfiles(db, [...agentIds, agentIds[0]]);
+  assert.equal(agents.length, 105);
+  assert.equal(agents.find((a) => a.agentId === agentIds[104])?.displayName, "Bot 104");
+
+  const authsuOrgs = await getOrganizationProfiles(db, IDENTITY_PROVIDER.AUTHSU, ["org-shared", "org-shared"]);
+  assert.deepEqual(authsuOrgs, [
+    {
+      provider: IDENTITY_PROVIDER.AUTHSU,
+      organizationId: "org-shared",
+      displayName: "Authsu Org",
+      pictureUrl: null,
+      removed: false,
+    },
+  ]);
+  const kiloOrgs = await getOrganizationProfiles(db, IDENTITY_PROVIDER.KILO, ["org-shared"]);
+  assert.equal(kiloOrgs[0]?.displayName, "Kilo Org");
 });

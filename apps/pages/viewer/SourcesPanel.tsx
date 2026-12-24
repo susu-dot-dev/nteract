@@ -1,4 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
+import { SubjectProfileScope } from "./ProfilePicture.tsx";
+import { useSubjectProfiles } from "./comment-author-pictures.ts";
+import { sourceProfileAuthors } from "./source-profile-targets.ts";
+import { attribution } from "./comment-thread-display.ts";
 import { Observable, distinctUntilChanged, map } from "rxjs";
 import { sourceSchemaStore } from "./source-schema-store.ts";
 import { SOURCE_PREVIEW_TYPES, sourcePreviewStore } from "./source-preview-store.ts";
@@ -25,7 +29,10 @@ export type SourcesPanelSession = SourcesPanelStoreSession &
   SchemaSessionLike &
   SourcePreviewSession & { pageSources: import("./page-source-store.ts").PageSourceStore };
 export type SourceWriterValue = {
+  principal?: string;
   displayName?: string | null;
+  driver?: string;
+  actor?: { id?: string } | null;
   agent?: { name?: string | null } | null;
 };
 export type SourceProducerValue = { at?: TimeInput; by?: SourceWriterValue | null };
@@ -63,17 +70,24 @@ function Timestamp({ value }: { value: TimeInput }) {
   return <time dateTime={time.dateTime ?? undefined}>{time.exact}</time>;
 }
 
-function Writer({ value }: { value?: SourceWriterValue | null }) {
-  return (
-    <>
-      <span>{value?.displayName || "Unknown writer"}</span>
-      {value?.agent?.name && (
-        <small title="Agent labels are provided by the client.">
-          via {value.agent.name} · client-provided
-        </small>
-      )}
-    </>
+function Writer({
+  value,
+  profiles,
+}: {
+  value?: SourceWriterValue | null;
+  profiles: import("./comment-author-pictures.ts").SubjectProfiles | null;
+}) {
+  const who = attribution(
+    value
+      ? {
+          principal: value.principal,
+          driver: value.driver,
+          ...(value.actor ? { actor: value.actor } : {}),
+        }
+      : null,
+    profiles,
   );
+  return <span>{value?.principal ? who.label : "Unknown writer"}</span>;
 }
 
 /**
@@ -464,6 +478,11 @@ export function SourcesPanel({ session, selection, onClose, onReveal }: SourcesP
   const history = (source?.history ?? []) as readonly SourceHistoryEntry[];
   const attached = source?.kind === "attachment";
   const unavailable = Boolean(source && source.availability !== "available");
+  const scope = useContext(SubjectProfileScope);
+  const visibleAuthors = source && !unavailable && !attached
+    ? sourceProfileAuthors(producer, history, tab === "history")
+    : [];
+  const profiles = useSubjectProfiles(scope?.pageId, scope?.reader, visibleAuthors);
   const incomplete = value.unresolvedViews.length > 0 || value.unreadableBlocks > 0;
   const searchable = value.sources.length + Number(value.libraryPins.length > 0) > 1;
   const libraryPins = value.libraryPins.filter((pin) =>
@@ -649,7 +668,7 @@ export function SourcesPanel({ session, selection, onClose, onReveal }: SourcesP
                   <div>
                     <dt>Set by</dt>
                     <dd>
-                      <Writer value={producer?.by} />
+                      <Writer value={producer?.by} profiles={profiles} />
                     </dd>
                   </div>
                 </dl>
@@ -734,7 +753,7 @@ export function SourcesPanel({ session, selection, onClose, onReveal }: SourcesP
                         {sourceMediaLabel(version.media_type)} · {version.name}
                       </small>
                       <small>
-                        <Writer value={version.by} />
+                        <Writer value={version.by} profiles={profiles} />
                       </small>
                       {source.uses.some((use) => use.revision === version.revision) && (
                         <small className="source-pin">A connection is pinned here</small>

@@ -25,11 +25,7 @@ const LazyConnectedAgents = lazyDialog((module) => module.ConnectedAgents);
 /** The account's name as its menu shows it, or null when it has none to
  * show and the menu reads "Your account". */
 export function displayAccountName(menuAccount: MenuAccount | null): string | null {
-  return menuAccount?.displayName &&
-    menuAccount.displayName !== menuAccount.principal &&
-    !/@|%40/i.test(menuAccount.displayName)
-    ? menuAccount.displayName
-    : null;
+  return menuAccount?.displayName || null;
 }
 
 export type AccountMenuProps = {

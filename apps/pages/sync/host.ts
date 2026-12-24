@@ -1204,7 +1204,9 @@ export class SyncHost {
       ? { host: true, firstSeen: this.now() }
       : {
           principal: conn.principal,
-          displayName: conn.displayName,
+          // The field stays on the wire for old clients; presentation resolves
+          // the principal against the profile table instead.
+          displayName: "",
           driver: conn.driver,
           senderId: conn.senderId,
           firstSeen: this.now(),
