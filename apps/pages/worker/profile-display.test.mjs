@@ -12,7 +12,6 @@ import {
   enrichAccessProfiles,
   PROFILE_READ_TIMEOUT_MS,
   resolveProfileDisplays,
-  resolveVersionedProfileDisplays,
   tryReadProfiles,
   tryReadUserProfile,
   withProfileRead,
@@ -24,53 +23,6 @@ test("a stalled profile read is bounded", async (t) => {
   const rejected = assert.rejects(result, /Profile read timed out/);
   t.mock.timers.tick(PROFILE_READ_TIMEOUT_MS);
   await rejected;
-});
-
-test("Page profile resolver returns revisions without extra reads or missing rows", async (t) => {
-  const f = createProfilesFixture(t, { installWebSocket: false });
-  const actorId = formatAgentId(IDENTITY_PROVIDER.AUTHSU, "agent-1");
-  await seedUserProfile(f, { principal: "person", displayName: "Person" });
-  await seedVerifiedAgentProfile(f, {
-    agentId: actorId,
-    ownerPrincipal: "person",
-    displayName: "Agent",
-  });
-  const fetchSpy = t.mock.method(f.profiles, "fetch");
-  const sqlSpy = t.mock.method(f.storage.sql, "exec");
-  assert.deepEqual(
-    await resolveVersionedProfileDisplays(f.env, {
-      principals: ["person", "missing"],
-      agentIds: [actorId],
-    }),
-    {
-      users: { person: { displayName: "Person", pictureUrl: null, removed: false, revision: 1 } },
-      agents: {
-        [actorId]: { displayName: "Agent", pictureUrl: null, removed: false, revision: 1 },
-      },
-    },
-  );
-  assert.equal(fetchSpy.mock.callCount(), 1);
-  assert.equal(sqlSpy.mock.callCount(), 2);
-  assert.deepEqual(await resolveVersionedProfileDisplays(f.env, { principals: [], agentIds: [] }), {
-    users: {},
-    agents: {},
-  });
-  assert.equal(fetchSpy.mock.callCount(), 1);
-  assert.deepEqual(
-    await resolveVersionedProfileDisplays(undefined, { principals: ["person"], agentIds: [] }),
-    { users: {}, agents: {} },
-  );
-  const failingEnv = {
-    PROFILES: {
-      getByName: () => ({
-        fetch: async () =>
-          new Response(JSON.stringify({ error: "profile outage" }), { status: 500 }),
-      }),
-    },
-  };
-  await assert.rejects(
-    resolveVersionedProfileDisplays(failingEnv, { principals: ["person"], agentIds: [] }),
-  );
 });
 
 test("profile resolver batches already-admitted keys, including historical agents", async (t) => {

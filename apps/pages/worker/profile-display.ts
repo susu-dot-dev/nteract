@@ -23,7 +23,7 @@ const SUBJECT_PRINCIPAL_LIMIT = 512;
 export const actorPairKey = (principal: string, actorId: AgentId): string =>
   JSON.stringify([principal, actorId]);
 
-/** Validate the request payload shared by `/api/pages/:id/subject-profiles` and `/internal/subject-profiles`. */
+/** Validate the request payload shared by `/api/pages/:id/profile-grants` and `/internal/subject-profiles`. */
 export function parseSubjectProfileRequest(body: unknown): {
   principals: string[];
   actors: SubjectActorRef[];
@@ -122,29 +122,6 @@ export async function resolveProfileDisplays(
   return {
     users: Object.fromEntries(Array.from(users, ([principal, p]) => [principal, display(p)])),
     agents: Object.fromEntries(Array.from(agents, ([agentId, p]) => [agentId, display(p)])),
-  };
-}
-
-/**
- * Page cache responses carry each admitted profile's fence from the same read.
- * Temporary compatibility shape until `/api/pages/:id/subject-profiles` is
- * replaced by live Automerge profile sync in Phase 4.
- */
-export async function resolveVersionedProfileDisplays(
-  env: ProfilesEnv | null | undefined,
-  input: { principals: readonly string[]; agentIds: readonly AgentId[] },
-): Promise<{
-  users: Record<string, ProfileValues & { revision: number }>;
-  agents: Record<string, ProfileValues & { revision: number }>;
-}> {
-  const { users, agents } = await resolveProfileDisplays(env, input);
-  return {
-    users: Object.fromEntries(
-      Object.entries(users).map(([principal, display]) => [principal, { ...display, revision: 1 }]),
-    ),
-    agents: Object.fromEntries(
-      Object.entries(agents).map(([agentId, display]) => [agentId, { ...display, revision: 1 }]),
-    ),
   };
 }
 
