@@ -34,6 +34,7 @@
  * The module holds no state and logs nothing. Error messages are fixed text,
  * so the proof, the secret, a query or a name can't reach a log through
  * them. */
+import { httpsProfilePicture } from "@nteract/session";
 import {
   KILO_MEMBERSHIP_SECONDS,
   kiloAccountId,
@@ -51,7 +52,6 @@ import {
   knownCapabilities,
   retryAfterMs,
 } from "./organization-directory.ts";
-import { validProfilePictureUrl } from "./profile-pictures.ts";
 
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
 export type KiloFetcher = import("./kilo-exchange.ts").KiloFetcher;
@@ -123,7 +123,7 @@ export function kiloMembers(value: unknown): DirectoryMember[] {
       continue;
     const name = typeof record?.name === "string" ? record.name.trim() : "";
     if (!name || name.length > MAX_NAME_LENGTH) continue;
-    members.set(id, { id, name, imageUrl: validProfilePictureUrl(record?.image_url) });
+    members.set(id, { id, name, imageUrl: httpsProfilePicture(record?.image_url) });
   }
   return [...members.values()];
 }

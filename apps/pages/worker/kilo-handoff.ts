@@ -57,7 +57,6 @@ import {
 } from "./kilo-exchange.ts";
 import { html } from "./oauth.ts";
 import { safeReturnTo } from "./http-safety.ts";
-import { recordProfilePicture } from "./profile-pictures.ts";
 import { canMintServiceTokens } from "./sts-tokens.ts";
 
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
@@ -365,7 +364,6 @@ async function completeHandoff(
   } catch {
     return signInFailed(503, "membership_unrecorded", returnTo);
   }
-  await recordProfilePicture(db, identity.principal, account.imageUrl, sentAt);
   try {
     await initializeSignInProfiles(
       env,

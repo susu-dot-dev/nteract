@@ -97,6 +97,15 @@ export const PRINCIPAL_PROFILES_MIGRATIONS = Object.freeze([
       "DROP TABLE IF EXISTS authsu_profile_picture_schema",
     ]),
   }),
+  Object.freeze({
+    version: 3,
+    name: "remove_kilo_picture_cache",
+    // The new profile store does not read these observations.
+    statements: Object.freeze([
+      "DROP TABLE IF EXISTS pages_profile_pictures",
+      "DROP TABLE IF EXISTS pages_profile_pictures_schema",
+    ]),
+  }),
 ]);
 
 export function migratePrincipalProfiles(db: PagesD1Database): Promise<number> {

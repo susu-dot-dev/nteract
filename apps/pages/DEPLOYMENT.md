@@ -1209,6 +1209,13 @@ reveals the address. The invitation proof is good for 6 hours from sign-in
 invitations for the first 6 of its 8 hours; after that the person signs in
 again.
 
+Kilo sign-in and member resolution initialize missing Pages profiles; they do
+not replace an existing profile. The profile schema removes the unused
+`pages_profile_pictures` cache and its schema ledger without copying old
+observations into the new store. Back up D1 before upgrading if those cached
+observations are needed for rollback. Use a single Worker cutover: older
+Workers can still read or write the retired table.
+
 Claiming an invitation keeps the invitation's address with the claimant. The
 member entry stores the principal, the display name and that address, and
 the owner sees the three together in Page sharing, Project sharing and the

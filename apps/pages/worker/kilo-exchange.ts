@@ -33,9 +33,9 @@
  * The module holds no state and logs nothing. Error messages are fixed text,
  * so a code, a secret, an address or a response body can't reach a log
  * through them. */
+import { httpsProfilePicture } from "@nteract/session";
 import { inviteEmail } from "./invite-email.ts";
 import { BodyTooLargeError, readBoundedBytes } from "./http-safety.ts";
-import { validProfilePictureUrl } from "./profile-pictures.ts";
 import { DEFAULT_MINT_TIMEOUT_MS, KiloUnavailable, mintServiceToken } from "./sts-tokens.ts";
 
 export { DEFAULT_MINT_TIMEOUT_MS, KiloUnavailable } from "./sts-tokens.ts";
@@ -436,7 +436,7 @@ async function exchange(
   // Optional: a value that isn't a usable invitation address reads as no
   // address, never as a malformed answer.
   const verifiedEmail = inviteEmail(user?.verified_email);
-  const validImageUrl = validProfilePictureUrl(user?.image_url);
+  const validImageUrl = httpsProfilePicture(user?.image_url);
   const imageUrl = validImageUrl ?? (user?.image_url === null ? null : undefined);
   const proof = answer?.member_search_proof;
   const memberSearchProof =

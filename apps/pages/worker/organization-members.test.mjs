@@ -27,8 +27,7 @@ import {
 } from "./organization-memberships.ts";
 import { resolveOrganizationMember } from "./organization-members.ts";
 import { world } from "./projects-fixture.mjs";
-import { upsertUserProfile } from "./principal-profiles-store.ts";
-import { lookupProfilePictures, recordProfilePicture } from "./profile-pictures.ts";
+import { getUserProfile, upsertUserProfile } from "./principal-profiles-store.ts";
 
 const acme = Object.freeze({ id: "org-acme-5d1e", name: "Acme Research" });
 const other = Object.freeze({ id: "org-other-8b20", name: "Other Guild" });
@@ -1106,14 +1105,13 @@ test("granting a Kilo colleague captures their image_url and enriches Page and P
   const jessePhoto = "https://avatars.example/jesse.png";
   const ownerPhoto = "https://avatars.example/owner.png";
   w.kilo.members(acme.id, [{ id: "jesse-person", name: "Jesse Doe", image_url: jessePhoto }]);
-  await recordProfilePicture(w.env.DB, "user:kilo:owner-person", ownerPhoto);
   await upsertUserProfile(w.env.DB, {
     principal: "user:kilo:owner-person",
     displayName: "Owner",
     pictureUrl: ownerPhoto,
   });
 
-  // Page grant captures Jesse's picture into D1, and gateway access read enriches owner + member.
+  // Page grant initializes Jesse's profile, and gateway access read enriches owner + member.
   const { page_id } = (await w.createPage({ title: "Team Plan" })).body;
   const pageGranted = await hostAccess(w, "owner", pageAccess(w, page_id), {
     action: "grant_organization_member",
@@ -1124,19 +1122,19 @@ test("granting a Kilo colleague captures their image_url and enriches Page and P
     nonce: w.key(),
   });
   assert.equal(pageGranted.status, 200, JSON.stringify(pageGranted.body));
-  assert.equal(
-    (await lookupProfilePictures(w.env.DB, ["user:kilo:jesse-person"])).get(
-      "user:kilo:jesse-person",
-    ),
-    jessePhoto,
-  );
+  assert.deepEqual(await getUserProfile(w.env.DB, "user:kilo:jesse-person"), {
+    principal: "user:kilo:jesse-person",
+    displayName: "Jesse Doe",
+    pictureUrl: jessePhoto,
+    removed: false,
+  });
 
   const pageRead = await w.call("owner", "get_page_access", { page_id });
   assert.equal(pageRead.status, 200, JSON.stringify(pageRead.body));
   assert.equal(pageRead.body.owner.imageUrl, ownerPhoto);
   assert.equal(pageRead.body.members[0].imageUrl, jessePhoto);
 
-  // Project grant captures Jesse's picture into D1, and gateway access read enriches confirmed members without synthesizing owner.
+  // Project access reads enrich confirmed members without synthesizing an owner.
   const { project_id } = await w.createProject("Avatar Project");
   const projectGranted = await hostAccess(w, "owner", projectAccess(w, project_id), {
     space_id: project_id,
@@ -1155,10 +1153,9 @@ test("granting a Kilo colleague captures their image_url and enriches Page and P
   assert.equal(projectRead.body.members["user:kilo:jesse-person"].imageUrl, jessePhoto);
 });
 
-test("granting a Kilo colleague whose directory record has image_url: null leaves their cached sign-in picture intact", async (t) => {
+test("granting a Kilo colleague whose directory record has image_url: null leaves their existing profile intact", async (t) => {
   const w = await pickWorld(t);
   const existingSignInPhoto = "https://avatars.example/jesse-signin.png";
-  await recordProfilePicture(w.env.DB, "user:kilo:jesse-person", existingSignInPhoto);
   await upsertUserProfile(w.env.DB, {
     principal: "user:kilo:jesse-person",
     displayName: "Jesse Existing",
@@ -1176,12 +1173,12 @@ test("granting a Kilo colleague whose directory record has image_url: null leave
     nonce: w.key(),
   });
   assert.equal(pageGranted.status, 200, JSON.stringify(pageGranted.body));
-  assert.equal(
-    (await lookupProfilePictures(w.env.DB, ["user:kilo:jesse-person"])).get(
-      "user:kilo:jesse-person",
-    ),
-    existingSignInPhoto,
-  );
+  assert.deepEqual(await getUserProfile(w.env.DB, "user:kilo:jesse-person"), {
+    principal: "user:kilo:jesse-person",
+    displayName: "Jesse Existing",
+    pictureUrl: existingSignInPhoto,
+    removed: false,
+  });
   const pageRead = await w.call("owner", "get_page_access", { page_id });
   assert.equal(pageRead.status, 200, JSON.stringify(pageRead.body));
   assert.equal(pageRead.body.members[0].displayName, "Jesse Existing");

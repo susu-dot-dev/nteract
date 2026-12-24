@@ -38,7 +38,6 @@ import {
 } from "./organization-memberships.ts";
 import { getUserProfiles, insertUserProfileIfAbsent } from "./principal-profiles-store.ts";
 import { pagesDb, withProfileRead } from "./profile-display.ts";
-import { recordProfilePicture } from "./profile-pictures.ts";
 
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
 export type PagesIdentity = import("../types/pages.d.ts").PagesIdentity;
@@ -258,9 +257,6 @@ export async function resolveOrganizationMember(
   const principal = directory.memberPrincipal(answer.member.id);
   const db = pagesDb(env);
   if (directory.provider === "kilo") {
-    if (answer.member.imageUrl) {
-      await recordProfilePicture(db, principal, answer.member.imageUrl, now);
-    }
     const trimmedName = answer.member.name.trim() || null;
     if (db && (trimmedName || answer.member.imageUrl)) {
       await insertUserProfileIfAbsent(db, {

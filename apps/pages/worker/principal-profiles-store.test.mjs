@@ -155,13 +155,13 @@ test("retiring authsu picture observations preserves current profiles and retrie
     INSERT INTO authsu_profile_pictures VALUES ('https://example.test', 'user:authsu:kept', 'old');
     CREATE TABLE authsu_profile_picture_schema (version INTEGER);
     INSERT INTO authsu_profile_picture_schema VALUES (1);
-    DELETE FROM pages_principal_profiles_schema WHERE version = 2;
+    DELETE FROM pages_principal_profiles_schema WHERE version >= 2;
   `);
   db.failAt = 1;
   await assert.rejects(migratePrincipalProfiles(db), /injected database failure/);
   assert.equal(db.rows("SELECT * FROM authsu_profile_pictures").length, 1);
   assert.equal(db.rows("SELECT * FROM authsu_profile_picture_schema").length, 1);
-  assert.equal(await migratePrincipalProfiles(db), 2);
+  assert.equal(await migratePrincipalProfiles(db), 3);
   assert.deepEqual(
     db.rows("SELECT name FROM sqlite_master WHERE name LIKE 'authsu_profile_picture%'"),
     [],
@@ -172,7 +172,7 @@ test("retiring authsu picture observations preserves current profiles and retrie
     pictureUrl: "https://example.test/current",
     removed: true,
   });
-  assert.equal(await migratePrincipalProfiles(db), 2);
+  assert.equal(await migratePrincipalProfiles(db), 3);
 });
 
 test("picture cache retirement tolerates partial legacy schema and concurrent migrations", async (t) => {
@@ -182,11 +182,11 @@ test("picture cache retirement tolerates partial legacy schema and concurrent mi
   await migratePrincipalProfiles(first);
   first.sqlite.exec(`
     CREATE TABLE authsu_profile_picture_schema (version INTEGER);
-    DELETE FROM pages_principal_profiles_schema WHERE version = 2;
+    DELETE FROM pages_principal_profiles_schema WHERE version >= 2;
   `);
   assert.deepEqual(
     await Promise.all([migratePrincipalProfiles(first), migratePrincipalProfiles(second)]),
-    [2, 2],
+    [3, 3],
   );
   assert.deepEqual(
     first.rows("SELECT name FROM sqlite_master WHERE name LIKE 'authsu_profile_picture%'"),
@@ -194,6 +194,64 @@ test("picture cache retirement tolerates partial legacy schema and concurrent mi
   );
   assert.equal(
     first.rows("SELECT * FROM pages_principal_profiles_schema WHERE version = 2").length,
+    1,
+  );
+});
+
+test("retiring the Kilo picture cache preserves profiles and rolls back atomically", async (t) => {
+  const db = sqliteD1(t).open();
+  await migratePrincipalProfiles(db);
+  await upsertUserProfile(db, {
+    principal: "user:kilo:kept",
+    displayName: "Current",
+    pictureUrl: "https://example.test/current",
+    removed: true,
+  });
+  db.sqlite.exec(`
+    CREATE TABLE pages_profile_pictures (principal TEXT PRIMARY KEY, image_url TEXT, updated_at INTEGER);
+    CREATE INDEX pages_profile_pictures_updated_at ON pages_profile_pictures(updated_at);
+    INSERT INTO pages_profile_pictures VALUES ('user:kilo:kept', 'https://example.test/old', 42);
+    CREATE TABLE pages_profile_pictures_schema (version INTEGER);
+    INSERT INTO pages_profile_pictures_schema VALUES (1);
+    DELETE FROM pages_principal_profiles_schema WHERE version = 3;
+  `);
+  db.failAt = 1;
+  await assert.rejects(migratePrincipalProfiles(db), /injected database failure/);
+  assert.equal(db.rows("SELECT * FROM pages_profile_pictures").length, 1);
+  assert.equal(db.rows("SELECT * FROM pages_profile_pictures_schema").length, 1);
+  assert.equal(await migratePrincipalProfiles(db), 3);
+  assert.deepEqual(
+    db.rows("SELECT name FROM sqlite_master WHERE name LIKE 'pages_profile_pictures%'"),
+    [],
+  );
+  assert.deepEqual(await getUserProfile(db, "user:kilo:kept"), {
+    principal: "user:kilo:kept",
+    displayName: "Current",
+    pictureUrl: "https://example.test/current",
+    removed: true,
+  });
+  assert.equal(await migratePrincipalProfiles(db), 3);
+});
+
+test("Kilo picture retirement handles partial legacy schema and concurrent migrations", async (t) => {
+  const { open } = sqliteD1(t);
+  const first = open();
+  const second = open();
+  await migratePrincipalProfiles(first);
+  first.sqlite.exec(`
+    CREATE TABLE pages_profile_pictures_schema (version INTEGER);
+    DELETE FROM pages_principal_profiles_schema WHERE version = 3;
+  `);
+  assert.deepEqual(
+    await Promise.all([migratePrincipalProfiles(first), migratePrincipalProfiles(second)]),
+    [3, 3],
+  );
+  assert.deepEqual(
+    first.rows("SELECT name FROM sqlite_master WHERE name LIKE 'pages_profile_pictures%'"),
+    [],
+  );
+  assert.equal(
+    first.rows("SELECT * FROM pages_principal_profiles_schema WHERE version = 3").length,
     1,
   );
 });

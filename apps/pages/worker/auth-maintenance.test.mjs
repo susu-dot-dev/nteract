@@ -279,8 +279,8 @@ test("the row budget bounds each run and the next run resumes where it stopped",
     oidc_server_sessions: 2,
     pages_project_invitations: 1,
   });
-  // It stopped in the invitation phase; the next turn belongs to profile pictures.
-  assert.equal(logs[0].next_phase, "pages_profile_pictures");
+  // It stopped in the last phase, so the next turn wraps to logins.
+  assert.equal(logs[0].next_phase, "oidc_login_transactions");
   assert.equal(db.count("oidc_login_transactions"), 0);
   assert.equal(db.count("oidc_server_sessions"), 0);
   assert.equal(db.count("pages_project_invitations"), 0);
@@ -289,6 +289,39 @@ test("the row budget bounds each run and the next run resumes where it stopped",
     14,
   );
   assert.ok(logs.every((log) => log.cursor === "written"));
+});
+
+test("a persisted profile picture cursor falls back to the first phase", async () => {
+  const { db, env } = await fixture();
+  db.exec(
+    "UPDATE pages_auth_maintenance SET next_phase = ?, generation = ?",
+    "pages_profile_pictures",
+    42,
+  );
+  login(db, "expired", NOW);
+
+  const state = await runAuthMaintenance(env, {
+    now: NOW_MS,
+    rowBudget: 1,
+    batchLimit: 1,
+    log: quiet,
+  });
+
+  assert.equal(state.outcome, "row_budget");
+  assert.deepEqual(state.counts, { oidc_login_transactions: 1 });
+  assert.equal(state.nextPhase, "oidc_server_sessions");
+  assert.equal(state.cursor, "written");
+  const cursor = db.sqlite
+    .prepare("SELECT next_phase, generation FROM pages_auth_maintenance")
+    .get();
+  assert.equal(cursor.next_phase, "oidc_server_sessions");
+  assert.equal(cursor.generation, 43);
+  assert.equal(
+    db.sqlite
+      .prepare("SELECT name FROM sqlite_master WHERE name = ?")
+      .get("pages_profile_pictures"),
+    undefined,
+  );
 });
 
 test("a table with a standing backlog does not starve the phases after it", async () => {

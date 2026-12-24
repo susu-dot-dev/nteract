@@ -14,7 +14,6 @@ import worker from "./index.ts";
 import { kiloSignIn } from "./kilo-config.ts";
 import { DEFAULT_MINT_TIMEOUT_MS } from "./kilo-exchange.ts";
 import { handleKiloSignIn, kiloSessionProvider } from "./kilo-handoff.ts";
-import { lookupProfilePictures } from "./profile-pictures.ts";
 import {
   getOrganizationProfile,
   getUserProfile,
@@ -704,7 +703,7 @@ test("a Kilo session is never renewed", async (t) => {
   );
 });
 
-test("Kilo sign-in threads image_url into session accountMenu.picture and D1 cache, clears on null, and leaves cache intact when omitted", async (t) => {
+test("Kilo sign-in initializes the profile picture shown in the account menu and preserves it on later sign-ins", async (t) => {
   const { env, kilo } = await fixture(t);
   const picture = "https://lh3.googleusercontent.com/a/example-person";
   const signInWith = async (account) => {
@@ -715,14 +714,14 @@ test("Kilo sign-in threads image_url into session accountMenu.picture and D1 cac
     return setCookie(signedIn, SERVER_SESSION_COOKIE);
   };
 
-  // Sign-in with image_url persists avatarUrl in session + accountMenu.picture + D1 cache.
+  // Sign-in with image_url initializes the profile shown in accountMenu.picture.
   const cookie = await signInWith({ ...user, imageUrl: picture });
   const authSession = await worker.fetch(request("/api/auth/session", { cookie }), env);
   assert.equal(authSession.status, 200);
   const body = await authSession.json();
   const principal = body.identity.principal;
   assert.equal(body.accountMenu?.picture, picture);
-  assert.equal((await lookupProfilePictures(env.DB, [principal])).get(principal), picture);
+  assert.equal((await getUserProfile(env.DB, principal)).pictureUrl, picture);
 
   // Sign-in when Kilo omits image_url is a clean no-op and keeps the stored profile picture.
   const cookieNoField = await signInWith({ ...user });
@@ -730,9 +729,13 @@ test("Kilo sign-in threads image_url into session accountMenu.picture and D1 cac
     await worker.fetch(request("/api/auth/session", { cookie: cookieNoField }), env)
   ).json();
   assert.equal(noFieldSession.accountMenu?.picture, picture);
-  assert.equal((await lookupProfilePictures(env.DB, [principal])).get(principal), picture);
+  assert.equal((await getUserProfile(env.DB, principal)).pictureUrl, picture);
 
-  // Sign-in with explicit image_url: null clears the cached picture.
-  await signInWith({ ...user, imageUrl: null });
-  assert.equal((await lookupProfilePictures(env.DB, [principal])).size, 0);
+  // An explicit null also leaves the existing profile unchanged.
+  const cookieNull = await signInWith({ ...user, imageUrl: null });
+  const nullSession = await (
+    await worker.fetch(request("/api/auth/session", { cookie: cookieNull }), env)
+  ).json();
+  assert.equal(nullSession.accountMenu?.picture, picture);
+  assert.equal((await getUserProfile(env.DB, principal)).pictureUrl, picture);
 });

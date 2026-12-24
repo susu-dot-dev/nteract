@@ -3,8 +3,8 @@
  * (kilo-token.ts) both read them here, so a person is the same principal
  * whichever way they arrive. */
 
+import { httpsProfilePicture } from "@nteract/session";
 import { isLoopbackHost } from "./http-safety.ts";
-import { validProfilePictureUrl } from "./profile-pictures.ts";
 import { canMintServiceTokens } from "./sts-tokens.ts";
 
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
@@ -156,7 +156,7 @@ export function kiloIdentity(
   account: KiloIdentityAccount,
 ): AuthenticatedConnection {
   const principal = kiloPrincipal(config.namespace, account.id);
-  const avatarUrl = validProfilePictureUrl(account.imageUrl);
+  const avatarUrl = httpsProfilePicture(account.imageUrl);
   return {
     principal,
     operator: "browser",

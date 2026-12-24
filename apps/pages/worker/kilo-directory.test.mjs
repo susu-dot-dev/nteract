@@ -29,6 +29,50 @@ function fixture(t) {
   return { env, directory, respond: (fn) => (response = fn) };
 }
 
+test("Kilo directory accepts only bounded public HTTPS picture URLs", async (t) => {
+  const { directory, respond } = fixture(t);
+  for (const image_url of [
+    undefined,
+    null,
+    "",
+    42,
+    {},
+    "not a url",
+    "http://avatars.example/a.png",
+    "javascript:alert(1)",
+    "data:image/png;base64,AAAA",
+    "blob:https://avatars.example/one",
+    "https://user:pass@avatars.example/a.png",
+    "https://user@avatars.example/a.png",
+    `https://avatars.example/${"a".repeat(2040)}`,
+    "https://localhost/a.png",
+    "https://app.localhost/a.png",
+    "https://printer.local/a.png",
+    "https://foo.internal/a.png",
+    "https://0.0.0.0/a.png",
+    "https://10.0.0.1/a.png",
+    "https://127.0.0.1/a.png",
+    "https://169.254.169.254/a.png",
+    "https://172.16.0.1/a.png",
+    "https://172.31.255.255/a.png",
+    "https://192.168.1.1/a.png",
+    "https://100.64.0.1/a.png",
+    "https://100.127.255.255/a.png",
+    "https://[::1]/a.png",
+    "https://[::]/a.png",
+    "https://[fe80::1]/a.png",
+    "https://[fc00::1]/a.png",
+    "https://[fd12::1]/a.png",
+    "https://[::ffff:127.0.0.1]/a.png",
+  ]) {
+    respond(() => Response.json({ members: [{ id: "one", name: "One", image_url }] }));
+    assert.equal((await directory.resolve({ ...input, memberId: "one" })).member.imageUrl, null);
+  }
+  const picture = "https://avatars.example/a?s=64";
+  respond(() => Response.json({ members: [{ id: "one", name: "One", image_url: picture }] }));
+  assert.equal((await directory.resolve({ ...input, memberId: "one" })).member.imageUrl, picture);
+});
+
 test("Kilo directory search and resolve do not write user profiles", async (t) => {
   const { env, directory, respond } = fixture(t);
   const principal = `${namespace}:person%2Fone`;
