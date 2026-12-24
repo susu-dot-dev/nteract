@@ -1599,3 +1599,57 @@ test("concurrent mutate queued right after unload persists cleanly and remains r
   assert.deepEqual(A.getHeads(savedFinal), finalResult.heads);
   A.free(savedFinal);
 });
+
+test("leave detaches a subscriber and queued sync frames refuse when canRead turns false before #sync runs", async (t) => {
+  let readable = true;
+  const { h, bytes, id } = await fixture(t, {
+    policy: {
+      canRead: () => readable,
+      canWrite: () => false,
+    },
+  });
+
+  const peer = raw(h, { principal: "account:reader", role: "viewer", senderId: "reader" });
+  t.after(() => peer.link.client.close());
+
+  // 1. Initial sync joins the peer; host mutations fan out while readable is true.
+  peer.link.client.send({ t: "sync", doc: id, m: syncMessage([]), r: 1 });
+  await until(() => peer.frames.some((frame) => frame.r === 1));
+  assert.equal(peer.frames.find((frame) => frame.r === 1).has, true);
+
+  await h.mutate(id, (d) => {
+    d.title = "Visible";
+  });
+  await until(() => peer.frames.length >= 2);
+
+  // 2. leave() detaches the subscriber without closing its transport, so later mutations do not fan out.
+  assert.equal(h.leave(peer.conn, id), true);
+  assert.equal(h.leave(peer.conn, id), false);
+  const countAfterLeave = peer.frames.length;
+  await h.mutate(id, (d) => {
+    d.title = "After leave";
+  });
+  await tick();
+  assert.equal(peer.frames.length, countAfterLeave);
+
+  // 3. Race: sync frame passes #onFrame while readable=true, then readable flips false before #sync runs.
+  const gate = holdWrites(t, bytes);
+  const writing = h.mutate(id, (d) => {
+    d.title = "Secret";
+  });
+  await gate.entered;
+
+  peer.link.client.send({ t: "sync", doc: id, m: syncMessage([]), r: 2 });
+  await tick(); // Frame delivered to #onFrame and queued behind `writing`.
+  readable = false;
+  gate.release();
+  await writing;
+
+  await until(() => peer.frames.some((frame) => frame.r === 2));
+  const reply = peer.frames.find((frame) => frame.r === 2);
+  assert.equal(reply.has, false);
+  assert.equal(reply.m, null);
+  assert.deepEqual(reply.heads, []);
+  // Peer was not re-joined, so unloading the idle doc succeeds immediately.
+  assert.equal(await h.unload(id), true);
+});

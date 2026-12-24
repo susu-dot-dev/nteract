@@ -121,6 +121,7 @@ export interface PagesDurableObjectStub {
 export interface PagesDurableObjectNamespace {
   idFromName(name: string): unknown;
   get(id: unknown): PagesDurableObjectStub;
+  getByName?(name: string): PagesDurableObjectStub;
 }
 
 export interface PagesR2Object {
@@ -159,6 +160,7 @@ export interface PagesEnv {
   PAGE?: PagesDurableObjectNamespace;
   CATALOG?: PagesDurableObjectNamespace;
   SPACE?: PagesDurableObjectNamespace;
+  PROFILES?: PagesDurableObjectNamespace;
   [key: string]: unknown;
 }
 

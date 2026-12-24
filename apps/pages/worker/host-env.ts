@@ -1,11 +1,13 @@
-import type { PagesD1Database } from "../types/pages.d.ts";
+import type { PagesD1Database, PagesDurableObjectNamespace } from "../types/pages.d.ts";
 import type { CardR2Bucket } from "./card-images.ts";
 import type { CatalogEnv } from "./catalog-index.ts";
 import type { AssetR2Bucket } from "./image-assets.ts";
 import type { ProjectContentEnv } from "./project-content.ts";
+import type { NamedDurableObjectNamespace } from "./project-access.ts";
 
 export type HostEnv = ProjectContentEnv & {
   DB?: PagesD1Database;
+  PROFILES?: NamedDurableObjectNamespace | PagesDurableObjectNamespace;
 } & CatalogEnv & {
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN?: string;
     PAGES_ASSETS?: AssetR2Bucket & CardR2Bucket;

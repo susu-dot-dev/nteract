@@ -455,6 +455,7 @@ export class SyncHost {
       try {
         await this.store.compact(id, A.save(next), A.getHeads(next));
       } catch (error) {
+        doc.reloadNeeded = true;
         this.#free(next);
         throw error;
       }
@@ -774,6 +775,15 @@ export class SyncHost {
   }
 
   /**
+   * Detach a connection from one document without closing its transport.
+   * Returns whether the connection was subscribed to `id`.
+   */
+  leave(conn: HostConnection, id: string): boolean {
+    const doc = this.#docs.get(id);
+    return doc ? doc.conns.delete(conn) : false;
+  }
+
+  /**
    * Close every connection the predicate selects with an application code.
    */
   disconnect(
@@ -1036,6 +1046,18 @@ export class SyncHost {
     if (conn.closed) return;
     const denied = !conn.trusted && this.policy.denied(conn, this.now());
     if (denied) throw denied;
+    if (!conn.trusted && !this.policy.canRead(conn, doc)) {
+      doc.conns.delete(conn);
+      conn.transport.send({
+        t: "sync",
+        doc: doc.id,
+        m: null,
+        r: frame.r,
+        heads: [],
+        has: false,
+      });
+      return;
+    }
     this.#join(conn, doc);
     let state = doc.conns.get(conn) ?? A.initSyncState();
     let message = frame.m;
@@ -1363,6 +1385,10 @@ export class SyncHost {
     if (!live) return;
     for (const [conn, state] of doc.conns) {
       if (conn === origin || !this.#deliverable(conn, doc)) continue;
+      if (!conn.trusted && !this.policy.canRead(conn, doc)) {
+        doc.conns.delete(conn);
+        continue;
+      }
       const [next, m] = A.generateSyncMessage(live, state);
       doc.conns.set(conn, next);
       if (m)

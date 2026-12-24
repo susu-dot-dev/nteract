@@ -26,12 +26,14 @@ export function workerShape() {
         // Projects keep the Space class: the class name is the storage identity for
         // Projects, and celld 0.6.3 refuses renamed_classes migrations.
         { name: "PROJECTS", class_name: "Space" },
+        { name: "PROFILES", class_name: "Profiles" },
       ],
     },
     migrations: [
       { tag: "v1", new_sqlite_classes: ["Page", "Catalog"] },
       { tag: "v2", new_sqlite_classes: ["PageRecords"] },
       { tag: "v3", new_sqlite_classes: ["Space"] },
+      { tag: "v4", new_sqlite_classes: ["Profiles"] },
     ],
     triggers: { crons: [...CRONS] },
     // The Worker runs in server flow on every deployment.
