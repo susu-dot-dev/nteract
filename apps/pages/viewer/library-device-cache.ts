@@ -48,7 +48,7 @@
 // Failure. Every operation resolves; none throws. A read that fails, stalls
 // or finds nothing leaves the library as it is without the cache (the
 // listing machine ignores a read that lands after the server's answer).
-import { LocalStore } from "./local-store.ts";
+import { LocalStore, clearStorePrefix } from "./local-store.ts";
 
 export type DeviceOwnedRow = {
   page_id: string;
@@ -479,33 +479,7 @@ export class LibraryDeviceCache {
    *  than the deadline (a sign-out doesn't wait on a stalled database).
    */
   clear(): Promise<boolean> {
-    const operation: (records: IDBObjectStore, done: (value: boolean) => void) => IDBRequest = (
-      records,
-      done,
-    ) => {
-      const request = records.openCursor(IDBKeyRange.lowerBound(LIBRARY_DEVICE_PREFIX));
-      request.onsuccess = () => {
-        const cursor = request.result;
-        if (
-          !cursor ||
-          typeof cursor.key !== "string" ||
-          !cursor.key.startsWith(LIBRARY_DEVICE_PREFIX)
-        ) {
-          done(true);
-          return;
-        }
-        cursor.delete();
-        cursor.continue();
-      };
-      return request;
-    };
-    const removal = this.#store.run("readwrite", operation).catch(() => false);
-
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const deadline = new Promise<boolean>((resolve) => {
-      timer = setTimeout(() => resolve(false), this.#clearDeadline);
-    });
-    return Promise.race([removal, deadline]).finally(() => clearTimeout(timer));
+    return clearStorePrefix(this.#store, LIBRARY_DEVICE_PREFIX, this.#clearDeadline);
   }
 
   /**

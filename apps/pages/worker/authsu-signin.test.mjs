@@ -37,7 +37,9 @@ import { handleOAuth } from "./oauth.ts";
 import { authenticate } from "./auth.ts";
 import { authsuProfilePictures } from "./authsu-profile-pictures.ts";
 import {
+  compareAndSetProfile,
   getUserProfile,
+  readProfileRevision,
   upsertUserProfile,
   upsertVerifiedAgentProfile,
 } from "./principal-profiles-store.ts";
@@ -1829,11 +1831,23 @@ test("comment pictures are limited to readable Pages and their visible human aut
   assert.equal(scoped.data.users[who].pictureUrl, picture);
   assert.equal(scoped.data.users[principalFor(second)], undefined);
   assert.equal(scoped.data.agents[agentId].displayName, "Profile agent");
+  assert.equal(scoped.data.readerPrincipal, principalFor(second));
+  assert.deepEqual(scoped.data.admittedActors, [{ principal: who, actorId: agentId }]);
   const forged = await profiles(reader, {
     principals: [],
     actors: [{ principal: principalFor(second), actorId: agentId }],
   });
-  assert.deepEqual(forged.data, { users: {}, agents: {} });
+  assert.deepEqual(forged.data, {
+    users: {},
+    agents: {},
+    readerPrincipal: principalFor(second),
+    admittedActors: [],
+    unknown: { principals: [], actors: [] },
+    notAdmitted: {
+      principals: [],
+      actors: [{ principal: principalFor(second), actorId: agentId }],
+    },
+  });
   assert.deepEqual((await pictures(reader, asked)).data, { pictures: {} });
   const human = await comment(add);
   assert.equal(human.status, 200, JSON.stringify(human.data));
@@ -1842,6 +1856,371 @@ test("comment pictures are limited to readable Pages and their visible human aut
   const deleted = await comment({ action: "delete_message", thread_id, message_id });
   assert.equal(deleted.status, 200, JSON.stringify(deleted.data));
   assert.deepEqual((await pictures(reader, asked)).data, { pictures: {} });
+});
+
+test("subject profile gateway fences the reader and returns only requested admitted actor pairs", async (t) => {
+  const f = await fixture(t);
+  const owner = await signInWithOrg(f);
+  const second = { ...withOrg, id: "0190a0b0-0000-7000-8000-00000000a002" };
+  const other = await signInWithOrg(f, second);
+  const principal = principalFor(person);
+  const otherPrincipal = principalFor(second);
+  let upstreamCalls = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    upstreamCalls++;
+    throw new Error("unexpected upstream fetch");
+  });
+  const page = crypto.randomUUID();
+  const actorId = formatAgentId(IDENTITY_PROVIDER.AUTHSU, "agent-7");
+  const missingActorId = formatAgentId(IDENTITY_PROVIDER.AUTHSU, "missing-agent");
+  const deniedActorId = formatAgentId(IDENTITY_PROVIDER.AUTHSU, "denied-agent");
+  const pictureUrl = "https://profiles.example/picture";
+  await upsertUserProfile(f.env.DB, { principal, displayName: "Person", pictureUrl });
+  await upsertVerifiedAgentProfile(f.env.DB, {
+    agentId: actorId,
+    ownerPrincipal: principal,
+    displayName: "Agent",
+    pictureUrl,
+  });
+  let hostCalls = 0;
+  let profileReads = 0;
+  const lookupValues = [];
+  let forwardedBody;
+  const db = f.env.DB;
+  const prepare = db.prepare.bind(db);
+  db.prepare = (sql) => {
+    const statement = prepare(sql);
+    if (!/^SELECT .* FROM pages_(users|agents)\b/.test(sql)) return statement;
+    profileReads++;
+    return {
+      ...statement,
+      bind: (...values) => {
+        lookupValues.push(values);
+        return statement.bind(...values);
+      },
+    };
+  };
+  const env = {
+    ...f.env,
+    PAGES: {
+      getByName: () => ({
+        fetch: async (request) => {
+          hostCalls++;
+          forwardedBody = await request.json();
+          return Response.json({
+            principals: [principal, "missing", "unrequested"],
+            actors: [
+              { principal, actorId: "agent-7" },
+              { principal, actorId },
+              { principal, actorId: missingActorId },
+              { principal: "unrequested", actorId },
+              { principal, actorId: "agent:invalid" },
+            ],
+          });
+        },
+      }),
+    },
+  };
+  const { call } = browserRoutes(f, { env });
+  const ask = (cookie, body) => call(cookie, `/api/pages/${page}/subject-profiles`, body);
+  const request = {
+    principals: [principal, "missing", "not-admitted", "missing"],
+    actors: [
+      { principal, actorId: "agent-7" },
+      { principal, actorId },
+      { principal, actorId: missingActorId },
+      { principal: otherPrincipal, actorId },
+      { principal: otherPrincipal, actorId: missingActorId },
+      { principal: otherPrincipal, actorId: deniedActorId },
+      { principal: otherPrincipal, actorId: "agent:invalid" },
+    ],
+  };
+
+  const legacy = await ask(owner, request);
+  assert.equal(legacy.status, 200);
+  assert.deepEqual(forwardedBody, request);
+  assert.equal(legacy.data.readerPrincipal, principal);
+  assert.deepEqual(legacy.data.admittedActors, [
+    { principal, actorId },
+    { principal, actorId: missingActorId },
+  ]);
+  assert.equal(legacy.data.users[principal].displayName, "Person");
+  assert.equal(legacy.data.users.missing, undefined);
+  assert.equal(legacy.data.users.unrequested, undefined);
+  assert.equal(legacy.data.agents[actorId].displayName, "Agent");
+  assert.equal(legacy.data.agents[missingActorId], undefined);
+  assert.deepEqual(legacy.data.unknown, {
+    principals: ["missing"],
+    actors: [{ principal, actorId: missingActorId }],
+  });
+  assert.deepEqual(legacy.data.notAdmitted, {
+    principals: ["not-admitted"],
+    actors: [
+      { principal: otherPrincipal, actorId },
+      { principal: otherPrincipal, actorId: deniedActorId },
+      { principal: otherPrincipal, actorId: missingActorId },
+      { principal: otherPrincipal, actorId: "agent:invalid" },
+    ],
+  });
+  assert.equal(profileReads, 2, "one user and one agent lookup");
+  assert.equal(lookupValues.flat().includes("not-admitted"), false);
+  assert.equal(lookupValues.flat().includes(otherPrincipal), false);
+  assert.equal(lookupValues.flat().includes(deniedActorId), false);
+  assert.equal(upstreamCalls, 0);
+  const reordered = await ask(owner, {
+    principals: [...request.principals].reverse(),
+    actors: [...request.actors].reverse(),
+  });
+  assert.deepEqual(reordered.data, legacy.data);
+  const userRevision = await readProfileRevision(db, { kind: "user", principal });
+  const agentRevision = await readProfileRevision(db, { kind: "agent", agentId: actorId });
+  assert.equal(legacy.data.users[principal].revision, userRevision);
+  assert.equal(legacy.data.agents[actorId].revision, agentRevision);
+
+  assert.equal(
+    await compareAndSetProfile(
+      db,
+      { kind: "user", principal, displayName: "New Person", pictureUrl, removed: false },
+      userRevision,
+    ),
+    true,
+  );
+  const matched = await ask(owner, { ...request, expectedPrincipal: principal });
+  assert.equal(matched.status, 200);
+  assert.equal(matched.data.users[principal].revision, userRevision + 1);
+  assert.equal(matched.data.users[principal].displayName, "New Person");
+  assert.equal(matched.data.agents[actorId].revision, agentRevision);
+  assert.deepEqual(forwardedBody, request, "cache-only field is not sent to the Page host");
+  assert.equal(
+    await compareAndSetProfile(
+      db,
+      { kind: "user", principal, displayName: null, pictureUrl: null, removed: true },
+      userRevision + 1,
+    ),
+    true,
+  );
+  assert.equal(
+    await compareAndSetProfile(
+      db,
+      { kind: "agent", agentId: actorId, displayName: null, pictureUrl: null, removed: true },
+      agentRevision,
+    ),
+    true,
+  );
+  const removed = await ask(owner, request);
+  assert.equal(removed.data.users[principal].removed, true);
+  assert.equal(removed.data.users[principal].displayName, "New Person");
+  assert.equal(removed.data.users[principal].pictureUrl, pictureUrl);
+  assert.equal(removed.data.users[principal].revision, userRevision + 2);
+  assert.equal(removed.data.agents[actorId].removed, true);
+  assert.equal(removed.data.agents[actorId].displayName, "Agent");
+  assert.equal(removed.data.agents[actorId].pictureUrl, pictureUrl);
+  assert.equal(removed.data.agents[actorId].revision, agentRevision + 1);
+  assert.deepEqual(removed.data.unknown, legacy.data.unknown);
+  const secondReader = await ask(other, request);
+  assert.equal(secondReader.status, 200);
+  assert.equal(secondReader.data.readerPrincipal, otherPrincipal);
+  assert.deepEqual(secondReader.data.notAdmitted, legacy.data.notAdmitted);
+  const callsBefore = hostCalls;
+  const readsBefore = profileReads;
+  assert.equal((await ask(other, { ...request, expectedPrincipal: principal })).status, 403);
+  for (const expectedPrincipal of [null, "", "  ", 7, "x".repeat(513)]) {
+    assert.equal((await ask(owner, { ...request, expectedPrincipal })).status, 400);
+  }
+  assert.equal(hostCalls, callsBefore);
+  assert.equal(profileReads, readsBefore);
+});
+
+test("subject profile gateway distinguishes missing storage, empty admission and failed reads", async (t) => {
+  const f = await fixture(t);
+  const cookie = await signInWithOrg(f);
+  const principal = principalFor(person);
+  const page = crypto.randomUUID();
+  const actorId = formatAgentId(IDENTITY_PROVIDER.AUTHSU, "agent");
+  const db = f.env.DB;
+  // The real session uses D1; switch only after the gateway has authenticated.
+  let mode = "empty";
+  const env = {
+    ...f.env,
+    PAGES: {
+      getByName: () => ({
+        fetch: async () => {
+          if (["missing", "empty-missing", "actor-missing"].includes(mode)) env.DB = undefined;
+          if (mode === "bad-binding") env.DB = {};
+          return Response.json({
+            principals: ["empty", "empty-missing", "actor-missing"].includes(mode)
+              ? []
+              : [principal],
+            actors: mode === "actor-missing" ? [{ principal, actorId }] : [],
+          });
+        },
+      }),
+    },
+  };
+  const { call } = browserRoutes(f, { env });
+  const ask = (body = { principals: [principal], actors: [] }) =>
+    call(cookie, `/api/pages/${page}/subject-profiles`, {
+      expectedPrincipal: principal,
+      ...body,
+    });
+  let profileReads = 0;
+  const prepare = db.prepare.bind(db);
+  db.prepare = (sql) => {
+    if (/^SELECT .* FROM pages_(users|agents)\b/.test(sql)) profileReads++;
+    return prepare(sql);
+  };
+  assert.deepEqual((await ask()).data, {
+    users: {},
+    agents: {},
+    readerPrincipal: principal,
+    admittedActors: [],
+    unknown: { principals: [], actors: [] },
+    notAdmitted: { principals: [principal], actors: [] },
+  });
+  assert.deepEqual((await ask({ principals: [], actors: [] })).data, {
+    users: {},
+    agents: {},
+    readerPrincipal: principal,
+    admittedActors: [],
+    unknown: { principals: [], actors: [] },
+    notAdmitted: { principals: [], actors: [] },
+  });
+  assert.equal(profileReads, 0, "empty and non-admitted requests do not look up profiles");
+  env.DB = undefined;
+  const missingBeforeAuth = await ask();
+  assert.equal(missingBeforeAuth.status, 500);
+  assert.equal(missingBeforeAuth.data.code, undefined);
+  const noCookie = await call(null, `/api/pages/${page}/subject-profiles`, {
+    principals: [],
+    actors: [],
+  });
+  assert.equal(noCookie.status, 401);
+  env.DB = db;
+  mode = "empty-missing";
+  const emptyWithoutDb = await ask({ principals: [], actors: [] });
+  env.DB = db;
+  assert.equal(emptyWithoutDb.status, 200);
+  assert.deepEqual(emptyWithoutDb.data, {
+    users: {},
+    agents: {},
+    readerPrincipal: principal,
+    admittedActors: [],
+    unknown: { principals: [], actors: [] },
+    notAdmitted: { principals: [], actors: [] },
+  });
+  const noAdmissionWithoutDb = await ask({
+    principals: [principal],
+    actors: [{ principal, actorId: "agent" }],
+  });
+  env.DB = db;
+  assert.equal(noAdmissionWithoutDb.status, 200);
+  assert.deepEqual(noAdmissionWithoutDb.data, {
+    users: {},
+    agents: {},
+    readerPrincipal: principal,
+    admittedActors: [],
+    unknown: { principals: [], actors: [] },
+    notAdmitted: { principals: [principal], actors: [{ principal, actorId }] },
+  });
+  assert.equal(profileReads, 0, "no admitted subjects require no profile reads");
+  mode = "missing";
+  const missing = await ask();
+  env.DB = db;
+  assert.equal(missing.status, 503);
+  assert.equal(missing.data.code, "profile_unavailable");
+  assert.equal(missing.data.retryable, true);
+  mode = "actor-missing";
+  const missingActor = await ask({ principals: [], actors: [{ principal, actorId }] });
+  env.DB = db;
+  assert.equal(missingActor.status, 503);
+  assert.equal(missingActor.data.code, "profile_unavailable");
+  assert.equal(missingActor.data.retryable, true);
+  mode = "bad-binding";
+  const badBinding = await ask();
+  env.DB = db;
+  assert.equal(badBinding.status, 503);
+  assert.equal(badBinding.data.code, "profile_unavailable");
+  assert.equal(badBinding.data.retryable, true);
+
+  db.prepare = (sql) => {
+    if (/^SELECT .* FROM pages_users\b/.test(sql) && mode === "fail")
+      return {
+        bind: () => ({
+          all: async () => {
+            throw new Error("D1 unavailable");
+          },
+        }),
+      };
+    if (/^SELECT .* FROM pages_users\b/.test(sql) && mode === "hang")
+      return { bind: () => ({ all: () => new Promise(() => {}) }) };
+    if (/^SELECT .* FROM pages_users\b/.test(sql) && mode === "invalid")
+      return {
+        bind: () => ({
+          all: async () => ({
+            results: [{ principal, displayName: null, pictureUrl: null, removed: 0, revision: 0 }],
+          }),
+        }),
+      };
+    if (/^SELECT .* FROM pages_users\b/.test(sql) && mode === "unsuccessful")
+      return { bind: () => ({ all: async () => ({ success: false, results: [] }) }) };
+    if (/^SELECT .* FROM pages_users\b/.test(sql) && mode === "missing-results")
+      return { bind: () => ({ all: async () => ({ success: true }) }) };
+    if (/^SELECT .* FROM pages_users\b/.test(sql) && mode === "invalid-results")
+      return { bind: () => ({ all: async () => ({ success: true, results: {} }) }) };
+    if (/^SELECT .* FROM pages_users\b/.test(sql) && mode === "null-row")
+      return { bind: () => ({ all: async () => ({ success: true, results: [null] }) }) };
+    return prepare(sql);
+  };
+  for (mode of [
+    "fail",
+    "hang",
+    "invalid",
+    "unsuccessful",
+    "missing-results",
+    "invalid-results",
+    "null-row",
+  ]) {
+    const failure = await ask();
+    assert.equal(failure.status, 503);
+    assert.equal(failure.data.code, "profile_unavailable");
+    assert.equal(failure.data.retryable, true);
+  }
+});
+
+test("subject profile gateway returns unavailable on host failure and preserves refusals", async (t) => {
+  const f = await fixture(t);
+  const cookie = await signInWithOrg(f);
+  const page = crypto.randomUUID();
+  let mode = "reject";
+  const env = {
+    ...f.env,
+    PAGES: {
+      getByName: () => ({
+        fetch: async () => {
+          if (mode === "reject") throw new Error("host unavailable");
+          if (mode === "500") return new Response("host failed", { status: 500 });
+          if (mode === "503")
+            return Response.json({ code: "evidence_unavailable" }, { status: 503 });
+          if (mode === "malformed") return Response.json({ principals: [], actors: null });
+          if (mode === "invalid-json") return new Response("not json");
+          return Response.json({ error: "Forbidden", code: "forbidden" }, { status: 403 });
+        },
+      }),
+    },
+  };
+  const { call } = browserRoutes(f, { env });
+  const ask = () =>
+    call(cookie, `/api/pages/${page}/subject-profiles`, { principals: [], actors: [] });
+  for (mode of ["reject", "500", "503", "malformed", "invalid-json"]) {
+    const response = await ask();
+    assert.equal(response.status, 503, mode);
+    assert.equal(response.data.code, "profile_unavailable", mode);
+    assert.equal(response.data.retryable, true, mode);
+  }
+  mode = "forbidden";
+  const refused = await ask();
+  assert.equal(refused.status, 403);
+  assert.equal(refused.data.code, "forbidden");
 });
 
 test("failed authsu callbacks clear their per-state login cookie once observed or consumed", async (t) => {

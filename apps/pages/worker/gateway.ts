@@ -149,7 +149,7 @@ import {
   actorPairKey,
   enrichAccessProfiles,
   parseSubjectProfileRequest,
-  resolveProfileDisplays,
+  resolveVersionedProfileDisplays,
   withProfileRead,
 } from "./profile-display.ts";
 import { getUserProfile, getUserProfiles } from "./principal-profiles-store.ts";
@@ -1937,18 +1937,41 @@ const gateway = {
       const subjectProfilesRoute = url.pathname.match(/^\/api\/pages\/([^/]+)\/subject-profiles$/);
       if (subjectProfilesRoute) {
         if (request.method !== "POST") throw new HttpError(405, "Use POST");
+        const unavailable = () =>
+          new HttpError(503, "Profile lookup is temporarily unavailable", "profile_unavailable");
         const identity = await authenticate(request, env);
         if (identity.credentialKind !== "oidc")
           throw new HttpError(403, "A signed-in browser session is required");
         const pageId = subjectProfilesRoute[1];
         if (!validPageId(pageId)) throw new HttpError(400, "Invalid page_id");
-        const parsed = parseSubjectProfileRequest(await readJson(request));
-        const admitted = await env.PAGES.getByName(pageId).fetch(
-          forwarded(request, "/internal/subject-profiles", parsed),
-        );
+        const body = await readJson(request);
+        if (isMap(body) && Object.hasOwn(body, "expectedPrincipal")) {
+          if (
+            typeof body.expectedPrincipal !== "string" ||
+            !body.expectedPrincipal.trim() ||
+            body.expectedPrincipal.length > 512
+          )
+            throw new HttpError(400, "Invalid expectedPrincipal", "invalid_arguments");
+          if (body.expectedPrincipal !== identity.principal)
+            throw new HttpError(403, "Browser session principal does not match");
+        }
+        const parsed = parseSubjectProfileRequest(body);
+        const admitted = await Promise.resolve()
+          .then(() =>
+            env.PAGES.getByName(pageId).fetch(
+              forwarded(request, "/internal/subject-profiles", parsed),
+            ),
+          )
+          .catch(() => {
+            throw unavailable();
+          });
+        if (admitted.status >= 500) throw unavailable();
         if (!admitted.ok) return admitted;
-        const result = responseRecord(await admitted.json());
+        const result: unknown = await admitted.json().catch(() => {
+          throw unavailable();
+        });
         if (
+          !isMap(result) ||
           !Array.isArray(result.principals) ||
           !result.principals.every((p: unknown) => typeof p === "string") ||
           !Array.isArray(result.actors) ||
@@ -1957,32 +1980,69 @@ const gateway = {
               isMap(a) && typeof a.principal === "string" && typeof a.actorId === "string",
           )
         )
-          throw new HttpError(502, "Invalid subject list from the Page host");
-        const requestedUsers = new Set(parsed.principals);
-        const requestedPairs = new Set(
-          parsed.actors.flatMap((a) => {
-            const id = normalizeReadAgentId(a.actorId);
-            return id ? [actorPairKey(a.principal, id)] : [];
-          }),
+          throw unavailable();
+        const requestedUsers = [...new Set(parsed.principals)].sort();
+        const requestedActors = new Map<string, { principal: string; actorId: string }>();
+        for (const a of parsed.actors) {
+          const actorId = normalizeReadAgentId(a.actorId) ?? a.actorId;
+          requestedActors.set(JSON.stringify([a.principal, actorId]), {
+            principal: a.principal,
+            actorId,
+          });
+        }
+        const actors = [...requestedActors.values()].sort(
+          (a, b) =>
+            (a.principal < b.principal ? -1 : a.principal > b.principal ? 1 : 0) ||
+            (a.actorId < b.actorId ? -1 : a.actorId > b.actorId ? 1 : 0),
         );
-        const users = (result.principals as string[]).filter((p) => requestedUsers.has(p));
-        const agentIds = (result.actors as Array<{ principal: string; actorId: string }>).flatMap(
-          (a) => {
-            const id = normalizeReadAgentId(a.actorId);
-            return id && requestedPairs.has(actorPairKey(a.principal, id)) ? [id] : [];
-          },
-        );
-        const profiles = await resolveProfileDisplays(env.DB, {
-          principals: users,
-          agentIds,
-        }).catch(() => {
-          throw new HttpError(
-            503,
-            "Profile lookup is temporarily unavailable",
-            "profile_unavailable",
-          );
+        const admittedUsers = new Set(result.principals as string[]);
+        const admittedPairs = new Set<string>();
+        for (const a of result.actors as Array<{ principal: string; actorId: string }>) {
+          const actorId = normalizeReadAgentId(a.actorId);
+          if (!actorId) continue;
+          admittedPairs.add(actorPairKey(a.principal, actorId));
+        }
+        const users = requestedUsers.filter((p) => admittedUsers.has(p));
+        const admittedActors = actors.flatMap((a) => {
+          const actorId = normalizeReadAgentId(a.actorId);
+          return actorId && admittedPairs.has(actorPairKey(a.principal, actorId))
+            ? [{ principal: a.principal, actorId }]
+            : [];
         });
-        const response = json(profiles);
+        const db = env.DB;
+        if ((users.length || admittedActors.length) && (!db || typeof db.prepare !== "function"))
+          throw unavailable();
+        const profiles = await resolveVersionedProfileDisplays(db, {
+          principals: users,
+          agentIds: admittedActors.map((a) => a.actorId),
+        }).catch(() => {
+          throw unavailable();
+        });
+        const response = json({
+          users: Object.fromEntries(
+            users
+              .filter((p) => Object.hasOwn(profiles.users, p))
+              .map((p) => [p, profiles.users[p]]),
+          ),
+          agents: Object.fromEntries(
+            [...new Set(admittedActors.map((a) => a.actorId))]
+              .sort()
+              .filter((id) => Object.hasOwn(profiles.agents, id))
+              .map((id) => [id, profiles.agents[id]]),
+          ),
+          readerPrincipal: identity.principal,
+          admittedActors,
+          unknown: {
+            principals: users.filter((p) => !Object.hasOwn(profiles.users, p)),
+            actors: admittedActors.filter((a) => !Object.hasOwn(profiles.agents, a.actorId)),
+          },
+          notAdmitted: {
+            principals: requestedUsers.filter((p) => !admittedUsers.has(p)),
+            actors: actors.filter(
+              (a) => !admittedPairs.has(JSON.stringify([a.principal, a.actorId])),
+            ),
+          },
+        });
         response.headers.set("cache-control", "private, no-store");
         return response;
       }

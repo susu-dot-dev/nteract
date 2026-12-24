@@ -4,6 +4,8 @@ import {
   getOrganizationProfiles,
   getUserProfiles,
   getVerifiedAgentProfiles,
+  getVersionedUserProfiles,
+  getVersionedVerifiedAgentProfiles,
   type ProfileValues,
 } from "./principal-profiles-store.ts";
 import { ACTOR_ID_LIMIT, type AgentId } from "../model/agent-id.ts";
@@ -94,6 +96,33 @@ export async function resolveProfileDisplays(
     pictureUrl,
     removed,
   });
+  return {
+    users: Object.fromEntries(users.map((p) => [p.principal, display(p)])),
+    agents: Object.fromEntries(agents.map((p) => [p.agentId, display(p)])),
+  };
+}
+
+/** Page cache responses carry each admitted profile's fence from the same read. */
+export async function resolveVersionedProfileDisplays(
+  db: PagesD1Database | undefined,
+  input: { principals: readonly string[]; agentIds: readonly AgentId[] },
+): Promise<{
+  users: Record<string, ProfileValues & { revision: number }>;
+  agents: Record<string, ProfileValues & { revision: number }>;
+}> {
+  if (!db || (!input.principals.length && !input.agentIds.length)) return { users: {}, agents: {} };
+  const [users, agents] = await withProfileRead(
+    Promise.all([
+      getVersionedUserProfiles(db, input.principals),
+      getVersionedVerifiedAgentProfiles(db, input.agentIds),
+    ]),
+  );
+  const display = ({
+    displayName,
+    pictureUrl,
+    removed,
+    revision,
+  }: ProfileValues & { revision: number }) => ({ displayName, pictureUrl, removed, revision });
   return {
     users: Object.fromEntries(users.map((p) => [p.principal, display(p)])),
     agents: Object.fromEntries(agents.map((p) => [p.agentId, display(p)])),

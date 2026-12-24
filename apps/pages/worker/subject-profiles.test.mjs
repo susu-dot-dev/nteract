@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as A from "@automerge/automerge";
 import { formatAgentId } from "../model/agent-id.ts";
+import { setSources, sourcesGenesis } from "../model/sources-doc.ts";
+import { ATTRIBUTION_MAX_CHANGES } from "../model/read-changes.ts";
 import { IDENTITY_PROVIDER } from "../identity-provider.ts";
 import { run } from "./page-router.ts";
 import { recordWriter } from "./host-writers.ts";
@@ -14,6 +16,7 @@ const author = (principal, actor) => ({
   driver: "Agent",
   ...(actor && { actor: { id: actor } }),
 });
+const emptyPage = A.from({ blocks: {}, title: "empty" });
 
 function host() {
   const comments = {
@@ -27,7 +30,7 @@ function host() {
     },
   };
   return {
-    ctx: {},
+    ctx: { storage: { get: async () => undefined } },
     env: {},
     ready: Promise.resolve(),
     metadata: { pageId: "page", owner: "owner", deleted: false },
@@ -42,12 +45,24 @@ function host() {
     commentsView: () => comments,
     sourcesView: () => undefined,
     viewDocumentIds: () => ({}),
+    storedViewIds: async () => [],
+    handle: { doc: () => emptyPage },
+    plain: { hostActorPrefix: "ab".repeat(8), claim: () => null },
     profiles: () => ({ live: { principal: "live" } }),
     pageReferences: () => ({ intersect: async () => ({ people: [], agents: [] }) }),
     activityState: () => ({ snapshot: () => ({ agents: [], progress: [], thread_activity: [] }) }),
     agentRefusal: async (error) => error,
     armCardDue: async () => {},
   };
+}
+
+async function unavailable(response) {
+  assert.equal(response.status, 503);
+  assert.deepEqual(await response.json(), {
+    error: "Page profile evidence is temporarily unavailable",
+    code: "profile_unavailable",
+    retryable: true,
+  });
 }
 
 async function ask(page, body) {
@@ -203,7 +218,7 @@ test("Page history admits only requested writers of loaded changes and exact act
   A.free(base);
 });
 
-test("unavailable source and Page history preserve other profile scopes", async () => {
+test("unavailable evidence does not turn unresolved subjects into missing results", async () => {
   const page = host();
   page.sourcesView = () => {
     throw new Error("source unavailable");
@@ -218,11 +233,253 @@ test("unavailable source and Page history preserve other profile scopes", async 
     principals: ["alice", "unseen"],
     actors: [{ principal: "alice", actorId: agentId }],
   });
+  await unavailable(response);
+});
+
+test("empty requests and readable empty evidence succeed without inventing admission", async () => {
+  const page = host();
+  page.pageReferences = () => {
+    throw new Error("empty request must not scan");
+  };
+  assert.deepEqual(await (await ask(page, { principals: [], actors: [] })).json(), {
+    principals: [],
+    actors: [],
+  });
+  page.pageReferences = () => ({ intersect: async () => ({ people: [], agents: [] }) });
+  page.storedViewIds = async () => {
+    throw Error("unserved views must not be listed");
+  };
+  const response = await ask(page, { principals: ["unknown"], actors: [] });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { principals: [], actors: [] });
+});
+
+test("unavailable reference and comments evidence can be resolved by a later source", async () => {
+  const page = host();
+  page.pageReferences = () => ({
+    intersect: async () => {
+      throw Error("references unavailable");
+    },
+  });
+  page.loadComments = async () => {
+    throw Error("comments unavailable");
+  };
+  const asset = "a".repeat(64);
+  const sources = A.change(sourcesGenesis("5e0c1a4e-7d2b-4c1e-9f3a-0b1c2d3e4f50"), (draft) => {
+    draft.sources.bad = {};
+    setSources(
+      draft,
+      [
+        {
+          op: "set_source",
+          source_id: "good",
+          name: "Good",
+          asset_id: asset,
+          source_revision: null,
+        },
+      ],
+      {
+        mediaTypes: new Map([[asset, "application/vnd.apache.parquet"]]),
+        by: author("source-author", rawId),
+        at: "2026-11-12T10:00:00.000Z",
+      },
+    );
+  });
+  page.sourcesView = () => sources;
+  const response = await ask(page, {
+    principals: ["source-author"],
+    actors: [{ principal: "source-author", actorId: agentId }],
+  });
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), {
-    principals: ["alice"],
-    actors: [{ principal: "alice", actorId: agentId }],
+    principals: ["source-author"],
+    actors: [{ principal: "source-author", actorId: agentId }],
   });
+  await unavailable(await ask(page, { principals: ["unknown"], actors: [] }));
+  A.free(sources);
+});
+
+test("recorded but unavailable sources, comments and views are not empty evidence", async () => {
+  for (const setup of [
+    (page) => {
+      page.metadata.documentFormats = { "pages.sources": 1 };
+    },
+    (page) => {
+      page.commentsUuid = "recorded";
+      page.commentsView = () => undefined;
+    },
+    (page) => {
+      page.sourcesView = () => {
+        throw Error("source read");
+      };
+    },
+    (page) => {
+      page.viewDocumentIds = () => ({ unreadable: "id" });
+      page.viewDoc = () => undefined;
+    },
+    (page) => {
+      page.viewDocumentIds = () => ({ unreadable: "id" });
+      page.viewDoc = () => ({});
+    },
+    (page) => {
+      page.viewDocumentIds = () => {
+        throw Error("view list");
+      };
+    },
+    (page) => {
+      page.viewDocumentIds = () => ({ bad: "id" });
+      page.viewDoc = () => {
+        throw Error("view read");
+      };
+    },
+  ]) {
+    const page = host();
+    setup(page);
+    await unavailable(await ask(page, { principals: ["unknown"], actors: [] }));
+    page.policy.account = () => ({ canRead: false });
+    assert.equal((await ask(page, { principals: ["unknown"], actors: [] })).status, 403);
+  }
+});
+
+test("a later view match survives another view failing", async () => {
+  const page = host();
+  page.viewDocumentIds = () => ({ bad: "id1", good: "id2" });
+  page.viewDoc = (id) => {
+    if (id === "bad") throw Error("unavailable");
+    return {
+      revision: "1",
+      title: "Good",
+      media_type: "application/vnd.vegalite.v6+json",
+      data: {},
+      spec: "{}",
+      producer: {
+        kind: "tool",
+        at: "2026-11-12T10:00:00.000Z",
+        by: author("view-author", rawId),
+      },
+    };
+  };
+  const response = await ask(page, {
+    principals: ["view-author"],
+    actors: [{ principal: "view-author", actorId: agentId }],
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), {
+    principals: ["view-author"],
+    actors: [{ principal: "view-author", actorId: agentId }],
+  });
+});
+
+test("missing handle or sync host and oversized history are unavailable for unresolved subjects", async () => {
+  for (const field of ["handle", "plain"]) {
+    const page = host();
+    page[field] = undefined;
+    await unavailable(await ask(page, { principals: ["unknown"], actors: [] }));
+  }
+  const page = host();
+  let doc = A.from({ blocks: {}, title: "start" });
+  for (let i = 0; i < ATTRIBUTION_MAX_CHANGES; i++) {
+    doc = A.change(doc, (draft) => {
+      draft.title = String(i);
+    });
+  }
+  page.handle = { doc: () => doc };
+  await unavailable(await ask(page, { principals: ["unknown"], actors: [] }));
+  A.free(doc);
+});
+
+test("a failed writer record does not prevent a later history match", async () => {
+  const page = host();
+  const stored = new Map();
+  page.ctx.storage = { get: async (key) => stored.get(key) };
+  const good = await recordWriter(page.ctx.storage, author("history-author", rawId));
+  const bad = await recordWriter(page.ctx.storage, author("unreadable", rawId));
+  for (const [key, value] of Object.entries(good.writes)) stored.set(key, value);
+  const prefix = "ab".repeat(8);
+  const base = A.from({ blocks: {}, title: "start" });
+  const goodAuthored = A.clone(base, { author: good.id });
+  const goodActor = A.clone(goodAuthored, { actor: prefix + "01".repeat(8) });
+  const first = A.change(goodActor, (draft) => {
+    draft.title = "first";
+  });
+  const badAuthored = A.clone(first, { author: bad.id });
+  const badActor = A.clone(badAuthored, { actor: prefix + "02".repeat(8) });
+  const doc = A.change(badActor, (draft) => {
+    draft.title = "second";
+  });
+  A.free(goodAuthored);
+  A.free(badAuthored);
+  page.handle = { doc: () => doc };
+  const reads = [];
+  page.ctx.storage.get = async (key) => {
+    reads.push(key);
+    if (key === `plain/writer/${bad.id}`) throw Error("writer unavailable");
+    return stored.get(key);
+  };
+  const response = await ask(page, {
+    principals: ["history-author"],
+    actors: [{ principal: "history-author", actorId: agentId }],
+  });
+  assert.equal(reads.filter((key) => key === `plain/writer/${bad.id}`).length, 2);
+  assert.equal(reads.filter((key) => key === `plain/writer/${good.id}`).length, 1);
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), {
+    principals: ["history-author"],
+    actors: [{ principal: "history-author", actorId: agentId }],
+  });
+  await unavailable(await ask(page, { principals: ["unknown"], actors: [] }));
+  A.free(doc);
+  A.free(first);
+  A.free(base);
+});
+
+test("a transient writer batch failure does not turn a complete scan into unavailability", async () => {
+  const page = host();
+  const stored = new Map();
+  page.ctx.storage = { get: async (key) => stored.get(key) };
+  const firstWriter = await recordWriter(page.ctx.storage, author("first", rawId));
+  const secondWriter = await recordWriter(page.ctx.storage, author("second", rawId));
+  for (const [key, value] of Object.entries({ ...firstWriter.writes, ...secondWriter.writes }))
+    stored.set(key, value);
+  const prefix = "ab".repeat(8);
+  const base = A.from({ blocks: {}, title: "start" });
+  const firstAuthored = A.clone(base, { author: firstWriter.id });
+  const firstActor = A.clone(firstAuthored, { actor: prefix + "01".repeat(8) });
+  const first = A.change(firstActor, (draft) => {
+    draft.title = "first";
+  });
+  const secondAuthored = A.clone(first, { author: secondWriter.id });
+  const secondActor = A.clone(secondAuthored, { actor: prefix + "02".repeat(8) });
+  const doc = A.change(secondActor, (draft) => {
+    draft.title = "second";
+  });
+  A.free(firstAuthored);
+  A.free(secondAuthored);
+  page.handle = { doc: () => doc };
+  let failOnce = true;
+  const reads = [];
+  page.ctx.storage.get = async (key) => {
+    reads.push(key);
+    if (failOnce) {
+      failOnce = false;
+      throw Error("temporary writer failure");
+    }
+    return stored.get(key);
+  };
+  const response = await ask(page, { principals: ["unknown"], actors: [] });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { principals: [], actors: [] });
+  assert.equal(reads.filter((key) => key === `plain/writer/${secondWriter.id}`).length, 2);
+  assert.equal(reads.filter((key) => key === `plain/writer/${firstWriter.id}`).length, 1);
+
+  page.sourcesView = () => {
+    throw Error("source unavailable");
+  };
+  failOnce = true;
+  await unavailable(await ask(page, { principals: ["unknown"], actors: [] }));
+  A.free(doc);
+  A.free(first);
+  A.free(base);
 });
 
 test("history admission stops reading writers once the requested author is found", async () => {
@@ -255,6 +512,6 @@ test("history admission stops reading writers once the requested author is found
   const response = await ask(page, { principals: ["writer-19"], actors: [] });
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), { principals: ["writer-19"], actors: [] });
-  assert.ok(reads.length <= 16);
+  assert.equal(reads.length, 16);
   A.free(doc);
 });

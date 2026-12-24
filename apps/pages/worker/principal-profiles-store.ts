@@ -404,12 +404,28 @@ export const getUserProfile = (db: PagesD1Database, principal: string) =>
   get(db, users, { principal });
 
 /** Read already-authorized keys in bounded D1 statements, using the same row decoder as get. */
+function getMany<K extends Record<string, string>, E extends object>(
+  db: PagesD1Database,
+  table: TableSpec<K, E>,
+  column: string,
+  values: readonly string[],
+  prefix?: { sql: string; values: string[] },
+): Promise<Array<K & ProfileValues & E>>;
+function getMany<K extends Record<string, string>, E extends object>(
+  db: PagesD1Database,
+  table: TableSpec<K, E>,
+  column: string,
+  values: readonly string[],
+  prefix: { sql: string; values: string[] },
+  withRevision: true,
+): Promise<Array<K & ProfileValues & E & { revision: number }>>;
 async function getMany<K extends Record<string, string>, E extends object>(
   db: PagesD1Database,
   table: TableSpec<K, E>,
   column: string,
   values: readonly string[],
   prefix: { sql: string; values: string[] } = { sql: "", values: [] },
+  withRevision = false,
 ): Promise<Array<K & ProfileValues & E>> {
   const unique = [...new Set(values.filter((value) => value.length > 0))];
   if (!unique.length) return [];
@@ -420,13 +436,30 @@ async function getMany<K extends Record<string, string>, E extends object>(
     const group = unique.slice(start, start + limit);
     const rows = await db
       .prepare(
-        `SELECT ${table.selectColumns} FROM ${table.table} WHERE ${prefix.sql}${column} IN (${group.map(() => "?").join(",")})`,
+        `SELECT ${table.selectColumns}${withRevision ? ", revision" : ""} FROM ${table.table} WHERE ${prefix.sql}${column} IN (${group.map(() => "?").join(",")})`,
       )
       .bind(...prefix.values, ...group)
       .all<Record<string, unknown>>();
+    if (withRevision && (rows.success === false || !Array.isArray(rows.results))) {
+      throw new TypeError("Invalid profile query result");
+    }
     for (const row of rows.results ?? []) {
       const decoded = table.decode(row);
-      if (decoded) result.push(decoded);
+      if (!decoded) {
+        if (withRevision) throw new TypeError("Invalid profile row");
+        continue;
+      }
+      if (withRevision) {
+        if (
+          typeof row.revision !== "number" ||
+          !Number.isSafeInteger(row.revision) ||
+          row.revision < 1
+        )
+          throw new TypeError("Invalid profile revision");
+        result.push({ ...decoded, revision: row.revision });
+      } else {
+        result.push(decoded);
+      }
     }
   }
   return result;
@@ -436,6 +469,10 @@ export const getUserProfiles = (db: PagesD1Database, principals: readonly string
   getMany(db, users, "principal", principals);
 export const getVerifiedAgentProfiles = (db: PagesD1Database, ids: readonly AgentId[]) =>
   getMany(db, agents, "agent_id", ids);
+export const getVersionedUserProfiles = (db: PagesD1Database, principals: readonly string[]) =>
+  getMany(db, users, "principal", principals, { sql: "", values: [] }, true);
+export const getVersionedVerifiedAgentProfiles = (db: PagesD1Database, ids: readonly AgentId[]) =>
+  getMany(db, agents, "agent_id", ids, { sql: "", values: [] }, true);
 export const getOrganizationProfiles = (
   db: PagesD1Database,
   provider: IdentityProviderId,

@@ -1,6 +1,18 @@
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
+import { BehaviorSubject, Subscription, fromEvent } from "rxjs";
 import { normalizeReadAgentId } from "../model/agent-id.ts";
-import { readProfiles, type SubjectProfile, type SubjectProfiles } from "./response-values.ts";
+import {
+  isResponseObject,
+  readProfiles,
+  subjectAgentProfile,
+  type SubjectProfile,
+  type SubjectProfiles,
+} from "./response-values.ts";
+import {
+  profileDevice,
+  type ProfileDeviceCacheLike,
+  type ProfileDeviceProfiles,
+} from "./profile-device-cache.ts";
 import { isUnansweredFailure, request } from "./request.ts";
 import { sharingAvailable } from "./sharing-access.ts";
 import { profileRefreshStep, type ProfileRefreshState } from "./subject-profile-refresh-machine.ts";
@@ -91,7 +103,7 @@ export function subjectDisplayName(
   const person = principal ? profiles?.users[principal]?.displayName?.trim() : null;
   if (actor === undefined) return person || "Collaborator";
   const id = normalizeReadAgentId(actor);
-  const agent = id ? profiles?.agents[id]?.displayName?.trim() : null;
+  const agent = subjectAgentProfile(profiles, principal, id)?.displayName?.trim();
   return person ? `${agent || "Agent"} · ${person}` : agent || "Agent";
 }
 
@@ -137,135 +149,276 @@ export function subjectTargets(authors: readonly (SubjectAuthor | null | undefin
   });
 }
 
-/** The open Page and the authenticated reader own every request and result. */
+type ProfileTargets = {
+  principals: string[];
+  actors: Array<{ principal: string; actorId: string }>;
+};
+const EMPTY_TARGETS = subjectTargets([]);
+const pairKey = (principal: string, actorId: string) => JSON.stringify([principal, actorId]);
+
+function toSubjectProfiles(cached: ProfileDeviceProfiles): SubjectProfiles {
+  const users: SubjectProfiles["users"] = Object.create(null);
+  const agentPairs: NonNullable<SubjectProfiles["agentPairs"]> = Object.create(null);
+  for (const { principal, profile } of cached.users) users[principal] = profile;
+  for (const { principal, actorId, profile } of cached.agents)
+    agentPairs[pairKey(principal, actorId)] = profile;
+  return { users, agents: Object.create(null), agentPairs };
+}
+
+function toCachedProfiles(
+  users: SubjectProfiles["users"],
+  agentPairs: Record<string, SubjectProfile>,
+): ProfileDeviceProfiles {
+  const cachedUsers: ProfileDeviceProfiles["users"] = [];
+  const cachedAgents: ProfileDeviceProfiles["agents"] = [];
+  for (const [principal, profile] of Object.entries(users)) {
+    if (typeof profile.revision === "number")
+      cachedUsers.push({ principal, profile: { ...profile, revision: profile.revision } });
+  }
+  for (const [key, profile] of Object.entries(agentPairs)) {
+    if (typeof profile.revision !== "number") continue;
+    const [principal, actorId] = JSON.parse(key) as [string, string];
+    cachedAgents.push({ principal, actorId, profile: { ...profile, revision: profile.revision } });
+  }
+  return { users: cachedUsers, agents: cachedAgents };
+}
+
+/** Reactive profile store for one Page/reader lookup, backed by the device cache. */
+class PageProfiles {
+  readonly pageId: string;
+  readonly reader: string;
+  readonly session: ProfileInvalidationSession | null | undefined;
+  private readonly cache: ProfileDeviceCacheLike;
+  private readonly value = new BehaviorSubject<SubjectProfiles | null>(null);
+  private subscriptions = new Subscription();
+  private controller: AbortController | null = null;
+  private state: ProfileRefreshState = "stopped";
+  private targets = EMPTY_TARGETS;
+  private generation = 0;
+  private offset = 0;
+  private pendingUsers: SubjectProfiles["users"] = Object.create(null);
+  private pendingAgentPairs: NonNullable<SubjectProfiles["agentPairs"]> = Object.create(null);
+  private serverAnswered = false;
+  private refused = false;
+
+  constructor(
+    pageId: string,
+    reader: string,
+    session: ProfileInvalidationSession | null | undefined,
+    cache: ProfileDeviceCacheLike,
+  ) {
+    this.pageId = pageId;
+    this.reader = reader;
+    this.session = session;
+    this.cache = cache;
+  }
+
+  private current(generation = this.generation) {
+    return (
+      generation === this.generation &&
+      this.controller !== null &&
+      (!this.session ||
+        (this.session.pageId === this.pageId &&
+          this.session.identity?.principal === this.reader &&
+          sharingAvailable(this.session)))
+    );
+  }
+
+  private resetProgress() {
+    this.offset = 0;
+    this.pendingUsers = Object.create(null);
+    this.pendingAgentPairs = Object.create(null);
+  }
+
+  private parkIfStillMounted(generation: number) {
+    if (generation === this.generation && this.controller && !this.controller.signal.aborted) {
+      this.resetProgress();
+      this.state = "waiting";
+    }
+  }
+
+  snapshot = () => (this.current() ? this.value.value : null);
+  subscribe = (listener: () => void) => {
+    const subscription = this.value.subscribe(listener);
+    return () => subscription.unsubscribe();
+  };
+
+  start() {
+    this.generation++;
+    const generation = this.generation;
+    this.controller = new AbortController();
+    this.state = "waiting";
+    this.serverAnswered = false;
+    this.refused = false;
+    this.resetProgress();
+    this.subscriptions = new Subscription();
+    this.subscriptions.add(
+      fromEvent(window, "online").subscribe(() => {
+        if (this.state === "waiting") this.retry();
+        else this.invalidate();
+      }),
+    );
+    this.subscriptions.add(fromEvent(window, "focus").subscribe(() => this.retry()));
+    const unwatch = this.session?.watchSubjectProfiles(() => this.invalidate());
+    if (unwatch) this.subscriptions.add(unwatch);
+    void this.hydrate(generation);
+    if (this.targets !== EMPTY_TARGETS) this.invalidate();
+    return () => {
+      this.generation++;
+      this.state = profileRefreshStep(this.state, "stop");
+      this.controller?.abort();
+      this.controller = null;
+      this.subscriptions.unsubscribe();
+      this.resetProgress();
+      this.value.next(null);
+    };
+  }
+
+  setTargets(targets: string) {
+    if (this.targets === targets) return;
+    this.targets = targets;
+    if (targets === EMPTY_TARGETS) return;
+    this.invalidate();
+  }
+
+  private async hydrate(generation: number) {
+    const cached = await this.cache.read(this.reader, this.pageId);
+    if (!cached || !this.current(generation) || this.serverAnswered || this.refused) return;
+    if (!cached.users.length && !cached.agents.length) return;
+    this.value.next(toSubjectProfiles(cached));
+  }
+
+  private retry() {
+    if (this.state !== "waiting" || !this.current() || this.targets === EMPTY_TARGETS) return;
+    this.state = profileRefreshStep(this.state, "retry");
+    void this.load(this.generation);
+  }
+
+  private invalidate() {
+    if (!this.current() || this.targets === EMPTY_TARGETS) return;
+    const previous = this.state;
+    this.state = profileRefreshStep(this.state, "invalidated");
+    if (previous === "loading" || previous === "loading-dirty") return;
+    this.resetProgress();
+    void this.load(this.generation);
+  }
+
+  private async load(generation: number) {
+    const { principals, actors } = JSON.parse(this.targets) as ProfileTargets;
+    const total = Math.max(principals.length, actors.length);
+    try {
+      while (this.offset < total) {
+        const requestedUsers = principals.slice(this.offset, this.offset + SUBJECT_PROFILE_BATCH);
+        const requestedActors = actors.slice(this.offset, this.offset + SUBJECT_PROFILE_BATCH);
+        const answer = await request(
+          `/api/pages/${encodeURIComponent(this.pageId)}/subject-profiles`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              expectedPrincipal: this.reader,
+              principals: requestedUsers,
+              actors: requestedActors,
+            }),
+            signal: this.controller?.signal,
+          },
+        );
+        if (!this.current(generation)) {
+          this.parkIfStillMounted(generation);
+          return;
+        }
+        if (
+          !isResponseObject(answer) ||
+          answer.readerPrincipal !== this.reader ||
+          !Array.isArray(answer.admittedActors)
+        )
+          throw Object.assign(Error("Invalid Page profile response"), {
+            code: "session_principal_mismatch",
+            status: 403,
+          });
+        if (this.state === "loading-dirty") break;
+        const profiles = readProfiles(answer);
+        for (const principal of requestedUsers)
+          if (profiles.users[principal]) this.pendingUsers[principal] = profiles.users[principal];
+        const requested = new Set(
+          requestedActors.map(({ principal, actorId }) => pairKey(principal, actorId)),
+        );
+        for (const admitted of answer.admittedActors) {
+          if (
+            !isResponseObject(admitted) ||
+            typeof admitted.principal !== "string" ||
+            typeof admitted.actorId !== "string"
+          )
+            continue;
+          const key = pairKey(admitted.principal, admitted.actorId);
+          if (requested.has(key) && profiles.agents[admitted.actorId])
+            this.pendingAgentPairs[key] = profiles.agents[admitted.actorId];
+        }
+        this.offset += SUBJECT_PROFILE_BATCH;
+      }
+      if (!this.current(generation)) {
+        this.parkIfStillMounted(generation);
+        return;
+      }
+      const previous = this.state;
+      this.state = profileRefreshStep(this.state, "success");
+      if (previous === "loading-dirty") {
+        this.resetProgress();
+        void this.load(generation);
+        return;
+      }
+      const users = this.pendingUsers;
+      const agentPairs = this.pendingAgentPairs;
+      this.resetProgress();
+      this.serverAnswered = true;
+      this.refused = false;
+      this.value.next({ users, agents: Object.create(null), agentPairs });
+      const cached = toCachedProfiles(users, agentPairs);
+      if (cached.users.length || cached.agents.length)
+        void this.cache.write(this.reader, this.pageId, cached);
+    } catch (error) {
+      if (!this.current(generation)) {
+        this.parkIfStillMounted(generation);
+        return;
+      }
+      const previous = this.state;
+      const unanswered = isUnansweredFailure(error);
+      this.state = profileRefreshStep(this.state, unanswered ? "unanswered" : "refused");
+      if (!unanswered) {
+        this.refused = true;
+        this.resetProgress();
+        this.value.next(null);
+        this.state = "settled";
+        void this.cache.clearPage(this.reader, this.pageId);
+      } else if (previous === "loading-dirty") {
+        this.resetProgress();
+        void this.load(generation);
+      }
+    }
+  }
+}
+
+/** The open Page and authenticated reader own every request and result. */
 export function useSubjectProfiles(
   pageId: string | undefined,
   reader: string | undefined,
   authors: readonly (SubjectAuthor | null | undefined)[],
   session?: ProfileInvalidationSession | null,
+  cache: ProfileDeviceCacheLike = profileDevice,
 ) {
   const targets = useMemo(() => subjectTargets(authors), [authors]);
-  const sessionScope = useMemo(() => ({ pageId, reader, session }), [pageId, reader, session]);
-  const [result, setResult] = useState<({ scope: typeof sessionScope } & SubjectProfiles) | null>(
-    null,
+  const store = useMemo(
+    () => (pageId && reader ? new PageProfiles(pageId, reader, session, cache) : null),
+    [pageId, reader, session, cache],
   );
-  useEffect(() => {
-    if (!pageId || !reader) return;
-    const { principals, actors } = JSON.parse(targets) as {
-      principals: string[];
-      actors: Array<{ principal: string; actorId: string }>;
-    };
-    if (!principals.length && !actors.length) return;
-    const controller = new AbortController();
-    let users: SubjectProfiles["users"] = Object.create(null);
-    let agents: SubjectProfiles["agents"] = Object.create(null);
-    let offset = 0;
-    let state: ProfileRefreshState = "waiting";
-    const current = () =>
-      !controller.signal.aborted &&
-      (!session ||
-        (session.pageId === pageId &&
-          session.identity?.principal === reader &&
-          sharingAvailable(session)));
-    function reset() {
-      offset = 0;
-      users = Object.create(null);
-      agents = Object.create(null);
-    }
-    function stopListening() {
-      window.removeEventListener("online", resume);
-      window.removeEventListener("focus", resume);
-    }
-    async function load() {
-      while (offset < Math.max(principals.length, actors.length)) {
-        const answer = await request(`/api/pages/${encodeURIComponent(pageId!)}/subject-profiles`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            principals: principals.slice(offset, offset + SUBJECT_PROFILE_BATCH),
-            actors: actors.slice(offset, offset + SUBJECT_PROFILE_BATCH),
-          }),
-          signal: controller.signal,
-        });
-        if (!current()) {
-          if (!controller.signal.aborted) {
-            reset();
-            state = "waiting";
-          }
-          return;
-        }
-        if (state === "loading-dirty") break;
-        const profiles = readProfiles(answer);
-        Object.assign(users, profiles.users);
-        Object.assign(agents, profiles.agents);
-        offset += SUBJECT_PROFILE_BATCH;
-      }
-      if (current()) {
-        const previous = state;
-        state = profileRefreshStep(state, "success");
-        if (previous === "loading-dirty") {
-          reset();
-          void load().catch(failed);
-          return;
-        }
-        setResult({ scope: sessionScope, users, agents });
-      } else if (!controller.signal.aborted) {
-        reset();
-        state = "waiting";
-      }
-    }
-    function failed(error: unknown) {
-      if (!current()) {
-        if (!controller.signal.aborted) {
-          reset();
-          state = "waiting";
-        }
-        return;
-      }
-      const previous = state;
-      const unanswered = isUnansweredFailure(error);
-      state = profileRefreshStep(state, unanswered ? "unanswered" : "refused");
-      if (previous === "loading-dirty") {
-        reset();
-        void load().catch(failed);
-      } else if (state === "waiting") {
-        window.addEventListener("online", resume);
-        window.addEventListener("focus", resume);
-      } else {
-        setResult(null);
-      }
-    }
-    function resume() {
-      if (state !== "waiting" || !current()) return;
-      state = profileRefreshStep(state, "retry");
-      stopListening();
-      void load().catch(failed);
-    }
-    function invalidate() {
-      if (!current()) return;
-      const previous = state;
-      state = profileRefreshStep(state, "invalidated");
-      if (previous === "loading" || previous === "loading-dirty") return;
-      stopListening();
-      reset();
-      void load().catch(failed);
-    }
-    const unwatch = session?.watchSubjectProfiles(invalidate);
-    resume();
-    return () => {
-      state = profileRefreshStep(state, "stop");
-      controller.abort();
-      stopListening();
-      unwatch?.();
-    };
-  }, [pageId, reader, targets, session, sessionScope]);
-  return result?.scope === sessionScope &&
-    (!session ||
-      (session.pageId === pageId &&
-        session.identity?.principal === reader &&
-        sharingAvailable(session)))
-    ? result
-    : null;
+  useEffect(() => store?.start(), [store]);
+  useEffect(() => store?.setTargets(targets), [store, targets]);
+  const subscribe = useCallback(
+    (listener: () => void) => store?.subscribe(listener) ?? (() => {}),
+    [store],
+  );
+  const snapshot = useCallback(() => store?.snapshot() ?? null, [store]);
+  return useSyncExternalStore(subscribe, snapshot, snapshot);
 }
 
 /** Lazy-loaded bridge mounted from page-editor.ts so the home route never bundles profile loading. */
@@ -282,7 +435,14 @@ export function PageSubjectProfiles({
   threads: readonly {
     messages: readonly { deletedAt?: unknown; author?: SubjectAuthor | null }[];
   }[];
-  onProfiles: (value: { pageId: string; reader: string; profiles: SubjectProfiles } | null) => void;
+  onProfiles: (
+    value: {
+      pageId: string;
+      reader: string;
+      session: (ProfileSession & ProfileInvalidationSession) | null;
+      profiles: SubjectProfiles;
+    } | null,
+  ) => void;
 }): null {
   const sessionAuthors = useSessionSubjectAuthors(session);
   const authors = useMemo(
@@ -296,8 +456,8 @@ export function PageSubjectProfiles({
   );
   const profiles = useSubjectProfiles(pageId, reader, authors, session);
   useEffect(() => {
-    onProfiles(profiles ? { pageId, reader, profiles } : null);
-  }, [pageId, reader, profiles, onProfiles]);
+    onProfiles(profiles ? { pageId, reader, session, profiles } : null);
+  }, [pageId, reader, session, profiles, onProfiles]);
   useEffect(() => () => onProfiles(null), [onProfiles]);
   return null;
 }

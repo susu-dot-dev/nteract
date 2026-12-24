@@ -2942,6 +2942,7 @@ export class PageSession {
         hostId: present(this.connection, "discovery").serverSenderId,
       });
       this.socketAdmittedAt.set(socket, this.now());
+      if ((this.connectionGeneration ?? 0) > 1) this.notify(this.subjectProfileObservers);
       if (this.handle) {
         this.openComments();
         this.commentsOpen({ type: "reconnected" });

@@ -8,6 +8,7 @@ import { markerParents } from "../model/richtext-format.ts";
 import { actorIdOf, agentDisplayName } from "./agent-identity.ts";
 import { presenceColor } from "./presence-color.ts";
 import type { SubjectProfiles } from "./comment-author-pictures.ts";
+import { subjectAgentProfile } from "./response-values.ts";
 
 export type CommentAuthor =
   | {
@@ -149,7 +150,8 @@ export function attribution(
   const driver = actor ? "" : author?.driver?.trim() || "";
   const agent = Boolean(actor) || isAgentAuthor(author);
   const agentName = actor
-    ? profiles?.agents[actor]?.displayName?.trim() || agentDisplayName(actor)
+    ? subjectAgentProfile(profiles, author?.principal, actor)?.displayName?.trim() ||
+      agentDisplayName(actor)
     : agent
       ? "Agent"
       : null;

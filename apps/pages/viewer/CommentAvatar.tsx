@@ -4,6 +4,7 @@
 import { useContext, useEffect, useState } from "react";
 import { AgentMark, modelMarkFor } from "./AgentMark.tsx";
 import { ProfilePicture, SubjectProfilesContext } from "./ProfilePicture.tsx";
+import { subjectAgentProfile } from "./response-values.ts";
 import { attribution, modelNote } from "./comment-thread-display.ts";
 import { actorIdOf } from "./agent-identity.ts";
 
@@ -82,7 +83,7 @@ export function Avatar({ author, size = 24 }: { author?: CommentAuthor | null; s
   const [failedAgentAvatar, setFailedAgentAvatar] = useState<string | null>(null);
   const who: CommentAttribution = attribution(author, profiles);
   const actor = actorIdOf(author);
-  const rawAgentAvatar = actor ? profiles?.agents[actor]?.pictureUrl : null;
+  const rawAgentAvatar = subjectAgentProfile(profiles, author?.principal, actor)?.pictureUrl;
   const agentAvatar =
     rawAgentAvatar && rawAgentAvatar !== failedAgentAvatar ? rawAgentAvatar : null;
   const title = [who.label, modelNote(who)].filter(Boolean).join("\n");

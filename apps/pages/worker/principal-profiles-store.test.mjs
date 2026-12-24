@@ -8,10 +8,12 @@ import {
   compareAndSetProfile,
   getVerifiedAgentProfile,
   getVerifiedAgentProfiles,
+  getVersionedVerifiedAgentProfiles,
   getOrganizationProfile,
   getOrganizationProfiles,
   getUserProfile,
   getUserProfiles,
+  getVersionedUserProfiles,
   insertProfilesIfAbsent,
   insertVerifiedAgentProfileIfAbsent,
   insertOrganizationProfileIfAbsent,
@@ -470,6 +472,126 @@ test("profile decoders reject invalid agent IDs and unknown providers returned b
     () => getOrganizationProfile(db, "authsu", "org"),
     /Unexpected SQL value for provider/,
   );
+});
+
+test("versioned batched profiles carry each row's revision without changing old getters", async (t) => {
+  const db = sqliteD1(t).open();
+  const principal = "user:person";
+  const agentId = formatAgentId(IDENTITY_PROVIDER.AUTHSU, "agent");
+  const missingAgent = formatAgentId(IDENTITY_PROVIDER.AUTHSU, "missing");
+  await insertUserProfileIfAbsent(db, { principal, displayName: "Person" });
+  await insertVerifiedAgentProfileIfAbsent(db, {
+    agentId,
+    ownerPrincipal: principal,
+    displayName: "Agent",
+  });
+  const missing = Array.from({ length: 101 }, (_, index) => `missing-${index}`);
+  const before = db.calls;
+  const users = await getVersionedUserProfiles(db, [principal, principal, ...missing]);
+  const agents = await getVersionedVerifiedAgentProfiles(db, [agentId, agentId, missingAgent]);
+  assert.equal(db.calls - before, 3, "two user batches and one agent batch");
+  assert.deepEqual(users, [
+    { principal, displayName: "Person", pictureUrl: null, removed: false, revision: 1 },
+  ]);
+  assert.deepEqual(agents, [
+    {
+      agentId,
+      ownerPrincipal: principal,
+      displayName: "Agent",
+      pictureUrl: null,
+      removed: false,
+      revision: 1,
+    },
+  ]);
+  assert.deepEqual(await getVersionedUserProfiles(db, ["missing"]), []);
+  assert.deepEqual(await getVersionedVerifiedAgentProfiles(db, [missingAgent]), []);
+  assert.deepEqual(await getUserProfiles(db, [principal]), [
+    { principal, displayName: "Person", pictureUrl: null, removed: false },
+  ]);
+  assert.deepEqual(await getVerifiedAgentProfiles(db, [agentId]), [
+    { agentId, ownerPrincipal: principal, displayName: "Agent", pictureUrl: null, removed: false },
+  ]);
+
+  assert.equal(
+    await compareAndSetProfile(
+      db,
+      { kind: "user", principal, displayName: "New Person", pictureUrl: null, removed: false },
+      1,
+    ),
+    true,
+  );
+  assert.equal(
+    await compareAndSetProfile(
+      db,
+      {
+        kind: "agent",
+        agentId,
+        ownerPrincipal: principal,
+        displayName: "New Agent",
+        pictureUrl: null,
+        removed: false,
+      },
+      1,
+    ),
+    true,
+  );
+  assert.equal((await getVersionedUserProfiles(db, [principal]))[0].revision, 2);
+  assert.equal((await getVersionedVerifiedAgentProfiles(db, [agentId]))[0].revision, 2);
+});
+
+test("versioned batched profile reads reject invalid revisions", async (t) => {
+  const db = sqliteD1(t).open();
+  await readyPrincipalProfiles(db);
+  const prepare = db.prepare.bind(db);
+  let revision;
+  db.prepare = (sql) =>
+    sql.includes("FROM pages_users")
+      ? {
+          bind: () => ({
+            all: async () => ({
+              results: [
+                { principal: "person", displayName: null, pictureUrl: null, removed: 0, revision },
+              ],
+            }),
+          }),
+        }
+      : prepare(sql);
+  for (revision of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, null, "1"]) {
+    await assert.rejects(getVersionedUserProfiles(db, ["person"]), /Invalid profile revision/);
+  }
+});
+
+test("versioned batched reads reject unsuccessful or malformed D1 results", async (t) => {
+  const db = sqliteD1(t).open();
+  await readyPrincipalProfiles(db);
+  const prepare = db.prepare.bind(db);
+  const agentId = formatAgentId(IDENTITY_PROVIDER.AUTHSU, "agent");
+  let response;
+  let queries = 0;
+  db.prepare = (sql) => {
+    if (!/FROM pages_(users|agents)\b/.test(sql)) return prepare(sql);
+    queries++;
+    return { bind: () => ({ all: async () => response }) };
+  };
+  for (response of [
+    { success: false, results: [] },
+    { success: true },
+    { success: true, results: null },
+    { success: true, results: {} },
+    { success: true, results: [null] },
+  ]) {
+    const before = queries;
+    await assert.rejects(getVersionedUserProfiles(db, ["person"]), /Invalid profile/);
+    await assert.rejects(getVersionedVerifiedAgentProfiles(db, [agentId]), /Invalid profile/);
+    assert.equal(queries - before, 2, "one query per versioned read");
+  }
+  response = { success: true, results: [] };
+  assert.deepEqual(await getVersionedUserProfiles(db, ["person"]), []);
+  assert.deepEqual(await getVersionedVerifiedAgentProfiles(db, [agentId]), []);
+  for (response of [{ success: false, results: [] }, {}, { results: [null] }]) {
+    assert.deepEqual(await getUserProfiles(db, ["person"]), []);
+    assert.deepEqual(await getVerifiedAgentProfiles(db, [agentId]), []);
+  }
 });
 
 test("insertProfilesIfAbsent batches mixed entities in one D1 call, validates upfront, and preserves existing rows", async (t) => {

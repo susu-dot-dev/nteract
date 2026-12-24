@@ -997,6 +997,8 @@ export const RETRYABLE_SERVER_CODES = Object.freeze([
   "shared_page_unavailable",
   // Page tags live only in D1, which did not answer (a tag filter or write).
   "tags_unavailable",
+  // Page profile evidence or display data could not be read reliably.
+  "profile_unavailable",
   // Kilo could not check an agent token (kilo-token.ts).
   "sign_in_unavailable",
   // A view slot's release after a failed write hasn't finished

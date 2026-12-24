@@ -154,3 +154,32 @@ export class LocalStore {
     if (opening) (await opening).close();
   }
 }
+
+/** Remove every key with `prefix` in one transaction, bounded by `deadlineMs` when given. */
+export function clearStorePrefix(
+  store: Pick<LocalStore, "run">,
+  prefix: string,
+  deadlineMs?: number,
+): Promise<boolean> {
+  const removal = store
+    .run<boolean>("readwrite", (records, done) => {
+      const request = records.openCursor(IDBKeyRange.lowerBound(prefix));
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (!cursor || typeof cursor.key !== "string" || !cursor.key.startsWith(prefix)) {
+          done(true);
+          return;
+        }
+        cursor.delete();
+        cursor.continue();
+      };
+      return request;
+    })
+    .catch(() => false);
+  if (deadlineMs === undefined) return removal;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), deadlineMs);
+  });
+  return Promise.race([removal, deadline]).finally(() => clearTimeout(timer));
+}

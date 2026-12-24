@@ -704,6 +704,18 @@ test("retryable server failures tell the caller to repeat the same request", asy
   assert.equal(body.code, "request_timeout");
   assert.equal(body.retryable, true);
   assert.match(body.error, /retry it/);
+  const profiles = errorResponse(
+    Object.assign(Error("Profile lookup is temporarily unavailable"), {
+      status: 503,
+      code: "profile_unavailable",
+    }),
+  );
+  assert.equal(profiles.status, 503);
+  assert.deepEqual(await profiles.json(), {
+    error: "Profile lookup is temporarily unavailable",
+    code: "profile_unavailable",
+    retryable: true,
+  });
   // Other server failures keep the generic message.
   const hidden = errorResponse(Object.assign(Error("private"), { status: 503, code: "x" }));
   assert.deepEqual(await hidden.json(), { error: "Pages request failed" });

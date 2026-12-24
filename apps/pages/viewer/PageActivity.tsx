@@ -3,6 +3,7 @@ import { ChevronDown } from "lucide-react";
 import "./page-outline.css";
 import { normalizeReadAgentId } from "../model/agent-id.ts";
 import { SubjectProfilesContext, ProfilePicture } from "./ProfilePicture.tsx";
+import { subjectAgentProfile } from "./response-values.ts";
 import { activityIdentity, pageActivity, progressPassages } from "./activity.ts";
 import { presenceParticipants, type PresenceParticipant } from "./follow-mode-machine.ts";
 
@@ -121,10 +122,10 @@ export function usePageActivity(
       ...agent,
       profileDisplayName:
         (agent.principal && profiles?.users[agent.principal]?.displayName) || "Collaborator",
-      profileAgentName: actor ? profiles?.agents[actor]?.displayName : null,
+      profileAgentName: subjectAgentProfile(profiles, agent.principal, actor)?.displayName,
       agent: null,
       icon: null,
-      avatar: actor ? profiles?.agents[actor]?.pictureUrl : null,
+      avatar: subjectAgentProfile(profiles, agent.principal, actor)?.pictureUrl ?? null,
       driver: actor ? agent.driver : "Agent",
     };
   });

@@ -18,6 +18,7 @@ import {
   X,
 } from "lucide-react";
 import type { SubjectProfiles } from "./comment-author-pictures.ts";
+import { clearProfileDeviceCache } from "./profile-device-clear.ts";
 import { sharingAvailable } from "./sharing-access.ts";
 import { SubjectProfilesContext, SubjectProfileScope, ViewerProfile } from "./ProfilePicture.tsx";
 import { isUnansweredFailure, observeSignedOut, request, tool } from "./request.ts";
@@ -305,7 +306,9 @@ const inboxMarks = new InboxMarks({
  * here starts a request. With `device`, the library's device cache goes too
  * (every account's); resolves once that removal settles. */
 function forgetAccountData({ device = true } = {}) {
-  const cleared = device ? listingCache.clearDevice() : (listingCache.clear(), Promise.resolve());
+  const cleared = device
+    ? Promise.all([listingCache.clearDevice(), clearProfileDeviceCache()])
+    : (listingCache.clear(), Promise.resolve());
   projectList.reset();
   picker.forget();
   pageRefs.clear(null);
@@ -1423,12 +1426,14 @@ function App() {
   const [authorProfilesState, setAuthorProfilesState] = useState<{
     pageId: string;
     reader: string;
+    session: object | null;
     profiles: SubjectProfiles;
   } | null>(null);
   const authorProfiles =
     profilePageId &&
     account?.principal &&
     authorProfilesState?.pageId === profilePageId &&
+    authorProfilesState.session === session &&
     authorProfilesState.reader === account.principal
       ? authorProfilesState.profiles
       : null;

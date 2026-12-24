@@ -12,6 +12,7 @@ import {
   enrichAccessProfiles,
   PROFILE_READ_TIMEOUT_MS,
   resolveProfileDisplays,
+  resolveVersionedProfileDisplays,
   withProfileRead,
 } from "./profile-display.ts";
 
@@ -21,6 +22,43 @@ test("a stalled profile read is bounded", async (t) => {
   const rejected = assert.rejects(result, /Profile read timed out/);
   t.mock.timers.tick(PROFILE_READ_TIMEOUT_MS);
   await rejected;
+});
+
+test("Page profile resolver returns revisions without extra reads or missing rows", async (t) => {
+  const db = sqliteD1(t).open();
+  const actorId = formatAgentId(IDENTITY_PROVIDER.AUTHSU, "agent-1");
+  await upsertUserProfile(db, { principal: "person", displayName: "Person" });
+  await upsertVerifiedAgentProfile(db, {
+    agentId: actorId,
+    ownerPrincipal: "person",
+    displayName: "Agent",
+  });
+  const before = db.calls;
+  assert.deepEqual(
+    await resolveVersionedProfileDisplays(db, {
+      principals: ["person", "missing"],
+      agentIds: [actorId],
+    }),
+    {
+      users: { person: { displayName: "Person", pictureUrl: null, removed: false, revision: 1 } },
+      agents: {
+        [actorId]: { displayName: "Agent", pictureUrl: null, removed: false, revision: 1 },
+      },
+    },
+  );
+  assert.equal(db.calls - before, 2);
+  assert.deepEqual(await resolveVersionedProfileDisplays(db, { principals: [], agentIds: [] }), {
+    users: {},
+    agents: {},
+  });
+  assert.deepEqual(
+    await resolveVersionedProfileDisplays(undefined, { principals: ["person"], agentIds: [] }),
+    { users: {}, agents: {} },
+  );
+  db.mode = "fail";
+  await assert.rejects(
+    resolveVersionedProfileDisplays(db, { principals: ["person"], agentIds: [] }),
+  );
 });
 
 test("profile resolver batches already-admitted keys, including historical agents", async (t) => {

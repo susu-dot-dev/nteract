@@ -16,6 +16,7 @@ import { normalizeAgentAvatarPath } from "../shared/agent-avatars.ts";
 import { monotonicNow } from "./monotonic.ts";
 import { actorIdOf, agentDisplayName } from "./agent-identity.ts";
 import { normalizeReadAgentId } from "../model/agent-id.ts";
+import { subjectAgentProfile } from "./response-values.ts";
 
 export { actorIdOf, agentDisplayName } from "./agent-identity.ts";
 
@@ -609,7 +610,8 @@ function commentActorLabel(
   profiles?: import("./comment-author-pictures.ts").SubjectProfiles | null,
 ): string {
   const actor = normalizeReadAgentId(item.actor);
-  if (actor) return profiles?.agents[actor]?.displayName?.trim() || "Agent";
+  if (actor)
+    return subjectAgentProfile(profiles, item.principal, actor)?.displayName?.trim() || "Agent";
   if (item.driver && item.driver.toLowerCase() !== "browser") return "Agent";
   return profiles?.users[item.principal]?.displayName?.trim() || "Collaborator";
 }

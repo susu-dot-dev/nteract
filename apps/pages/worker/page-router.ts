@@ -361,69 +361,111 @@ async function admitSubjectProfiles(
   });
   if (complete()) return result();
 
-  for (const profile of Object.values(host.profiles())) admit(profile);
-  const activity = host.activityState().snapshot();
-  for (const entry of [...activity.agents, ...activity.progress, ...activity.thread_activity]) {
-    admit(entry);
+  let unavailable = false;
+  try {
+    for (const profile of Object.values(host.profiles())) admit(profile);
+  } catch {
+    unavailable = true;
+  }
+  try {
+    const activity = host.activityState().snapshot();
+    for (const entry of [...activity.agents, ...activity.progress, ...activity.thread_activity]) {
+      admit(entry);
+    }
+  } catch {
+    unavailable = true;
   }
   if (complete()) return result();
 
   // This private historical set is evidence for a requested lookup, not an
   // access grant. Page access was checked before entering this function.
-  const historical = await host.pageReferences().intersect({
-    people: [...wanted].filter((principal) => !admittedUsers.has(principal)),
-    agents: [...pairs.entries()]
-      .filter(([key]) => !admittedActors.has(key))
-      .map(([, { principal, actorId }]) => ({ principal, agentId: actorId })),
-  });
-  for (const principal of historical.people) admittedUsers.add(principal);
-  for (const { principal, agentId } of historical.agents)
-    admittedActors.set(actorPairKey(principal, agentId), { principal, actorId: agentId });
+  try {
+    const historical = await host.pageReferences().intersect({
+      people: [...wanted].filter((principal) => !admittedUsers.has(principal)),
+      agents: [...pairs.entries()]
+        .filter(([key]) => !admittedActors.has(key))
+        .map(([, { principal, actorId }]) => ({ principal, agentId: actorId })),
+    });
+    for (const principal of historical.people) admittedUsers.add(principal);
+    for (const { principal, agentId } of historical.agents)
+      admittedActors.set(actorPairKey(principal, agentId), { principal, actorId: agentId });
+  } catch {
+    unavailable = true;
+  }
   if (complete()) return result();
 
-  await host.loadComments();
-  for (const thread of Object.values(commentThreads(host.commentsView()))) {
-    for (const message of Object.values(thread.messages)) {
-      if (!message.deletedAt) admit(message.author);
+  try {
+    await host.loadComments();
+    const comments = host.commentsView();
+    if (!comments && host.commentsUuid) unavailable = true;
+    for (const thread of Object.values(commentThreads(comments))) {
+      for (const message of Object.values(thread.messages)) {
+        if (!message.deletedAt) admit(message.author);
+      }
     }
+  } catch {
+    unavailable = true;
   }
   if (complete()) return result();
 
   try {
     const sources = host.sourcesView();
-    for (const { source_id } of listSources(sources)) {
-      const source = readSource(sources, source_id);
-      admit(source.producer.by);
-      for (const entry of source.history) admit(entry.by);
+    if (
+      !sources &&
+      Object.hasOwn(recordDocumentFormats(host.metadata ?? {}) ?? {}, "pages.sources")
+    )
+      unavailable = true;
+    if (sources?.sources !== undefined && !isMap(sources.sources)) unavailable = true;
+    const entries = isMap(sources?.sources) ? sources.sources : {};
+    for (const [sourceId, entry] of Object.entries(entries)) {
+      if (isMap(entry) && entry.deleted === true) continue;
+      try {
+        const source = readSource(sources, sourceId);
+        admit(source.producer.by);
+        for (const state of source.history) admit(state.by);
+      } catch {
+        unavailable = true;
+      }
     }
   } catch {
-    // A damaged source must not prevent other visible authors resolving.
+    unavailable = true;
   }
   if (complete()) return result();
 
-  for (const viewId of Object.keys(host.viewDocumentIds())) {
+  let viewIds: string[] = [];
+  try {
+    viewIds = Object.keys(host.viewDocumentIds());
+  } catch {
+    unavailable = true;
+  }
+  for (const viewId of viewIds) {
     try {
-      const view = readView(host.viewDoc(viewId) as unknown as ViewRecordDoc | undefined, viewId);
-      if (view) admit(view.producer.by);
+      const doc = host.viewDoc(viewId) as unknown as ViewRecordDoc | undefined;
+      if (!doc) unavailable = true;
+      else {
+        const view = readView(doc, viewId);
+        if (view) admit(view.producer.by);
+        else unavailable = true;
+      }
     } catch {
-      // Keep other profile scopes available if this view is unreadable.
+      unavailable = true;
     }
   }
   if (complete()) return result();
 
   // A stored writer or actor claim alone is not evidence of a Page edit.
   // Resolve only changes present in the loaded document, within the same
-  // bound used for change attribution. An unavailable history admits none.
+  // bound used for change attribution. Missing legacy writer records are not
+  // evidence, but a failed or skipped scan cannot establish absence.
   if (host.handle && host.plain) {
     try {
       const history = changeHistory(pageDocument(host.handle.doc()), []);
       if (history?.changes) {
         const plain = host.plain;
         const changes = history.changes;
-        // Resolve each distinct writer at most once, starting with the
-        // newest changes, and stop as soon as every requested reference is
-        // admitted. This avoids reading every historical writer for each
-        // profile lookup on a busy Page.
+        // Resolve distinct writers in batches starting with the newest, and
+        // stop once every requested reference is admitted. A failed batch is
+        // retried individually so another writer can still establish a match.
         const candidates = new Map<string, (typeof changes)[number]>();
         for (let index = changes.length - 1; index >= 0; index--) {
           const change = changes[index];
@@ -432,24 +474,40 @@ async function admitSubjectProfiles(
           if (!candidates.has(key)) candidates.set(key, change);
         }
         const distinct = [...candidates.values()];
+        const writerContext = {
+          storage: host.ctx.storage,
+          prefix: plain.hostActorPrefix,
+          claim: (actor: string) => plain.claim(actor),
+        };
         for (let offset = 0; offset < distinct.length; offset += 16) {
           const batch = distinct.slice(offset, offset + 16);
-          const writerOf = await resolveWriters(
-            {
-              storage: host.ctx.storage,
-              prefix: plain.hostActorPrefix,
-              claim: (actor) => plain.claim(actor),
-            },
-            batch,
-          );
-          for (const change of batch) admit(writerOf(change));
+          try {
+            const writerOf = await resolveWriters(writerContext, batch);
+            for (const change of batch) admit(writerOf(change));
+          } catch {
+            for (const change of batch) {
+              try {
+                const writerOf = await resolveWriters(writerContext, [change]);
+                admit(writerOf(change));
+              } catch {
+                unavailable = true;
+              }
+              if (complete()) break;
+            }
+          }
           if (complete()) break;
         }
-      }
+      } else unavailable = true;
     } catch {
-      // History or its writer records are unavailable; retain other scopes.
+      unavailable = true;
     }
-  }
+  } else unavailable = true;
+  if (!complete() && unavailable)
+    throw new HttpError(
+      503,
+      "Page profile evidence is temporarily unavailable",
+      "profile_unavailable",
+    );
   return result();
 }
 

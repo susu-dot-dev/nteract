@@ -63,11 +63,26 @@ export type SubjectProfile = {
   displayName: string | null;
   pictureUrl: string | null;
   removed: boolean;
+  /** Present on Page subject-profile responses, not the inbox response. */
+  revision?: number;
 };
 export type SubjectProfiles = {
   users: Record<string, SubjectProfile>;
   agents: Record<string, SubjectProfile>;
+  /** Page lookups carry exact host-admitted pairs; inbox responses do not. */
+  agentPairs?: Record<string, SubjectProfile>;
 };
+
+export function subjectAgentProfile(
+  profiles: SubjectProfiles | null | undefined,
+  principal: string | null | undefined,
+  actorId: string | null | undefined,
+): SubjectProfile | undefined {
+  if (!principal || !actorId || !profiles) return undefined;
+  return profiles.agentPairs
+    ? profiles.agentPairs[JSON.stringify([principal, actorId])]
+    : profiles.agents[actorId];
+}
 
 export function readProfiles(value: unknown): SubjectProfiles {
   const users: Record<string, SubjectProfile> = Object.create(null);
@@ -86,6 +101,9 @@ export function readProfiles(value: unknown): SubjectProfiles {
         displayName: profile.displayName,
         pictureUrl: profile.pictureUrl,
         removed: profile.removed,
+        ...(Number.isSafeInteger(profile.revision) && (profile.revision as number) > 0
+          ? { revision: profile.revision as number }
+          : {}),
       };
     }
   }
