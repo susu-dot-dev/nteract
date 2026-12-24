@@ -6,7 +6,11 @@ import { formatAgentId } from "../model/agent-id.ts";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import { AuthsuConfigError, authsuPrincipal } from "./authsu-config.ts";
 import { AuthsuProtocolError, AuthsuUnavailable } from "./authsu-http.ts";
-import { handleAuthsuSyncQueue, ProfileSyncConflictError } from "./authsu-sync-queue.ts";
+import {
+  handleAuthsuSyncQueue,
+  profileDisplayChanged,
+  ProfileSyncConflictError,
+} from "./authsu-sync-queue.ts";
 import {
   compareAndSetProfile,
   getOrganizationProfile,
@@ -374,4 +378,33 @@ test("failure logs classify fixed reason codes without leaking error messages", 
     cases.map(([, reason]) => reason),
   );
   assert.equal(JSON.stringify(logs).includes(secret), false);
+});
+
+test("profileDisplayChanged detects display transitions and respects tombstone field preservation", () => {
+  const active = {
+    revision: 1,
+    profile: { displayName: "Ada", pictureUrl: "https://img/a.png", removed: false },
+  };
+  assert.equal(profileDisplayChanged(null, active.profile), true);
+  assert.equal(profileDisplayChanged(active, { ...active.profile }), false);
+  assert.equal(
+    profileDisplayChanged(active, { ...active.profile, displayName: "Ada Lovelace" }),
+    true,
+  );
+  assert.equal(profileDisplayChanged(active, { ...active.profile, pictureUrl: null }), true);
+  const tombstoned = { revision: 2, profile: { ...active.profile, removed: true } };
+  assert.equal(
+    profileDisplayChanged(active, { displayName: null, pictureUrl: null, removed: true }),
+    true,
+    "transitioning to removed is a display change even when fields are omitted",
+  );
+  assert.equal(
+    profileDisplayChanged(tombstoned, { displayName: null, pictureUrl: null, removed: true }),
+    false,
+    "repeating a null-field tombstone preserves prior display fields and does not report a change",
+  );
+  assert.equal(
+    profileDisplayChanged(tombstoned, { displayName: "Renamed", pictureUrl: null, removed: true }),
+    true,
+  );
 });

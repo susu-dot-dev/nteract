@@ -1,5 +1,7 @@
 import type { WebSocket as WorkerSocket } from "@cloudflare/workers-types";
 import { isMap } from "../model/view-record.ts";
+import { normalizeReadAgentId } from "../model/agent-id.ts";
+import { requireActor } from "../model/author.ts";
 import { HttpError, readJson } from "./auth.ts";
 import type { authenticate, withDomainAccess } from "./auth.ts";
 import type { renderIdentity } from "./render-links.ts";
@@ -182,7 +184,20 @@ export type PageHostRecord = AccessMetadata &
     };
   };
 
-export type PageCreationIntent = { metadata: PageHostRecord; bytes: Uint8Array };
+export type PageCreationIntent = {
+  metadata: PageHostRecord;
+  bytes: Uint8Array;
+  // Absent on intents recorded before host-private references existed.
+  creatorReference?: { principal: string; agentId?: string };
+};
+
+export function creationReference(
+  identity: PageIdentity,
+): NonNullable<PageCreationIntent["creatorReference"]> {
+  const actor = requireActor(identity);
+  const agentId = actor ? normalizeReadAgentId(actor.id) : null;
+  return { principal: identity.principal, ...(agentId && { agentId }) };
+}
 
 export function loadedPageValue<T>(value: T | undefined | null, name: string): T {
   if (value == null) throw Error(`Page ${name} is unavailable`);

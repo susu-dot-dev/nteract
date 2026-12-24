@@ -76,6 +76,7 @@ import {
   keyedDoc,
 } from "./document-modules.ts";
 import { HOST_SENDER_ID, PlainSync, clearPrefixes } from "./plain-sync.ts";
+import { PageReferenceStore } from "./page-reference-store.ts";
 import { logSyncRefused, logSyncRounds } from "./plain-sync-log.ts";
 import { BLOCKING as BLOCKING_COMMENT_CODES } from "../sync/comments.ts";
 import { DocumentPolicy, PermissionDenied } from "./policy.ts";
@@ -204,6 +205,16 @@ type CompactIdentity = import("../types/pages.d.ts").PagesCompactIdentity;
 type Attachment = import("../types/pages.d.ts").PagesSocketAttachment;
 type PlainConnection = import("./plain-sync.ts").PlainConnection;
 export class Page {
+  declare referenceStore?: PageReferenceStore;
+
+  pageReferences(): PageReferenceStore {
+    return (this.referenceStore ??= new PageReferenceStore(this.ctx.storage));
+  }
+
+  closeReferences(): Promise<void> {
+    return this.referenceStore?.close() ?? Promise.resolve();
+  }
+
   declare plain?: PlainSync;
   declare policy?: DocumentPolicy;
   declare repo?: PlainSync["repo"];
@@ -1407,7 +1418,7 @@ export class Page {
     loadedPageValue(this.plain, "sync host").serve(documentId, module.kind);
     return loadedPageValue(this.repo, "document repository").import(
       A.save<object>(module.derived.genesis(uuid)),
-      { docId: documentId },
+      { docId: documentId, unattributedImport: true },
     );
   }
 
@@ -1735,6 +1746,7 @@ export class Page {
     const plain = new PlainSync({
       storage: ctx.storage,
       policy,
+      pageReferences: () => this.pageReferences(),
       pageFeatures: () => (this.handle ? documentFeatures(this.handle.doc()) : []),
       onRefused: (conn, refusal, { doc, repeats }) => {
         if (conn.trusted) return logFailure(refusal, "plain-host-write");

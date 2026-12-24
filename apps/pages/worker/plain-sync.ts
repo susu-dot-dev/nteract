@@ -2,6 +2,7 @@ import * as A from "@automerge/automerge";
 import { cbor } from "../shared/cbor.ts";
 import { WRITTEN_FORMATS } from "../model/document-types.ts";
 import { BACKEND_LIMITS, assertStoredSize } from "../model/limits.ts";
+import { normalizeReadAgentId } from "../model/agent-id.ts";
 import { BUILD_FEATURES, missingFeatures, schemaUnsupported } from "../model/schema-features.ts";
 import { HostRepo, hostTreeOf } from "../sync/host-handle.ts";
 import { Refusal, SyncHost } from "../sync/host.ts";
@@ -17,6 +18,8 @@ import { PAGE_FAMILY_MODULES, modulesByKind } from "./document-modules.ts";
 import { ROUNDS_EMPTY, roundsStep } from "./plain-sync-log.ts";
 import { PermissionDenied, leaseExpiryError } from "./policy.ts";
 import { RENDER_CREDENTIAL } from "./render-links.ts";
+import { resolveWriters } from "./host-writers.ts";
+import { actorPairKey } from "./profile-display.ts";
 
 export type PagesDurableObjectStorage = import("../types/pages.d.ts").PagesDurableObjectStorage;
 export type PagesCompactIdentity = import("../types/pages.d.ts").PagesCompactIdentity;
@@ -34,6 +37,7 @@ export type DocumentModuleHost = import("./document-modules.ts").DocumentModuleH
 export type DocumentPolicy = import("./policy.ts").DocumentPolicy;
 export type RoundsState = import("./plain-sync-log.ts").RoundsState;
 export type RoundsEvent = import("./plain-sync-log.ts").RoundsEvent;
+export type PageReferenceStore = import("./page-reference-store.ts").PageReferenceStore;
 export type ConnectionAccessShape = {
   generation: number | string;
   role: string;
@@ -360,6 +364,7 @@ export class PlainSync {
     onActors = () => {},
     onJoined = () => {},
     onWrite = () => {},
+    pageReferences,
   }: {
     storage: PagesDurableObjectStorage;
     policy: DocumentPolicy;
@@ -382,6 +387,7 @@ export class PlainSync {
     }) => void;
     onJoined?: (conn: PlainConnection, doc: HostDocument, hostMessages: boolean) => void;
     onWrite?: (conn: PlainConnection, doc: HostDocument) => void;
+    pageReferences?: () => PageReferenceStore;
   }) {
     this.storage = storage;
     this.modules = modulesByKind(modules);
@@ -410,6 +416,44 @@ export class PlainSync {
       bytes: new PlainByteStore(storage),
       hostId: HOST_SENDER_ID,
       now,
+      ...(pageReferences && {
+        beforePersist: async (conn, _doc, fresh, _claims, actorPrincipal) => {
+          if (conn.trusted && conn.context?.unattributedImport === true) return;
+          const changes = fresh.map((bytes) => A.decodeChange(bytes));
+          const writerOf = await resolveWriters(
+            {
+              storage,
+              prefix: this.hostActorPrefix,
+              claim: (actor) => ({ principal: actorPrincipal(actor) }),
+            },
+            changes,
+          );
+          const people = new Set<string>();
+          const agents = new Map<string, { principal: string; agentId: string }>();
+          for (const change of changes) {
+            const writer = writerOf(change);
+            if (!writer || typeof writer.principal !== "string" || !writer.principal) {
+              if (
+                this.hostActorPrefix &&
+                change.actor.startsWith(this.hostActorPrefix) &&
+                change.author
+              )
+                throw new Error("A named host writer could not be resolved");
+              continue;
+            }
+            people.add(writer.principal);
+            const agentId =
+              writer.via === "tool" && writer.actor && normalizeReadAgentId(writer.actor.id);
+            if (agentId)
+              agents.set(actorPairKey(writer.principal, agentId), {
+                principal: writer.principal,
+                agentId,
+              });
+          }
+          if (people.size)
+            await pageReferences().ensure({ people: [...people], agents: [...agents.values()] });
+        },
+      }),
       policy: {
         denied: (conn, at) => this.#denied(conn, at),
         canRead: (conn, doc) => this.#canRead(conn, doc),

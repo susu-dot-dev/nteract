@@ -8,8 +8,13 @@ import {
   type AuthsuSyncProfile,
   type AuthsuSyncSubject,
 } from "./authsu-sync-source.ts";
-import { compareAndSetProfile, readProfileRevision } from "./principal-profiles-store.ts";
-import type { ProfileSyncKey, ProfileSyncWrite } from "./principal-profiles-store.ts";
+import { compareAndSetProfile, readProfileSyncSnapshot } from "./principal-profiles-store.ts";
+import type {
+  ProfileSyncKey,
+  ProfileSyncSnapshot,
+  ProfileSyncWrite,
+  ProfileValues,
+} from "./principal-profiles-store.ts";
 import type { WaitUntilContext } from "./request-hold.ts";
 
 type PagesEnv = import("../types/pages.d.ts").PagesEnv;
@@ -89,21 +94,41 @@ function profileSyncWrite(
   return { ...key, ...fields };
 }
 
+/** Whether applying `next` over `previous` changes any rendered display field. */
+export function profileDisplayChanged(
+  previous: ProfileSyncSnapshot | null,
+  next: ProfileValues,
+): boolean {
+  if (!previous) return true;
+  // A tombstone preserves prior display fields when the provider omits them.
+  const displayName =
+    next.removed && next.displayName === null ? previous.profile.displayName : next.displayName;
+  const pictureUrl =
+    next.removed && next.pictureUrl === null ? previous.profile.pictureUrl : next.pictureUrl;
+  return (
+    previous.profile.displayName !== displayName ||
+    previous.profile.pictureUrl !== pictureUrl ||
+    previous.profile.removed !== next.removed
+  );
+}
+
 async function refreshSubject(
   env: PagesEnv,
   subject: AuthsuSyncSubject,
   ctx?: WaitUntilContext | null,
-): Promise<void> {
+): Promise<ProfileSyncKey | null> {
   const db = env.DB as PagesD1Database | undefined;
   if (!db) throw new AuthsuConfigError("Authsu profile sync requires D1");
   const namespace = authsuPrincipalNamespace(env);
   const key = profileSyncKey(namespace, subject);
 
   for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
-    const revision = await readProfileRevision(db, key, ctx);
+    const previous = await readProfileSyncSnapshot(db, key, ctx);
     const profile = await readAuthsuSyncProfile(env, subject);
     const entry = profileSyncWrite(key, namespace, profile);
-    if (await compareAndSetProfile(db, entry, revision, ctx)) return;
+    if (await compareAndSetProfile(db, entry, previous?.revision ?? null, ctx)) {
+      return profileDisplayChanged(previous, entry) ? key : null;
+    }
   }
   throw new ProfileSyncConflictError();
 }

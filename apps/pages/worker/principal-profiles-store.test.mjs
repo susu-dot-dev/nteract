@@ -19,6 +19,7 @@ import {
   migratePrincipalProfiles,
   readyPrincipalProfiles,
   readProfileRevision,
+  readProfileSyncSnapshot,
   updateVerifiedAgentProfile,
   updateOrganizationProfile,
   updateUserProfile,
@@ -547,6 +548,31 @@ test("insertProfilesIfAbsent batches mixed entities in one D1 call, validates up
 
 for (const entity of entities) {
   const kind = entity.name === "organization" ? "org" : entity.name;
+  test(`${entity.name} sync snapshot reads display fields with the revision`, async (t) => {
+    const db = sqliteD1(t).open();
+    const key = { kind, ...entity.key };
+    assert.equal(await readProfileSyncSnapshot(db, key), null);
+    await entity.initialize(db, { ...entity.key, displayName: "Name", pictureUrl: "picture" });
+    assert.deepEqual(await readProfileSyncSnapshot(db, key), {
+      revision: 1,
+      profile: { displayName: "Name", pictureUrl: "picture", removed: false },
+    });
+    await compareAndSetProfile(
+      db,
+      {
+        ...key,
+        displayName: null,
+        pictureUrl: null,
+        removed: true,
+      },
+      1,
+    );
+    assert.deepEqual(await readProfileSyncSnapshot(db, key), {
+      revision: 2,
+      profile: { displayName: "Name", pictureUrl: "picture", removed: true },
+    });
+  });
+
   test(`${entity.name} CAS fences absent and concurrent observations, including unchanged refreshes`, async (t) => {
     const { open } = sqliteD1(t);
     const first = open();
@@ -843,7 +869,11 @@ test("batch profile reads deduplicate keys, batch past D1 parameter limits, skip
       displayName: `Bot ${i}`,
     })),
     organizations: [
-      { provider: IDENTITY_PROVIDER.AUTHSU, organizationId: "org-shared", displayName: "Authsu Org" },
+      {
+        provider: IDENTITY_PROVIDER.AUTHSU,
+        organizationId: "org-shared",
+        displayName: "Authsu Org",
+      },
       { provider: IDENTITY_PROVIDER.KILO, organizationId: "org-shared", displayName: "Kilo Org" },
     ],
   });
@@ -856,7 +886,10 @@ test("batch profile reads deduplicate keys, batch past D1 parameter limits, skip
   assert.equal(agents.length, 105);
   assert.equal(agents.find((a) => a.agentId === agentIds[104])?.displayName, "Bot 104");
 
-  const authsuOrgs = await getOrganizationProfiles(db, IDENTITY_PROVIDER.AUTHSU, ["org-shared", "org-shared"]);
+  const authsuOrgs = await getOrganizationProfiles(db, IDENTITY_PROVIDER.AUTHSU, [
+    "org-shared",
+    "org-shared",
+  ]);
   assert.deepEqual(authsuOrgs, [
     {
       provider: IDENTITY_PROVIDER.AUTHSU,

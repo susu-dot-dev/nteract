@@ -27,7 +27,10 @@ export type SchemaSessionLike = import("./source-schema-store.ts").SchemaSession
 export type SourcePreviewSession = import("./source-preview-store.ts").SourcePreviewSession;
 export type SourcesPanelSession = SourcesPanelStoreSession &
   SchemaSessionLike &
-  SourcePreviewSession & { pageSources: import("./page-source-store.ts").PageSourceStore };
+  SourcePreviewSession &
+  import("./comment-author-pictures.ts").ProfileInvalidationSession & {
+    pageSources: import("./page-source-store.ts").PageSourceStore;
+  };
 export type SourceWriterValue = {
   principal?: string;
   displayName?: string | null;
@@ -479,10 +482,11 @@ export function SourcesPanel({ session, selection, onClose, onReveal }: SourcesP
   const attached = source?.kind === "attachment";
   const unavailable = Boolean(source && source.availability !== "available");
   const scope = useContext(SubjectProfileScope);
-  const visibleAuthors = source && !unavailable && !attached
-    ? sourceProfileAuthors(producer, history, tab === "history")
-    : [];
-  const profiles = useSubjectProfiles(scope?.pageId, scope?.reader, visibleAuthors);
+  const visibleAuthors =
+    source && !unavailable && !attached
+      ? sourceProfileAuthors(producer, history, tab === "history")
+      : [];
+  const profiles = useSubjectProfiles(scope?.pageId, scope?.reader, visibleAuthors, session);
   const incomplete = value.unresolvedViews.length > 0 || value.unreadableBlocks > 0;
   const searchable = value.sources.length + Number(value.libraryPins.length > 0) > 1;
   const libraryPins = value.libraryPins.filter((pin) =>

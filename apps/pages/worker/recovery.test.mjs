@@ -23,6 +23,7 @@ class Storage {
     }
   }
   async delete(key) {
+    if (Array.isArray(key)) return key.filter((name) => this.values.delete(name)).length;
     return this.values.delete(key);
   }
   async list({ prefix = "", startAfter = "", limit = 1000 } = {}) {
@@ -354,7 +355,8 @@ test("a new purge key completes failed deletion barriers before clearing its cat
   assert.equal(await catalogStorage.get(`trash/${pageId}`), undefined);
   assert.equal(await catalogStorage.get(`host/deleted/${pageId}`), true);
   assert.equal(deletions, 1);
-  assert.equal(storage.syncs - syncs, 4);
+  // The reference store also syncs after draining and after deleting its data.
+  assert.equal(storage.syncs - syncs, 6);
   assert.equal((await purge("original-purge", { extra: true })).status, 409);
   assert.equal(
     (

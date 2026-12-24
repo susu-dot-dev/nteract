@@ -16,12 +16,13 @@ import { RECEIVE_LIMITS, RECEIVE_OPEN, receiveStep } from "./receive-queue.ts";
 //   3. preview: the message's changes on a clone of the live doc; refuse
 //      missing dependencies; take the changes that are new
 //   4. actor claims: each new change's actor is unclaimed or claimed by this
-//      principal. New claims are reserved before anything awaits, so two
-//      documents can't claim one actor for two principals
+//      principal. New claims are re-checked and reserved after admission, so
+//      two browser documents can't claim one actor for two principals
 //   5. policy.admit (the Worker asks the document's type module: the block
 //      shape of the Page document, the comment rules of the comments
 //      document; worker/document-modules.ts)
-//   6. persist: chunk, new claims and manifest in one saveMany
+//   6. optional beforePersist hook, then persist: chunk, new claims and
+//      manifest in one saveMany
 //   7. adopt the preview, reply (the ack), fan out to the other connections
 //   8. compact when the chunks outgrow the snapshot. The frame is already
 //      stored and acked, so a compaction failure is reported, not refused,
@@ -58,6 +59,7 @@ export type TrustedOrigin = "mutate" | "replay" | "retry" | "bridge";
 
 export type TrustedContext = {
   fenceExempt?: boolean;
+  unattributedImport?: true;
   admitted?: boolean;
   [key: string]: unknown;
 };
@@ -214,9 +216,25 @@ export type HostEventMap = {
   ephemeral: { id: string; senderId: string; message: EphemeralEnvelope };
 };
 
+/** Runs inside the source document queue after admission and claim reservation.
+ * `claims` contains newly reserved claims; `actorPrincipal` is a snapshot of
+ * committed ownership and this admission's prospective claims. Fresh
+ * bytes and claims are copies. Seed snapshots do not pass through this hook.
+ * Do not await operations on this host from the hook: they can re-enter this
+ * hook or wait on the source queue. External effects must tolerate retries and
+ * a later access refusal or append failure. Errors are wrapped with `cause`. */
+export type BeforePersist = (
+  actor: AdmissionActor,
+  doc: HostDocument,
+  fresh: readonly Uint8Array[],
+  claims: ReadonlyMap<string, ActorClaim>,
+  actorPrincipal: ActorPrincipalLookup,
+) => void | Promise<void>;
+
 export type SyncHostOptions = {
   bytes: ByteStore;
   policy?: Partial<SyncHostPolicy>;
+  beforePersist?: BeforePersist;
   hostId?: string;
   now?: () => number;
   limits?: Partial<HostLimits>;
@@ -338,6 +356,8 @@ export class SyncHost {
 
   #bytes: ByteStore;
 
+  #beforePersist: BeforePersist | undefined;
+
   #actors: Map<string, ActorClaim> = new Map();
 
   #reserved: Map<string, string | undefined> = new Map();
@@ -363,11 +383,13 @@ export class SyncHost {
   constructor({
     bytes,
     policy = {},
+    beforePersist,
     hostId = "pages-host",
     now = () => Date.now(),
     limits = {},
   }: SyncHostOptions) {
     this.#bytes = bytes;
+    this.#beforePersist = beforePersist;
     this.store = new DocStore(bytes);
 
     this.policy = { ...defaultPolicy, ...policy };
@@ -504,7 +526,13 @@ export class SyncHost {
   applyChanges(
     id: string,
     changes: ReadonlyArray<Uint8Array>,
-    { fenceExempt = false }: { fenceExempt?: boolean } = {},
+    {
+      fenceExempt = false,
+      unattributedImport,
+    }: {
+      fenceExempt?: boolean;
+      unattributedImport?: true;
+    } = {},
   ): Promise<{ heads: string[]; changes: Uint8Array[] }> {
     // Own the queued input; callers may reuse their journal buffers meanwhile.
     const bytes = concat(changes);
@@ -514,6 +542,7 @@ export class SyncHost {
       undefined,
       {
         fenceExempt: fenceExempt === true,
+        ...(unattributedImport === true && { unattributedImport: true as const }),
       },
       "replay",
     );
@@ -871,7 +900,8 @@ export class SyncHost {
     const end = pending.findIndex(
       (bytes) =>
         !!contexts[A.decodeChange(bytes).hash]?.fenceExempt !== !!context.fenceExempt ||
-        !!contexts[A.decodeChange(bytes).hash]?.admitted !== !!context.admitted,
+        !!contexts[A.decodeChange(bytes).hash]?.admitted !== !!context.admitted ||
+        !!contexts[A.decodeChange(bytes).hash]?.unattributedImport !== !!context.unattributedImport,
     );
 
     let next: HostAutomergeDoc | null;
@@ -1143,6 +1173,9 @@ export class SyncHost {
     next: HostAutomergeDoc,
     claims: Map<string, ActorClaim>,
   ) {
+    const freshActors = this.#beforePersist
+      ? new Set(fresh.map((bytes) => A.decodeChange(bytes).actor))
+      : undefined;
     if (!conn.trusted) {
       if (conn.closed) throw new Refusal("closed", "The connection closed during admission");
       // policy.admit may await: re-check that no other document claimed
@@ -1150,42 +1183,89 @@ export class SyncHost {
       for (const actor of claims.keys())
         if (this.#actors.has(actor) || this.#reserved.has(actor))
           throw new Refusal("actor_claimed", `Actor ${actor} belongs to another principal`);
+    } else if (freshActors) {
+      // Trusted admission can await too. A pending reservation is not proof
+      // until its source commits; retry rather than overwrite or rely on it.
+      for (const actor of freshActors) {
+        if (!this.#actors.has(actor) && this.#reserved.has(actor))
+          throw new Error("Actor claim is still pending");
+      }
+      for (const actor of claims.keys()) {
+        if (this.#actors.has(actor)) claims.delete(actor);
+      }
     }
     for (const actor of claims.keys()) this.#reserved.set(actor, conn.principal);
     try {
-      const extra: ByteStoreEntry[] = [...claims].map(([actor, claim]) => [
-        ACTOR_PREFIX + actor,
-        cbor.encode(claim),
-      ]);
-      await this.store.append(doc.id, concat(fresh), A.getHeads(next), extra);
-      for (const [actor, claim] of claims) this.#actors.set(actor, claim);
-      this.#repair(doc, next);
-    } catch (error) {
-      // Only trusted attempts may be replayed without browser authorization.
-      // Keep our own bytes: callers can journal or modify error.changes.
-
-      const err: SyncHostPersistError =
-        error instanceof Error ? error : new Error(String(error), { cause: error });
-      if (conn.trusted) {
-        const changes = fresh.map((bytes) => bytes.slice());
-        err.changes = fresh.map((bytes) => bytes.slice());
-        err.queued = true;
-        doc.durability = durabilityStep(doc.durability, {
-          type: "failed",
-          error: err,
-          heads: A.getHeads(next),
-          changes,
-          // Reaching persistence proves these exact bytes passed trusted policy.
-          // applyChanges never accepts this marker from its caller.
-          context: { ...conn.context, admitted: true },
-        });
+      if (this.#beforePersist && freshActors) {
+        // Another document's reservation may still fail. Only committed
+        // claims and this admission's own prospective claims are evidence.
+        const owners = new Map<string, string | undefined>();
+        for (const actor of freshActors) {
+          if (claims.has(actor)) owners.set(actor, conn.principal);
+          else if (this.#actors.has(actor)) owners.set(actor, this.#actors.get(actor)?.principal);
+        }
+        try {
+          await this.#beforePersist(
+            conn,
+            doc,
+            fresh.map((bytes) => bytes.slice()),
+            new Map([...claims].map(([actor, claim]) => [actor, { ...claim }])),
+            (actor) => owners.get(actor),
+          );
+        } catch (cause) {
+          // Even a Refusal from this external effect must not retire already
+          // admitted pending bytes on retry.
+          throw new Error("Pre-persistence hook failed", { cause });
+        }
+        if (!conn.trusted) {
+          if (conn.closed) throw new Refusal("closed", "The connection closed during admission");
+          const denied = this.policy.denied(conn, this.now());
+          if (denied) throw denied;
+          if (!this.policy.canRead(conn, doc) || !this.policy.canWrite(conn, doc))
+            throw new Refusal(
+              "access_changed",
+              "The connection's access changed during admission",
+              {
+                fatal: true,
+                close: { code: ADMISSION_OUTCOMES.access_changed.close, reason: "access_changed" },
+              },
+            );
+        }
       }
-      // A failed append may have committed before its response was lost.
-      // Keep the last committed root readable, never the failed candidate.
-      // Reload history and claims before queued work can compact or extend it;
-      // publishedHeads ensures an ambiguous commit is published exactly once.
-      doc.reloadNeeded = true;
-      throw err;
+      try {
+        const extra: ByteStoreEntry[] = [...claims].map(([actor, claim]) => [
+          ACTOR_PREFIX + actor,
+          cbor.encode(claim),
+        ]);
+        await this.store.append(doc.id, concat(fresh), A.getHeads(next), extra);
+        for (const [actor, claim] of claims) this.#actors.set(actor, claim);
+        this.#repair(doc, next);
+      } catch (error) {
+        // Only trusted attempts may be replayed without browser authorization.
+        // Keep our own bytes: callers can journal or modify error.changes.
+        const err: SyncHostPersistError =
+          error instanceof Error ? error : new Error(String(error), { cause: error });
+        if (conn.trusted) {
+          const changes = fresh.map((bytes) => bytes.slice());
+          err.changes = fresh.map((bytes) => bytes.slice());
+          err.queued = true;
+          doc.durability = durabilityStep(doc.durability, {
+            type: "failed",
+            error: err,
+            heads: A.getHeads(next),
+            changes,
+            // Reaching persistence proves these exact bytes passed trusted policy.
+            // applyChanges never accepts this marker from its caller.
+            context: { ...conn.context, admitted: true },
+          });
+        }
+        // A failed append may have committed before its response was lost.
+        // Keep the last committed root readable, never the failed candidate.
+        // Reload history and claims before queued work can compact or extend it;
+        // publishedHeads ensures an ambiguous commit is published exactly once.
+        doc.reloadNeeded = true;
+        throw err;
+      }
     } finally {
       for (const actor of claims.keys()) this.#reserved.delete(actor);
     }

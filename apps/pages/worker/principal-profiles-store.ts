@@ -44,6 +44,7 @@ export type ProfileSyncWrite =
         ownerPrincipal: string | null;
       } & ProfileValues)
   | ({ kind: "org" } & OrganizationProfileKey & ProfileValues);
+export type ProfileSyncSnapshot = { revision: number; profile: ProfileValues };
 type AgentOwner = { ownerPrincipal: string | null };
 type AgentPatch = ProfilePatch & Partial<AgentOwner>;
 export type ProfileInitializationBatch = {
@@ -202,10 +203,13 @@ const REMOVED_COLUMN: ValueColumnSpec = {
   },
 };
 
+const DISPLAY_NAME_COLUMN = nullableTextColumn("displayName", "display_name");
+const PICTURE_URL_COLUMN = nullableTextColumn("pictureUrl", "picture_url");
+
 // Column names are fixed here, never supplied by a caller.
 const SHARED_VALUE_COLUMNS: readonly ValueColumnSpec[] = Object.freeze([
-  nullableTextColumn("displayName", "display_name"),
-  nullableTextColumn("pictureUrl", "picture_url"),
+  DISPLAY_NAME_COLUMN,
+  PICTURE_URL_COLUMN,
   REMOVED_COLUMN,
 ]);
 
@@ -223,6 +227,7 @@ type TableSpec<K extends Record<string, string>, E extends object = Record<never
   readonly whereClause: string;
   readonly getSql: string;
   readonly readRevisionSql: string;
+  readonly readSnapshotSql: string;
   readonly initializeSql: string;
   readonly upsertSql: (columns: readonly string[]) => string;
   readonly encodeKeys: (key: K) => string[];
@@ -248,6 +253,7 @@ function defineTable<K extends Record<string, string>, E extends object = Record
   const conflictTarget = keyColumnNames.join(", ");
   const getSql = `SELECT ${selectColumns} FROM ${table} WHERE ${whereClause}`;
   const readRevisionSql = `SELECT revision FROM ${table} WHERE ${whereClause}`;
+  const readSnapshotSql = `SELECT revision, display_name AS displayName, picture_url AS pictureUrl, removed FROM ${table} WHERE ${whereClause}`;
   const insert = `INSERT INTO ${table} (${insertColumns.join(", ")}) VALUES (${insertPlaceholders})`;
 
   const encodeKeys = (key: K): string[] =>
@@ -260,6 +266,7 @@ function defineTable<K extends Record<string, string>, E extends object = Record
     whereClause,
     getSql,
     readRevisionSql,
+    readSnapshotSql,
     initializeSql: `${insert} ON CONFLICT (${conflictTarget}) DO NOTHING RETURNING 1 AS inserted`,
     upsertSql(columns) {
       const assignments = [
@@ -411,9 +418,12 @@ async function getMany<K extends Record<string, string>, E extends object>(
   const limit = MAX_BOUND_PARAMS - prefix.values.length;
   for (let start = 0; start < unique.length; start += limit) {
     const group = unique.slice(start, start + limit);
-    const rows = await db.prepare(
-      `SELECT ${table.selectColumns} FROM ${table.table} WHERE ${prefix.sql}${column} IN (${group.map(() => "?").join(",")})`,
-    ).bind(...prefix.values, ...group).all<Record<string, unknown>>();
+    const rows = await db
+      .prepare(
+        `SELECT ${table.selectColumns} FROM ${table.table} WHERE ${prefix.sql}${column} IN (${group.map(() => "?").join(",")})`,
+      )
+      .bind(...prefix.values, ...group)
+      .all<Record<string, unknown>>();
     for (const row of rows.results ?? []) {
       const decoded = table.decode(row);
       if (decoded) result.push(decoded);
@@ -430,7 +440,11 @@ export const getOrganizationProfiles = (
   db: PagesD1Database,
   provider: IdentityProviderId,
   ids: readonly string[],
-) => getMany(db, organizations, "organization_id", ids, { sql: "provider = ? AND ", values: [provider] });
+) =>
+  getMany(db, organizations, "organization_id", ids, {
+    sql: "provider = ? AND ",
+    values: [provider],
+  });
 export const insertUserProfileIfAbsent = (
   db: PagesD1Database,
   user: UserProfileKey & ProfilePatch,
@@ -508,6 +522,48 @@ export async function readProfileRevision(
       return readRevision(db, agents, key, ctx);
     case "org":
       return readRevision(db, organizations, key, ctx);
+  }
+}
+
+async function readSnapshot<K extends Record<string, string>, E extends object>(
+  db: PagesD1Database,
+  table: TableSpec<K, E>,
+  key: K,
+  ctx?: WaitUntilContext | null,
+): Promise<ProfileSyncSnapshot | null> {
+  const keys = table.encodeKeys(key);
+  await readyPrincipalProfiles(db, ctx ?? undefined);
+  const row = await db
+    .prepare(table.readSnapshotSql)
+    .bind(...keys)
+    .first<Record<string, unknown>>();
+  if (!row) return null;
+  if (typeof row.revision !== "number" || !Number.isSafeInteger(row.revision) || row.revision < 1) {
+    throw new TypeError("Invalid profile revision");
+  }
+  return {
+    revision: row.revision,
+    profile: {
+      displayName: DISPLAY_NAME_COLUMN.decode(row.displayName) as string | null,
+      pictureUrl: PICTURE_URL_COLUMN.decode(row.pictureUrl) as string | null,
+      removed: REMOVED_COLUMN.decode(row.removed) as boolean,
+    },
+  };
+}
+
+/** Read the display values and their fence in the same D1 observation. */
+export async function readProfileSyncSnapshot(
+  db: PagesD1Database,
+  key: ProfileSyncKey,
+  ctx?: WaitUntilContext | null,
+): Promise<ProfileSyncSnapshot | null> {
+  switch (key.kind) {
+    case "user":
+      return readSnapshot(db, users, key, ctx);
+    case "agent":
+      return readSnapshot(db, agents, key, ctx);
+    case "org":
+      return readSnapshot(db, organizations, key, ctx);
   }
 }
 

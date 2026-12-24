@@ -4,14 +4,14 @@ import * as A from "@automerge/automerge";
 import { changesContent } from "../worker/content-activity.ts";
 import { concat, DocStore, MemoryByteStore } from "./doc-store.ts";
 import { browser, host, newId, raw, until, urlOf } from "./test-helpers.mjs";
-import { Refusal } from "./host.ts";
+import { Refusal, defaultPolicy } from "./host.ts";
 
 const actor = "ab".repeat(8) + "cd".repeat(8);
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
-async function fixture(t) {
+async function fixture(t, options = {}) {
   const bytes = new MemoryByteStore();
-  const h = await host({ bytes });
+  const h = await host({ bytes, ...options });
   h.hostActorPrefix = "ab".repeat(8);
   const id = newId();
   const base = A.from({ title: "Before", blocks: { b: { richText: "Text" } }, future: [] });
@@ -971,3 +971,410 @@ test("string storage rejection is wrapped, retains the committed root and replay
     ),
   );
 });
+
+for (const origin of ["browser", "replay", "bridge"])
+  test(`pre-persistence hook sees ${origin} admission and exact fresh changes before append`, async (t) => {
+    const events = [];
+    let h;
+    const foreignActor = "ee".repeat(16);
+    const setup = await fixture(t, {
+      policy: {
+        admit: (_conn, _doc, _live, _fresh, preview) => {
+          events.push("admit");
+          return preview;
+        },
+        admitTrusted: (_doc, _live, _fresh, preview) => {
+          events.push("admit");
+          return preview;
+        },
+        admitted: () => events.push("admitted"),
+      },
+      beforePersist: async (conn, doc, fresh, claims, actorPrincipal) => {
+        events.push("hook");
+        assert.equal(doc.id, setup.id);
+        assert.equal(conn.trusted === true, origin !== "browser");
+        assert.equal(conn.principal, origin === "browser" ? "account:a" : undefined);
+        assert.deepEqual(fresh, expected);
+        assert.equal(h.doc(doc.id).title, expectedTitle);
+        assert.equal(actorPrincipal(foreignActor), origin === "browser" ? "account:a" : undefined);
+        if (first) {
+          assert.equal(claims.size, 1);
+          assert.equal(claims.get(foreignActor).principal, conn.principal);
+        } else {
+          assert.equal(claims.size, 0);
+        }
+        // The hook cannot alter the bytes or claims the source commits.
+        fresh[0].fill(0);
+        if (first) claims.get(foreignActor).firstSeen = -1;
+      },
+    });
+    h = setup.h;
+    const { id } = setup;
+    const append = h.store.append.bind(h.store);
+    h.store.append = async (...args) => {
+      events.push("append");
+      return append(...args);
+    };
+    const peer =
+      origin === "replay"
+        ? null
+        : raw(
+            h,
+            origin === "browser"
+              ? { principal: "account:a", role: "editor", senderId: "a" }
+              : { trusted: true },
+          );
+    if (peer) t.after(() => peer.link.client.close());
+    let expected;
+    let expectedTitle = "Before";
+    let first = true;
+    for (const [index, title] of ["First", "Second"].entries()) {
+      expected = recorded(
+        h.doc(id),
+        (d) => {
+          d.title = title;
+        },
+        { actor: foreignActor },
+      );
+      if (peer) {
+        peer.link.client.send({ t: "sync", doc: id, m: syncMessage(expected), r: index + 1 });
+        await until(() => peer.frames.some((frame) => frame.r === index + 1));
+        assert.equal(peer.frames.find((frame) => frame.r === index + 1).t, "sync");
+      } else await h.applyChanges(id, expected);
+      assert.equal(h.doc(id).title, title);
+      assert.notEqual(h.actor(foreignActor).firstSeen, -1);
+      assert.deepEqual(events.splice(0), ["admit", "hook", "append", "admitted"]);
+      expectedTitle = title;
+      first = false;
+    }
+    await h.applyChanges(id, expected);
+    assert.deepEqual(events, [], "duplicate history bypasses the hook");
+  });
+
+test("hook failure prevents source append and does not queue trusted changes", async (t) => {
+  let fail = true;
+  let calls = 0;
+  const { h, id, base } = await fixture(t, {
+    beforePersist: async () => {
+      calls++;
+      if (fail) throw Error("capture unavailable");
+    },
+  });
+  const changes = recorded(base, (d) => {
+    d.title = "Captured";
+  });
+  const seq = h.store.manifest(id).seq;
+  let appends = 0;
+  const append = h.store.append.bind(h.store);
+  h.store.append = (...args) => {
+    appends++;
+    return append(...args);
+  };
+  await assert.rejects(h.applyChanges(id, changes), (error) => {
+    assert.equal(error.message, "Pre-persistence hook failed");
+    assert.equal(error.cause.message, "capture unavailable");
+    assert.equal(error.queued, undefined);
+    return true;
+  });
+  assert.equal(appends, 0);
+  assert.equal(h.store.manifest(id).seq, seq);
+  assert.equal(h.doc(id).title, "Before");
+  await h.durable(id);
+  assert.equal(calls, 1, "the failed hook did not enqueue trusted changes");
+  fail = false;
+  await h.applyChanges(id, changes);
+  assert.equal(h.doc(id).title, "Captured");
+});
+
+test("validation refusals do not invoke the pre-persistence hook", async (t) => {
+  let calls = 0;
+  const { h, id, base } = await fixture(t, {
+    policy: {
+      admitTrusted: () => {
+        throw new Refusal("fenced", "Not admitted");
+      },
+    },
+    beforePersist: () => {
+      calls++;
+    },
+  });
+  const first = A.change(A.clone(base, { actor }), (d) => {
+    d.title = "First";
+  });
+  const second = A.change(first, (d) => {
+    d.title = "Second";
+  });
+  const changes = A.getChanges(base, second);
+  A.free(second);
+  await assert.rejects(h.applyChanges(id, [changes[1]]), { code: "missing_dependencies" });
+  await assert.rejects(h.applyChanges(id, changes), { code: "fenced" });
+  assert.equal(calls, 0);
+  assert.equal(h.doc(id).title, "Before");
+});
+
+test("trusted mutate runs the hook without browser access checks", async (t) => {
+  const entered = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  t.after(() => gate.resolve());
+  const { h, id } = await fixture(t, {
+    policy: {
+      denied: () => {
+        throw Error("browser check on trusted write");
+      },
+      canRead: () => {
+        throw Error("browser check on trusted write");
+      },
+      canWrite: () => {
+        throw Error("browser check on trusted write");
+      },
+    },
+    beforePersist: async (conn, doc, fresh, claims, actorPrincipal) => {
+      entered.resolve();
+      assert.equal(conn.trusted, true);
+      assert.equal(conn.origin, "mutate");
+      assert.equal(doc.id, id);
+      assert.equal(A.decodeChange(fresh[0]).actor, actor);
+      assert.equal(claims.size, 0, "host namespace needs no claim");
+      assert.equal(actorPrincipal(actor), undefined);
+      await gate.promise;
+    },
+  });
+  const write = h.mutate(
+    id,
+    (d) => {
+      d.title = "Trusted";
+    },
+    { actor },
+  );
+  await entered.promise;
+  assert.equal(h.doc(id).title, "Before");
+  gate.resolve();
+  await write;
+  assert.equal(h.doc(id).title, "Trusted");
+});
+
+test("already-admitted pending retry re-runs hook and retains bytes when it fails", async (t) => {
+  const attempts = [];
+  let failHook = false;
+  let gates = 0;
+  const { h, bytes, id, base } = await fixture(t, {
+    policy: {
+      admitTrusted: (_doc, _live, _fresh, preview) => {
+        gates++;
+        return preview;
+      },
+    },
+    beforePersist: async (conn, _doc, fresh) => {
+      attempts.push({ origin: conn.origin, admitted: conn.context.admitted, fresh });
+      if (failHook) throw new Refusal("capture_refused", "Capture failed");
+    },
+  });
+  const changes = recorded(base, (d) => {
+    d.title = "Pending capture";
+  });
+  bytes.failNext();
+  await assert.rejects(h.applyChanges(id, changes), { queued: true });
+  const seq = h.store.manifest(id).seq;
+  let appends = 0;
+  const append = h.store.append.bind(h.store);
+  h.store.append = (...args) => {
+    appends++;
+    return append(...args);
+  };
+  failHook = true;
+  await assert.rejects(h.durable(id), (error) => {
+    assert.equal(error.message, "Pre-persistence hook failed");
+    assert.equal(error.cause.code, "capture_refused");
+    return true;
+  });
+  assert.equal(appends, 0);
+  assert.equal(h.store.manifest(id).seq, seq);
+  assert.equal(h.doc(id).title, "Before");
+  failHook = false;
+  await h.durable(id);
+  assert.equal(gates, 1, "trusted admission is not repeated");
+  assert.deepEqual(
+    attempts.map(({ origin, admitted }) => [origin, admitted]),
+    [
+      ["replay", undefined],
+      ["retry", true],
+      ["retry", true],
+    ],
+  );
+  for (const attempt of attempts) assert.deepEqual(attempt.fresh, changes);
+  assert.equal(h.doc(id).title, "Pending capture");
+});
+
+test("browser actor claims remain reserved while the hook awaits and release on failure", async (t) => {
+  const entered = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  t.after(() => gate.resolve());
+  const { h, id, base } = await fixture(t, {
+    beforePersist: async (conn) => {
+      if (conn.principal === "account:a") {
+        entered.resolve();
+        await gate.promise;
+        throw Error("capture failed");
+      }
+    },
+  });
+  const otherId = newId();
+  await h.seed(otherId, "page", base);
+  const a = raw(h, { principal: "account:a", role: "editor" });
+  const b = raw(h, { principal: "account:b", role: "editor" });
+  t.after(() => {
+    a.link.client.close();
+    b.link.client.close();
+  });
+  const foreignActor = "ee".repeat(16);
+  const changes = recorded(
+    base,
+    (d) => {
+      d.title = "Claimed";
+    },
+    { actor: foreignActor },
+  );
+  a.link.client.send({ t: "sync", doc: id, m: syncMessage(changes), r: 1 });
+  await entered.promise;
+  b.link.client.send({ t: "sync", doc: otherId, m: syncMessage(changes), r: 1 });
+  await until(() => b.frames.some((frame) => frame.r === 1));
+  assert.equal(b.frames.find((frame) => frame.r === 1).code, "actor_claimed");
+  gate.resolve();
+  await until(() => a.frames.some((frame) => frame.r === 1));
+  assert.equal(a.frames.find((frame) => frame.r === 1).code, "io");
+  assert.equal(h.actor(foreignActor), undefined);
+  b.link.client.send({ t: "sync", doc: otherId, m: syncMessage(changes), r: 2 });
+  await until(() => b.frames.some((frame) => frame.r === 2));
+  assert.equal(b.frames.find((frame) => frame.r === 2).t, "sync");
+  assert.equal(h.actor(foreignActor).principal, "account:b");
+});
+
+test("trusted replay cannot use another document's uncommitted actor reservation", async (t) => {
+  const entered = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  t.after(() => gate.resolve());
+  const owners = [];
+  const { h, id, base } = await fixture(t, {
+    beforePersist: async (conn, _doc, _fresh, _claims, actorPrincipal) => {
+      owners.push(actorPrincipal("ee".repeat(16)));
+      if (!conn.trusted) {
+        entered.resolve();
+        await gate.promise;
+      }
+    },
+  });
+  const otherId = newId();
+  await h.seed(otherId, "page", base);
+  const peer = raw(h, { principal: "account:a", role: "editor" });
+  t.after(() => peer.link.client.close());
+  const bytes = recorded(
+    base,
+    (d) => {
+      d.title = "Claimed";
+    },
+    { actor: "ee".repeat(16) },
+  );
+  peer.link.client.send({ t: "sync", doc: id, m: syncMessage(bytes), r: 1 });
+  await entered.promise;
+  await assert.rejects(h.applyChanges(otherId, bytes), /Actor claim is still pending/);
+  assert.equal(h.doc(otherId).title, "Before");
+  gate.resolve();
+  await until(() => peer.frames.some((frame) => frame.r === 1));
+  await h.applyChanges(otherId, bytes);
+  assert.deepEqual(owners, ["account:a", "account:a"]);
+});
+
+test("trusted replay retains prior reservation behavior without a pre-persistence hook", async (t) => {
+  const entered = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  t.after(() => gate.resolve());
+  const { h, id, base } = await fixture(t);
+  const otherId = newId();
+  await h.seed(otherId, "page", base);
+  const append = h.store.append.bind(h.store);
+  h.store.append = async (docId, ...args) => {
+    if (docId === id) {
+      entered.resolve();
+      await gate.promise;
+    }
+    return append(docId, ...args);
+  };
+  const peer = raw(h, { principal: "account:a", role: "editor" });
+  t.after(() => peer.link.client.close());
+  const bytes = recorded(
+    base,
+    (d) => {
+      d.title = "Claimed";
+    },
+    { actor: "ee".repeat(16) },
+  );
+  peer.link.client.send({ t: "sync", doc: id, m: syncMessage(bytes), r: 1 });
+  await entered.promise;
+  await h.applyChanges(otherId, bytes);
+  assert.equal(h.doc(otherId).title, "Claimed");
+  gate.resolve();
+  await until(() => peer.frames.some((frame) => frame.r === 1));
+  assert.equal(peer.frames.find((frame) => frame.r === 1).t, "sync");
+});
+
+for (const change of ["expiry", "denied", "read", "write", "closed"])
+  test(`browser ${change} during pre-persistence hook prevents append`, async (t) => {
+    let now = 10;
+    let denied = false;
+    let canRead = true;
+    let canWrite = true;
+    const entered = Promise.withResolvers();
+    const gate = Promise.withResolvers();
+    t.after(() => gate.resolve());
+    const refusals = [];
+    const { h, id, base } = await fixture(t, {
+      now: () => now,
+      policy: {
+        denied: (conn, at) =>
+          denied ? new Refusal("revoked", "Revoked") : defaultPolicy.denied(conn, at),
+        canRead: () => canRead,
+        canWrite: () => canWrite,
+        refused: (_conn, _doc, refusal) => refusals.push(refusal.code),
+      },
+      beforePersist: async () => {
+        entered.resolve();
+        await gate.promise;
+      },
+    });
+    const peer = raw(h, { principal: "account:a", role: "editor", expiresAt: 20 });
+    t.after(() => peer.link.client.close());
+    const changes = recorded(
+      base,
+      (d) => {
+        d.title = "Must not persist";
+      },
+      { actor: "ee".repeat(16) },
+    );
+    const seq = h.store.manifest(id).seq;
+    peer.link.client.send({ t: "sync", doc: id, m: syncMessage(changes), r: 1 });
+    await entered.promise;
+    if (change === "expiry") now = 20;
+    if (change === "denied") denied = true;
+    if (change === "read") canRead = false;
+    if (change === "write") canWrite = false;
+    if (change === "closed") {
+      peer.link.host.close();
+      await until(() => peer.conn.closed);
+    }
+    gate.resolve();
+    await until(() => refusals.length);
+    await h.settled(id);
+    assert.equal(
+      refusals[0],
+      change === "expiry"
+        ? "expired"
+        : change === "denied"
+          ? "revoked"
+          : change === "closed"
+            ? "closed"
+            : "access_changed",
+    );
+    assert.equal(h.store.manifest(id).seq, seq);
+    assert.equal(h.doc(id).title, "Before");
+    assert.equal(h.actor("ee".repeat(16)), undefined);
+  });

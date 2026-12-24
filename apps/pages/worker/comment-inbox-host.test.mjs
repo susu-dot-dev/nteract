@@ -162,8 +162,123 @@ async function host(t, { gate }) {
     tool,
     call,
     settle,
+    tokens,
   };
 }
+
+// Supply the browser identity the gateway would authenticate, while exercising
+// the real Page host's admission and private storage paths.
+async function admitted(page, principals) {
+  const response = await page.run(
+    new Request("https://pages.invalid/internal/subject-profiles", {
+      method: "POST",
+      body: JSON.stringify({ principals, actors: [] }),
+    }),
+    {
+      identity: {
+        principal: page.metadata.owner,
+        credentialKind: "oidc",
+        canWrite: true,
+        expiresAt: Date.now() + 60_000,
+      },
+    },
+  );
+  assert.equal(response.status, 200, await response.clone().text());
+  return response.json();
+}
+
+test("a deleted comment author remains in the Page's private references after restart", async (t) => {
+  const h = await host(t, { gate: false });
+  await h.create();
+  await h.setRole("commenter", "reference-comment-share");
+  assert.deepEqual(await h.page.pageReferences().intersect({ people: [COMMENTER] }), {
+    people: [],
+    agents: [],
+  });
+  const message = await h.comment("commenter", {
+    action: "add",
+    node_id: await h.firstBlock(),
+    body: "An authored comment",
+  });
+  await h.comment("commenter", {
+    action: "delete_message",
+    thread_id: message.thread_id,
+    message_id: message.message_id,
+  });
+  assert.ok(
+    h.page.commentsView().threads[message.thread_id].messages[message.message_id].deletedAt,
+  );
+
+  const restarted = new Page(contextFor(h.storage, []), h.page.env);
+  t.after(async () => {
+    restarted.contentActivity?.stop();
+    restarted.commentInbox?.stop();
+    await restarted.plain?.close();
+  });
+  await restarted.ready;
+  await restarted.documentReady();
+  assert.ok(
+    restarted.commentsView().threads[message.thread_id].messages[message.message_id].deletedAt,
+  );
+  assert.deepEqual(await restarted.pageReferences().intersect({ people: [COMMENTER] }), {
+    people: [COMMENTER],
+    agents: [],
+  });
+  assert.deepEqual(await admitted(restarted, [COMMENTER]), { principals: [COMMENTER], actors: [] });
+});
+
+test("presence-only progress is admitted while live but never persists a reference", async (t) => {
+  const h = await host(t, { gate: false });
+  await h.create();
+  await h.setRole("editor", "reference-presence-share");
+  const before = await h.storage.list({ prefix: "plain/page-references/" });
+  assert.deepEqual(await h.page.pageReferences().intersect({ people: [COMMENTER] }), {
+    people: [],
+    agents: [],
+  });
+  const progress = await h.tool(
+    "report_page_progress",
+    { message: "Reviewing" },
+    h.tokens.commenter,
+  );
+  assert.equal(progress.status, 200, JSON.stringify(progress.body));
+  assert.deepEqual(await admitted(h.page, [COMMENTER]), { principals: [COMMENTER], actors: [] });
+  const cleared = await h.tool(
+    "report_page_progress",
+    {
+      clear: true,
+      progress_id: progress.body.progress_id,
+      lease_token: progress.body.lease_token,
+    },
+    h.tokens.commenter,
+  );
+  assert.equal(cleared.status, 200, JSON.stringify(cleared.body));
+  assert.deepEqual(await admitted(h.page, [COMMENTER]), { principals: [], actors: [] });
+  assert.deepEqual(await h.page.pageReferences().intersect({ people: [COMMENTER] }), {
+    people: [],
+    agents: [],
+  });
+  assert.deepEqual(await h.storage.list({ prefix: "plain/page-references/" }), before);
+});
+
+test("a live peer profile is admitted without becoming a historical reference", async (t) => {
+  const h = await host(t, { gate: false });
+  await h.create();
+  await h.setRole("viewer", "reference-peer-share");
+  const before = await h.storage.list({ prefix: "plain/page-references/" });
+  let connected = true;
+  t.mock.method(h.page.plain, "profiles", () =>
+    connected ? { peer: { principal: COMMENTER, displayName: "Peer", driver: "Browser" } } : {},
+  );
+  assert.deepEqual(await admitted(h.page, [COMMENTER]), { principals: [COMMENTER], actors: [] });
+  connected = false;
+  assert.deepEqual(await admitted(h.page, [COMMENTER]), { principals: [], actors: [] });
+  assert.deepEqual(await h.page.pageReferences().intersect({ people: [COMMENTER] }), {
+    people: [],
+    agents: [],
+  });
+  assert.deepEqual(await h.storage.list({ prefix: "plain/page-references/" }), before);
+});
 
 test("with the gate off the host calls no inbox route and stores no inbox record", async (t) => {
   const h = await host(t, { gate: false });

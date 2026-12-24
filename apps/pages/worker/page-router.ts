@@ -6,7 +6,7 @@ import type { ActiveNodes } from "./active-nodes.ts";
 import { withPagesSecrets } from "./sts-secrets.ts";
 import { pageDocument, commentsDocument } from "./page-document.ts";
 import { isMap, readView, type ViewRecordDoc } from "../model/view-record.ts";
-import { normalizeReadAgentId } from "../model/agent-id.ts";
+import { normalizeReadAgentId, type AgentId } from "../model/agent-id.ts";
 import { validateCreateInput } from "./page-request.ts";
 import { standardImports } from "../shared/widget-imports.ts";
 import { generateAutomergeUrl, interpretAsDocumentId } from "../shared/automerge-url.ts";
@@ -99,6 +99,7 @@ import { readChangesTool } from "./tool-changes.ts";
 import { changeHistory } from "../model/read-changes.ts";
 import { resolveWriters } from "./host-writers.ts";
 import { ACTIVITY_LIMITS, type PageActivity } from "./page-activity.ts";
+import type { PageReferenceStore } from "./page-reference-store.ts";
 import { attachToolAuthorProfiles } from "./tool-author-display.ts";
 import { actorPairKey, parseSubjectProfileRequest } from "./profile-display.ts";
 import { discussionOf, publicTrash } from "./trash.ts";
@@ -130,6 +131,7 @@ import {
   type PendingLifecycle,
   type PreparedAccess,
   type SocketTerms,
+  creationReference,
   loadedPageValue,
   pageArguments,
   trashedMetadata,
@@ -265,6 +267,7 @@ export interface PageRouterHost {
   projectAccessForCaller(identity?: object | null): ProjectAccessSnapshot | null;
   refreshProjectAccessFor(identity: object, metadata: PageHostRecord): Promise<void>;
   pageTitle(): unknown;
+  pageReferences(): PageReferenceStore;
   catalogContentTime(): string | null;
   enqueue(request: Request, prepared?: PreparedAccess): Promise<Response>;
   observeMemberName(identity: PageIdentity): Promise<void>;
@@ -324,10 +327,11 @@ async function admitSubjectProfiles(
 ): Promise<{ principals: string[]; actors: Array<{ principal: string; actorId: string }> }> {
   const { principals, actors } = parseSubjectProfileRequest(await pageArguments(request));
   const wanted = new Set<string>(principals);
-  const pairs = new Set<string>();
+  const pairs = new Map<string, { principal: string; actorId: AgentId }>();
   for (const pair of actors) {
     const actorId = normalizeReadAgentId(pair.actorId);
-    if (actorId) pairs.add(actorPairKey(pair.principal, actorId));
+    if (actorId)
+      pairs.set(actorPairKey(pair.principal, actorId), { principal: pair.principal, actorId });
   }
   const admittedUsers = new Set<string>();
   const admittedActors = new Map<string, { principal: string; actorId: string }>();
@@ -343,7 +347,17 @@ async function admitSubjectProfiles(
   const complete = () => wanted.size === admittedUsers.size && pairs.size === admittedActors.size;
   const result = () => ({
     principals: [...admittedUsers].sort(),
-    actors: [...admittedActors.values()],
+    actors: [...admittedActors.values()].sort((a, b) =>
+      a.principal < b.principal
+        ? -1
+        : a.principal > b.principal
+          ? 1
+          : a.actorId < b.actorId
+            ? -1
+            : a.actorId > b.actorId
+              ? 1
+              : 0,
+    ),
   });
   if (complete()) return result();
 
@@ -352,6 +366,19 @@ async function admitSubjectProfiles(
   for (const entry of [...activity.agents, ...activity.progress, ...activity.thread_activity]) {
     admit(entry);
   }
+  if (complete()) return result();
+
+  // This private historical set is evidence for a requested lookup, not an
+  // access grant. Page access was checked before entering this function.
+  const historical = await host.pageReferences().intersect({
+    people: [...wanted].filter((principal) => !admittedUsers.has(principal)),
+    agents: [...pairs.entries()]
+      .filter(([key]) => !admittedActors.has(key))
+      .map(([, { principal, actorId }]) => ({ principal, agentId: actorId })),
+  });
+  for (const principal of historical.people) admittedUsers.add(principal);
+  for (const { principal, agentId } of historical.agents)
+    admittedActors.set(actorPairKey(principal, agentId), { principal, actorId: agentId });
   if (complete()) return result();
 
   await host.loadComments();
@@ -693,8 +720,9 @@ export async function run(
           const clock = await revisionClock(host.ctx.storage);
           created = revisionPlan(host.ctx.storage, clock.at, clock.horizon);
           metadata.createdReceipt.revision = await created.handle(PAGE_DOC, A.getHeads(doc));
-          intent = { metadata, bytes: A.save(doc) };
-          assertIntentSize("host/creation", [intent.bytes], { metadata });
+          const creatorReference = creationReference(identity);
+          intent = { metadata, bytes: A.save(doc), creatorReference };
+          assertIntentSize("host/creation", [intent.bytes], { metadata, creatorReference });
         } catch (error) {
           if (isMap(error) && error.code === "unsupported_markdown") {
             const response = errorResponse(error, "page-create");
@@ -1254,7 +1282,11 @@ export async function run(
         const presence = host
           .activityState()
           .read(pageDocument(loadedPageValue(host.handle, "document handle").doc()));
-        const projected = await attachToolAuthorProfiles(presence, "read_page_presence", host.env.DB);
+        const projected = await attachToolAuthorProfiles(
+          presence,
+          "read_page_presence",
+          host.env.DB,
+        );
         const bytes = new TextEncoder().encode(JSON.stringify(projected)).byteLength;
         return json(bytes <= ACTIVITY_LIMITS.readBytes ? projected : presence);
       }
@@ -1631,16 +1663,17 @@ export async function run(
         onChangeHashes: (hashes) => (presence.changeHashes = hashes),
       });
       host.cacheTitle();
-      if (presence.changeHashes?.length) loadedPageValue(host.handle, "document handle").broadcast({
-        kind: "tool-edit",
-        identity: {
-          ...publicIdentity(identity),
-          ...("agent" in identity && identity.agent && { agent: identity.agent }),
-          ...("session" in identity && identity.session && { session: identity.session }),
-        },
-        heads: presence.changeHashes,
-        change_hashes: true,
-      });
+      if (presence.changeHashes?.length)
+        loadedPageValue(host.handle, "document handle").broadcast({
+          kind: "tool-edit",
+          identity: {
+            ...publicIdentity(identity),
+            ...("agent" in identity && identity.agent && { agent: identity.agent }),
+            ...("session" in identity && identity.session && { session: identity.session }),
+          },
+          heads: presence.changeHashes,
+          change_hashes: true,
+        });
       const caret = presence.caret;
       if (caret) {
         host.publishAgentPresence(

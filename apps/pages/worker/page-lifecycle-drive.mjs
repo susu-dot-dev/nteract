@@ -56,6 +56,9 @@ export const rowLabel = (row) =>
 export async function suite(t, { search = false } = {}) {
   const auth = await createAuthFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
+  // This table harness models the document store, not private reference data.
+  // Keep its effect trace and fixed mutation cuts scoped to lifecycle effects.
+  t.mock.method(Page.prototype, "pageReferences", () => ({ purge: async () => {} }));
   const base = await fixture(t, { auth });
   const docBytes = A.save(base.doc());
   const now = Date.now();

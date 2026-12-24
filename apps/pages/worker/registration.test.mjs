@@ -18,6 +18,8 @@ import { REPLAYED_RECEIPT_HEADER } from "./usage.ts";
 import { fingerprint, operationKey } from "./mutations.ts";
 import { cardBucket } from "./card-bucket-fixture.mjs";
 import { plainStub } from "./plain-stub.mjs";
+import { applyLifecycle, register } from "./page-lifecycle-host.ts";
+import { PageReferenceStore } from "./page-reference-store.ts";
 
 class Storage {
   values = new Map();
@@ -176,6 +178,56 @@ test("registration imports the original history and native ID with host-owned id
   assert.deepEqual(A.getHeads(p.handle.doc()), A.getHeads(doc));
   assert.equal(await p.storage.get("host/creation"), undefined);
   assert.equal((await f.catalog().storage.get(`page/${pageId}`)).pending, undefined);
+});
+
+test("offline registration records only its verified registrant, not snapshot authors", async () => {
+  const { args, doc } = registration({ expected_principal: "alice" });
+  const snapshot = A.change(
+    A.clone(doc, { actor: "bb".repeat(16), author: "bb".repeat(8) }),
+    (draft) => {
+      draft.title = "Changed locally";
+    },
+  );
+  args.title = snapshot.title;
+  args.initial_snapshot_base64 = Buffer.from(A.save(snapshot)).toString("base64");
+  const storage = new Storage();
+  const references = new PageReferenceStore(storage);
+  const imports = [];
+  const host = {
+    ctx: { id: { name: pageId }, storage },
+    pageReferences: () => references,
+    plain: { serve: () => {} },
+    repo: {
+      import: async (bytes, options) => {
+        imports.push({ bytes, options });
+        return {};
+      },
+    },
+    initializeRepo: async () => {},
+    loadComments: async () => {},
+    watchContent: async () => {},
+    finishCreation: async (intent) => {
+      await applyLifecycle(host, [{ type: "importDocument" }], { intent });
+      host.metadata = intent.metadata;
+    },
+  };
+  const response = await register(
+    host,
+    new Request("https://pages.invalid/internal/register", {
+      method: "POST",
+      body: JSON.stringify(args),
+    }),
+    { principal: "alice", canWrite: true, displayName: "Alice" },
+  );
+  assert.equal(response.status, 201);
+  assert.deepEqual((await storage.get("host/creation")).creatorReference, { principal: "alice" });
+  assert.deepEqual(imports[0].options, { docId: args.document_id, unattributedImport: true });
+  assert.deepEqual(await references.intersect({ people: ["alice", "unverified-bob"] }), {
+    people: ["alice"],
+    agents: [],
+  });
+  A.free(snapshot);
+  A.free(doc);
 });
 
 test("ambiguous registration retry keeps one Page and preserves subsequent local edits", async (t) => {
