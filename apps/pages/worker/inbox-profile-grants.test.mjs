@@ -642,6 +642,33 @@ test("POST /api/inbox/profile-grants returns 503 profile_unavailable on DO outag
   assert.equal(profilesDown.status, 503);
   assert.equal(profilesDown.body.code, "profile_unavailable");
 
+  // A shared Page's host not answering -> 503, never a 200 with `notAdmitted`.
+  const aliceCookie = await fx.signIn(ALICE);
+  const shared = await fx.toolCall(aliceCookie, "create_page", {
+    title: "Unreachable",
+    nonce: "inbox-outage-p2",
+    markdown: "Hi",
+  });
+  const sharedPageId = shared.body.page_id ?? shared.body.result?.page_id;
+  await fx.sharePage(aliceCookie, sharedPageId, BOB_PRINCIPAL, "viewer", "share-outage");
+  await fx.pushInbox(BOB_PRINCIPAL, {
+    source: "shared",
+    pageId: sharedPageId,
+    threads: [
+      threadRow("t-unreachable", [
+        { principal: DAVE_PRINCIPAL, displayName: "Dave", driver: "Browser" },
+      ]),
+    ],
+  });
+  fx.w.faults.set(sharedPageId, "before");
+  const pageDown = await fx.postInboxGrants(bobCookie, { users: [DAVE_PRINCIPAL] });
+  assert.equal(pageDown.status, 503, JSON.stringify(pageDown.body));
+  assert.equal(pageDown.body.code, "profile_unavailable");
+  assert.equal(pageDown.body.retryable, true);
+  const recovered = await fx.postInboxGrants(bobCookie, { users: [DAVE_PRINCIPAL] });
+  assert.equal(recovered.status, 200);
+  assert.deepEqual(Object.keys(recovered.body.keys.users), [DAVE_PRINCIPAL]);
+
   // Inbox disabled -> 404 comment_inbox_unavailable.
   fx.env.PAGES_COMMENT_INBOX = "false";
   const disabled = await fx.postInboxGrants(bobCookie, { users: [ALICE_PRINCIPAL] });

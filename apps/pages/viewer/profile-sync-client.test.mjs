@@ -1333,3 +1333,69 @@ test("updates delivered after a sign-out clear are never cached, and a later cli
   start();
   await untilCached("After");
 });
+
+test("a rejected grant backs off, then asks again for the refused subjects", async (t) => {
+  const aliceKey = await userProfileKey(ALICE);
+  const requests = [];
+  let rejecting = true;
+  const createSocket = () => {
+    const socket = new EventTarget();
+    socket.readyState = 1;
+    socket.close = () => {};
+    socket.send = (data) => {
+      const { type, grants } = JSON.parse(data);
+      if (type !== "subscribe") return;
+      const frame = {
+        type: "snapshot",
+        epoch: "e1",
+        profiles: rejecting
+          ? []
+          : [
+              {
+                key: aliceKey,
+                kind: "user",
+                version: 1,
+                displayName: "Alice",
+                pictureUrl: null,
+                removed: false,
+              },
+            ],
+        ...(rejecting && { rejectedGrants: grants }),
+      };
+      queueMicrotask(() =>
+        socket.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(frame) })),
+      );
+    };
+    return socket;
+  };
+  const client = new ProfileSyncClient({
+    pageId: "page-1",
+    readerPrincipal: READER,
+    store: null,
+    createSocket,
+    fetch: async (_url, init) => {
+      requests.push(JSON.parse(init.body).principals);
+      return Response.json({
+        shard: DEFAULT_PROFILE_SHARD,
+        grant: `grant-${requests.length}`,
+        exp: Date.now() + 15 * 60_000,
+        keys: { users: { [ALICE]: aliceKey }, agentPairs: {} },
+        readerPrincipal: READER,
+        admittedActors: [],
+      });
+    },
+  });
+  t.after(() => client.stop());
+  client.setTargets({ principals: [ALICE], actors: [] });
+  client.start();
+
+  await waitFor(() => client.grantState.status === "retrying", "backoff after rejection");
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(requests.length, 1, "a rejection does not ask again at once");
+  assert.equal(client.grantState.delayMs, 1_000);
+
+  rejecting = false;
+  await waitFor(() => client.snapshot.users[ALICE]?.displayName === "Alice", "recovery", 3_000);
+  assert.deepEqual(requests, [[ALICE], [ALICE]]);
+  assert.equal(client.grantState.status, "granted");
+});

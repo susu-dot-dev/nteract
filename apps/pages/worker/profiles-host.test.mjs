@@ -680,6 +680,40 @@ test("concurrent Authsu refresh hints coalesce into at most one follow-up fetch"
   assert.equal((await getUserProfile(fixture.env, ALICE))?.displayName, "Alice v2");
 });
 
+test("an Authsu refresh is held past its caller until the profile is committed", async (t) => {
+  const userId = "019c0000-0000-7000-8000-000000000001";
+  let release;
+  const upstream = new Promise((resolve) => {
+    release = resolve;
+  });
+  let fetching = false;
+  const fixture = createProfilesFixture(t, {
+    env: {
+      PAGES_AUTHSU_URL: "https://auth.example",
+      PAGES_AUTHSU_ADMIN_API_KEY: "secret-admin-key",
+    },
+    fetcher: async () => {
+      fetching = true;
+      await upstream;
+      return Response.json({ id: userId, name: "Alice", status: "active" });
+    },
+  });
+
+  const refresh = refreshAuthsuSubject(fixture.env, { kind: "user", id: userId });
+  while (!fetching) await new Promise((resolve) => setTimeout(resolve, 1));
+  let held = true;
+  const flushed = fixture.flush().then(() => {
+    held = false;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(held, true, "ctx.waitUntil holds the refresh while authsu is answering");
+
+  release();
+  await flushed;
+  assert.equal((await getUserProfile(fixture.env, ALICE))?.displayName, "Alice");
+  await refresh;
+});
+
 test("organization auto subscriptions respect org lease expiresAt and snapshot recovers version rollbacks", async (t) => {
   const now = 1_700_000_000_000;
   const fixture = createProfilesFixture(t, {

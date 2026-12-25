@@ -6,7 +6,7 @@ import { SqlStorage } from "./catalog-fixture.mjs";
 import { CATALOG_LANE_HEADER, INBOX_LANE } from "./catalog-lanes.ts";
 import { world } from "./projects-fixture.mjs";
 import { sqliteObject } from "../test/sqlite-object.mjs";
-import { readInbox } from "./comment-inbox-read.ts";
+import { admitInboxSubjects, readInbox } from "./comment-inbox-read.ts";
 import { applyInboxPush, markInboxRead, migrateCommentInbox } from "./user-comment-inbox.ts";
 
 // The comment inbox's person-facing operations through the public gateway:
@@ -345,6 +345,56 @@ test("a listing's rows and counts are one reading of the inbox", async (t) => {
     [["a", true]],
   );
   assert.deepEqual(answer.unread, { total: 1, shared: 1, waiting: 1, pages: { [PAGE]: 1 } });
+});
+
+test("profile admission retries only for subjects an unanswered Page host could admit", async (t) => {
+  const storage = sqliteObject(t);
+  migrateCommentInbox(storage);
+  const UP = "00000001-0000-4000-8000-000000000000";
+  const DOWN = "00000002-0000-4000-8000-000000000000";
+  const ONLY_DOWN = "user:fixture:only-down";
+  const agentAuthor = { ...person(OTHER), driver: "Agent", actor: { id: "agent:authsu:bot" } };
+  const claude = { ...person(OTHER), driver: "Claude", agent: { name: "Claude" } };
+  const push = (page_id, actors) =>
+    applyInboxPush(
+      storage,
+      {
+        page_id,
+        title: "Plan",
+        acl_revision: 1,
+        lifecycle_revision: 1,
+        revision: 1,
+        truncated: false,
+        threads: [thread("a", "m1", actors[0], { actors })],
+      },
+      { source: "shared" },
+    );
+  push(UP, [person(OTHER)]);
+  push(DOWN, [person(OTHER), person(ONLY_DOWN), agentAuthor, claude]);
+  const admit = (wanted, down = "unavailable") =>
+    admitInboxSubjects({
+      storage,
+      principals: [],
+      actors: [],
+      ...wanted,
+      confirm: async (pageId) => (pageId === DOWN ? down : "ok"),
+      map: (items, _limit, task) => Promise.all(items.map(task)),
+      concurrency: 2,
+    });
+  const unavailable = { status: 503, code: "profile_unavailable" };
+
+  await assert.rejects(admit({ principals: [ONLY_DOWN] }), unavailable);
+  await assert.rejects(
+    admit({ actors: [{ principal: OTHER, actorId: "agent:authsu:bot" }] }),
+    unavailable,
+  );
+  await assert.rejects(admit({ agents: [{ principal: OTHER, agent: "claude" }] }), unavailable);
+
+  // Another Page admits this author, and no inbox row names the stranger.
+  const admitted = await admit({ principals: [OTHER, "user:fixture:stranger"] });
+  assert.deepEqual(admitted.principals, [OTHER]);
+  // A denial is an answer: the subject is left out, not retried.
+  assert.deepEqual((await admit({ principals: [ONLY_DOWN] }, "denied")).principals, []);
 });
 
 test("malformed calls are refused before anything is asked or written", async (t) => {

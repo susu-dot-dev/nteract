@@ -1957,12 +1957,14 @@ function App() {
   }
   /** The host has ended this browser's session: forget the account here. */
   async function leaveSignedOut() {
+    // Start the removal before the Page closes: the close can be slow, and the
+    // tab may go first. Profile sync may still be running; the removal itself
+    // ends its cache writes (profile-local-clear.ts).
+    const cleared = forgetAccountData();
     let failed;
-    // Close the Page before wiping the device cache. Profile sync may still be
-    // running: the wipe itself ends its cache writes (profile-local-clear.ts).
     await host.close(host.current, { onError: (error) => (failed = error) });
     // The device cache's removal lands before the page goes (bounded).
-    await forgetAccountData();
+    await cleared;
     if (failed) throw failed;
     location.href = "/pages";
   }

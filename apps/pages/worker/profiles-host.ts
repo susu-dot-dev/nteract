@@ -70,6 +70,7 @@ import {
   type UserProfile,
   type VerifiedAgentProfile,
 } from "./profiles-client.ts";
+import { holdUntilSettled } from "./request-hold.ts";
 import { socketPair } from "./socket-upgrade.ts";
 import { withPagesSecrets } from "./sts-secrets.ts";
 
@@ -1457,7 +1458,8 @@ export class Profiles {
       }
     };
 
-    void runLoop();
+    // Later refreshes join this slot, so its loop must outlive a cancelled caller.
+    holdUntilSettled(this.ctx, runLoop());
     return promise;
   }
 

@@ -266,7 +266,7 @@ test("profileGrantStep covers every state × event transition", () => {
     attempt: 2,
     exp: 500_000,
   });
-  const granted = Object.freeze({ status: "granted", exp: 1_000_000 });
+  const granted = Object.freeze({ status: "granted", exp: 1_000_000, attempt: 1 });
   const renewingClean = Object.freeze({
     status: "renewing",
     exp: 1_000_000,
@@ -315,6 +315,7 @@ test("profileGrantStep covers every state × event transition", () => {
     ["retry", { type: "retry" }],
     ["online", { type: "online" }],
     ["failed", { type: "failed" }],
+    ["rejected", { type: "rejected" }],
     ["revoked", { type: "revoked" }],
     ["reset", { type: "reset" }],
   ];
@@ -328,17 +329,19 @@ test("profileGrantStep covers every state × event transition", () => {
       retry: idle,
       online: idle,
       failed: idle,
+      rejected: { status: "retrying", attempt: 1, delayMs: 1_000, exp: null, renewAll: false },
       revoked: { status: "revoked" },
       reset: idle,
     },
     "admitting(clean)": {
       targets_changed: { status: "admitting", dirty: true, attempt: 1, exp: null },
-      "admitted(exp)": { status: "granted", exp: 2_000_000 },
+      "admitted(exp)": { status: "granted", exp: 2_000_000, attempt: 1 },
       "admitted(null)": { status: "idle" },
       renew_due: admittingClean,
       retry: admittingClean,
       online: admittingClean,
       failed: { status: "retrying", attempt: 2, delayMs: 2_000, exp: null, renewAll: false },
+      rejected: { status: "retrying", attempt: 2, delayMs: 2_000, exp: null, renewAll: false },
       revoked: { status: "revoked" },
       reset: { status: "idle" },
     },
@@ -350,6 +353,7 @@ test("profileGrantStep covers every state × event transition", () => {
       retry: admittingDirty,
       online: admittingDirty,
       failed: { status: "retrying", attempt: 3, delayMs: 4_000, exp: 500_000, renewAll: false },
+      rejected: { status: "retrying", attempt: 3, delayMs: 4_000, exp: 500_000, renewAll: false },
       revoked: { status: "revoked" },
       reset: { status: "idle" },
     },
@@ -361,17 +365,25 @@ test("profileGrantStep covers every state × event transition", () => {
       retry: granted,
       online: granted,
       failed: granted,
+      rejected: {
+        status: "retrying",
+        attempt: 2,
+        delayMs: 2_000,
+        exp: 1_000_000,
+        renewAll: false,
+      },
       revoked: { status: "revoked" },
       reset: { status: "idle" },
     },
     "renewing(clean)": {
       targets_changed: { status: "renewing", exp: 1_000_000, dirty: true, attempt: 1 },
-      "admitted(exp)": { status: "granted", exp: 2_000_000 },
+      "admitted(exp)": { status: "granted", exp: 2_000_000, attempt: 1 },
       "admitted(null)": { status: "idle" },
       renew_due: renewingClean,
       retry: renewingClean,
       online: renewingClean,
       failed: { status: "retrying", attempt: 2, delayMs: 2_000, exp: 1_000_000, renewAll: true },
+      rejected: { status: "retrying", attempt: 2, delayMs: 2_000, exp: 1_000_000, renewAll: true },
       revoked: { status: "revoked" },
       reset: { status: "idle" },
     },
@@ -383,6 +395,7 @@ test("profileGrantStep covers every state × event transition", () => {
       retry: renewingDirty,
       online: renewingDirty,
       failed: { status: "retrying", attempt: 3, delayMs: 4_000, exp: 1_000_000, renewAll: true },
+      rejected: { status: "retrying", attempt: 3, delayMs: 4_000, exp: 1_000_000, renewAll: true },
       revoked: { status: "revoked" },
       reset: { status: "idle" },
     },
@@ -394,6 +407,7 @@ test("profileGrantStep covers every state × event transition", () => {
       retry: { status: "admitting", dirty: false, attempt: 2, exp: 500_000 },
       online: { status: "admitting", dirty: false, attempt: 0, exp: 500_000 },
       failed: retryingAdmit,
+      rejected: retryingAdmit,
       revoked: { status: "revoked" },
       reset: { status: "idle" },
     },
@@ -405,6 +419,7 @@ test("profileGrantStep covers every state × event transition", () => {
       retry: { status: "renewing", exp: 1_000_000, dirty: false, attempt: 2 },
       online: { status: "renewing", exp: 1_000_000, dirty: false, attempt: 0 },
       failed: retryingRenew,
+      rejected: retryingRenew,
       revoked: { status: "revoked" },
       reset: { status: "idle" },
     },
@@ -416,6 +431,7 @@ test("profileGrantStep covers every state × event transition", () => {
       retry: revoked,
       online: revoked,
       failed: revoked,
+      rejected: revoked,
       revoked: revoked,
       reset: { status: "idle" },
     },
@@ -440,7 +456,7 @@ test("profileGrantStep end-to-end lifecycle: dirty coalescing, retry backoff, re
   state = profileGrantStep(state, { type: "admitted", exp: 10_000 });
   assert.deepEqual(state, { status: "admitting", dirty: false, attempt: 0, exp: 10_000 });
   state = profileGrantStep(state, { type: "admitted", exp: 20_000 });
-  assert.deepEqual(state, { status: "granted", exp: 20_000 });
+  assert.deepEqual(state, { status: "granted", exp: 20_000, attempt: 0 });
 
   // Failed renewal preserves current grant expiry and backs off before retrying
   state = profileGrantStep(state, { type: "renew_due" });
@@ -456,7 +472,7 @@ test("profileGrantStep end-to-end lifecycle: dirty coalescing, retry backoff, re
   state = profileGrantStep(state, { type: "retry" });
   assert.deepEqual(state, { status: "renewing", exp: 20_000, dirty: false, attempt: 1 });
   state = profileGrantStep(state, { type: "admitted", exp: 30_000 });
-  assert.deepEqual(state, { status: "granted", exp: 30_000 });
+  assert.deepEqual(state, { status: "granted", exp: 30_000, attempt: 1 });
 
   // Revocation sticks until explicit reset (page/reader change)
   state = profileGrantStep(state, { type: "revoked" });
@@ -467,4 +483,16 @@ test("profileGrantStep end-to-end lifecycle: dirty coalescing, retry backoff, re
   assert.deepEqual(state, { status: "revoked" });
   state = profileGrantStep(state, { type: "reset" });
   assert.deepEqual(state, { status: "idle" });
+});
+
+test("profileGrantStep backs off further each time the host rejects a fresh grant", () => {
+  let state = profileGrantStep(PROFILE_GRANT_IDLE, { type: "targets_changed" });
+  const delays = [];
+  for (let i = 0; i < 4; i++) {
+    state = profileGrantStep(state, { type: "admitted", exp: 900_000 });
+    state = profileGrantStep(state, { type: "rejected" });
+    delays.push(state.delayMs);
+    state = profileGrantStep(state, { type: "retry" });
+  }
+  assert.deepEqual(delays, [1_000, 2_000, 4_000, 8_000]);
 });

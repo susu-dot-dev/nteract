@@ -157,7 +157,9 @@ export function profileGrantRenewDelayMs(exp: number, now: number): number {
 export type ProfileGrantState =
   | Readonly<{ status: "idle" }>
   | Readonly<{ status: "admitting"; dirty: boolean; attempt: number; exp: number | null }>
-  | Readonly<{ status: "granted"; exp: number }>
+  // `attempt` counts tries since the last target change or renewal, so a host
+  // that keeps rejecting fresh grants is asked less and less often.
+  | Readonly<{ status: "granted"; exp: number; attempt: number }>
   | Readonly<{ status: "renewing"; exp: number; dirty: boolean; attempt: number }>
   | Readonly<{
       status: "retrying";
@@ -175,6 +177,8 @@ export type ProfileGrantEvent =
   | Readonly<{ type: "retry" }>
   | Readonly<{ type: "online" }>
   | Readonly<{ type: "failed" }>
+  // The Profiles host refused a grant the gateway had issued.
+  | Readonly<{ type: "rejected" }>
   | Readonly<{ type: "revoked" }>
   | Readonly<{ type: "reset" }>;
 
@@ -185,10 +189,25 @@ function admittingState(dirty: boolean, attempt: number, exp: number | null): Pr
   return Object.freeze({ status: "admitting", dirty, attempt, exp });
 }
 
-function settleAdmitted(dirty: boolean, exp: number | null): ProfileGrantState {
+function settleAdmitted(dirty: boolean, exp: number | null, attempt: number): ProfileGrantState {
   if (dirty) return admittingState(false, 0, exp);
-  if (exp !== null) return Object.freeze({ status: "granted", exp });
+  if (exp !== null) return Object.freeze({ status: "granted", exp, attempt });
   return PROFILE_GRANT_IDLE;
+}
+
+function retryingState(
+  previousAttempt: number,
+  exp: number | null,
+  renewAll: boolean,
+): ProfileGrantState {
+  const attempt = previousAttempt + 1;
+  return Object.freeze({
+    status: "retrying",
+    attempt,
+    delayMs: profileShardBackoffMs(attempt),
+    exp,
+    renewAll,
+  });
 }
 
 export function profileGrantStep(
@@ -202,6 +221,7 @@ export function profileGrantStep(
   switch (state.status) {
     case "idle": {
       if (event.type === "targets_changed") return admittingState(false, 0, null);
+      if (event.type === "rejected") return retryingState(0, null, false);
       if (event.type === "revoked") return PROFILE_GRANT_REVOKED;
       return state;
     }
@@ -210,17 +230,10 @@ export function profileGrantStep(
         case "targets_changed":
           return state.dirty ? state : admittingState(true, state.attempt, state.exp);
         case "admitted":
-          return settleAdmitted(state.dirty, event.exp);
-        case "failed": {
-          const attempt = state.attempt + 1;
-          return Object.freeze({
-            status: "retrying",
-            attempt,
-            delayMs: profileShardBackoffMs(attempt),
-            exp: state.exp,
-            renewAll: false,
-          });
-        }
+          return settleAdmitted(state.dirty, event.exp, state.attempt);
+        case "failed":
+        case "rejected":
+          return retryingState(state.attempt, state.exp, false);
         case "revoked":
           return PROFILE_GRANT_REVOKED;
         default:
@@ -238,6 +251,8 @@ export function profileGrantStep(
             dirty: false,
             attempt: 0,
           });
+        case "rejected":
+          return retryingState(state.attempt, state.exp, false);
         case "revoked":
           return PROFILE_GRANT_REVOKED;
         default:
@@ -256,17 +271,10 @@ export function profileGrantStep(
                 attempt: state.attempt,
               });
         case "admitted":
-          return settleAdmitted(state.dirty, event.exp);
-        case "failed": {
-          const attempt = state.attempt + 1;
-          return Object.freeze({
-            status: "retrying",
-            attempt,
-            delayMs: profileShardBackoffMs(attempt),
-            exp: state.exp,
-            renewAll: true,
-          });
-        }
+          return settleAdmitted(state.dirty, event.exp, state.attempt);
+        case "failed":
+        case "rejected":
+          return retryingState(state.attempt, state.exp, true);
         case "revoked":
           return PROFILE_GRANT_REVOKED;
         default:

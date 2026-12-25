@@ -222,7 +222,9 @@ const compareText = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
  *
  * `owned` rows are admitted directly; `shared` rows only admit subjects after
  * `confirm(pageId)` returns `"ok"`, so threads from Pages the caller no longer
- * has read access to never admit subjects.
+ * has read access to never admit subjects. Throws a retryable 503
+ * `profile_unavailable` when a requested subject depends on a Page whose host
+ * did not answer.
  */
 export async function admitInboxSubjects({
   storage,
@@ -350,6 +352,24 @@ export async function admitInboxSubjects({
       for (const [key, actor] of hits.actors) admittedActors.set(key, actor);
       for (const [key, agent] of hits.agents) admittedAgents.set(key, agent);
     }
+    // A host that did not answer has not denied its authors. Refuse the pass
+    // when one of them has no other evidence, so the client keeps what it has
+    // and retries; a missing subject would read as a denial.
+    const unresolved = sharedPages.some((pageId, i) => {
+      if (answers[i] !== "unavailable") return false;
+      const hits = sharedHits.get(pageId)!;
+      return (
+        [...hits.users].some((principal) => !admittedUsers.has(principal)) ||
+        [...hits.actors.keys()].some((key) => !admittedActors.has(key)) ||
+        [...hits.agents.keys()].some((key) => !admittedAgents.has(key))
+      );
+    });
+    if (unresolved)
+      throw new HttpError(
+        503,
+        "Inbox profile evidence is temporarily unavailable",
+        "profile_unavailable",
+      );
   }
   return result();
 }

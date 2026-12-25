@@ -73,7 +73,7 @@ test("a proxied cookie sharing write still requires and preserves the explicit p
     fixture.env,
   );
   assert.equal(response.status, 200, await response.clone().text());
-  assert.equal((await response.json()).access.revision, 1);
+  assert.deepEqual(await response.json(), { revision: 1 });
   assert.equal(fixture.forwarded[0].headers.get("origin"), publicOrigin);
   assert.equal((await fixture.forwarded[0].json()).read, false);
 });

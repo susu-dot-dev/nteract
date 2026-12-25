@@ -212,7 +212,7 @@ class ShardConnection {
   #now: () => number;
   #onSnapshot: (msg: ProfileSnapshotMessage) => void;
   #onUpdate: (records: readonly ProfileRecord[], epoch: string | undefined) => void;
-  #onRejectedGrants: (tokens: readonly string[]) => void;
+  #onRejectedGrants: (keys: readonly string[]) => void;
   #onAuthFailed: () => void;
   #checkSignedOut: () => Promise<boolean>;
   #onError: (error: ProfileSyncError) => void;
@@ -238,7 +238,8 @@ class ShardConnection {
     now: () => number;
     onSnapshot: (msg: ProfileSnapshotMessage) => void;
     onUpdate: (records: readonly ProfileRecord[], epoch: string | undefined) => void;
-    onRejectedGrants: (tokens: readonly string[]) => void;
+    /** Subject keys the refused grants alone covered. */
+    onRejectedGrants: (keys: readonly string[]) => void;
     onAuthFailed: () => void;
     checkSignedOut: () => Promise<boolean>;
     onError: (error: ProfileSyncError) => void;
@@ -453,11 +454,8 @@ class ShardConnection {
         if (msg.epoch) this.#serverEpoch = msg.epoch;
         this.#onSnapshot(msg);
         if (msg.rejectedGrants && msg.rejectedGrants.length > 0) {
-          for (const token of msg.rejectedGrants) {
-            this.#grants.delete(token);
-            this.#pendingTokens.delete(token);
-          }
-          this.#onRejectedGrants(msg.rejectedGrants);
+          const uncovered = this.#dropRejectedGrants(msg.rejectedGrants);
+          if (uncovered.length > 0) this.#onRejectedGrants(uncovered);
         }
       } else if (msg.type === "update") {
         if (msg.profiles.length > 0) this.#onUpdate(msg.profiles, this.#serverEpoch);
@@ -643,6 +641,21 @@ class ShardConnection {
     return [...candidateOrphans].filter((k) => !covered.has(k));
   }
 
+  /** Forget refused tokens and return the keys no other grant or auto key covers. */
+  #dropRejectedGrants(tokens: readonly string[]): string[] {
+    const uncovered = new Set<string>();
+    for (const token of tokens) {
+      for (const key of this.#grants.get(token)?.keys ?? []) uncovered.add(key);
+      this.#grants.delete(token);
+      this.#pendingTokens.delete(token);
+    }
+    for (const key of this.#autoKeys) uncovered.delete(key);
+    for (const entry of this.#grants.values()) {
+      for (const key of entry.keys) uncovered.delete(key);
+    }
+    return [...uncovered];
+  }
+
   stop(): void {
     this.#generation++;
     this.#cancelRetry();
@@ -817,10 +830,9 @@ export class ProfileSyncClient {
         now: this.#now,
         onSnapshot: (msg) => this.#applySnapshotMessage(msg),
         onUpdate: (records, epoch) => this.#applyIncomingRecords(records, epoch),
-        onRejectedGrants: () => {
-          if (this.#grantScope && !this.#stopped && this.#grantState.status !== "revoked") {
-            this.#scheduleRenewNow();
-          }
+        onRejectedGrants: (keys) => {
+          // Unmark the refused subjects so the retry asks for them again.
+          if (this.#revokeAdmissionsForKeys(keys)) this.#dispatchGrant({ type: "rejected" });
         },
         onAuthFailed: () => this.#handleAuthFailed(),
         checkSignedOut: () => this.#checkSignedOut(),
@@ -1033,15 +1045,6 @@ export class ProfileSyncClient {
       if (key) active.add(key);
     }
     return active;
-  }
-
-  #scheduleRenewNow(): void {
-    if (!this.#grantScope || this.#stopped) return;
-    if (this.#grantState.status === "granted") {
-      this.#dispatchGrant({ type: "renew_due" });
-    } else if (this.#grantState.status === "idle") {
-      this.#dispatchGrant({ type: "targets_changed" });
-    }
   }
 
   #ensureOnlineListener(): void {
@@ -1453,6 +1456,8 @@ export class ProfileSyncClient {
         this.#dispatchGrant({ type: "renew_due" });
       });
     } else if (next.status === "retrying") {
+      // A refusal can arrive while a later batch is still being admitted.
+      if (event.type === "rejected") this.#cancelInFlightAdmission();
       this.#retrySub = timer(next.delayMs).subscribe(() => {
         this.#retrySub = null;
         this.#dispatchGrant({ type: "retry" });

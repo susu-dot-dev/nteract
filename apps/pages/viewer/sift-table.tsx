@@ -4,7 +4,7 @@
 // normalized bytes (normalized-bytes.ts: Parquet, or Arrow IPC for a CSV) in
 // the browser; the Worker only stores and serves the bytes.
 import { createRoot } from "react-dom/client";
-import { SiftTable, loadTableFile, setWasmUrl } from "@nteract/sift";
+import { SiftTable, loadTableFile as loadSiftTable, setWasmUrl } from "@nteract/sift";
 import { SIFT_CSS, SIFT_WASM_URL } from "pages-sift-assets";
 import { PARQUET_MEDIA_TYPE, parseAssetPath } from "../shared/dataset-assets.ts";
 import { assetPath } from "./dataframe-binding.ts";
@@ -15,6 +15,7 @@ import {
   applyDataframeWide,
   ensureSiftStyles,
   fetchDataset,
+  startSiftWasm,
 } from "./sift-dataset.ts";
 import { followSource, markDrawnVersion } from "./source-follow.ts";
 
@@ -29,6 +30,12 @@ export type MountOptions = {
 };
 
 setWasmUrl(SIFT_WASM_URL);
+
+/** Sift's loader, after the WASM start a chart shares (startSiftWasm). */
+const loadTableFile: typeof loadSiftTable = async (...args) => {
+  await startSiftWasm(SIFT_WASM_URL);
+  return loadSiftTable(...args);
+};
 
 /** What a followed table says when the Page holds no such source. */
 export const SOURCE_MISSING = "This table's source isn't on this Page.";
