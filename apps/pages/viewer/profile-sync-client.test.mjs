@@ -1399,3 +1399,54 @@ test("a rejected grant backs off, then asks again for the refused subjects", asy
   assert.deepEqual(requests, [[ALICE], [ALICE]]);
   assert.equal(client.grantState.status, "granted");
 });
+
+for (const [name, skewMs] of [
+  ["fast", 16 * 60_000],
+  ["slow", -16 * 60_000],
+])
+  test(`a ${name} browser clock neither discards a fresh grant nor delays its renewal`, async (t) => {
+    // RxJS timers run on setInterval; waitFor keeps the real setTimeout.
+    t.mock.timers.enable({ apis: ["setInterval"] });
+    let serverNow = 1_700_000_000_000;
+    const ttlMs = 15 * 60_000;
+    const aliceKey = await userProfileKey(ALICE);
+    const sent = [];
+    let requests = 0;
+    const client = new ProfileSyncClient({
+      pageId: "page-1",
+      readerPrincipal: READER,
+      store: null,
+      now: () => serverNow + skewMs,
+      createSocket: () => {
+        const socket = new EventTarget();
+        socket.readyState = 1;
+        socket.close = () => {};
+        socket.send = (data) => sent.push(...(JSON.parse(data).grants ?? []));
+        return socket;
+      },
+      fetch: async () =>
+        Response.json({
+          shard: DEFAULT_PROFILE_SHARD,
+          grant: `grant-${++requests}`,
+          exp: serverNow + ttlMs,
+          expiresInMs: ttlMs,
+          keys: { users: { [ALICE]: aliceKey }, agentPairs: {} },
+          readerPrincipal: READER,
+          admittedActors: [],
+        }),
+    });
+    t.after(() => client.stop());
+    client.setTargets({ principals: [ALICE], actors: [] });
+    client.start();
+    await waitFor(() => sent.length === 1, "the first grant on the socket");
+    const advance = (ms) => {
+      serverNow += ms;
+      t.mock.timers.tick(ms);
+    };
+    advance(12 * 60_000);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(requests, 1, "not renewed early");
+    advance(60_000 + 1_000);
+    await waitFor(() => sent.length === 2, "the renewed grant before the first expires");
+    assert.deepEqual(sent, ["grant-1", "grant-2"]);
+  });

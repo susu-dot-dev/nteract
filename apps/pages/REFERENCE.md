@@ -1555,7 +1555,10 @@ The rest of this list is what every other deployment, and
     DO), and unverified registered agent avatars (`agentAvatars`), returns their
     opaque subject keys, and mints a short-lived HMAC-SHA256 read grant
     (`ppg1.<kid>.<payload>.<sig>`, 15-minute TTL, signed with `@nteract/session`'s
-    `sessionKeyring`).
+    `sessionKeyring`). Page and Project members with no activity on the Page
+    are admitted only for a caller who can manage access, and only when the
+    member list would show their name. The response's `expiresInMs` lets the
+    client time renewal without trusting the browser's clock.
   - `GET /api/profiles/sync`: same-origin Hibernatable WebSocket upgrade to the
     `Profiles` DO (`shard`). Clients send in-band JSON `subscribe` frames
     carrying `{ auto, grants, epoch, known }` (`auto: true` implicitly subscribes

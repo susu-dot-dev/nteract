@@ -181,6 +181,18 @@ export async function resolveProfileDisplays(
   };
 }
 
+/**
+ * Whether a member row may be shown with its live profile. A bare grant names
+ * only a principal the owner typed, so it doesn't reveal who that is until the
+ * row records a name or address the host learned for it.
+ */
+export function memberProfileDisclosed(member: unknown): boolean {
+  if (!isMap(member)) return false;
+  return [member.displayName, member.display_name, member.email].some(
+    (value) => typeof value === "string" && value.trim().length > 0,
+  );
+}
+
 /** Replace display snapshots only after a host has authorized a sharing or deletion-preview response. */
 export async function enrichAccessProfiles(
   env: (PagesEnv & ProfilesEnv) | undefined,
@@ -199,24 +211,19 @@ export async function enrichAccessProfiles(
   const members = Array.isArray(body.members) ? body.members : null;
   const memberMap = !members && isMap(body.members) ? body.members : null;
   const collaborators = Array.isArray(body.collaborators) ? body.collaborators : null;
-  // Keep the existing sharing disclosure boundary for bare member grants.
-  const confirmed = (member: Record<string, unknown>) =>
-    (typeof member.displayName === "string" && member.displayName.trim().length > 0) ||
-    (typeof member.display_name === "string" && member.display_name.trim().length > 0) ||
-    (typeof member.email === "string" && member.email.trim().length > 0);
   const principals = [
     ...new Set([
       ...(typeof owner?.principal === "string" ? [owner.principal] : []),
       ...(members ?? []).flatMap((member) =>
-        isMap(member) && confirmed(member) && typeof member.principal === "string"
+        isMap(member) && memberProfileDisclosed(member) && typeof member.principal === "string"
           ? [member.principal]
           : [],
       ),
       ...Object.entries(memberMap ?? {}).flatMap(([principal, member]) =>
-        isMap(member) && confirmed(member) ? [principal] : [],
+        isMap(member) && memberProfileDisclosed(member) ? [principal] : [],
       ),
       ...(collaborators ?? []).flatMap((member) =>
-        isMap(member) && confirmed(member) && typeof member.principal === "string"
+        isMap(member) && memberProfileDisclosed(member) && typeof member.principal === "string"
           ? [member.principal]
           : [],
       ),
@@ -288,21 +295,21 @@ export async function enrichAccessProfiles(
   if (members)
     body.members = members.map((member) =>
       isMap(member) && typeof member.principal === "string"
-        ? person(member, member.principal, confirmed(member))
+        ? person(member, member.principal, memberProfileDisclosed(member))
         : member,
     );
   if (memberMap)
     body.members = Object.fromEntries(
       Object.entries(memberMap).map(([principal, member]) => [
         principal,
-        isMap(member) ? person(member, principal, confirmed(member)) : member,
+        isMap(member) ? person(member, principal, memberProfileDisclosed(member)) : member,
       ]),
     );
   if (collaborators)
     body.collaborators = collaborators.map((member) => {
       if (!isMap(member) || typeof member.principal !== "string") return member;
       const { display_name: _name, ...rest } = member;
-      const liveName = confirmed(member)
+      const liveName = memberProfileDisclosed(member)
         ? userProfiles.get(member.principal)?.displayName?.trim()
         : undefined;
       return liveName ? { ...rest, display_name: liveName } : rest;

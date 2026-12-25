@@ -103,7 +103,12 @@ import { resolveWriters } from "./host-writers.ts";
 import { ACTIVITY_LIMITS, type PageActivity } from "./page-activity.ts";
 import type { PageReferenceStore } from "./page-reference-store.ts";
 import { attachToolAuthorProfiles } from "./tool-author-display.ts";
-import { actorPairKey, parseSubjectProfileRequest, tryReadUserProfile } from "./profile-display.ts";
+import {
+  actorPairKey,
+  memberProfileDisclosed,
+  parseSubjectProfileRequest,
+  tryReadUserProfile,
+} from "./profile-display.ts";
 import type { UserProfile } from "../model/profile-subject.ts";
 import { discussionOf, publicTrash } from "./trash.ts";
 import {
@@ -334,8 +339,6 @@ function firstPreviewView(nodes: unknown[]): string | undefined {
   return undefined;
 }
 
-const PROJECT_ACCESS_ROLES = ["owner", "editor", "commenter", "viewer"] as const;
-
 const compareStrings = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
 const hasActiveProjectAccess = (
@@ -346,9 +349,11 @@ const hasActiveProjectAccess = (
 
 /**
  * Admit only principals, verified `(principal, actorId)` pairs, and unverified
- * `(principal, agent)` pairs authorized by this Page's owner/ACL, Project ACL,
- * live presence/activity, historical references, comments, sources, views, or
- * document history.
+ * `(principal, agent)` pairs that are the caller, the Page or Project owner, or
+ * have live presence/activity, historical references, comments, sources, views,
+ * or document history here. Membership alone is evidence only for a caller who
+ * can see the member list, and only for rows that list discloses: a grant must
+ * not reveal more than the sharing response (profile-display.ts).
  */
 async function admitSubjectProfiles(
   host: PageRouterHost,
@@ -380,21 +385,22 @@ async function admitSubjectProfiles(
   const admitPrincipal = (principal: unknown) => {
     if (typeof principal === "string" && wanted.has(principal)) admittedUsers.add(principal);
   };
+  const canSeeMembers =
+    loadedPageValue(host.policy, "access policy").account(identity).canManageAccess === true;
   const admitAclMembers = (members: Record<string, unknown> | null | undefined) => {
-    if (!isMap(members)) return;
+    if (!canSeeMembers || !isMap(members)) return;
     for (const principal of Object.keys(members)) {
       if (!wanted.has(principal) || admittedUsers.has(principal)) continue;
       const row = memberRow(members, principal);
-      if (row && row.role !== "none") admittedUsers.add(principal);
+      if (row && row.role !== "none" && memberProfileDisclosed(members[principal]))
+        admittedUsers.add(principal);
     }
   };
   const admitProjectAccess = (project: ProjectAccessSnapshot | null | undefined): boolean => {
     if (!hasActiveProjectAccess(project)) return false;
     admitAclMembers(project.members);
-    for (const role of PROJECT_ACCESS_ROLES) {
-      for (const subject of project.relations?.[role] ?? []) {
-        if (subject.type === "user") admitPrincipal(subject.id);
-      }
+    for (const subject of project.relations?.owner ?? []) {
+      if (subject.type === "user") admitPrincipal(subject.id);
     }
     return true;
   };
@@ -437,7 +443,7 @@ async function admitSubjectProfiles(
   };
   if (complete()) return result();
 
-  // Page owner and direct ACL members are authorized subjects of this Page.
+  admitPrincipal(identity.principal);
   admitPrincipal(host.metadata?.owner);
   admitAclMembers(host.metadata?.acl?.members);
   if (complete()) return result();

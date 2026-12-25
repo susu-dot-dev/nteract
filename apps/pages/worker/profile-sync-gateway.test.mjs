@@ -15,7 +15,11 @@ import { handleAuthsuSignIn } from "./authsu-signin.ts";
 import { OIDC_REAUTH_MS } from "./hibernation.ts";
 import worker from "./index.ts";
 import { recordOrganizationMemberships, resetMembershipCache } from "./organization-memberships.ts";
-import { DEFAULT_PROFILE_SHARD, verifyProfileGrant } from "./profile-grants.ts";
+import {
+  DEFAULT_PROFILE_SHARD,
+  PROFILE_GRANT_TTL_MS,
+  verifyProfileGrant,
+} from "./profile-grants.ts";
 import { refreshAuthsuSubject, upsertProfiles } from "./profiles-client.ts";
 import {
   createProfilesFixture,
@@ -283,6 +287,7 @@ test("gateway profile grants + in-band WS sync + live Authsu push + OIDC session
   const bobKey = await userProfileKey(BOB_PRINCIPAL);
   const orgKey = await orgProfileKey(IDENTITY_PROVIDER.AUTHSU, ORG_ID);
   assert.equal(bobGrants.shard, DEFAULT_PROFILE_SHARD);
+  assert.equal(bobGrants.expiresInMs, PROFILE_GRANT_TTL_MS);
   assert.equal(bobGrants.keys.users[ALICE_PRINCIPAL], aliceKey);
   assert.equal(bobGrants.keys.users["user:authsu:stranger"], undefined);
   assert.deepEqual(bobGrants.notAdmitted.principals, ["user:authsu:stranger"]);

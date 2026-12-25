@@ -574,8 +574,9 @@ test("Page host admits unverified registered agents from visible comments and li
   });
 });
 
-test("Page host admits Page owner, direct ACL members, and Project ACL members without loading comments", async () => {
+test("a manager is admitted disclosed Page and Project members without loading comments", async () => {
   const page = host();
+  page.policy = { account: () => ({ canRead: true, canManageAccess: true }) };
   page.metadata = {
     pageId: "page",
     owner: "owner",
@@ -583,9 +584,10 @@ test("Page host admits Page owner, direct ACL members, and Project ACL members w
     acl: {
       revision: 1,
       members: {
-        "direct-viewer": { role: "viewer", generation: 1 },
-        "direct-editor": { role: "editor", generation: 1 },
-        "direct-revoked": { role: "none", generation: 2 },
+        "direct-viewer": { role: "viewer", generation: 1, displayName: "Vi" },
+        "direct-editor": { role: "editor", generation: 1, email: "ed@example.com" },
+        "direct-bare": { role: "viewer", generation: 1 },
+        "direct-revoked": { role: "none", generation: 2, displayName: "Rae" },
       },
     },
   };
@@ -597,14 +599,19 @@ test("Page host admits Page owner, direct ACL members, and Project ACL members w
     location: "owner",
     valid_until: Date.now() + 60_000,
     members: {
-      "project-commenter": { role: "commenter", generation: 1 },
-      "project-revoked": { role: "none", generation: 2 },
+      "project-commenter": { role: "commenter", generation: 1, displayName: "Co" },
+      "project-editor": { role: "editor", generation: 1, displayName: "Ed" },
+      "project-bare": { role: "viewer", generation: 1 },
+      "project-revoked": { role: "none", generation: 2, displayName: "Rae" },
     },
     relations: {
       owner: [{ type: "user", id: "project-owner" }],
       editor: [{ type: "user", id: "project-editor" }],
       commenter: [{ type: "user", id: "project-commenter" }],
-      viewer: [{ type: "organization", id: "org-1" }],
+      viewer: [
+        { type: "user", id: "project-bare" },
+        { type: "organization", id: "org-1" },
+      ],
     },
     container: null,
   };
@@ -637,10 +644,17 @@ test("Page host admits Page owner, direct ACL members, and Project ACL members w
     actors: [],
   });
 
-  // Revoked ACL rows, organization IDs, strangers, and expired Project snapshots are not admitted.
+  // Bare grants, revoked rows, organization IDs, strangers, and expired Project snapshots are not admitted.
   page.loadComments = async () => {};
   const rejected = await ask(page, {
-    principals: ["direct-revoked", "project-revoked", "org-1", "stranger"],
+    principals: [
+      "direct-bare",
+      "project-bare",
+      "direct-revoked",
+      "project-revoked",
+      "org-1",
+      "stranger",
+    ],
     actors: [],
   });
   assert.equal(rejected.status, 200);
@@ -663,9 +677,53 @@ test("Page host admits Page owner, direct ACL members, and Project ACL members w
   assert.deepEqual(await expired.json(), { principals: [], actors: [] });
 });
 
+test("a reader who can't manage access can't probe membership, but activity still admits a member", async () => {
+  const page = host();
+  page.metadata = {
+    pageId: "page",
+    owner: "owner",
+    deleted: false,
+    acl: {
+      revision: 1,
+      members: {
+        reader: { role: "viewer", generation: 1 },
+        quiet: { role: "viewer", generation: 1, displayName: "Quiet" },
+        alice: { role: "editor", generation: 1 },
+      },
+    },
+  };
+  page.projectAccessForCaller = () => ({
+    type: "project",
+    id: "prj_1",
+    revision: 1,
+    lifecycle: "active",
+    location: "owner",
+    valid_until: Date.now() + 60_000,
+    members: { "project-quiet": { role: "editor", generation: 1, displayName: "Quiet" } },
+    relations: {
+      owner: [{ type: "user", id: "project-owner" }],
+      editor: [{ type: "user", id: "project-quiet" }],
+      commenter: [],
+      viewer: [],
+    },
+    container: null,
+  });
+  // alice wrote a comment in host()'s fixture.
+  const response = await ask(page, {
+    principals: ["reader", "owner", "project-owner", "alice", "quiet", "project-quiet", "stranger"],
+    actors: [],
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), {
+    principals: ["alice", "owner", "project-owner", "reader"],
+    actors: [],
+  });
+});
+
 test("Page owner triggers lazy Project access refresh only when needed and surfaces Project unavailability", async () => {
   const page = host();
   page.identify = async () => ({ principal: "owner", credentialKind: "oidc" });
+  page.policy = { account: () => ({ canRead: true, canManageAccess: true }) };
   let refreshed = 0;
   let snapshot = null;
   let projectFailed = false;
@@ -681,7 +739,7 @@ test("Page owner triggers lazy Project access refresh only when needed and surfa
       lifecycle: "active",
       location: "owner",
       valid_until: Date.now() + 60_000,
-      members: { "project-member": { role: "viewer", generation: 1 } },
+      members: { "project-member": { role: "viewer", generation: 1, displayName: "Pat" } },
       relations: {
         owner: [{ type: "user", id: "owner" }],
         editor: [],

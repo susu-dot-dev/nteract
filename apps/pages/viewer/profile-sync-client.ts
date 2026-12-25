@@ -118,7 +118,10 @@ export type ProfileSyncClientOptions = {
 type PageGrantResponse = {
   shard: string;
   grant: string | null;
+  /** Expiry on the server's clock. */
   exp: number | null;
+  /** Remaining lifetime when signed; absent from a host that predates it. */
+  expiresInMs?: number | null;
   keys: {
     users: Record<string, string>;
     agentPairs: Record<string, string>;
@@ -183,6 +186,13 @@ function parseGrantResponse(value: unknown): PageGrantResponse | null {
   if (typeof value.shard !== "string" || value.shard.length === 0) return null;
   if (!(value.grant === null || typeof value.grant === "string")) return null;
   if (!(value.exp === null || (typeof value.exp === "number" && Number.isFinite(value.exp)))) {
+    return null;
+  }
+  if (
+    value.expiresInMs !== undefined &&
+    value.expiresInMs !== null &&
+    !(typeof value.expiresInMs === "number" && Number.isFinite(value.expiresInMs))
+  ) {
     return null;
   }
   if (typeof value.readerPrincipal !== "string" || value.readerPrincipal.length === 0) return null;
@@ -1556,6 +1566,7 @@ export class ProfileSyncClient {
       this.#admitController = controller;
       const timeout = setTimeout(() => controller.abort(), PROFILE_ADMISSION_TIMEOUT_MS);
 
+      const requestedAt = this.#now();
       let response: Response;
       let rawBody: unknown;
       try {
@@ -1714,9 +1725,13 @@ export class ProfileSyncClient {
         }
       }
 
-      if (!hasDroppedSubject && parsed.grant && parsed.exp !== null && grantedKeys.length > 0) {
-        if (earliestExp === null || parsed.exp < earliestExp) earliestExp = parsed.exp;
-        this.#getOrCreateShard(parsed.shard).attachGrant(parsed.grant, parsed.exp, grantedKeys);
+      // Expiry on this browser's clock, which may disagree with the server's.
+      // Counting from the request never outlasts the signed grant.
+      const exp =
+        typeof parsed.expiresInMs === "number" ? requestedAt + parsed.expiresInMs : parsed.exp;
+      if (!hasDroppedSubject && parsed.grant && exp !== null && grantedKeys.length > 0) {
+        if (earliestExp === null || exp < earliestExp) earliestExp = exp;
+        this.#getOrCreateShard(parsed.shard).attachGrant(parsed.grant, exp, grantedKeys);
       }
       this.#scheduleNegativeRetry();
       this.#emitSnapshot();

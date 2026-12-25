@@ -310,16 +310,18 @@ async function mintSubjectProfileGrants({
 
   let grant: string | null = null;
   let exp: number | null = null;
+  let expiresInMs: number | null = null;
   if (grantKeys.length > 0) {
     try {
-      const signed = await signProfileGrant(env, {
-        reader: identity.principal,
-        pageId: grantScopeId,
-        shard,
-        docs: grantKeys,
-      });
+      const now = Date.now();
+      const signed = await signProfileGrant(
+        env,
+        { reader: identity.principal, pageId: grantScopeId, shard, docs: grantKeys },
+        now,
+      );
       grant = signed.token;
       exp = signed.exp;
+      expiresInMs = signed.exp - now;
     } catch (error) {
       logFailure(error, "gateway");
       return profilesUnavailableResponse();
@@ -330,6 +332,8 @@ async function mintSubjectProfileGrants({
     shard,
     grant,
     exp,
+    // A browser clock can be wrong, so the client times the grant by this.
+    expiresInMs,
     keys,
     readerPrincipal: identity.principal,
     admittedActors,
