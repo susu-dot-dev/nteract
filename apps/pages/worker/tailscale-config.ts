@@ -16,6 +16,7 @@
  * Tailscale's own access rules let the request through: sharing the machine
  * with someone shouldn't also hand them a Pages account. */
 
+import { httpsProfilePicture } from "@nteract/session";
 import { isLoopbackHost } from "./http-safety.ts";
 
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
@@ -29,6 +30,7 @@ export type TailscaleRefusalReason = "missing" | "malformed" | "not_allowed";
 export type TailscaleAllowedRequester = {
   login: string;
   name: string | null;
+  pictureUrl?: string | null;
   refused?: undefined;
 };
 export type TailscaleRefusedRequester = { refused: TailscaleRefusalReason };
@@ -42,6 +44,7 @@ export const tailscalePrincipalNamespace = (env: PagesEnv | null | undefined): s
 
 export const TAILSCALE_LOGIN_HEADER = "tailscale-user-login";
 export const TAILSCALE_NAME_HEADER = "tailscale-user-name";
+export const TAILSCALE_PICTURE_HEADER = "tailscale-user-profile-pic";
 
 const MAX_LOGINS = 64;
 const MAX_LOGIN_LENGTH = 256;
@@ -198,7 +201,8 @@ export function tailscaleRequester(
     decoded && !/\p{Cc}/u.test(decoded)
       ? Array.from(decoded.replace(BIDI_CONTROLS, "").trim()).slice(0, MAX_NAME_LENGTH).join("")
       : "";
-  return { login, name: name || null };
+  const pictureUrl = httpsProfilePicture(request.headers.get(TAILSCALE_PICTURE_HEADER));
+  return { login, name: name || null, ...(pictureUrl && { pictureUrl }) };
 }
 
 /**

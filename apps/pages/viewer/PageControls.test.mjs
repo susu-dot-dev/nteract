@@ -526,7 +526,9 @@ test("presence avatar renders a registered avatar for an unverified agent from p
     actor: null,
     avatar: avatarPath,
   });
-  const img1 = fromPresence.container.querySelector(".presence-avatar.is-agent-avatar img.presence-avatar-img");
+  const img1 = fromPresence.container.querySelector(
+    ".presence-avatar.is-agent-avatar img.presence-avatar-img",
+  );
   assert.ok(img1, "renders registered avatar delivered on live presence");
   assert.equal(img1.getAttribute("src"), avatarPath);
 
@@ -541,7 +543,9 @@ test("presence avatar renders a registered avatar for an unverified agent from p
       agentAvatars: { "account-a\0agent-0": avatarPath },
     },
   });
-  const img2 = fromProfiles.container.querySelector(".presence-avatar.is-agent-avatar img.presence-avatar-img");
+  const img2 = fromProfiles.container.querySelector(
+    ".presence-avatar.is-agent-avatar img.presence-avatar-img",
+  );
   assert.ok(img2, "falls back to registered avatar from SubjectProfiles.agentAvatars");
   assert.equal(img2.getAttribute("src"), avatarPath);
 

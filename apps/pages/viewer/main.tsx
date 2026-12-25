@@ -1,7 +1,16 @@
 import { onListingReturn } from "./listing-return.ts";
 import { browserSessionResponse, sharingAccessResponse } from "./response-values.ts";
 import "./tailwind.css";
-import React, { Suspense, lazy, useEffect, useReducer, useRef, useState } from "react";
+import React, {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+} from "react";
 import { Notice } from "@/components/ui/notice";
 import { createRoot } from "react-dom/client";
 import {
@@ -17,7 +26,9 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { SubjectProfiles } from "./comment-author-pictures.ts";
+import { SubjectProfilesBridge } from "./comment-author-pictures.ts";
+import { liveAccountMenu, subjectTargets, type SubjectAuthor } from "./subject-profile-display.ts";
+import type { SubjectProfiles } from "./response-values.ts";
 import { clearProfileLocalCache } from "./profile-local-clear.ts";
 import { sharingAvailable } from "./sharing-access.ts";
 import { SubjectProfilesContext, SubjectProfileScope, ViewerProfile } from "./ProfilePicture.tsx";
@@ -1444,20 +1455,45 @@ function App() {
     session && sharingAvailable(session) && session.identity?.principal === account?.principal
       ? session.pageId
       : undefined;
+  const [extraProfileAuthors, setExtraProfileAuthors] = useState<
+    readonly (SubjectAuthor | null | undefined)[]
+  >([]);
+  const updateExtraProfileAuthors = useCallback(
+    (next: readonly (SubjectAuthor | null | undefined)[]) => {
+      setExtraProfileAuthors((prev) =>
+        subjectTargets(prev) === subjectTargets(next) ? prev : next,
+      );
+    },
+    [],
+  );
   const [authorProfilesState, setAuthorProfilesState] = useState<{
-    pageId: string;
+    pageId: string | undefined;
     reader: string;
     session: object | null;
     profiles: SubjectProfiles;
   } | null>(null);
-  const authorProfiles =
-    profilePageId &&
-    account?.principal &&
-    authorProfilesState?.pageId === profilePageId &&
-    authorProfilesState.session === session &&
-    authorProfilesState.reader === account.principal
+  const accountProfiles =
+    account?.principal && authorProfilesState?.reader === account.principal
       ? authorProfilesState.profiles
       : null;
+  const authorProfiles =
+    profilePageId &&
+    accountProfiles &&
+    authorProfilesState?.pageId === profilePageId &&
+    authorProfilesState.session === session
+      ? accountProfiles
+      : null;
+  const subjectProfileScope = useMemo(
+    () =>
+      profilePageId && account?.principal
+        ? {
+            pageId: profilePageId,
+            reader: account.principal,
+            setExtraAuthors: updateExtraProfileAuthors,
+          }
+        : null,
+    [profilePageId, account?.principal, updateExtraProfileAuthors],
+  );
   // The Project whose content is open. A link to it there is no Project link
   // (current-page.ts); in an ordinary Page of the Project it still is.
   // projectOpen alone: it's set with the placement that finds the content and
@@ -1923,10 +1959,7 @@ function App() {
     projectPagesShown && projectPages
       ? projectPages.pages.filter((item) => item.project_id === placement.project_id).map(ownTitle)
       : [];
-  const liveMenuAccount =
-    editorModule?.liveAccountMenu && authorProfiles
-      ? editorModule.liveAccountMenu(menuAccount, authorProfiles)
-      : menuAccount;
+  const liveMenuAccount = liveAccountMenu(menuAccount, accountProfiles);
   const shownAccountName = displayAccountName(liveMenuAccount);
   const usage = quotaNotice(quota);
   const openComments = threads.filter((thread) => thread.state === "open").length;
@@ -2561,12 +2594,13 @@ function App() {
           onOpenRoute={openRoute}
         />
       )}
-      {editorModule?.PageSubjectProfiles && profilePageId && account?.principal && (
-        <editorModule.PageSubjectProfiles
+      {account?.principal && (
+        <SubjectProfilesBridge
           pageId={profilePageId}
           reader={account.principal}
           session={session}
           threads={threads}
+          extraAuthors={extraProfileAuthors}
           organizations={menuAccount?.organizationRefs}
           onProfiles={setAuthorProfilesState}
         />
@@ -2578,13 +2612,7 @@ function App() {
     <CurrentPage.Provider value={session?.pageId ?? null}>
       <CurrentProject.Provider value={currentProjectId}>
         <ViewerProfile.Provider value={liveMenuAccount}>
-          <SubjectProfileScope.Provider
-            value={
-              profilePageId && account?.principal
-                ? { pageId: profilePageId, reader: account.principal }
-                : null
-            }
-          >
+          <SubjectProfileScope.Provider value={subjectProfileScope}>
             <SubjectProfilesContext.Provider value={authorProfiles}>
               {body}
             </SubjectProfilesContext.Provider>

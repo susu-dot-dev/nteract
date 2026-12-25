@@ -17,7 +17,7 @@
  * using. */
 import { createServerSession, ServerSessionGrantRejected } from "@nteract/session";
 import { logFailure } from "./auth.ts";
-import { browserSessionOptions, initializeSignInProfiles } from "./browser-account.ts";
+import { browserSessionOptions, upsertSignInProfiles } from "./browser-account.ts";
 import { recordOidcEvent } from "./auth-events.ts";
 import { html } from "./oauth.ts";
 import { safeReturnTo } from "./http-safety.ts";
@@ -120,19 +120,20 @@ function grantFor(
 }
 
 /** Keep display data separate from the login fallback used by the session. */
-async function initializeTailscaleUserProfile(
+async function syncTailscaleUserProfile(
   env: PagesEnv,
   config: TailscaleSignInConfig,
   requester: TailscaleAllowedRequester,
   ctx?: WaitUntilContext | null,
 ): Promise<void> {
-  if (requester.name === null) return;
-  await initializeSignInProfiles(
+  if (requester.name === null && !requester.pictureUrl) return;
+  await upsertSignInProfiles(
     env,
     {
       user: {
         principal: tailscalePrincipal(config.namespace, requester.login),
-        displayName: requester.name,
+        ...(requester.name !== null && { displayName: requester.name }),
+        ...(requester.pictureUrl && { pictureUrl: requester.pictureUrl }),
       },
     },
     ctx,
@@ -158,7 +159,7 @@ async function signIn(
   const requester = tailscaleRequester(config, request);
   if (requester.refused) return signInRefused(requester.refused, returnTo);
   try {
-    await initializeTailscaleUserProfile(env, config, requester, ctx);
+    await syncTailscaleUserProfile(env, config, requester, ctx);
   } catch (error) {
     logFailure(error, "gateway");
     return signInUnavailable("profile_unrecorded", returnTo);
@@ -206,7 +207,7 @@ export function tailscaleSessionProvider(
         throw new TailscaleRequesterUnknown();
       if (requester.refused || requester.login !== bundle.login)
         throw new ServerSessionGrantRejected();
-      await initializeTailscaleUserProfile(env, config, requester, ctx);
+      await syncTailscaleUserProfile(env, config, requester, ctx);
       return grantFor(config, requester);
     },
   };

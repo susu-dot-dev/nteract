@@ -1,12 +1,16 @@
 /**
- * Gateway HTTP and WebSocket routes for per-subject Automerge profile sync:
- * - `POST /api/pages/:id/profile-grants`: Page-host admission -> signed HMAC read grant
- * - `GET /api/profiles/sync`: OIDC WebSocket upgrade to the `Profiles` Durable Object
- * - `POST /api/profiles/grants`: attach signed read grants to an active profile sync socket
+ * Gateway routes for browser profile capability minting and WebSocket sync:
+ *
+ * - `POST /api/pages/:id/profile-grants`: Page-host subject admission + 15-minute HMAC read capability
+ * - `GET  /api/profiles/sync`: OIDC WebSocket upgrade to the `Profiles` Durable Object
+ *   (subscriptions and signed read grants are sent in-band as JSON `subscribe` frames)
+ *
+ * Every route requires an active browser OIDC session (matching the same-origin
+ * and CSRF defenses used by other browser API routes in `gateway.ts`).
  */
 import { identityProvider } from "../identity-provider.ts";
 import { normalizeReadAgentId, type AgentId } from "../model/agent-id.ts";
-import { agentProfileTreeId, userProfileTreeId } from "../model/profile-doc.ts";
+import { agentProfileKey, userProfileKey } from "../model/profile-subject.ts";
 import { isMap } from "../model/view-record.ts";
 import { agentPictureKey, agentProfileSlug } from "../shared/agent-avatars.ts";
 import { lookupAgentAvatars } from "./agent-profiles-store.ts";
@@ -25,7 +29,6 @@ import { forwarded } from "./gateway-forward.ts";
 import { actorPairKey, parseSubjectProfileRequest, withProfileRead } from "./profile-display.ts";
 import { DEFAULT_PROFILE_SHARD, signProfileGrant, type ProfileGrantEnv } from "./profile-grants.ts";
 import {
-  applyProfileGrants,
   openProfilesSync,
   profilesStub,
   readProfiles,
@@ -43,17 +46,7 @@ export type ProfileRoutesEnv = PagesEnv &
   };
 
 const PAGE_PROFILE_GRANTS_ROUTE = /^\/api\/pages\/([^/]+)\/profile-grants$/;
-const PROFILE_SENDER_ID_PATTERN = /^[A-Za-z0-9_-]{16,64}$/;
-const PROFILE_GRANTS_MAX_TOKENS = 32;
 const EXPECTED_PRINCIPAL_MAX_LENGTH = 512;
-
-const ALLOWED_GRANT_ERROR_CODES = new Set([
-  "invalid_arguments",
-  "credential_expired",
-  "invalid_profile_grant",
-  "socket_not_found",
-  "grant_limit_exceeded",
-]);
 
 function profilesUnavailableResponse(): Response {
   return json(
@@ -85,72 +78,50 @@ function parseProfileShard(value: unknown): string {
   return shard;
 }
 
-function parseProfileSenderId(value: unknown, field: "sender" | "senderId"): string {
-  if (typeof value !== "string" || !PROFILE_SENDER_ID_PATTERN.test(value)) {
-    throw new HttpError(400, `Invalid ${field}`, "invalid_arguments");
-  }
-  return value;
-}
-
-function parseGrantList(body: Record<string, unknown>): string[] {
-  const grants: string[] = [];
-  if (body.grant !== undefined) {
-    if (typeof body.grant !== "string" || body.grant.length === 0) {
-      throw new HttpError(400, "grant must be a non-empty string", "invalid_arguments");
-    }
-    grants.push(body.grant);
-  }
-  if (body.grants !== undefined) {
-    if (
-      !Array.isArray(body.grants) ||
-      !body.grants.every((token): token is string => typeof token === "string" && token.length > 0)
-    ) {
-      throw new HttpError(400, "grants must be an array of non-empty strings", "invalid_arguments");
-    }
-    grants.push(...body.grants);
-  }
-  if (grants.length < 1 || grants.length > PROFILE_GRANTS_MAX_TOKENS) {
-    throw new HttpError(
-      400,
-      `Provide 1 to ${PROFILE_GRANTS_MAX_TOKENS} grant tokens`,
-      "invalid_arguments",
-    );
-  }
-  return grants;
-}
-
+/**
+ * `POST /api/pages/:id/profile-grants`
+ *
+ * Verifies the reader's Page access and subject presence via the owning `Page`
+ * DO (`/internal/subject-profiles`), verifies agent ownership against `Profiles`
+ * DO, resolves unverified registered `agentAvatars`, derives opaque subject
+ * keys, and signs a 15-minute read capability grant bound to
+ * `(reader, pageId, shard, docs, exp)`.
+ */
 async function handlePageProfileGrants(
   request: Request,
   env: ProfileRoutesEnv,
   pageId: string,
 ): Promise<Response> {
   if (request.method !== "POST") throw new HttpError(405, "Use POST");
+  if (!validPageId(pageId)) throw new HttpError(400, "Invalid page id", "invalid_page_id");
   const identity = await requireOidcSession(request, env);
-  if (!validPageId(pageId)) throw new HttpError(400, "Invalid page_id");
 
   const body = await readJson(request);
-  if (isMap(body) && Object.hasOwn(body, "expectedPrincipal")) {
-    if (
-      typeof body.expectedPrincipal !== "string" ||
-      !body.expectedPrincipal.trim() ||
-      body.expectedPrincipal.length > EXPECTED_PRINCIPAL_MAX_LENGTH
-    ) {
-      throw new HttpError(400, "Invalid expectedPrincipal", "invalid_arguments");
-    }
-    if (body.expectedPrincipal !== identity.principal) {
-      return json(
-        { error: "Browser session principal does not match", code: "reader_changed" },
-        409,
-      );
-    }
+  if (
+    isMap(body) &&
+    body.expectedPrincipal !== undefined &&
+    (typeof body.expectedPrincipal !== "string" ||
+      body.expectedPrincipal.trim().length === 0 ||
+      body.expectedPrincipal.length > EXPECTED_PRINCIPAL_MAX_LENGTH)
+  ) {
+    throw new HttpError(400, "Invalid expectedPrincipal", "invalid_arguments");
   }
-
+  if (
+    isMap(body) &&
+    body.expectedPrincipal !== undefined &&
+    body.expectedPrincipal !== identity.principal
+  ) {
+    return json(
+      { error: "Signed-in account does not match expectedPrincipal", code: "reader_changed" },
+      409,
+    );
+  }
   const parsed = parseSubjectProfileRequest(
     isMap(body)
       ? {
-          ...body,
-          principals: body.principals === undefined ? [] : body.principals,
-          actors: body.actors === undefined ? [] : body.actors,
+          principals: body.principals ?? [],
+          actors: body.actors ?? [],
+          ...(body.agents !== undefined && { agents: body.agents }),
         }
       : body,
   );
@@ -171,24 +142,24 @@ async function handlePageProfileGrants(
     logFailure(error, "gateway");
     return profilesUnavailableResponse();
   }
-  if (admitted.status >= 500) {
-    await admitted.body?.cancel();
+  if (!admitted.ok) {
+    if (admitted.status === 401 || admitted.status === 403 || admitted.status === 404) {
+      return admitted;
+    }
     return profilesUnavailableResponse();
   }
-  if (!admitted.ok) return admitted;
 
   let result: unknown;
   try {
     result = await admitted.json();
-  } catch (error) {
-    logFailure(error, "gateway");
+  } catch {
     return profilesUnavailableResponse();
   }
   if (
     !isMap(result) ||
     !Array.isArray(result.principals) ||
-    !result.principals.every((p: unknown): p is string => typeof p === "string") ||
     !Array.isArray(result.actors) ||
+    !result.principals.every((p: unknown): p is string => typeof p === "string") ||
     !result.actors.every(
       (a: unknown): a is { principal: string; actorId: string } =>
         isMap(a) && typeof a.principal === "string" && typeof a.actorId === "string",
@@ -206,10 +177,10 @@ async function handlePageProfileGrants(
   const requestedUsers = [...new Set(parsed.principals)].sort();
   const requestedActors = new Map<string, { principal: string; actorId: string }>();
   for (const a of parsed.actors) {
-    const actorId = normalizeReadAgentId(a.actorId) ?? a.actorId;
-    requestedActors.set(JSON.stringify([a.principal, actorId]), {
+    const normalized = normalizeReadAgentId(a.actorId) ?? a.actorId;
+    requestedActors.set(`${a.principal}\0${normalized}`, {
       principal: a.principal,
-      actorId,
+      actorId: normalized,
     });
   }
   const actors = [...requestedActors.values()].sort(
@@ -250,8 +221,8 @@ async function handlePageProfileGrants(
   const admittedUsers = new Set(result.principals);
   const admittedPairs = new Set<string>();
   for (const a of result.actors) {
-    const actorId = normalizeReadAgentId(a.actorId);
-    if (actorId) admittedPairs.add(actorPairKey(a.principal, actorId));
+    const normalized = normalizeReadAgentId(a.actorId);
+    if (normalized) admittedPairs.add(actorPairKey(a.principal, normalized));
   }
 
   const users = requestedUsers.filter((p) => admittedUsers.has(p));
@@ -266,9 +237,7 @@ async function handlePageProfileGrants(
     }
   }
 
-  // Verify agent ownership against Profiles DO before minting read grants so a
-  // mismatched (principal, actorId) pair never receives a grant for another
-  // principal's agent profile doc.
+  // Verify agent ownership against Profiles DO before minting read grants.
   if (admittedActors.length > 0 && profilesStub(env)) {
     let agentProfiles: Awaited<ReturnType<typeof readProfiles>>["agents"];
     try {
@@ -294,32 +263,33 @@ async function handlePageProfileGrants(
     admittedActors = verifiedActors;
   }
 
-  const userDocIds = await Promise.all(
-    users.map(async (principal) => [principal, await userProfileTreeId(principal)] as const),
+  const userKeys = await Promise.all(
+    users.map(async (principal) => [principal, await userProfileKey(principal)] as const),
   );
-  const agentDocIds = await Promise.all(
+  const actorKeys = await Promise.all(
     admittedActors.map(
       async ({ principal, actorId }) =>
-        [`${principal}\0${actorId}`, await agentProfileTreeId(actorId)] as const,
+        [actorPairKey(principal, actorId), await agentProfileKey(actorId)] as const,
     ),
   );
-  const docs = {
-    users: Object.fromEntries(userDocIds),
-    agents: Object.fromEntries(agentDocIds),
+
+  const keys = {
+    users: Object.fromEntries(userKeys),
+    agentPairs: Object.fromEntries(actorKeys),
   };
-  const uniqueDocIds = [
-    ...new Set([...userDocIds.map(([, docId]) => docId), ...agentDocIds.map(([, docId]) => docId)]),
+  const grantKeys = [
+    ...new Set([...userKeys.map(([, key]) => key), ...actorKeys.map(([, key]) => key)]),
   ];
 
   let grant: string | null = null;
   let exp: number | null = null;
-  if (uniqueDocIds.length > 0) {
+  if (grantKeys.length > 0) {
     try {
       const signed = await signProfileGrant(env, {
         reader: identity.principal,
         pageId,
         shard: DEFAULT_PROFILE_SHARD,
-        docs: uniqueDocIds,
+        docs: grantKeys,
       });
       grant = signed.token;
       exp = signed.exp;
@@ -333,7 +303,7 @@ async function handlePageProfileGrants(
     shard: DEFAULT_PROFILE_SHARD,
     grant,
     exp,
-    docs,
+    keys,
     readerPrincipal: identity.principal,
     admittedActors,
     ...(sortedRequestedAgents.length > 0 && {
@@ -348,6 +318,12 @@ async function handlePageProfileGrants(
   });
 }
 
+/**
+ * `GET /api/profiles/sync`
+ *
+ * Authenticates the browser OIDC session, verifies same-origin WebSocket
+ * upgrade headers, and forwards the upgrade to the `Profiles` DO.
+ */
 async function handleProfilesSync(
   request: Request,
   env: ProfileRoutesEnv,
@@ -360,26 +336,37 @@ async function handleProfilesSync(
   }
   const identity = await requireOidcSession(request, env);
 
-  const rawSender = url.searchParams.get("sender");
-  const senderId =
-    rawSender === null ? crypto.randomUUID() : parseProfileSenderId(rawSender, "sender");
   const shard = parseProfileShard(url.searchParams.get("shard") ?? undefined);
   if (!profilesStub(env, shard)) return profilesUnavailableResponse();
 
   const sessionCheck = await extractOidcSessionCheck(request, env);
   const provider = identityProvider(env).id;
+  const now = Date.now();
   const organizations = (identity.organizations ?? [])
-    .filter((org) => typeof org?.id === "string" && org.id.length > 0)
-    .map((org) => ({ provider, id: org.id }));
+    .filter(
+      (org) =>
+        typeof org?.id === "string" &&
+        org.id.length > 0 &&
+        !(
+          typeof org.expiresAt === "number" &&
+          Number.isFinite(org.expiresAt) &&
+          org.expiresAt <= now
+        ),
+    )
+    .map((org) => ({
+      provider,
+      id: org.id,
+      ...(typeof org.expiresAt === "number" &&
+        Number.isFinite(org.expiresAt) && { expiresAt: org.expiresAt }),
+    }));
 
   try {
     const response = await openProfilesSync(
       env,
       {
         principal: identity.principal,
-        senderId,
-        organizations,
-        sessionCheck,
+        ...(organizations.length > 0 && { organizations }),
+        ...(sessionCheck && { sessionCheck }),
         ...(identity.expiresAt !== undefined && { expiresAt: identity.expiresAt }),
       },
       { request, shard },
@@ -395,54 +382,17 @@ async function handleProfilesSync(
   }
 }
 
-async function handleProfilesGrants(request: Request, env: ProfileRoutesEnv): Promise<Response> {
-  if (request.method !== "POST") throw new HttpError(405, "Use POST");
-  const identity = await requireOidcSession(request, env);
-
-  const body = await readJson(request);
-  if (!isMap(body)) throw new HttpError(400, "Invalid grant payload", "invalid_arguments");
-  const senderId = parseProfileSenderId(body.senderId, "senderId");
-  const shard = parseProfileShard(body.shard);
-  const grants = parseGrantList(body);
-
-  if (!profilesStub(env, shard)) return profilesUnavailableResponse();
-
-  try {
-    const applied = await applyProfileGrants(
-      env,
-      { principal: identity.principal, senderId, grants },
-      shard,
-    );
-    return json(applied);
-  } catch (error) {
-    const err = error as { status?: unknown; code?: unknown; message?: unknown } | null;
-    if (typeof err?.status === "number" && err.status >= 400 && err.status < 500) {
-      const code =
-        typeof err.code === "string" && ALLOWED_GRANT_ERROR_CODES.has(err.code)
-          ? err.code
-          : undefined;
-      return json(
-        {
-          error: typeof err.message === "string" && err.message ? err.message : "Request rejected",
-          ...(code && { code }),
-        },
-        err.status,
-      );
-    }
-    logFailure(error, "gateway");
-    return profilesUnavailableResponse();
-  }
-}
-
-/** Dispatch `/api/pages/:id/profile-grants`, `/api/profiles/sync`, and `/api/profiles/grants`. */
+/** Dispatch `/api/pages/:id/profile-grants` and `/api/profiles/sync`. */
 export async function handleProfileRoutes(
   request: Request,
   env: ProfileRoutesEnv,
   url: URL,
 ): Promise<Response | null> {
-  const pageGrants = PAGE_PROFILE_GRANTS_ROUTE.exec(url.pathname);
-  if (pageGrants) return handlePageProfileGrants(request, env, pageGrants[1]!);
+  const pageMatch = PAGE_PROFILE_GRANTS_ROUTE.exec(url.pathname);
+  if (pageMatch) {
+    const pageId = decodeURIComponent(pageMatch[1]!);
+    return handlePageProfileGrants(request, env, pageId);
+  }
   if (url.pathname === "/api/profiles/sync") return handleProfilesSync(request, env, url);
-  if (url.pathname === "/api/profiles/grants") return handleProfilesGrants(request, env);
   return null;
 }

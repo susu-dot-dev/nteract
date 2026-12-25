@@ -1529,38 +1529,38 @@ The rest of this list is what every other deployment, and
   and `Cache-Control: public, max-age=86400`. Persisted comments store no avatar
   URL in Automerge; subject profiles sync through the `Profiles` Durable Object
   described below.
-- **Subject profiles & Automerge profile sync (`worker/profiles-host.ts`, `worker/profile-routes.ts`, `model/profile-doc.ts`, `viewer/profile-sync-client.ts`):**
+- **Subject profiles & versioned-SQLite profile sync (`worker/profiles-host.ts`, `worker/profile-routes.ts`, `model/profile-subject.ts`, `viewer/profile-sync-client.ts`):**
   the `Profiles` Durable Object (`PROFILES` binding, `v4` SQLite migration
-  `new_sqlite_classes: ["Profiles"]`) is the normative home for user,
-  verified-agent, and organization profiles. Each subject is stored as a small
-  per-subject Automerge document (`model/profile-doc.ts`, in `profiles_bytes`
-  SQLite via `SyncHost` + `DocStore`) keyed by its deterministic hashed tree ID
-  (raw principal and organization IDs are never stored inside the Automerge
-  payload). Co-located DO SQLite tables (`users_current`, `agents_current`,
-  `organizations_current`, versioned in `profiles_schema`) are updated
-  atomically in the same `transactionSync` as every Automerge commit for
-  batched server-side reads without opening Automerge handles. Three OIDC-authenticated gateway routes serve browsers:
+  `new_sqlite_classes: ["Profiles"]`) is the single normative home for user,
+  verified-agent, and organization profiles. Each subject is stored as a single
+  versioned SQLite row (`users`, `agents`, `organizations` with a strictly
+  monotonic `version INTEGER`, versioned in `profiles_schema`) keyed by its
+  natural identifier and an opaque derived 32-hex `subject_key` (`model/profile-subject.ts`),
+  alongside `profile_subscriptions` for active WebSockets. Two OIDC-authenticated
+  gateway routes serve browsers:
   - `POST /api/pages/:id/profile-grants`: checks Page-host admission
-    (`/internal/subject-profiles`) for the requested principals and
-    `(principal, actorId)` pairs, returns their canonical profile document IDs,
-    and mints a short-lived HMAC-SHA256 read grant (`ppg1.<kid>.<payload>.<sig>`,
-    15-minute TTL, signed with `@nteract/session`'s `sessionKeyring`).
-  - `GET /api/profiles/sync`: same-origin WebSocket upgrade to the `Profiles` DO
-    (`sender`, `shard`), hibernated when supported, automatically authorizing
-    the caller's own user and current organization profile documents and
-    periodically revalidating the OIDC session.
-  - `POST /api/profiles/grants`: attaches one or more signed read grant tokens
-    (`grant` / `grants`, up to 32) to an active profile-sync socket (`senderId`,
-    `shard`) without reopening the WebSocket.
-  Page routes lazy-load `ProfileSyncClient` (`viewer/profile-sync-client.ts`),
-  keeping the Home route free of Automerge WASM. It pools one WebSocket per
-  shard (`SyncClient` + `socketTransport` over an in-memory `DocStore`), drives
-  capability requests and renewals with explicit state machines
-  (`viewer/profile-sync-machines.ts`), and persists merged CRDT bytes in the
+    (`/internal/subject-profiles`) for the requested principals, verified
+    `(principal, actorId)` pairs (verifying `ownerPrincipal` against `Profiles`
+    DO), and unverified registered agent avatars (`agentAvatars`), returns their
+    opaque subject keys, and mints a short-lived HMAC-SHA256 read grant
+    (`ppg1.<kid>.<payload>.<sig>`, 15-minute TTL, signed with `@nteract/session`'s
+    `sessionKeyring`).
+  - `GET /api/profiles/sync`: same-origin Hibernatable WebSocket upgrade to the
+    `Profiles` DO (`shard`). Clients send in-band JSON `subscribe` frames
+    carrying `{ auto, grants, known }` (`auto: true` implicitly subscribes the
+    caller's own user and organization profiles) and `unsubscribe` frames,
+    receiving incremental `snapshot` frames (`row.version > known[key]`) and
+    live `update` pushes while the DO periodically revalidates the OIDC session
+    with bounded concurrency.
+  `ProfileSyncClient` (`viewer/profile-sync-client.ts`) is plain JS with zero
+  Automerge WASM, running one WebSocket per shard across Home, `/inbox`,
+  Projects, `AccountMenu`, `SourcesPanel`, and open Pages. It drives capability
+  requests, retry backoffs, and renewals with explicit state machines
+  (`viewer/profile-sync-machines.ts`) and persists versioned JSON records in the
   multi-tab `LocalStore` IndexedDB cache (`pages-profile-cache`) under
-  `profiles-am/v1/<readerHash>/<docId>` (`viewer/profile-local-cache.ts`, merged
-  conflict-free inside one readwrite transaction and cleared on sign-out via
-  `viewer/profile-local-clear.ts`).
+  `profiles-v1/<readerHash>/<subjectKey>` (`viewer/profile-local-cache.ts`,
+  merging `incoming.version > existing.version` inside one readwrite transaction
+  and cleared via reader-scoped epoch-fenced `viewer/profile-local-clear.ts`).
 
 `Browser` is the one driver a bearer credential can't claim: viewers show a
 browser session by the person's name alone, so on a request with an API key or

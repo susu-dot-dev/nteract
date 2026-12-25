@@ -38,7 +38,7 @@ import {
   ServerSessionGrantRejected,
 } from "@nteract/session";
 import { IDENTITY_PROVIDER } from "../identity-provider.ts";
-import { browserSessionOptions, initializeSignInProfiles } from "./browser-account.ts";
+import { browserSessionOptions, upsertSignInProfiles } from "./browser-account.ts";
 import { recordOidcEvent } from "./auth-events.ts";
 import { migrateSchema } from "./catalog-index.ts";
 import { isolateSetup } from "./isolate-setup.ts";
@@ -365,7 +365,7 @@ async function completeHandoff(
     return signInFailed(503, "membership_unrecorded", returnTo);
   }
   try {
-    await initializeSignInProfiles(
+    await upsertSignInProfiles(
       env,
       {
         user: {

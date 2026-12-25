@@ -1,6 +1,6 @@
 import { identityProvider } from "../identity-provider.ts";
 import { ACTOR_ID_LIMIT, type AgentId } from "../model/agent-id.ts";
-import type { ProfileValues, UserProfile } from "../model/profile-doc.ts";
+import type { ProfileValues, UserProfile } from "../model/profile-subject.ts";
 import { isMap } from "../model/view-record.ts";
 import { agentProfileSlug } from "../shared/agent-avatars.ts";
 import { HttpError, json, logFailure } from "./auth.ts";

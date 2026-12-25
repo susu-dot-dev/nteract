@@ -1,42 +1,47 @@
-import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
+import { createElement, useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 import { BehaviorSubject } from "rxjs";
-import { normalizeReadAgentId } from "../model/agent-id.ts";
-import { isAgentAuthor } from "../model/comment-actor.ts";
-import { agentPictureKey, agentProfileLabel, agentProfileSlug } from "../shared/agent-avatars.ts";
 import {
   EMPTY_SUBJECT_PROFILES,
   PROFILE_GRANT_BATCH,
   ProfileSyncClient,
-  actorPairKey,
-  compareActorRefs,
   type ProfileSyncClientOptions,
   type ProfileTargets,
 } from "./profile-sync-client.ts";
 import {
   readProfiles,
-  subjectAgentProfile,
   type OrganizationProfileRef,
   type SubjectProfile,
   type SubjectProfiles,
 } from "./response-values.ts";
+import {
+  actorPairKey,
+  agentSubjectDisplayName,
+  liveAccountMenu,
+  subjectDisplayName,
+  subjectPictureUrl,
+  subjectProfile,
+  subjectTargets,
+  type SubjectAuthor,
+} from "./subject-profile-display.ts";
 
 export {
   EMPTY_SUBJECT_PROFILES,
   ProfileSyncClient,
   actorPairKey,
+  agentSubjectDisplayName,
+  liveAccountMenu,
   readProfiles,
+  subjectDisplayName,
+  subjectPictureUrl,
+  subjectProfile,
+  subjectTargets,
   type ProfileSyncClientOptions,
+  type SubjectAuthor,
   type SubjectProfile,
   type SubjectProfiles,
 };
 export type SubjectUserProfile = SubjectProfile;
 export type SubjectAgentProfile = SubjectProfile;
-export type SubjectAuthor = {
-  principal?: string;
-  driver?: string;
-  actor?: { id?: unknown } | null;
-  agent?: { name?: unknown } | null;
-};
 
 export type UseSubjectProfilesOptions = Partial<
   Pick<
@@ -100,7 +105,11 @@ export function useSessionSubjectAuthors(session: ProfileSession | null): Subjec
   const snapshot = useCallback(() => sessionSubjectTargets(session), [session]);
   const targets = useSyncExternalStore(subscribe, snapshot, snapshot);
   return useMemo(() => {
-    const { principals, actors, agents = [] } = JSON.parse(targets) as {
+    const {
+      principals,
+      actors,
+      agents = [],
+    } = JSON.parse(targets) as {
       principals: string[];
       actors: Array<{ principal: string; actorId: string }>;
       agents?: Array<{ principal: string; agent: string }>;
@@ -119,83 +128,6 @@ export function useSessionSubjectAuthors(session: ProfileSession | null): Subjec
 
 export const SUBJECT_PROFILE_BATCH = PROFILE_GRANT_BATCH;
 
-export function subjectProfile(
-  profiles: SubjectProfiles | null | undefined,
-  principal: string | null | undefined,
-  actor?: unknown,
-): SubjectProfile | undefined {
-  if (!profiles || !principal) return undefined;
-  if (actor === undefined) return profiles.users[principal];
-  const id = normalizeReadAgentId(actor);
-  return subjectAgentProfile(profiles, principal, id);
-}
-
-export function subjectPictureUrl(
-  profiles: SubjectProfiles | null | undefined,
-  principal: string | null | undefined,
-  actor?: unknown,
-): string | null {
-  return subjectProfile(profiles, principal, actor)?.pictureUrl ?? null;
-}
-
-export function subjectDisplayName(
-  profiles: SubjectProfiles | null,
-  principal: string | null | undefined,
-  actor?: unknown,
-): string {
-  const person = principal ? profiles?.users[principal]?.displayName?.trim() : null;
-  if (actor === undefined) return person || "Collaborator";
-  const id = normalizeReadAgentId(actor);
-  const agent = subjectAgentProfile(profiles, principal, id)?.displayName?.trim();
-  return person ? `${agent || "Agent"} · ${person}` : agent || "Agent";
-}
-
-/** Display label for an agent (verified or unverified), never falling back to "Collaborator". */
-export function agentSubjectDisplayName(
-  profiles: SubjectProfiles | null,
-  principal: string | null | undefined,
-  actor?: unknown,
-): string {
-  return subjectDisplayName(profiles, principal, actor ?? null);
-}
-
-export function subjectTargets(authors: readonly (SubjectAuthor | null | undefined)[]) {
-  const principals = new Set<string>();
-  const actors = new Map<string, { principal: string; actorId: string }>();
-  const agents = new Map<string, { principal: string; agent: string }>();
-  for (const author of authors) {
-    if (!author?.principal) continue;
-    principals.add(author.principal);
-    const actorId = normalizeReadAgentId(author.actor?.id);
-    if (actorId) {
-      actors.set(actorPairKey(author.principal, actorId), {
-        principal: author.principal,
-        actorId,
-      });
-    } else if (!author.actor?.id && isAgentAuthor(author)) {
-      const label = agentProfileLabel({
-        agentName: author.agent?.name,
-        driver: author.driver,
-      });
-      const slug = agentProfileSlug(label);
-      const key = slug ? agentPictureKey(author.principal, slug) : null;
-      if (slug && key && !agents.has(key)) {
-        agents.set(key, { principal: author.principal, agent: slug });
-      }
-    }
-  }
-  const sortedAgents = [...agents.values()].sort(
-    (a, b) =>
-      (a.principal < b.principal ? -1 : a.principal > b.principal ? 1 : 0) ||
-      (a.agent < b.agent ? -1 : a.agent > b.agent ? 1 : 0),
-  );
-  return JSON.stringify({
-    principals: [...principals].sort(),
-    actors: [...actors.values()].sort(compareActorRefs),
-    ...(sortedAgents.length > 0 && { agents: sortedAgents }),
-  });
-}
-
 const EMPTY_TARGETS_LIST: ProfileTargets = Object.freeze({
   principals: Object.freeze([]),
   actors: Object.freeze([]),
@@ -203,7 +135,7 @@ const EMPTY_TARGETS_LIST: ProfileTargets = Object.freeze({
 
 /** StrictMode-safe React bridge over one `ProfileSyncClient` instance. */
 class PageProfilesBridge {
-  readonly #pageId: string;
+  #pageId: string | undefined;
   readonly #reader: string;
   readonly #options: UseSubjectProfilesOptions | undefined;
   readonly #value = new BehaviorSubject<SubjectProfiles | null>(null);
@@ -213,7 +145,7 @@ class PageProfilesBridge {
   #targetsKey = "";
   #organizations: readonly OrganizationProfileRef[] | undefined;
 
-  constructor(pageId: string, reader: string, options?: UseSubjectProfilesOptions) {
+  constructor(pageId: string | undefined, reader: string, options?: UseSubjectProfilesOptions) {
     this.#pageId = pageId;
     this.#reader = reader;
     this.#options = options;
@@ -229,7 +161,7 @@ class PageProfilesBridge {
 
   start(): () => void {
     const client = new ProfileSyncClient({
-      pageId: this.#pageId,
+      ...(this.#pageId && { pageId: this.#pageId }),
       readerPrincipal: this.#reader,
       ...this.#options,
       ...(this.#organizations && { organizations: this.#organizations }),
@@ -246,13 +178,22 @@ class PageProfilesBridge {
     ) {
       client.setTargets(this.#targets);
     }
+    client.start();
     return () => {
       this.#unsubscribeClient?.();
       this.#unsubscribeClient = null;
       if (this.#client === client) this.#client = null;
-      client.close();
+      client.stop();
       this.#value.next(null);
     };
+  }
+
+  setPage(pageId: string | undefined): void {
+    if (this.#pageId === pageId) return;
+    this.#pageId = pageId;
+    this.#targetsKey = "";
+    this.#targets = EMPTY_TARGETS_LIST;
+    this.#client?.setPage(pageId);
   }
 
   setTargets(targetsJson: string): void {
@@ -266,6 +207,39 @@ class PageProfilesBridge {
     this.#organizations = organizations;
     this.#client?.setOrganizations(organizations);
   }
+}
+
+/** Live synced self + organization profiles for non-Page routes (Home, Inbox, Projects). */
+export function useAccountProfiles(
+  reader: string | undefined,
+  organizations?: readonly OrganizationProfileRef[],
+  options?: UseSubjectProfilesOptions,
+): SubjectProfiles | null {
+  const fetchOpt = options?.fetch;
+  const createSocketOpt = options?.createSocket;
+  const storeOpt = options?.store;
+  const nowOpt = options?.now;
+  const bridge = useMemo(
+    () =>
+      reader
+        ? new PageProfilesBridge(undefined, reader, {
+            includeSelf: true,
+            ...(fetchOpt && { fetch: fetchOpt }),
+            ...(createSocketOpt && { createSocket: createSocketOpt }),
+            ...(storeOpt !== undefined && { store: storeOpt }),
+            ...(nowOpt && { now: nowOpt }),
+          })
+        : null,
+    [reader, fetchOpt, createSocketOpt, storeOpt, nowOpt],
+  );
+  useEffect(() => bridge?.setOrganizations(organizations), [bridge, organizations]);
+  useEffect(() => bridge?.start(), [bridge]);
+  const subscribe = useCallback(
+    (listener: () => void) => bridge?.subscribe(listener) ?? (() => {}),
+    [bridge],
+  );
+  const snapshot = useCallback(() => bridge?.snapshot() ?? null, [bridge]);
+  return useSyncExternalStore(subscribe, snapshot, snapshot);
 }
 
 /** The open Page and authenticated reader own every grant and synced profile. */
@@ -295,9 +269,9 @@ export function useSubjectProfiles(
         : null,
     [pageId, reader, fetchOpt, createSocketOpt, storeOpt, nowOpt, includeSelfOpt],
   );
-  useEffect(() => bridge?.start(), [bridge]);
   useEffect(() => bridge?.setTargets(targets), [bridge, targets]);
   useEffect(() => bridge?.setOrganizations(organizationsOpt), [bridge, organizationsOpt]);
+  useEffect(() => bridge?.start(), [bridge]);
   const subscribe = useCallback(
     (listener: () => void) => bridge?.subscribe(listener) ?? (() => {}),
     [bridge],
@@ -306,41 +280,81 @@ export function useSubjectProfiles(
   return useSyncExternalStore(subscribe, snapshot, snapshot);
 }
 
-/** Overlay live synced user and organization profiles onto the session's account menu snapshot. */
-export function liveAccountMenu(
-  account: import("./AccountMenu.tsx").MenuAccount | null,
-  profiles: SubjectProfiles | null,
-): import("./AccountMenu.tsx").MenuAccount | null {
-  if (!account || !profiles) return account;
-  let next = account;
-  const self = profiles.users[account.principal];
-  if (self) {
-    const displayName = self.displayName?.trim() || "Collaborator";
-    const picture = self.pictureUrl ?? undefined;
-    if (displayName !== next.displayName || picture !== next.picture)
-      next = { ...next, displayName, picture };
-  }
-  const orgs = profiles.organizations;
-  if (orgs && account.organizationRefs?.length) {
-    let synced = false;
-    const names = account.organizationRefs.flatMap((ref, i) => {
-      const live = orgs[ref.id];
-      if (!live) return account.organizations?.[i] ? [account.organizations[i]] : [];
-      synced = true;
-      const name = live.displayName?.trim();
-      return !live.removed && name ? [name] : [];
-    });
-    if (synced) next = { ...next, organizations: names.length ? names : undefined };
-  }
-  return next;
+/**
+ * Unified zero-WASM profile bridge for both Page routes and Home/Inbox/Shell
+ * routes. Keeps one reader-scoped `ProfileSyncClient` (and its shard WebSocket
+ * + IndexedDB store) alive across Home ↔ Page ↔ Page navigations while
+ * resetting Page-scoped grants cleanly on every `pageId` change.
+ */
+export function SubjectProfilesBridge({
+  pageId,
+  reader,
+  session,
+  threads,
+  extraAuthors,
+  organizations,
+  onProfiles,
+}: {
+  pageId?: string;
+  reader: string;
+  session: ProfileSession | null;
+  threads: readonly {
+    messages: readonly { deletedAt?: unknown; author?: SubjectAuthor | null }[];
+  }[];
+  extraAuthors?: readonly (SubjectAuthor | null | undefined)[];
+  organizations?: readonly OrganizationProfileRef[];
+  onProfiles: (
+    value: {
+      pageId: string | undefined;
+      reader: string;
+      session: ProfileSession | null;
+      profiles: SubjectProfiles;
+    } | null,
+  ) => void;
+}): null {
+  const sessionAuthors = useSessionSubjectAuthors(pageId ? session : null);
+  const targets = useMemo(
+    () =>
+      subjectTargets(
+        pageId
+          ? [
+              ...threads.flatMap((thread) =>
+                thread.messages
+                  .filter((message) => !message.deletedAt)
+                  .map((message) => message.author),
+              ),
+              ...sessionAuthors,
+              ...(extraAuthors ?? []),
+            ]
+          : [],
+      ),
+    [pageId, threads, sessionAuthors, extraAuthors],
+  );
+  const bridge = useMemo(
+    () => new PageProfilesBridge(undefined, reader, { includeSelf: true }),
+    [reader],
+  );
+  useEffect(() => bridge.setPage(pageId), [bridge, pageId]);
+  useEffect(() => bridge.setTargets(targets), [bridge, pageId, targets]);
+  useEffect(() => bridge.setOrganizations(organizations), [bridge, organizations]);
+  useEffect(() => bridge.start(), [bridge]);
+  const subscribe = useCallback((listener: () => void) => bridge.subscribe(listener), [bridge]);
+  const snapshot = useCallback(() => bridge.snapshot(), [bridge]);
+  const profiles = useSyncExternalStore(subscribe, snapshot, snapshot);
+  useEffect(() => {
+    onProfiles(profiles ? { pageId, reader, session: pageId ? session : null, profiles } : null);
+  }, [pageId, reader, session, profiles, onProfiles]);
+  useEffect(() => () => onProfiles(null), [onProfiles]);
+  return null;
 }
 
-/** Lazy-loaded bridge mounted from page-editor.ts so the home route never bundles profile loading. */
+/** Page profile bridge subscribing to Page authors, self, organizations, and optional panel authors (e.g. SourcesPanel). */
 export function PageSubjectProfiles({
   pageId,
   reader,
   session,
   threads,
+  extraAuthors,
   organizations,
   onProfiles,
 }: {
@@ -350,6 +364,7 @@ export function PageSubjectProfiles({
   threads: readonly {
     messages: readonly { deletedAt?: unknown; author?: SubjectAuthor | null }[];
   }[];
+  extraAuthors?: readonly (SubjectAuthor | null | undefined)[];
   organizations?: readonly OrganizationProfileRef[];
   onProfiles: (
     value: {
@@ -359,24 +374,27 @@ export function PageSubjectProfiles({
       profiles: SubjectProfiles;
     } | null,
   ) => void;
-}): null {
-  const sessionAuthors = useSessionSubjectAuthors(session);
-  const authors = useMemo(
-    () => [
-      ...threads.flatMap((thread) =>
-        thread.messages.filter((message) => !message.deletedAt).map((message) => message.author),
-      ),
-      ...sessionAuthors,
-    ],
-    [threads, sessionAuthors],
+}) {
+  const handleProfiles = useCallback(
+    (
+      value: {
+        pageId: string | undefined;
+        reader: string;
+        session: ProfileSession | null;
+        profiles: SubjectProfiles;
+      } | null,
+    ) => {
+      onProfiles(value && value.pageId ? { ...value, pageId: value.pageId } : null);
+    },
+    [onProfiles],
   );
-  const profiles = useSubjectProfiles(pageId, reader, authors, {
-    includeSelf: true,
+  return createElement(SubjectProfilesBridge, {
+    pageId,
+    reader,
+    session,
+    threads,
+    extraAuthors,
     organizations,
+    onProfiles: handleProfiles,
   });
-  useEffect(() => {
-    onProfiles(profiles ? { pageId, reader, session, profiles } : null);
-  }, [pageId, reader, session, profiles, onProfiles]);
-  useEffect(() => () => onProfiles(null), [onProfiles]);
-  return null;
 }

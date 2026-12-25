@@ -9,15 +9,16 @@ import {
   identityProvider,
   type IdentityProviderId,
 } from "../identity-provider.ts";
-import type {
-  OrganizationProfileKey,
-  ProfilePatch,
-  ProfileValues,
-  UserProfileKey,
-} from "../model/profile-doc.ts";
+import type { ProfileValues } from "../model/profile-subject.ts";
 import { authsuIssuer } from "./authsu-config.ts";
 import { recordOidcEvent } from "./auth-events.ts";
-import { initializeProfiles, profilesStub } from "./profiles-client.ts";
+import {
+  initializeProfiles,
+  profilesStub,
+  upsertProfiles,
+  type OrganizationProfileWriteInput,
+  type UserProfileWriteInput,
+} from "./profiles-client.ts";
 import { holdUntilSettled, type WaitUntilContext } from "./request-hold.ts";
 import { rememberedServerAppSession } from "./session-memo.ts";
 import { tryReadProfiles } from "./profile-display.ts";
@@ -59,10 +60,15 @@ function nonEmptyName(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+type ObservedPatch = {
+  displayName?: string;
+  pictureUrl?: string;
+};
+
 function observedProfilePatch(entry: {
   displayName?: string | null;
   pictureUrl?: unknown;
-}): ProfilePatch | null {
+}): ObservedPatch | null {
   const displayName = nonEmptyName(entry.displayName);
   const pictureUrl = httpsProfilePicture(entry.pictureUrl);
   if (!displayName && !pictureUrl) return null;
@@ -72,29 +78,20 @@ function observedProfilePatch(entry: {
   };
 }
 
-/**
- * One-shot initialization of the signed-in user and any observed organizations
- * from a verified browser sign-in or session renewal. Drops entries with no
- * usable display data, writes in one Profiles DO batch, and propagates storage
- * failures so sign-in does not issue a session without its persisted profile.
- */
-export async function initializeSignInProfiles(
-  env: PagesEnv,
-  observation: {
-    user?: ObservedUserProfile;
-    organizations?: readonly ObservedOrganizationProfile[];
-  },
-  _ctx?: WaitUntilContext | null,
-): Promise<number> {
-  if (!profilesStub(env)) return 0;
-
-  let user: (UserProfileKey & ProfilePatch) | undefined;
+function buildSignInBatch(observation: {
+  user?: ObservedUserProfile;
+  organizations?: readonly ObservedOrganizationProfile[];
+}): {
+  users?: UserProfileWriteInput[];
+  organizations?: OrganizationProfileWriteInput[];
+} | null {
+  let user: UserProfileWriteInput | undefined;
   if (observation.user?.principal) {
     const patch = observedProfilePatch(observation.user);
     if (patch) user = { principal: observation.user.principal, ...patch };
   }
 
-  const organizations: Array<OrganizationProfileKey & ProfilePatch> = [];
+  const organizations: OrganizationProfileWriteInput[] = [];
   for (const entry of observation.organizations ?? []) {
     if (!entry.provider || !entry.organizationId) continue;
     const patch = observedProfilePatch(entry);
@@ -106,29 +103,67 @@ export async function initializeSignInProfiles(
     });
   }
 
-  if (!user && organizations.length === 0) return 0;
-  const result = await initializeProfiles(env, {
+  if (!user && organizations.length === 0) return null;
+  return {
     ...(user && { users: [user] }),
     ...(organizations.length > 0 && { organizations }),
-  });
+  };
+}
+
+/**
+ * One-shot initialization of the signed-in user and any observed organizations
+ * (insert-if-absent, never overwriting existing rows or tombstones).
+ */
+export async function initializeSignInProfiles(
+  env: PagesEnv,
+  observation: {
+    user?: ObservedUserProfile;
+    organizations?: readonly ObservedOrganizationProfile[];
+  },
+  _ctx?: WaitUntilContext | null,
+): Promise<number> {
+  if (!profilesStub(env)) return 0;
+  const batch = buildSignInBatch(observation);
+  if (!batch) return 0;
+  const result = await initializeProfiles(env, batch);
   return result.users + result.organizations;
 }
 
-/** Initialize a generic OIDC browser user's profile; propagates storage failures. */
+/**
+ * Authoritative insert-or-update of the signed-in user and observed
+ * organizations for identity providers without an out-of-band push feed
+ * (Kilo, Tailscale, generic OIDC).
+ */
+export async function upsertSignInProfiles(
+  env: PagesEnv,
+  observation: {
+    user?: ObservedUserProfile;
+    organizations?: readonly ObservedOrganizationProfile[];
+  },
+  _ctx?: WaitUntilContext | null,
+): Promise<number> {
+  if (!profilesStub(env)) return 0;
+  const batch = buildSignInBatch(observation);
+  if (!batch) return 0;
+  const result = await upsertProfiles(env, batch);
+  return result.users + result.organizations;
+}
+
+/** Upsert a generic OIDC browser user's profile; propagates storage failures. */
 export async function initializeOidcUserProfile(
   env: PagesEnv,
   identity: AuthenticatedConnection,
   _ctx?: WaitUntilContext | null,
 ): Promise<boolean> {
   if (!identityProvider(env).serverOidcSignIn) return false;
-  const inserted = await initializeSignInProfiles(env, {
+  const written = await upsertSignInProfiles(env, {
     user: {
       principal: identity.principal,
       displayName: identity.metadata.displayName,
       pictureUrl: identity.metadata.avatarUrl,
     },
   });
-  return inserted > 0;
+  return written > 0;
 }
 
 /** Callback for the shared OIDC session flow; custom providers own their profile writes. */
@@ -179,7 +214,7 @@ export function browserSessionOptions(env: PagesEnv): {
     onAuthEvent: recordOidcEvent,
     retainAccountEmail: true,
     pictureOrigin: authsuIssuer(env) as string | null,
-    allowHttpsPicture: identityProvider(env).id === IDENTITY_PROVIDER.KILO,
+    allowHttpsPicture: identityProvider(env).id !== IDENTITY_PROVIDER.AUTHSU,
   };
 }
 
@@ -188,11 +223,19 @@ export function browserSessionOptions(env: PagesEnv): {
  * additionally admits the configured loopback issuer for images.
  */
 export function localPictureOrigin(env: PagesEnv): string | null {
-  return env.NOTEBOOK_CLOUD_LOCAL_OIDC === "true" &&
-    typeof env.PAGES_AUTHSU_URL === "string" &&
-    env.PAGES_AUTHSU_URL.startsWith("http://")
-    ? (authsuIssuer(env) as string | null)
-    : null;
+  if (env.NOTEBOOK_CLOUD_LOCAL_OIDC !== "true") return null;
+  if (typeof env.PAGES_AUTHSU_URL === "string" && env.PAGES_AUTHSU_URL.startsWith("http://")) {
+    return authsuIssuer(env) as string | null;
+  }
+  const oidcIssuer = env.NOTEBOOK_CLOUD_OIDC_ISSUER;
+  if (typeof oidcIssuer === "string" && oidcIssuer.startsWith("http://")) {
+    try {
+      return new URL(oidcIssuer).origin;
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 // Wrangler supplies a JSON binding, local .dev.vars supplies text.

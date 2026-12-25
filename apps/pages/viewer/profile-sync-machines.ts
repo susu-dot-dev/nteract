@@ -1,4 +1,4 @@
-// Pure state machines for the Automerge profile sync engine:
+// Pure state machines for the versioned-SQLite profile sync engine:
 // 1. Per-shard WebSocket connection lifecycle (`profileShardStep`).
 // 2. Per-Page capability grant lifecycle (`profileGrantStep`).
 

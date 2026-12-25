@@ -1,6 +1,5 @@
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
-import { SubjectProfileScope } from "./ProfilePicture.tsx";
-import { useSubjectProfiles } from "./comment-author-pictures.ts";
+import { SubjectProfileScope, SubjectProfilesContext } from "./ProfilePicture.tsx";
 import { sourceProfileAuthors } from "./source-profile-targets.ts";
 import { attribution } from "./comment-thread-display.ts";
 import { Observable, distinctUntilChanged, map } from "rxjs";
@@ -481,11 +480,20 @@ export function SourcesPanel({ session, selection, onClose, onReveal }: SourcesP
   const attached = source?.kind === "attachment";
   const unavailable = Boolean(source && source.availability !== "available");
   const scope = useContext(SubjectProfileScope);
-  const visibleAuthors =
-    source && !unavailable && !attached
-      ? sourceProfileAuthors(producer, history, tab === "history")
-      : [];
-  const profiles = useSubjectProfiles(scope?.pageId, scope?.reader, visibleAuthors);
+  const profiles = useContext(SubjectProfilesContext);
+  const visibleAuthors = useMemo(
+    () =>
+      source && !unavailable && !attached
+        ? sourceProfileAuthors(producer, history, tab === "history")
+        : [],
+    [source, unavailable, attached, producer, history, tab],
+  );
+  const registerExtra = scope?.setExtraAuthors;
+  useEffect(() => {
+    if (!registerExtra) return;
+    registerExtra(visibleAuthors);
+    return () => registerExtra([]);
+  }, [registerExtra, visibleAuthors]);
   const incomplete = value.unresolvedViews.length > 0 || value.unreadableBlocks > 0;
   const searchable = value.sources.length + Number(value.libraryPins.length > 0) > 1;
   const libraryPins = value.libraryPins.filter((pin) =>

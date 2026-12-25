@@ -217,8 +217,13 @@ const BODY_SEARCH_ENTRY_INPUT = /(?:^|\/)viewer\/body-search-chunk\.ts$/;
  * search, Inbox, NextWaiting, StarterCards, TrashView, AccountDialogs,
  * PagePicker, and off-happy-path StateScreens all load dynamically. Raise the
  * ceiling only in a change that says why.
+ * (+38 KB from 584_000 to 622_000 to include the zero-WASM versioned-SQLite
+ * profile sync client statically in the shell — enabling live AccountMenu/org
+ * updates, chunked subscribe/unsubscribe, rollback/epoch recovery, and a
+ * persistent reader-scoped WebSocket across Home/Inbox/Projects/Page navigation
+ * while staying under the 100-rule _headers limit.)
  */
-export const CRITICAL_PATH_CEILING = 584_000;
+export const CRITICAL_PATH_CEILING = 622_000;
 
 /**
  * The home route's critical path, checked: the files (app.js and its static

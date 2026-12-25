@@ -92,15 +92,27 @@ test("initialization accepts provider-supplied names without fallback heuristics
   }
 });
 
-test("a partial first profile is not filled from later observations", async (t) => {
+test("a partial first profile can be enriched and updated by later OIDC observations while tombstones stay immutable", async (t) => {
   const profiles = createProfilesFixture(t, { installWebSocket: false });
   const env = { PROFILES: profiles.namespace, NOTEBOOK_CLOUD_OIDC_ISSUER: "https://id.example" };
   assert.equal(await initializeOidcUserProfile(env, identity({ displayName: "First" })), true);
   assert.equal(
     await initializeOidcUserProfile(env, identity({ avatarUrl: "https://example.test/later.png" })),
-    false,
+    true,
   );
-  assert.equal((await getUserProfile(env, "user:example:person")).pictureUrl, null);
+  assert.deepEqual(await getUserProfile(env, "user:example:person"), {
+    principal: "user:example:person",
+    displayName: "First",
+    pictureUrl: "https://example.test/later.png",
+    removed: false,
+  });
+  assert.equal(await initializeOidcUserProfile(env, identity({ displayName: "Renamed" })), true);
+  assert.deepEqual(await getUserProfile(env, "user:example:person"), {
+    principal: "user:example:person",
+    displayName: "Renamed",
+    pictureUrl: "https://example.test/later.png",
+    removed: false,
+  });
 });
 
 test("custom providers and custom session providers do not record generic OIDC profile observations", async (t) => {

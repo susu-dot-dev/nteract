@@ -13,6 +13,7 @@ import {
   OAuthStoreError,
 } from "./oauth-store.ts";
 import { browserSessionStatus } from "./browser-account.ts";
+import { tryReadUserProfile } from "./profile-display.ts";
 import { authsuLegacyGrantsEnabled } from "./authsu-config.ts";
 import { AUTHSU_APP_SCOPES, authsuResource } from "./authsu-resource.ts";
 import { logAuthEvent } from "./auth-events.ts";
@@ -580,9 +581,12 @@ async function authorize(
     if (scopes.has(WRITE))
       permissions.push("Create Pages, edit or comment where allowed, and delete Pages you own.");
     permissions.push("Stay connected for up to 30 days. Disconnect anytime from Connected agents.");
+    const liveProfile = await tryReadUserProfile(env, current.session.principal);
+    const consentDisplayName =
+      liveProfile?.displayName?.trim() || current.session.displayName || "your Pages account";
     return html(
       `Connect ${resolvedAuth.client.name} to Pages`,
-      `${consentParties(resolvedAuth.client, resolvedAuth.request.redirectUri, origin)}<p>Signed in as <strong>${escape(current.session.displayName || "your Pages account")}</strong>.</p><ul>${permissions.map((permission) => `<li>${escape(permission)}</li>`).join("")}</ul><form method="post" action="/oauth/authorize"><input type="hidden" name="consent_id" value="${escape(consent.consentId)}"><input type="hidden" name="csrf_token" value="${escape(consent.csrfToken)}"><button class="primary setup-action" name="decision" value="approve" type="submit">Allow access</button> <button name="decision" value="cancel" type="submit">Cancel</button></form>`,
+      `${consentParties(resolvedAuth.client, resolvedAuth.request.redirectUri, origin)}<p>Signed in as <strong>${escape(consentDisplayName)}</strong>.</p><ul>${permissions.map((permission) => `<li>${escape(permission)}</li>`).join("")}</ul><form method="post" action="/oauth/authorize"><input type="hidden" name="consent_id" value="${escape(consent.consentId)}"><input type="hidden" name="csrf_token" value="${escape(consent.csrfToken)}"><button class="primary setup-action" name="decision" value="approve" type="submit">Allow access</button> <button name="decision" value="cancel" type="submit">Cancel</button></form>`,
     );
   }
   const params = await form(request);

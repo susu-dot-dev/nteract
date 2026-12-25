@@ -1,20 +1,54 @@
 import { LocalStore, clearStorePrefix } from "./local-store.ts";
 
 export const PROFILE_LOCAL_CACHE_DATABASE = "pages-profile-cache";
-export const PROFILE_LOCAL_CACHE_PREFIX = "profiles-am/v1/";
+export const PROFILE_LOCAL_CACHE_PREFIX = "profiles-v1/";
 export const PROFILE_LOCAL_CLEAR_DEADLINE_MS = 1_000;
 
 const READER_HASH_CACHE_MAX = 64;
 const readerHashCache = new Map<string, string>();
 const encoder = new TextEncoder();
 
+const CLEAR_BROADCAST_CHANNEL = "pages-profile-cache-clear";
 // Epoch fence so an in-flight IndexedDB cache merge started before sign-out or
-// account switch cannot resurrect deleted bytes after `clearProfileLocalCache`.
+// account switch cannot resurrect deleted bytes after `clearProfileLocalCache`,
+// including across same-origin browser tabs via BroadcastChannel.
 let clearEpoch = 0;
 let globalClearedEpoch = 0;
 const readerClearedEpoch = new Map<string, number>();
 let globalClearInFlight: Promise<boolean> | null = null;
 const readerClearInFlight = new Map<string, Promise<boolean>>();
+let clearChannel: BroadcastChannel | null = null;
+
+function markCleared(readerPrincipal: string | null): void {
+  const nextEpoch = ++clearEpoch;
+  if (readerPrincipal) {
+    readerClearedEpoch.set(readerPrincipal, nextEpoch);
+  } else {
+    globalClearedEpoch = nextEpoch;
+    readerClearedEpoch.clear();
+  }
+}
+
+function getClearChannel(): BroadcastChannel | null {
+  if (clearChannel) return clearChannel;
+  if (typeof window === "undefined" || typeof BroadcastChannel !== "function") return null;
+  try {
+    clearChannel = new BroadcastChannel(CLEAR_BROADCAST_CHANNEL);
+    // In Node/JSDOM test realms, BroadcastChannel keeps the event loop ref'd unless unref'd.
+    (clearChannel as unknown as { unref?: () => void }).unref?.();
+    clearChannel.onmessage = (event: MessageEvent) => {
+      const data = event.data as { readerPrincipal?: unknown } | null | undefined;
+      const reader =
+        typeof data?.readerPrincipal === "string" && data.readerPrincipal.length > 0
+          ? data.readerPrincipal
+          : null;
+      markCleared(reader);
+    };
+  } catch {
+    clearChannel = null;
+  }
+  return clearChannel;
+}
 
 function toHex(bytes: Uint8Array): string {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -44,6 +78,7 @@ export async function profileReaderCachePrefix(readerPrincipal: string): Promise
 }
 
 export function captureProfileCacheWriteEpoch(): number {
+  getClearChannel();
   return clearEpoch;
 }
 
@@ -64,10 +99,10 @@ export async function awaitPendingProfileCacheClear(readerPrincipal: string): Pr
 }
 
 /**
- * Clear cached Automerge profile docs on sign-out or account switch without
- * bundling WASM on the home route. Pass `readerPrincipal` to wipe only one
- * account's namespace during an account switch without affecting the incoming
- * account.
+ * Clear cached versioned JSON profile records on sign-out or account switch
+ * without bundling WASM on the home route. Pass `readerPrincipal` to wipe only
+ * one account's namespace during an account switch without affecting the
+ * incoming account.
  */
 export function clearProfileLocalCache(
   options: {
@@ -80,12 +115,11 @@ export function clearProfileLocalCache(
     typeof options.readerPrincipal === "string" && options.readerPrincipal.length > 0
       ? options.readerPrincipal
       : null;
-  const nextEpoch = ++clearEpoch;
-  if (readerPrincipal) {
-    readerClearedEpoch.set(readerPrincipal, nextEpoch);
-  } else {
-    globalClearedEpoch = nextEpoch;
-    readerClearedEpoch.clear();
+  markCleared(readerPrincipal);
+  try {
+    getClearChannel()?.postMessage({ readerPrincipal });
+  } catch {
+    /* ignore */
   }
 
   const owned = options.store

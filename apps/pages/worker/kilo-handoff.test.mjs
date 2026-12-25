@@ -17,7 +17,7 @@ import { handleKiloSignIn, kiloSessionProvider } from "./kilo-handoff.ts";
 import {
   getOrganizationProfiles,
   getUserProfile,
-  PROFILES_INITIALIZE_PATH,
+  PROFILES_UPSERT_PATH,
 } from "./profiles-client.ts";
 import {
   createProfilesFixture,
@@ -310,7 +310,7 @@ test("Kilo sign-in initializes profiles once and preserves existing rows", async
   });
   assert.equal(
     profiles.storage.rows(
-      "SELECT provider FROM organizations_current WHERE organization_id = ?",
+      "SELECT provider FROM organizations WHERE organization_id = ?",
       "org-one",
     )[0].provider,
     IDENTITY_PROVIDER.KILO,
@@ -371,19 +371,16 @@ test("Kilo sign-in initializes profiles once and preserves existing rows", async
   );
   await signInWith({ id: "email-name", name: "private@example.test" });
   await signInWith({ id: "email-name", name: "Changed", imageUrl: picture });
-  assert.equal(
-    (await getUserProfile(env, "user:kilo-custom:email-name")).displayName,
-    "private@example.test",
-  );
-  assert.equal((await getUserProfile(env, "user:kilo-custom:email-name")).pictureUrl, null);
+  assert.equal((await getUserProfile(env, "user:kilo-custom:email-name")).displayName, "Changed");
+  assert.equal((await getUserProfile(env, "user:kilo-custom:email-name")).pictureUrl, picture);
 });
 
-test("Kilo sign-in initializes user and multiple organizations in one Profiles batch", async (t) => {
+test("Kilo sign-in upserts user and multiple organizations in one Profiles batch", async (t) => {
   const { env, kilo, profiles } = await fixture(t);
   const batches = [];
   const fetchProfiles = profiles.profiles.fetch.bind(profiles.profiles);
   t.mock.method(profiles.profiles, "fetch", async (request) => {
-    if (new URL(request.url).pathname === PROFILES_INITIALIZE_PATH) {
+    if (new URL(request.url).pathname === PROFILES_UPSERT_PATH) {
       const body = await request.clone().json();
       batches.push({
         users: body.users?.length ?? 0,
@@ -416,7 +413,7 @@ test("a Kilo profile write failure aborts browser sign-in with 503 and creates n
   const { env, kilo, profiles } = await fixture(t);
   const fetchProfiles = profiles.profiles.fetch.bind(profiles.profiles);
   t.mock.method(profiles.profiles, "fetch", (request) => {
-    if (new URL(request.url).pathname === PROFILES_INITIALIZE_PATH)
+    if (new URL(request.url).pathname === PROFILES_UPSERT_PATH)
       throw new Error("private profile failure");
     return fetchProfiles(request);
   });

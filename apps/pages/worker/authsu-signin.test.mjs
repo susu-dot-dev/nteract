@@ -43,7 +43,7 @@ import {
 } from "./profiles-fixture.mjs";
 import { IDENTITY_PROVIDER } from "../identity-provider.ts";
 import { formatAgentId } from "../model/agent-id.ts";
-import { agentProfileTreeId, userProfileTreeId } from "../model/profile-doc.ts";
+import { agentProfileKey, userProfileKey } from "../model/profile-subject.ts";
 import { DEFAULT_PROFILE_SHARD, verifyProfileGrant } from "./profile-grants.ts";
 import {
   AUTHSU_GRANT_CREDENTIAL,
@@ -1843,12 +1843,12 @@ test("authsu comments use verified authors and Page-scoped profiles", async (t) 
     ],
   });
   assert.equal(scoped.status, 200);
-  const ownerDocId = await userProfileTreeId(who);
-  const agentDocId = await agentProfileTreeId(agentId);
+  const ownerKey = await userProfileKey(who);
+  const agentKey = await agentProfileKey(agentId);
   assert.equal(scoped.data.shard, DEFAULT_PROFILE_SHARD);
-  assert.equal(scoped.data.docs.users[who], ownerDocId);
-  assert.equal(scoped.data.docs.users[principalFor(second)], undefined);
-  assert.equal(scoped.data.docs.agents[`${who}\0${agentId}`], agentDocId);
+  assert.equal(scoped.data.keys.users[who], ownerKey);
+  assert.equal(scoped.data.keys.users[principalFor(second)], undefined);
+  assert.equal(scoped.data.keys.agentPairs[JSON.stringify([who, agentId])], agentKey);
   assert.equal(scoped.data.readerPrincipal, principalFor(second));
   assert.deepEqual(scoped.data.admittedActors, [{ principal: who, actorId: agentId }]);
   assert.equal(typeof scoped.data.grant, "string");
@@ -1861,7 +1861,7 @@ test("authsu comments use verified authors and Page-scoped profiles", async (t) 
     DEFAULT_PROFILE_SHARD,
   );
   assert.ok(verified);
-  assert.deepEqual(verified.docs, [ownerDocId, agentDocId].sort());
+  assert.deepEqual(verified.docs, [ownerKey, agentKey].sort());
   const forged = await profileGrants(reader, {
     principals: [],
     actors: [{ principal: principalFor(second), actorId: agentId }],
@@ -1870,7 +1870,7 @@ test("authsu comments use verified authors and Page-scoped profiles", async (t) 
     shard: DEFAULT_PROFILE_SHARD,
     grant: null,
     exp: null,
-    docs: { users: {}, agents: {} },
+    keys: { users: {}, agentPairs: {} },
     readerPrincipal: principalFor(second),
     admittedActors: [],
     notAdmitted: {
@@ -1946,12 +1946,12 @@ test("profile grants gateway fences the reader and returns only requested admitt
   };
 
   const expectedUserDocs = {
-    missing: await userProfileTreeId("missing"),
-    [principal]: await userProfileTreeId(principal),
+    missing: await userProfileKey("missing"),
+    [principal]: await userProfileKey(principal),
   };
   const expectedAgentDocs = {
-    [`${principal}\0${actorId}`]: await agentProfileTreeId(actorId),
-    [`${principal}\0${missingActorId}`]: await agentProfileTreeId(missingActorId),
+    [JSON.stringify([principal, actorId])]: await agentProfileKey(actorId),
+    [JSON.stringify([principal, missingActorId])]: await agentProfileKey(missingActorId),
   };
   const expectedDocIds = [
     ...new Set([...Object.values(expectedUserDocs), ...Object.values(expectedAgentDocs)]),
@@ -1966,9 +1966,9 @@ test("profile grants gateway fences the reader and returns only requested admitt
     { principal, actorId },
     { principal, actorId: missingActorId },
   ]);
-  assert.deepEqual(first.data.docs, { users: expectedUserDocs, agents: expectedAgentDocs });
-  assert.equal(first.data.docs.users.unrequested, undefined);
-  assert.equal(first.data.docs.users["not-admitted"], undefined);
+  assert.deepEqual(first.data.keys, { users: expectedUserDocs, agentPairs: expectedAgentDocs });
+  assert.equal(first.data.keys.users.unrequested, undefined);
+  assert.equal(first.data.keys.users["not-admitted"], undefined);
   assert.deepEqual(first.data.notAdmitted, {
     principals: ["not-admitted"],
     actors: [
@@ -2014,7 +2014,7 @@ test("profile grants gateway fences the reader and returns only requested admitt
   });
   assert.equal(mismatched.status, 200);
   assert.deepEqual(mismatched.data.admittedActors, []);
-  assert.deepEqual(mismatched.data.docs.agents, {});
+  assert.deepEqual(mismatched.data.keys.agentPairs, {});
   assert.deepEqual(mismatched.data.notAdmitted.actors, [{ principal, actorId }]);
   // Restore ownership for the remaining assertions below.
   await seedVerifiedAgentProfile(f.profiles, {
@@ -2027,7 +2027,7 @@ test("profile grants gateway fences the reader and returns only requested admitt
     principals: [...request.principals].reverse(),
     actors: [...request.actors].reverse(),
   });
-  assert.deepEqual(reordered.data.docs, first.data.docs);
+  assert.deepEqual(reordered.data.keys, first.data.keys);
   assert.deepEqual(reordered.data.admittedActors, first.data.admittedActors);
   assert.deepEqual(reordered.data.notAdmitted, first.data.notAdmitted);
 
@@ -2098,7 +2098,7 @@ test("profile grants gateway distinguishes missing PROFILES binding and empty ad
     shard: DEFAULT_PROFILE_SHARD,
     grant: null,
     exp: null,
-    docs: { users: {}, agents: {} },
+    keys: { users: {}, agentPairs: {} },
     readerPrincipal: principal,
     admittedActors: [],
     notAdmitted: { principals: [principal], actors: [] },
@@ -2109,7 +2109,7 @@ test("profile grants gateway distinguishes missing PROFILES binding and empty ad
     shard: DEFAULT_PROFILE_SHARD,
     grant: null,
     exp: null,
-    docs: { users: {}, agents: {} },
+    keys: { users: {}, agentPairs: {} },
     readerPrincipal: principal,
     admittedActors: [],
     notAdmitted: { principals: [], actors: [] },

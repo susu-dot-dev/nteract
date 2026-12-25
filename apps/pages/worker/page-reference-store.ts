@@ -1,14 +1,16 @@
-import * as A from "@automerge/automerge";
 import { normalizeReadAgentId, type AgentId } from "../model/agent-id.ts";
-import { concat, DocStore, type ByteStore, type DocStoreOptions } from "../sync/doc-store.ts";
-import { PlainByteStore, clearPrefixes, type PagesDurableObjectStorage } from "./plain-sync.ts";
+import { clearPrefixes, type PagesDurableObjectStorage } from "./plain-sync.ts";
 import { actorPairKey } from "./profile-display.ts";
+import { STORAGE_KEYS_PER_CALL } from "./storage-guard.ts";
 
 // Normative Page-host-local references, not a synced Page family document.
-// The caller supplies validated, canonical person identities and verified
-// agent associations. This store neither stores names nor grants authority.
-const PREFIX = "page-references/";
-const DOCUMENT = "references";
+// Stored directly as plain KV keys (`page-ref/p/<principal>` and
+// `page-ref/a/["<principal>","<agentId>"]`) inside the Page DO with an in-memory
+// cache — zero Automerge WASM and zero compaction overhead.
+const PREFIX = "page-ref/";
+const PERSON_PREFIX = `${PREFIX}p/`;
+const AGENT_PREFIX = `${PREFIX}a/`;
+const LIST_LIMIT = 256;
 
 export type PageReferencePair = { principal: string; agentId: string };
 export type PageReferences = {
@@ -20,15 +22,11 @@ export type PageReferenceIntersection = {
   agents: { principal: string; agentId: AgentId }[];
 };
 
-type ReferenceDoc = {
-  people: Record<string, boolean>;
-  agents: Record<string, Record<string, boolean>>;
-};
 type Lifecycle = "open" | "closing" | "closed" | "purging" | "purge-failed" | "purged";
 
-const personKey = (principal: string) => `p${principal}`;
-const agentKey = (agentId: string) => `a${agentId}`;
-const has = (map: object, key: string) => Object.prototype.hasOwnProperty.call(map, key);
+const personStorageKey = (principal: string) => `${PERSON_PREFIX}${principal}`;
+const agentStorageKey = (principal: string, agentId: AgentId) =>
+  `${AGENT_PREFIX}${actorPairKey(principal, agentId)}`;
 
 function normalize(input: PageReferences, includeAgentPeople = false): PageReferenceIntersection {
   const people = new Set<string>();
@@ -52,26 +50,15 @@ function normalize(input: PageReferences, includeAgentPeople = false): PageRefer
 /** One instance per Page host. Pass the host's guarded storage, never raw storage. */
 export class PageReferenceStore {
   #storage: PagesDurableObjectStorage;
-  #bytes: ByteStore;
-  #options: DocStoreOptions;
-  #store: DocStore;
-  #doc: A.Doc<ReferenceDoc> | null = null;
+  #people: Set<string> = new Set();
+  #agents: Set<string> = new Set();
+  #loaded = false;
   #tail: Promise<void> = Promise.resolve();
   #state: Lifecycle = "open";
   #purge: Promise<void> | null = null;
 
-  constructor(storage: PagesDurableObjectStorage, options: DocStoreOptions = {}) {
+  constructor(storage: PagesDurableObjectStorage) {
     this.#storage = storage;
-    const plain = new PlainByteStore(storage);
-    this.#bytes = {
-      load: (key) => plain.load(PREFIX + key),
-      saveMany: (entries) => plain.saveMany(entries.map(([key, value]) => [PREFIX + key, value])),
-      remove: (key) => plain.remove(PREFIX + key),
-      list: async (prefix) =>
-        (await plain.list(PREFIX + prefix)).map((key) => key.slice(PREFIX.length)),
-    };
-    this.#options = options;
-    this.#store = new DocStore(this.#bytes, options);
   }
 
   #enqueue<T>(work: () => Promise<T>): Promise<T> {
@@ -94,37 +81,39 @@ export class PageReferenceStore {
   }
 
   #forget() {
-    if (this.#doc) A.free(this.#doc);
-    this.#doc = null;
-    this.#store = new DocStore(this.#bytes, this.#options);
+    this.#people.clear();
+    this.#agents.clear();
+    this.#loaded = false;
   }
 
-  async #load(): Promise<A.Doc<ReferenceDoc>> {
-    if (this.#doc) return this.#doc;
-    const stored = await this.#store.read(DOCUMENT);
-    if (stored && stored.manifest.format !== "automerge")
-      throw new Error("Invalid reference document format");
-    const doc = stored
-      ? A.load<ReferenceDoc>(
-          concat([stored.snapshot, ...stored.chunks].filter((v): v is Uint8Array => v !== null)),
-        )
-      : A.from<ReferenceDoc>({ people: {}, agents: {} });
-    try {
-      if (
-        !doc.people ||
-        typeof doc.people !== "object" ||
-        !doc.agents ||
-        typeof doc.agents !== "object"
-      )
-        throw new Error("Invalid reference document");
-      // A rejected put may have published a manifest without its barrier.
-      await this.#barrier();
-      this.#doc = doc;
-      return doc;
-    } catch (error) {
-      A.free(doc);
-      throw error;
+  async #load(): Promise<void> {
+    if (this.#loaded) return;
+    const people = new Set<string>();
+    const agents = new Set<string>();
+    let startAfter: string | undefined;
+    for (;;) {
+      const page = await this.#storage.list({
+        prefix: PREFIX,
+        limit: LIST_LIMIT,
+        ...(startAfter !== undefined && { startAfter }),
+      });
+      let lastKey: string | undefined;
+      for (const key of page.keys()) {
+        lastKey = key;
+        if (key.startsWith(PERSON_PREFIX)) {
+          people.add(key.slice(PERSON_PREFIX.length));
+        } else if (key.startsWith(AGENT_PREFIX)) {
+          agents.add(key.slice(AGENT_PREFIX.length));
+        }
+      }
+      if (page.size < LIST_LIMIT || lastKey === undefined) break;
+      startAfter = lastKey;
     }
+    // Cross a durability barrier on cold load so we never trust uncommitted writes.
+    await this.#barrier();
+    this.#people = people;
+    this.#agents = agents;
+    this.#loaded = true;
   }
 
   /**
@@ -138,39 +127,28 @@ export class PageReferenceStore {
     if (!refs.people.length && !refs.agents.length) return Promise.resolve();
     return this.#enqueue(async () => {
       try {
-        const base = await this.#load();
-        const missingPeople = refs.people.filter(
-          (principal) => !has(base.people, personKey(principal)),
+        await this.#load();
+        const missingPeople = refs.people.filter((principal) => !this.#people.has(principal));
+        const missingAgents = refs.agents.filter(
+          ({ principal, agentId }) => !this.#agents.has(actorPairKey(principal, agentId)),
         );
-        const missingAgents = refs.agents.filter(({ principal, agentId }) => {
-          const pairs = base.agents[personKey(principal)];
-          return !pairs || !has(pairs, agentKey(agentId));
-        });
-        if (missingPeople.length || missingAgents.length) {
-          const clone = A.clone(base);
-          let next = clone;
-          let adopted = false;
-          try {
-            next = A.change(clone, (doc) => {
-              for (const principal of missingPeople) doc.people[personKey(principal)] = true;
-              for (const { principal, agentId } of missingAgents) {
-                const key = personKey(principal);
-                if (!doc.agents[key]) doc.agents[key] = {};
-                doc.agents[key]![agentKey(agentId)] = true;
-              }
-            });
-            const stored = await this.#store.open(DOCUMENT);
-            const bytes = stored ? concat(A.getChanges(base, next)) : A.save(next);
-            await this.#store.append(DOCUMENT, bytes, A.getHeads(next));
-            if (this.#store.wantsCompaction(DOCUMENT))
-              await this.#store.compact(DOCUMENT, A.save(next), A.getHeads(next));
-            await this.#barrier();
-            this.#doc = next;
-            adopted = true;
-            A.free(base);
-          } finally {
-            if (!adopted) A.free(next);
-          }
+        if (!missingPeople.length && !missingAgents.length) return;
+
+        const entries: Array<[string, number]> = [
+          ...missingPeople.map((principal): [string, number] => [personStorageKey(principal), 1]),
+          ...missingAgents.map(({ principal, agentId }): [string, number] => [
+            agentStorageKey(principal, agentId),
+            1,
+          ]),
+        ];
+        for (let i = 0; i < entries.length; i += STORAGE_KEYS_PER_CALL) {
+          const batch = Object.fromEntries(entries.slice(i, i + STORAGE_KEYS_PER_CALL));
+          await this.#storage.put(batch);
+        }
+        await this.#barrier();
+        for (const principal of missingPeople) this.#people.add(principal);
+        for (const { principal, agentId } of missingAgents) {
+          this.#agents.add(actorPairKey(principal, agentId));
         }
       } catch (error) {
         this.#forget();
@@ -187,13 +165,12 @@ export class PageReferenceStore {
       return Promise.resolve({ people: [], agents: [] });
     return this.#enqueue(async () => {
       try {
-        const doc = await this.#load();
+        await this.#load();
         return {
-          people: refs.people.filter((principal) => has(doc.people, personKey(principal))),
-          agents: refs.agents.filter(({ principal, agentId }) => {
-            const pairs = doc.agents[personKey(principal)];
-            return !!pairs && has(pairs, agentKey(agentId));
-          }),
+          people: refs.people.filter((principal) => this.#people.has(principal)),
+          agents: refs.agents.filter(({ principal, agentId }) =>
+            this.#agents.has(actorPairKey(principal, agentId)),
+          ),
         };
       } catch (error) {
         this.#forget();
@@ -223,11 +200,7 @@ export class PageReferenceStore {
     this.#state = "purging";
     this.#purge = this.#enqueue(async () => {
       try {
-        // Make the document unreachable before deleting objects it may name.
-        await this.#bytes.remove(`sync/${DOCUMENT}/m`);
-        await this.#bytes.remove(`sync/${DOCUMENT}/m2`);
-        await this.#barrier();
-        await clearPrefixes(this.#storage, [`plain/${PREFIX}`]);
+        await clearPrefixes(this.#storage, [PREFIX]);
         await this.#barrier();
         this.#forget();
         this.#state = "purged";

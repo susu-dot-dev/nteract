@@ -12,7 +12,7 @@ import {
   agentSubjectDisplayName,
   subjectDisplayName,
   type SubjectProfiles,
-} from "./comment-author-pictures.ts";
+} from "./subject-profile-display.ts";
 
 export type WGDoc = import("wordgard/doc").Plot.Doc;
 export type ChangeSet = import("wordgard/doc").ChangeSet;

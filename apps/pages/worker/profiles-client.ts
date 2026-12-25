@@ -1,58 +1,70 @@
 /**
- * Typed internal RPC client for the `Profiles` Durable Object (`env.PROFILES`).
+ * Typed client for the `Profiles` Durable Object (`env.PROFILES`).
  *
- * Sharding seam: every caller routes through `profileShardFor()`, which
- * currently returns `DEFAULT_PROFILE_SHARD` ("default"). Splitting profiles
- * across multiple shards later only changes the routing function and grant
- * shard assignment.
+ * Wraps the DO's internal HTTP endpoints:
+ * - `POST /internal/profiles/read` — batched SQLite reads for HTTP/MCP callers
+ * - `POST /internal/profiles/initialize` — one-shot insert-if-absent seeding
+ * - `POST /internal/profiles/upsert` — authoritative insert/update for providers without push feeds
+ * - `POST /internal/profiles/refresh-authsu` — authoritative Authsu queue refresh
+ * - `GET  /internal/profiles/sync` — Hibernatable WebSocket upgrade (in-band JSON protocol)
+ *
+ * Reads return empty Maps and `initializeProfiles`/`upsertProfiles` return zero
+ * counts when `env.PROFILES` is unbound so tests without a `Profiles` DO keep
+ * working without special-casing. `refreshAuthsuSubject` and `openProfilesSync`
+ * fail loudly when `env.PROFILES` is unbound.
  */
-import { isIdentityProviderId, type IdentityProviderId } from "../identity-provider-id.ts";
+import type { IdentityProviderId } from "../identity-provider-id.ts";
 import { isAgentId, type AgentId } from "../model/agent-id.ts";
 import {
-  orgProfileTreeId,
-  userProfileTreeId,
-  type OrganizationProfile,
-  type ProfileInitBatch,
-  type UserProfile,
-  type VerifiedAgentProfile,
-} from "../model/profile-doc.ts";
+  orgProfileKey,
+  userProfileKey,
+  type OrganizationProfile as BaseOrganizationProfile,
+  type UserProfile as BaseUserProfile,
+  type VerifiedAgentProfile as BaseVerifiedAgentProfile,
+} from "../model/profile-subject.ts";
 import type { AuthsuSyncSubject } from "./authsu-sync-source.ts";
 import { DEFAULT_PROFILE_SHARD } from "./profile-grants.ts";
 
-export { DEFAULT_PROFILE_SHARD } from "./profile-grants.ts";
+type PagesDurableObjectNamespace = import("../types/pages.d.ts").PagesDurableObjectNamespace;
+type PagesDurableObjectStub = import("../types/pages.d.ts").PagesDurableObjectStub;
+type PagesSessionCheck = import("../types/pages.d.ts").PagesSessionCheck;
 
-export type PagesDurableObjectNamespace = import("../types/pages.d.ts").PagesDurableObjectNamespace;
-export type PagesDurableObjectStub = import("../types/pages.d.ts").PagesDurableObjectStub;
-export type PagesSessionCheck = import("../types/pages.d.ts").PagesSessionCheck;
-export type NamedDurableObjectNamespace = import("./project-access.ts").NamedDurableObjectNamespace;
-
-export type ProfilesNamespace = NamedDurableObjectNamespace | PagesDurableObjectNamespace;
 export type ProfilesEnv = {
-  PROFILES?: ProfilesNamespace;
+  PROFILES?: PagesDurableObjectNamespace;
 };
 
+export const PROFILES_INTERNAL_ORIGIN = "https://profiles.internal";
 export const PROFILES_READ_PATH = "/internal/profiles/read";
 export const PROFILES_INITIALIZE_PATH = "/internal/profiles/initialize";
+export const PROFILES_UPSERT_PATH = "/internal/profiles/upsert";
 export const PROFILES_REFRESH_AUTHSU_PATH = "/internal/profiles/refresh-authsu";
 export const PROFILES_SYNC_PATH = "/internal/profiles/sync";
-export const PROFILES_GRANTS_PATH = "/internal/profiles/grants";
-
-/** Internal header carrying forwarded browser identity onto `GET /internal/profiles/sync`. */
 export const PROFILES_IDENTITY_HEADER = "x-pages-profiles-identity";
-/** Internal header echoed on WebSocket upgrade responses with the socket's assigned `senderId`. */
-export const PROFILES_SENDER_HEADER = "x-pages-profiles-sender";
 
-const PROFILES_INTERNAL_ORIGIN = "https://profiles.internal";
+export type UserProfile = BaseUserProfile & {
+  principal: string;
+  version?: number;
+};
 
-/** Single-provider or multi-provider organization lookup query. */
-export type OrganizationProfileQuery =
+export type VerifiedAgentProfile = BaseVerifiedAgentProfile & {
+  agentId: AgentId;
+  version?: number;
+};
+
+export type OrganizationProfile = BaseOrganizationProfile & {
+  provider: IdentityProviderId;
+  organizationId: string;
+  version?: number;
+};
+
+export type OrganizationQuery =
   | { provider: IdentityProviderId; ids: readonly string[] }
-  | readonly { provider: IdentityProviderId; organizationId: string }[];
+  | readonly { provider: IdentityProviderId; id: string }[];
 
 export type ProfileReadQuery = {
   principals?: readonly string[];
   agentIds?: readonly string[];
-  organizations?: OrganizationProfileQuery;
+  organizations?: OrganizationQuery;
 };
 
 export type ProfileReadResult = {
@@ -61,48 +73,77 @@ export type ProfileReadResult = {
   organizations: Map<string, OrganizationProfile>;
 };
 
-export type ProfileInitResult = {
+export type UserProfileWriteInput = {
+  principal: string;
+  displayName?: string | null;
+  pictureUrl?: string | null;
+  removed?: boolean;
+};
+
+export type VerifiedAgentProfileWriteInput = {
+  agentId: string;
+  ownerPrincipal?: string | null;
+  displayName?: string | null;
+  pictureUrl?: string | null;
+  removed?: boolean;
+};
+
+export type OrganizationProfileWriteInput = {
+  provider: IdentityProviderId;
+  organizationId: string;
+  displayName?: string | null;
+  pictureUrl?: string | null;
+  removed?: boolean;
+};
+
+export type ProfileWriteBatch = {
+  users?: readonly UserProfileWriteInput[];
+  agents?: readonly VerifiedAgentProfileWriteInput[];
+  organizations?: readonly OrganizationProfileWriteInput[];
+};
+
+export type ProfileWriteResult = {
   users: number;
   agents: number;
   organizations: number;
 };
 
+// Backwards-compatible type aliases for callers using initialize semantics.
+export type UserProfileInitInput = UserProfileWriteInput;
+export type VerifiedAgentProfileInitInput = VerifiedAgentProfileWriteInput;
+export type OrganizationProfileInitInput = OrganizationProfileWriteInput;
+export type ProfileInitBatch = ProfileWriteBatch;
+export type ProfileInitResult = ProfileWriteResult;
+
 export type RefreshAuthsuResult = {
   changed: boolean;
-  docId: string;
+  removed: boolean;
+  version?: number;
 };
 
 export type ProfilesOrgRef = {
   provider: IdentityProviderId;
   id: string;
+  /** Membership lease expiry in epoch ms; caps org profile subscription lifetime. */
+  expiresAt?: number;
 };
 
 export type ProfilesSyncIdentity = {
   principal: string;
   organizations?: readonly ProfilesOrgRef[];
-  sessionCheck?: PagesSessionCheck | null;
+  sessionCheck?: PagesSessionCheck;
   expiresAt?: number;
-  senderId?: string;
-  grants?: readonly string[];
 };
 
-export type ProfilesAutoDocs = {
-  selfDocId: string;
-  orgDocIds: Record<string, string>;
-  autoDocs: string[];
+export type ProfilesAutoKeys = {
+  selfKey: string;
+  orgKeys: Record<string, string>;
+  autoKeys: string[];
 };
 
-export type ProfilesGrantsRequest = {
-  senderId: string;
-  principal: string;
-  grant?: string;
-  grants?: readonly string[];
-};
-
-export type ProfilesGrantsResponse = {
-  ok: true;
-  granted: string[];
-  exp: number;
+type WireOrganizationGroup = {
+  provider: IdentityProviderId;
+  ids: string[];
 };
 
 type WireReadResponse = {
@@ -111,38 +152,64 @@ type WireReadResponse = {
   organizations?: Record<string, OrganizationProfile>;
 };
 
-/** Composite map key for multi-provider organization profile lookups. */
-export function organizationProfileMapKey(
-  provider: IdentityProviderId,
-  organizationId: string,
-): string {
-  return `${provider}\0${organizationId}`;
-}
-
-/** Shard selection seam for a profile document ID. */
-export function profileShardFor(_docId?: string): string {
+/**
+ * Single shard routing seam. Stage 1 routes all subjects to `"default"`; Stage 3
+ * can map subjects to per-organization shards without changing callers.
+ */
+export function profileShardFor(_subjectKey?: string): string {
   return DEFAULT_PROFILE_SHARD;
 }
 
-/** Resolve the `Profiles` Durable Object stub for `shard`, or `null` when unbound. */
+/** Resolve the `Profiles` DO stub for `shard`, or `null` when `PROFILES` is unbound. */
 export function profilesStub(
   env: ProfilesEnv | null | undefined,
   shard: string = DEFAULT_PROFILE_SHARD,
 ): PagesDurableObjectStub | null {
-  const namespace = env?.PROFILES;
-  if (!namespace || typeof namespace !== "object") return null;
-  if ("getByName" in namespace && typeof namespace.getByName === "function") {
-    return namespace.getByName(shard);
-  }
-  if (
-    "idFromName" in namespace &&
-    typeof namespace.idFromName === "function" &&
-    "get" in namespace &&
-    typeof namespace.get === "function"
-  ) {
-    return namespace.get(namespace.idFromName(shard));
+  const binding = env?.PROFILES;
+  if (!binding) return null;
+  if (typeof binding.getByName === "function") return binding.getByName(shard);
+  if (typeof binding.get === "function" && typeof binding.idFromName === "function") {
+    return binding.get(binding.idFromName(shard));
   }
   return null;
+}
+
+export function emptyProfileReadResult(): ProfileReadResult {
+  return {
+    users: new Map(),
+    agents: new Map(),
+    organizations: new Map(),
+  };
+}
+
+function normalizeOrganizationQuery(query: OrganizationQuery | undefined): {
+  singleProvider: IdentityProviderId | null;
+  groups: WireOrganizationGroup[];
+} {
+  if (!query) return { singleProvider: null, groups: [] };
+  if (!Array.isArray(query)) {
+    const single = query as { provider: IdentityProviderId; ids: readonly string[] };
+    const ids = [...new Set(single.ids.filter((id) => typeof id === "string" && id.length > 0))];
+    return {
+      singleProvider: single.provider,
+      groups: ids.length > 0 ? [{ provider: single.provider, ids }] : [],
+    };
+  }
+  const byProvider = new Map<IdentityProviderId, Set<string>>();
+  for (const item of query) {
+    if (!item || typeof item.id !== "string" || item.id.length === 0) continue;
+    let set = byProvider.get(item.provider);
+    if (!set) {
+      set = new Set();
+      byProvider.set(item.provider, set);
+    }
+    set.add(item.id);
+  }
+  const groups: WireOrganizationGroup[] = [];
+  for (const [provider, ids] of byProvider) {
+    if (ids.size > 0) groups.push({ provider, ids: [...ids] });
+  }
+  return { singleProvider: null, groups };
 }
 
 async function postProfilesJson<T>(
@@ -158,70 +225,34 @@ async function postProfilesJson<T>(
     }),
   );
   if (!response.ok) {
-    let message = `Profiles request failed (${response.status})`;
-    let code: string | undefined;
+    let detail: { error?: string; code?: string; retryable?: boolean } | null = null;
     try {
-      const payload = (await response.json()) as { error?: unknown; code?: unknown };
-      if (typeof payload?.error === "string" && payload.error) message = payload.error;
-      if (typeof payload?.code === "string" && payload.code) code = payload.code;
+      detail = (await response.json()) as { error?: string; code?: string; retryable?: boolean };
     } catch {
-      /* Ignore non-JSON error bodies. */
+      /* Non-JSON error response; fall back to status text. */
     }
-    throw Object.assign(new Error(message), {
+    const message = detail?.error || `Profiles DO ${path} failed (${response.status})`;
+    const error = Object.assign(new Error(message), {
       status: response.status,
-      ...(code && { code }),
+      code: detail?.code,
+      retryable: detail?.retryable === true || response.status >= 500 || response.status === 429,
     });
+    throw error;
   }
   return (await response.json()) as T;
 }
 
-function normalizeOrganizationQuery(query: OrganizationProfileQuery | undefined): {
-  singleProvider: boolean;
-  groups: Array<{ provider: IdentityProviderId; ids: string[] }>;
-} {
-  if (!query) return { singleProvider: false, groups: [] };
-  if (!Array.isArray(query)) {
-    const single = query as { provider: IdentityProviderId; ids: readonly string[] };
-    const ids = [...new Set(single.ids.filter((id) => typeof id === "string" && id.length > 0))];
-    return {
-      singleProvider: true,
-      groups:
-        ids.length > 0 && isIdentityProviderId(single.provider)
-          ? [{ provider: single.provider, ids }]
-          : [],
-    };
-  }
-  const byProvider = new Map<IdentityProviderId, Set<string>>();
-  for (const item of query) {
-    if (!item || !isIdentityProviderId(item.provider) || !item.organizationId) continue;
-    let set = byProvider.get(item.provider);
-    if (!set) {
-      set = new Set();
-      byProvider.set(item.provider, set);
-    }
-    set.add(item.organizationId);
-  }
-  return {
-    singleProvider: false,
-    groups: [...byProvider.entries()].map(([provider, set]) => ({
-      provider,
-      ids: [...set],
-    })),
-  };
-}
-
-/** Empty batch result shared by unbound/no-op/fallback profile reads. */
-export function emptyProfileReadResult(): ProfileReadResult {
-  return {
-    users: new Map(),
-    agents: new Map(),
-    organizations: new Map(),
-  };
+function hasWriteEntries(batch: ProfileWriteBatch): boolean {
+  return Boolean(
+    (batch.users && batch.users.length > 0) ||
+    (batch.agents && batch.agents.length > 0) ||
+    (batch.organizations && batch.organizations.length > 0),
+  );
 }
 
 /**
- * Batch-read user, verified agent, and organization profiles from the `Profiles`
- * Durable Object's co-located SQLite tables without loading Automerge handles.
+ * Batch-read user, verified agent, and organization profiles directly from the
+ * `Profiles` Durable Object's SQLite tables.
  *
  * When `query.organizations` uses the single-provider form `{ provider, ids }`,
  * the returned `organizations` Map is keyed by `organizationId`. When it uses
@@ -280,7 +311,7 @@ export async function getUserProfile(
   return users.get(principal) ?? null;
 }
 
-/** Convenience helper: read user profiles as an array (matching D1 store shape). */
+/** Convenience helper: read user profiles as an array. */
 export async function getUserProfiles(
   env: ProfilesEnv | null | undefined,
   principals: readonly string[],
@@ -290,7 +321,7 @@ export async function getUserProfiles(
   return [...users.values()];
 }
 
-/** Convenience helper: read verified agent profiles as an array (matching D1 store shape). */
+/** Convenience helper: read verified agent profiles as an array. */
 export async function getVerifiedAgentProfiles(
   env: ProfilesEnv | null | undefined,
   agentIds: readonly string[],
@@ -323,15 +354,25 @@ export async function initializeProfiles(
 ): Promise<ProfileInitResult> {
   const zero: ProfileInitResult = { users: 0, agents: 0, organizations: 0 };
   const stub = profilesStub(env, profileShardFor());
-  if (!stub) return zero;
-  if (
-    !(batch.users && batch.users.length > 0) &&
-    !(batch.agents && batch.agents.length > 0) &&
-    !(batch.organizations && batch.organizations.length > 0)
-  ) {
-    return zero;
-  }
+  if (!stub || !hasWriteEntries(batch)) return zero;
   return postProfilesJson<ProfileInitResult>(stub, PROFILES_INITIALIZE_PATH, batch);
+}
+
+/**
+ * Authoritative insert-or-update batch for identity providers without an
+ * out-of-band push feed (Kilo, Tailscale, generic OIDC).
+ *
+ * Updates non-removed rows when display fields change, incrementing `version`
+ * and pushing live JSON updates to subscribed WebSockets.
+ */
+export async function upsertProfiles(
+  env: ProfilesEnv | null | undefined,
+  batch: ProfileWriteBatch,
+): Promise<ProfileWriteResult> {
+  const zero: ProfileWriteResult = { users: 0, agents: 0, organizations: 0 };
+  const stub = profilesStub(env, profileShardFor());
+  if (!stub || !hasWriteEntries(batch)) return zero;
+  return postProfilesJson<ProfileWriteResult>(stub, PROFILES_UPSERT_PATH, batch);
 }
 
 function requireProfilesStub(
@@ -349,23 +390,22 @@ function requireProfilesStub(
 }
 
 /**
- * Derive a reader's automatic profile document IDs (their own user profile
- * plus their current organizations). Pure and deterministic: callers do not
- * need to wake the `Profiles` Durable Object just to compute these IDs.
+ * Derive a reader's automatic profile subject keys (their own user profile
+ * plus their current organizations). Pure and deterministic.
  */
-export async function profileAutoDocs(
+export async function profileAutoKeys(
   principal: string,
   organizations: readonly ProfilesOrgRef[] = [],
-): Promise<ProfilesAutoDocs> {
-  const selfDocId = await userProfileTreeId(principal);
-  const orgDocIds: Record<string, string> = {};
-  const autoDocs = new Set<string>([selfDocId]);
+): Promise<ProfilesAutoKeys> {
+  const selfKey = await userProfileKey(principal);
+  const orgKeys: Record<string, string> = {};
+  const autoKeys = new Set<string>([selfKey]);
   for (const org of organizations) {
-    const docId = await orgProfileTreeId(org.provider, org.id);
-    orgDocIds[org.id] = docId;
-    autoDocs.add(docId);
+    const key = await orgProfileKey(org.provider, org.id);
+    orgKeys[org.id] = key;
+    autoKeys.add(key);
   }
-  return { selfDocId, orgDocIds, autoDocs: [...autoDocs] };
+  return { selfKey, orgKeys, autoKeys: [...autoKeys] };
 }
 
 /**
@@ -405,14 +445,4 @@ export async function openProfilesSync(
       headers,
     }),
   );
-}
-
-/** Apply one or more signed profile read grants to an active profile sync socket. */
-export async function applyProfileGrants(
-  env: ProfilesEnv | null | undefined,
-  input: ProfilesGrantsRequest,
-  shard: string = profileShardFor(),
-): Promise<ProfilesGrantsResponse> {
-  const stub = requireProfilesStub(env, shard);
-  return postProfilesJson<ProfilesGrantsResponse>(stub, PROFILES_GRANTS_PATH, input);
 }

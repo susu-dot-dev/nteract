@@ -1,10 +1,11 @@
-// Rebuildable, device-local Automerge profile document cache, never authorization.
-// One IndexedDB byte record per (readerHash, docId) under
-// `profiles-am/v1/<readerHash>/<docId>`, where `<readerHash>` is the lowercase
-// SHA-256 hex digest of `readerPrincipal`. Writes merge conflict-free inside one
-// readwrite LocalStore transaction (multi-tab safe without revision numbers or
-// Web Locks); every operation degrades cleanly when storage is unavailable.
-import * as A from "@automerge/automerge";
+// Multi-tab-safe device-local cache for versioned subject profiles.
+//
+// Each subject profile is persisted under
+// `profiles-v1/<readerHash>/<subjectKey>` as a plain JSON `ProfileRecord`
+// (zero Automerge WASM). Writes merge inside one `LocalStore` `readwrite`
+// transaction using monotonic version comparison (`incoming.version > existing.version`),
+// which is associative, commutative, and idempotent across tabs without Web Locks.
+import { isProfileRecord, type ProfileRecord } from "../model/profile-subject.ts";
 import type { LocalStore } from "./local-store.ts";
 import {
   PROFILE_LOCAL_CACHE_DATABASE,
@@ -16,7 +17,6 @@ import {
   isProfileCacheWriteCurrent,
   profileReaderCachePrefix,
 } from "./profile-local-clear.ts";
-import { readProfileDoc, type ProfileDoc, type ProfileSnapshot } from "../model/profile-doc.ts";
 
 export {
   PROFILE_LOCAL_CACHE_DATABASE,
@@ -27,203 +27,192 @@ export {
 
 const nonempty = (value: unknown): value is string => typeof value === "string" && value.length > 0;
 
-async function profileDocKey(readerPrincipal: string, docId: string): Promise<string> {
-  return `${await profileReaderCachePrefix(readerPrincipal)}${docId}`;
+async function profileRecordKey(readerPrincipal: string, key: string): Promise<string> {
+  return `${await profileReaderCachePrefix(readerPrincipal)}${key}`;
 }
 
-/** Load raw Automerge bytes for one cached profile doc, or null if missing/unavailable. */
-export async function readCachedProfileDocBytes(
+/** Load one cached `ProfileRecord`, or `null` if missing/corrupt/unavailable. */
+export async function readCachedProfileRecord(
   store: Pick<LocalStore, "run">,
   readerPrincipal: string,
-  docId: string,
-): Promise<Uint8Array | null> {
-  if (!nonempty(readerPrincipal) || !nonempty(docId)) return null;
+  subjectKey: string,
+): Promise<ProfileRecord | null> {
+  if (!nonempty(readerPrincipal) || !nonempty(subjectKey)) return null;
   try {
-    const key = await profileDocKey(readerPrincipal, docId);
-    const value = await store.run<Uint8Array | null>("readonly", (records, done) => {
+    const key = await profileRecordKey(readerPrincipal, subjectKey);
+    const raw = await store.run<unknown>("readonly", (records, done) => {
       const request = records.get(key);
-      request.onsuccess = () => {
-        done(request.result instanceof Uint8Array ? request.result : null);
-      };
-      return request;
+      request.onsuccess = () => done(request.result);
+      request.onerror = () => done(undefined);
     });
-    return value instanceof Uint8Array ? value : null;
+    return isProfileRecord(raw) && raw.key === subjectKey ? raw : null;
   } catch {
     return null;
   }
 }
 
 /**
- * Batch-read cached profile snapshots in one readonly IndexedDB transaction.
- * Corrupt or malformed entries are silently skipped and every WASM doc handle
- * is freed before returning.
+ * Batch-load cached `ProfileRecord`s for `subjectKeys` inside one `readonly`
+ * `LocalStore` transaction. Corrupt or unrecognized entries are skipped.
  */
-export async function readCachedProfileSnapshots(
+export async function readCachedProfileRecords(
   store: Pick<LocalStore, "run">,
   readerPrincipal: string,
-  docIds: readonly string[],
-): Promise<Map<string, ProfileSnapshot>> {
-  const snapshots = new Map<string, ProfileSnapshot>();
-  if (!nonempty(readerPrincipal)) return snapshots;
-
-  const uniqueIds: string[] = [];
-  const seen = new Set<string>();
-  for (const docId of docIds) {
-    if (!nonempty(docId) || seen.has(docId)) continue;
-    seen.add(docId);
-    uniqueIds.push(docId);
-  }
-  if (uniqueIds.length === 0) return snapshots;
+  subjectKeys: readonly string[],
+): Promise<Map<string, ProfileRecord>> {
+  const result = new Map<string, ProfileRecord>();
+  if (!nonempty(readerPrincipal) || subjectKeys.length === 0) return result;
+  const uniqueKeys = [...new Set(subjectKeys.filter(nonempty))];
+  if (uniqueKeys.length === 0) return result;
 
   try {
     const prefix = await profileReaderCachePrefix(readerPrincipal);
-    const rawById = await store.run<Map<string, Uint8Array>>("readonly", (records, done) => {
-      const entries = new Map<string, Uint8Array>();
-      let lastRequest: IDBRequest | undefined;
-      done(entries);
-      for (const docId of uniqueIds) {
-        const request = records.get(`${prefix}${docId}`);
+    const rawByKey = await store.run<Map<string, unknown>>("readonly", (records, done) => {
+      const entries = new Map<string, unknown>();
+      let remaining = uniqueKeys.length;
+      for (const subjectKey of uniqueKeys) {
+        const request = records.get(`${prefix}${subjectKey}`);
         request.onsuccess = () => {
-          if (request.result instanceof Uint8Array) {
-            entries.set(docId, request.result);
-          }
+          entries.set(subjectKey, request.result);
+          if (--remaining === 0) done(entries);
         };
-        lastRequest = request;
+        request.onerror = () => {
+          if (--remaining === 0) done(entries);
+        };
       }
-      return lastRequest;
     });
-
-    for (const [docId, bytes] of rawById) {
-      let doc: A.Doc<ProfileDoc> | undefined;
-      try {
-        doc = A.load<ProfileDoc>(bytes);
-        const snapshot = readProfileDoc(doc);
-        if (snapshot) snapshots.set(docId, snapshot);
-      } catch {
-        // Corrupt bytes are silently skipped.
-      } finally {
-        if (doc) A.free(doc);
+    if (!rawByKey) return result;
+    for (const [subjectKey, raw] of rawByKey) {
+      if (isProfileRecord(raw) && raw.key === subjectKey) {
+        result.set(subjectKey, raw);
       }
     }
   } catch {
-    return new Map();
+    /* Degrade cleanly when IndexedDB is unavailable. */
   }
-
-  return snapshots;
+  return result;
 }
 
 /**
- * CRDT-merge an incoming profile document into the reader's cached entry inside
- * a single readwrite IndexedDB transaction. Skips writing when all incoming
- * heads are already present in the stored document.
+ * Atomically merge `incoming` records into `LocalStore` inside one `readwrite`
+ * transaction, keeping whichever record has the higher monotonic `version`.
+ *
+ * Returns a Map of the winning `ProfileRecord` per incoming key (even if a
+ * newer version was already persisted by another tab). Respects the sign-out /
+ * account-switch write-epoch fence so cleared profiles are never resurrected.
  */
-export async function mergeCachedProfileDoc(
+export async function mergeCachedProfileRecords(
   store: Pick<LocalStore, "run">,
   readerPrincipal: string,
-  docId: string,
-  incoming: A.Doc<ProfileDoc> | Uint8Array,
-): Promise<{ bytes: Uint8Array; changed: boolean }> {
-  let incomingBytes: Uint8Array;
-  try {
-    // Snapshot synchronously before any await so caller edits or frees cannot race.
-    incomingBytes = incoming instanceof Uint8Array ? new Uint8Array(incoming) : A.save(incoming);
-  } catch {
-    return { bytes: new Uint8Array(0), changed: false };
-  }
-  if (!nonempty(readerPrincipal) || !nonempty(docId)) {
-    return { bytes: incomingBytes, changed: false };
-  }
+  incoming: readonly ProfileRecord[],
+  options: { forceReplace?: boolean } = {},
+): Promise<Map<string, ProfileRecord>> {
+  const merged = new Map<string, ProfileRecord>();
+  if (!nonempty(readerPrincipal) || incoming.length === 0) return merged;
 
+  // Deduplicate incoming batch by highest version per key.
+  const latestIncoming = new Map<string, ProfileRecord>();
+  for (const record of incoming) {
+    if (!isProfileRecord(record)) continue;
+    const prev = latestIncoming.get(record.key);
+    if (!prev || record.version > prev.version) {
+      latestIncoming.set(record.key, record);
+    }
+  }
+  if (latestIncoming.size === 0) return merged;
+
+  const forceReplace = options.forceReplace === true;
   const writeEpoch = captureProfileCacheWriteEpoch();
   try {
     await awaitPendingProfileCacheClear(readerPrincipal);
-    if (!isProfileCacheWriteCurrent(readerPrincipal, writeEpoch)) {
-      return { bytes: new Uint8Array(0), changed: false };
-    }
-    const key = await profileDocKey(readerPrincipal, docId);
-    if (!isProfileCacheWriteCurrent(readerPrincipal, writeEpoch)) {
-      return { bytes: new Uint8Array(0), changed: false };
-    }
-    return await store.run<{ bytes: Uint8Array; changed: boolean }>(
-      "readwrite",
-      (records, done, fail) => {
-        const request = records.get(key);
-        request.onsuccess = () => {
+    if (!isProfileCacheWriteCurrent(readerPrincipal, writeEpoch)) return merged;
+    const prefix = await profileReaderCachePrefix(readerPrincipal);
+    if (!isProfileCacheWriteCurrent(readerPrincipal, writeEpoch)) return merged;
+
+    const batch = [...latestIncoming.values()];
+    const winners = await store.run<Map<string, ProfileRecord>>("readwrite", (records, done) => {
+      const out = new Map<string, ProfileRecord>();
+      if (!isProfileCacheWriteCurrent(readerPrincipal, writeEpoch)) {
+        done(out);
+        return;
+      }
+      let remaining = batch.length;
+      const finishOne = () => {
+        if (--remaining === 0) done(out);
+      };
+      for (const candidate of batch) {
+        const storageKey = `${prefix}${candidate.key}`;
+        const getReq = records.get(storageKey);
+        getReq.onsuccess = () => {
           if (!isProfileCacheWriteCurrent(readerPrincipal, writeEpoch)) {
-            done({ bytes: new Uint8Array(0), changed: false });
+            finishOne();
             return;
           }
-          let incomingDoc: A.Doc<ProfileDoc> | undefined;
-          let existingDoc: A.Doc<ProfileDoc> | undefined;
-          try {
-            try {
-              incomingDoc = A.load<ProfileDoc>(incomingBytes);
-              if (readProfileDoc(incomingDoc) === null) {
-                const raw = request.result;
-                done({
-                  bytes: raw instanceof Uint8Array ? raw : new Uint8Array(0),
-                  changed: false,
-                });
-                return;
-              }
-            } catch {
-              const raw = request.result;
-              done({
-                bytes: raw instanceof Uint8Array ? raw : new Uint8Array(0),
-                changed: false,
-              });
-              return;
-            }
-
-            const existingBytes = request.result instanceof Uint8Array ? request.result : null;
-            if (existingBytes) {
-              try {
-                const candidate = A.load<ProfileDoc>(existingBytes);
-                if (readProfileDoc(candidate) !== null) {
-                  existingDoc = candidate;
-                } else {
-                  A.free(candidate);
-                }
-              } catch {
-                // Corrupt stored bytes self-heal on write below.
-              }
-            }
-
-            if (existingDoc) {
-              if (A.hasHeads(existingDoc, A.getHeads(incomingDoc))) {
-                done({ bytes: existingBytes!, changed: false });
-                return;
-              }
-              existingDoc = A.merge(existingDoc, incomingDoc);
-              const saved = A.save(existingDoc);
-              records.put(saved, key);
-              done({ bytes: saved, changed: true });
-              return;
-            }
-
-            const saved = A.save(incomingDoc);
-            records.put(saved, key);
-            done({ bytes: saved, changed: true });
-          } catch (error) {
-            fail(error);
-          } finally {
-            if (existingDoc) A.free(existingDoc);
-            if (incomingDoc) A.free(incomingDoc);
+          const existing =
+            isProfileRecord(getReq.result) && getReq.result.key === candidate.key
+              ? getReq.result
+              : null;
+          if (!forceReplace && existing && existing.version >= candidate.version) {
+            out.set(candidate.key, existing);
+            finishOne();
+            return;
           }
+          const putReq = records.put(candidate, storageKey);
+          putReq.onsuccess = () => {
+            out.set(candidate.key, candidate);
+            finishOne();
+          };
+          putReq.onerror = () => {
+            out.set(candidate.key, candidate);
+            finishOne();
+          };
         };
-        return request;
-      },
-    );
+        getReq.onerror = () => {
+          out.set(candidate.key, candidate);
+          finishOne();
+        };
+      }
+    });
+    if (winners) return winners;
   } catch {
-    return { bytes: incomingBytes, changed: false };
+    /* Degrade cleanly when IndexedDB is unavailable. */
+  }
+  return latestIncoming;
+}
+
+/** Delete specific cached keys (e.g., keys reported in `snapshot.missing`). */
+export async function deleteCachedProfileRecords(
+  store: Pick<LocalStore, "run">,
+  readerPrincipal: string,
+  subjectKeys: readonly string[],
+): Promise<void> {
+  if (!nonempty(readerPrincipal) || subjectKeys.length === 0) return;
+  const uniqueKeys = [...new Set(subjectKeys.filter(nonempty))];
+  if (uniqueKeys.length === 0) return;
+  try {
+    await awaitPendingProfileCacheClear(readerPrincipal);
+    const prefix = await profileReaderCachePrefix(readerPrincipal);
+    await store.run<boolean>("readwrite", (records, done) => {
+      let remaining = uniqueKeys.length;
+      const finishOne = () => {
+        if (--remaining === 0) done(true);
+      };
+      for (const subjectKey of uniqueKeys) {
+        const req = records.delete(`${prefix}${subjectKey}`);
+        req.onsuccess = finishOne;
+        req.onerror = finishOne;
+      }
+    });
+  } catch {
+    /* Degrade cleanly when IndexedDB is unavailable. */
   }
 }
 
-/** Remove all cached profile documents for one reader, bounded by `deadlineMs`. */
+/** Clear only `readerPrincipal`'s cached profiles without touching other accounts. */
 export async function clearReaderProfileCache(
   store: Pick<LocalStore, "run">,
   readerPrincipal: string,
-  deadlineMs: number = PROFILE_LOCAL_CLEAR_DEADLINE_MS,
+  deadlineMs = PROFILE_LOCAL_CLEAR_DEADLINE_MS,
 ): Promise<boolean> {
   if (!nonempty(readerPrincipal)) return false;
   try {

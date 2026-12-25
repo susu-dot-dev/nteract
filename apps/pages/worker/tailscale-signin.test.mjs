@@ -10,7 +10,7 @@ import {
 import { authenticate } from "./auth.ts";
 import { browserSessionProvider, handleProviderSignIn } from "./custom-providers.ts";
 import worker from "./index.ts";
-import { getUserProfile, PROFILES_INITIALIZE_PATH } from "./profiles-client.ts";
+import { getUserProfile, PROFILES_UPSERT_PATH } from "./profiles-client.ts";
 import { createProfilesFixture, seedUserProfile } from "./profiles-fixture.mjs";
 import { decodeEncodedWords, tailscaleSignIn } from "./tailscale-config.ts";
 import { handleTailscaleSignIn, tailscaleSessionProvider } from "./tailscale-signin.ts";
@@ -187,7 +187,7 @@ test("a profile write failure aborts Tailscale sign-in with 503 without creating
   t.mock.method(console, "error", () => {});
   const fetchProfiles = profiles.profiles.fetch.bind(profiles.profiles);
   t.mock.method(profiles.profiles, "fetch", (req) => {
-    if (new URL(req.url).pathname === PROFILES_INITIALIZE_PATH)
+    if (new URL(req.url).pathname === PROFILES_UPSERT_PATH)
       throw new Error("profile store unavailable");
     return fetchProfiles(req);
   });

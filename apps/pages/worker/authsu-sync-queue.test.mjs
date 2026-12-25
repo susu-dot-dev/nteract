@@ -1,11 +1,9 @@
 import assert from "node:assert/strict";
 import { createSign, generateKeyPairSync } from "node:crypto";
 import { test } from "node:test";
-import * as A from "@automerge/automerge";
 import { IDENTITY_PROVIDER } from "../identity-provider.ts";
 import { formatAgentId } from "../model/agent-id.ts";
-import { profileDisplayChanged, readProfileDoc, userProfileTreeId } from "../model/profile-doc.ts";
-import { concat } from "../sync/doc-store.ts";
+import { profileDisplayChanged, userProfileKey } from "../model/profile-subject.ts";
 import { AuthsuConfigError, authsuPrincipal } from "./authsu-config.ts";
 import { AuthsuProtocolError, AuthsuUnavailable } from "./authsu-http.ts";
 import { handleAuthsuSyncQueue } from "./authsu-sync-queue.ts";
@@ -56,10 +54,11 @@ test("a signed Authsu notification refreshes the Pages profile before acknowledg
           body,
           ack: () => {
             const rows = profiles.storage.rows(
-              "SELECT display_name FROM users_current WHERE principal = ?",
+              "SELECT display_name, version FROM users WHERE principal = ?",
               principal,
             );
             assert.equal(rows[0]?.display_name, "Ada");
+            assert.equal(rows[0]?.version, 1);
             actions.push("ack");
           },
           retry: () => actions.push("retry"),
@@ -75,21 +74,15 @@ test("a signed Authsu notification refreshes the Pages profile before acknowledg
     pictureUrl: null,
     removed: false,
   });
-  // Verify the normative Automerge ProfileDoc persisted in Profiles DO storage.
-  const docId = await userProfileTreeId(principal);
-  const stored = await profiles.profiles.host.store.read(docId);
-  assert.ok(stored, "expected normative Automerge ProfileDoc to be persisted");
-  const parts = [stored.snapshot, ...stored.chunks].filter((part) => part !== null);
-  const loaded = A.load(concat(parts));
-  try {
-    assert.deepEqual(readProfileDoc(loaded), {
-      displayName: "Ada",
-      pictureUrl: null,
-      removed: false,
-    });
-  } finally {
-    A.free(loaded);
-  }
+  // Verify the normative SQLite row persisted with opaque subject_key and version 1.
+  const subjectKey = await userProfileKey(principal);
+  const storedRows = profiles.storage.rows(
+    "SELECT subject_key, version, display_name, picture_url, removed FROM users WHERE principal = ?",
+    principal,
+  );
+  assert.deepEqual(storedRows, [
+    { subject_key: subjectKey, version: 1, display_name: "Ada", picture_url: null, removed: 0 },
+  ]);
 });
 
 test("Authsu agent profile IDs are qualified independently of the user principal namespace", async (t) => {
@@ -164,15 +157,12 @@ test("Authsu agent profile IDs are qualified independently of the user principal
     },
   ]);
   assert.deepEqual(
-    profiles.storage.rows(
-      "SELECT agent_id FROM agents_current WHERE agent_id = ?",
-      qualifiedAgentId,
-    ),
+    profiles.storage.rows("SELECT agent_id FROM agents WHERE agent_id = ?", qualifiedAgentId),
     [{ agent_id: qualifiedAgentId }],
   );
   assert.deepEqual(
     profiles.storage.rows(
-      "SELECT provider FROM organizations_current WHERE organization_id = ?",
+      "SELECT provider FROM organizations WHERE organization_id = ?",
       organizationId,
     ),
     [{ provider: IDENTITY_PROVIDER.AUTHSU }],

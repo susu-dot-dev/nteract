@@ -134,7 +134,12 @@ test("unverified agents render registered agentAvatars and reject non-avatar URL
   assert.doesNotMatch(unsafe, /<img|evil\.example/);
 
   // Verified agents never borrow an unverified registered avatar.
-  const verified = { ...author, driver: "Agent", actor: { id: "missing" }, agent: { name: "Voice Scribe" } };
+  const verified = {
+    ...author,
+    driver: "Agent",
+    actor: { id: "missing" },
+    agent: { name: "Voice Scribe" },
+  };
   const verifiedHtml = render(createElement(Avatar, { author: verified }), {
     ...profiles,
     agentAvatars: { "user:a\0voice-scribe": validPath },

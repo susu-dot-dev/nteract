@@ -6,9 +6,9 @@ import { act, createElement, useContext } from "react";
 import { createRoot } from "react-dom/client";
 import { IDENTITY_PROVIDER } from "../identity-provider-id.ts";
 import { formatAgentId } from "../model/agent-id.ts";
-import { agentProfileTreeId, userProfileTreeId } from "../model/profile-doc.ts";
+import { agentProfileKey, userProfileKey } from "../model/profile-subject.ts";
 import { DEFAULT_PROFILE_SHARD, signProfileGrant } from "../worker/profile-grants.ts";
-import { applyProfileGrants, openProfilesSync } from "../worker/profiles-client.ts";
+import { openProfilesSync } from "../worker/profiles-client.ts";
 import {
   createProfilesFixture,
   seedUserProfile,
@@ -110,9 +110,10 @@ function createHarness(
 
   const mockFetch = async (input, init = {}) => {
     const url = typeof input === "string" ? input : input.url;
+    const pathname = url.startsWith("http") ? new URL(url).pathname : url;
     const body = init.body ? JSON.parse(String(init.body)) : {};
 
-    const pageMatch = /^\/api\/pages\/([^/]+)\/profile-grants$/.exec(url);
+    const pageMatch = /^\/api\/pages\/([^/]+)\/profile-grants$/.exec(pathname);
     if (pageMatch) {
       const pageId = decodeURIComponent(pageMatch[1]);
       pageGrantRequests.push({ pageId, body });
@@ -137,13 +138,11 @@ function createHarness(
       const notAdmittedActors = (body.actors ?? []).filter(
         (a) => !admittedPairs.has(actorPairKey(a.principal, a.actorId)),
       );
-      const userEntries = await Promise.all(
-        users.map(async (p) => [p, await userProfileTreeId(p)]),
-      );
+      const userEntries = await Promise.all(users.map(async (p) => [p, await userProfileKey(p)]));
       const agentEntries = await Promise.all(
         admittedActors.map(async ({ principal, actorId }) => [
-          `${principal}\0${actorId}`,
-          await agentProfileTreeId(actorId),
+          actorPairKey(principal, actorId),
+          await agentProfileKey(actorId),
         ]),
       );
       const uniqueDocs = [
@@ -165,9 +164,9 @@ function createHarness(
         shard: DEFAULT_PROFILE_SHARD,
         grant,
         exp,
-        docs: {
+        keys: {
           users: Object.fromEntries(userEntries),
-          agents: Object.fromEntries(agentEntries),
+          agentPairs: Object.fromEntries(agentEntries),
         },
         readerPrincipal: reader,
         admittedActors,
@@ -178,33 +177,31 @@ function createHarness(
       });
     }
 
-    if (url === "/api/profiles/grants") {
-      const applied = await applyProfileGrants(
-        env,
-        { principal: reader, senderId: body.senderId, grants: body.grants },
-        body.shard ?? DEFAULT_PROFILE_SHARD,
-      );
-      return Response.json(applied);
-    }
-
     throw new Error(`Unexpected URL: ${url}`);
   };
 
-  const createSocket = async (wsUrl) => {
+  const createSocket = (wsUrl) => {
     const parsed = new URL(wsUrl);
-    const senderId = parsed.searchParams.get("sender");
     const shard = parsed.searchParams.get("shard") ?? DEFAULT_PROFILE_SHARD;
-    const response = await openProfilesSync(
+    const pair = new WebSocketPair();
+    void openProfilesSync(
       env,
-      { principal: reader, senderId },
+      { principal: reader },
       {
         request: new Request("https://pages.test/api/profiles/sync", {
           headers: { upgrade: "websocket" },
         }),
         shard,
       },
-    );
-    return response.webSocket;
+    ).then((response) => {
+      const doClient = response.webSocket;
+      pair[1].addEventListener("message", (event) => doClient.send(event.data));
+      pair[1].addEventListener("close", (event) => doClient.close(event.code, event.reason));
+      doClient.addEventListener("message", (event) => pair[1].send(event.data));
+      doClient.addEventListener("close", (event) => pair[1].close(event.code, event.reason));
+      for (const queued of pair[1].sent.splice(0)) doClient.send(queued);
+    });
+    return pair[0];
   };
 
   return { fixture, fetch: mockFetch, createSocket, pageGrantRequests };
@@ -296,7 +293,7 @@ test("session targets use authenticated IDs and stable set equality, not display
   assert.equal(subjectDisplayName(null, "person"), "Collaborator");
 });
 
-test("useSubjectProfiles syncs live Automerge profiles, enforces pair admission, ignores caret motion, and resets on scope change", async (t) => {
+test("useSubjectProfiles syncs live profiles, enforces pair admission, ignores caret motion, and resets on scope change", async (t) => {
   const store = makeStore();
   t.after(() => store.close());
   const harness = createHarness(t, {
@@ -376,7 +373,7 @@ test("useSubjectProfiles syncs live Automerge profiles, enforces pair admission,
     await seedUserProfile(harness.fixture, { principal: "alice", displayName: "Alice Live" });
     await harness.fixture.flush();
     await waitFor(() => ui.dom.window.document.body.textContent === "Reviewer · Alice Live|Agent", {
-      label: "live Automerge rename reflected in React",
+      label: "live rename reflected in React",
     });
   });
   assert.equal(harness.pageGrantRequests.length, 1);

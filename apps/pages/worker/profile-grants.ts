@@ -1,7 +1,7 @@
 /**
  * Short-lived HMAC-SHA256 read capability tokens authorizing one browser reader
- * to subscribe to a specific list of canonical profile Automerge document tree
- * IDs on a `Profiles` Durable Object shard.
+ * to subscribe to a specific list of opaque profile subject keys on a `Profiles`
+ * Durable Object shard.
  *
  * Token format: `ppg1.<kid>.<payloadB64u>.<sigB64u>`
  * MAC input:    `pages-profile-grant-v1\0<kid>\0<payloadB64u>`

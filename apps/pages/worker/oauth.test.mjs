@@ -205,11 +205,11 @@ test("renewing the browser session at OAuth consent keeps its private account-me
   );
   const session = await readServerAppSession(env, get("/", cookie), now);
   assert.equal(await readServerAccountEmail(env, session), "dev@localhost");
-  assert.equal((await getUserProfile(env, session.principal)).displayName, "Old observation");
+  assert.equal((await getUserProfile(env, session.principal)).displayName, initial.displayName);
   env.DB.sqlite.prepare("UPDATE oidc_server_sessions SET access_expires_at = ?").run(now + 30);
   const status = await worker.fetch(get("/api/auth/session", cookie), env);
   assert.equal(status.status, 200);
-  assert.equal((await getUserProfile(env, session.principal)).displayName, "Old observation");
+  assert.equal((await getUserProfile(env, session.principal)).displayName, initial.displayName);
 });
 
 test("OAuth consent renews a Tailscale browser session from the request's headers", async (t) => {

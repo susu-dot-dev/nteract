@@ -334,8 +334,8 @@ export function createProfilesFixture(
 
   /**
    * Test-only insert/update helper: delegates to `Profiles.upsertProfile` so
-   * test seeding exercises the exact same Automerge + SQLite commit path and
-   * per-subject serialization as production writes without exposing an HTTP route.
+   * test seeding exercises the exact same atomic SQLite commit and WebSocket
+   * broadcast path as production writes without exposing an HTTP route.
    */
   const upsert = (key, patch = {}) => currentProfiles.upsertProfile(key, patch);
 

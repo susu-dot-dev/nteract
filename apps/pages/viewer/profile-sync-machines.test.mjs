@@ -177,7 +177,12 @@ test("profileGrantRenewDelayMs renews 2 minutes before expiry and clamps at 5s",
 
 test("profileGrantStep covers every state × event transition", () => {
   const idle = PROFILE_GRANT_IDLE;
-  const admittingClean = Object.freeze({ status: "admitting", dirty: false, attempt: 1, exp: null });
+  const admittingClean = Object.freeze({
+    status: "admitting",
+    dirty: false,
+    attempt: 1,
+    exp: null,
+  });
   const admittingDirty = Object.freeze({
     status: "admitting",
     dirty: true,

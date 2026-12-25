@@ -55,7 +55,7 @@ test("exact pairs and people survive restart; cached known references need no st
   assert.equal(storage.barriers, barriers + 1, "a cold load still crosses a barrier");
   assert.deepEqual(result, { people: ["alice"], agents: [pair("alice", canonical)] });
   assert.throws(() => store.ensure({ agents: [pair("alice", "agent:bad:x")] }), /Invalid agent/);
-  assert.ok([...storage.values.keys()].every((key) => key.startsWith("plain/page-references/")));
+  assert.ok([...storage.values.keys()].every((key) => key.startsWith("page-ref/")));
 });
 
 test("concurrent ensures serialize and drain before close", async () => {
@@ -158,37 +158,11 @@ test("failed barrier never reports success and retry confirms reloaded refs", as
   );
 });
 
-test("partial object writes and an ambiguous compaction cannot lose references", async () => {
-  const storage = new Storage();
-  const store = new PageReferenceStore(storage, { compactMaxChunks: 1 });
-  await store.ensure({ people: ["a"] });
-  const put = storage.put.bind(storage);
-  storage.put = async (entries) => {
-    storage.put = put;
-    await put(Object.fromEntries(Object.entries(entries).slice(0, 1)));
-    throw Error("partial write");
-  };
-  await assert.rejects(store.ensure({ people: ["b"] }), /partial write/);
-  storage.put = async (entries) => {
-    await put(entries);
-    if (Object.keys(entries).some((key) => key.endsWith("/o/3/0"))) {
-      storage.put = put;
-      throw Error("ambiguous compaction");
-    }
-  };
-  await assert.rejects(store.ensure({ people: ["b"] }), /ambiguous compaction/);
-  await store.ensure({ people: ["c"] });
-  assert.deepEqual(
-    (await new PageReferenceStore(storage).intersect({ people: ["a", "b", "c"] })).people,
-    ["a", "b", "c"],
-  );
-});
-
-test("compaction retains references and source writes remain guarded after retirement", async () => {
+test("partial writes cannot lose references and source writes remain guarded after retirement", async () => {
   const raw = new Storage();
   let retired = false;
   const guarded = guardStorage(raw, () => retired && Error("retired"));
-  const store = new PageReferenceStore(guarded, { compactMaxChunks: 1 });
+  const store = new PageReferenceStore(guarded);
   await store.ensure({ people: ["a"] });
   await store.ensure({ people: ["b"] });
   await store.ensure({ agents: [pair("c", "x")] });
@@ -205,11 +179,11 @@ test("compaction retains references and source writes remain guarded after retir
   await assert.rejects(store.ensure({ people: ["new"] }), /retired/);
 });
 
-test("purge fences the manifest before objects, deletes orphans, and retries", async () => {
+test("purge removes all page-ref keys, preserves unrelated keys, and retries", async () => {
   const storage = new Storage();
   const store = new PageReferenceStore(storage);
   await store.ensure({ people: ["alice"] });
-  storage.values.set("plain/page-references/sync/references/o/99/0", Uint8Array.of(1));
+  storage.values.set("page-ref/p/orphan", 1);
   storage.values.set("plain/sync/other/m2", Uint8Array.of(2));
   const sync = storage.sync.bind(storage);
   storage.sync = async () => {
@@ -217,10 +191,6 @@ test("purge fences the manifest before objects, deletes orphans, and retries", a
     throw Error("purge barrier");
   };
   await assert.rejects(store.purge(), /purge barrier/);
-  assert.ok(
-    [...storage.values.keys()].some((key) => key.includes("/o/")),
-    "objects remain until manifest barrier",
-  );
   assert.throws(() => store.intersect(request), /not open/);
   await store.purge();
   assert.deepEqual([...storage.values.keys()], ["plain/sync/other/m2"]);
