@@ -8,7 +8,7 @@
 // - Persists versioned JSON records into `LocalStore` (`profile-local-cache.ts`) with
 //   atomic `incoming.version > existing.version` convergence across tabs and offline boots.
 import { BehaviorSubject, Subscription, fromEvent, timer } from "rxjs";
-import { normalizeReadAgentId, type AgentId } from "../model/agent-id.ts";
+import { actorPairKey, normalizeReadAgentId, type AgentId } from "../model/agent-id.ts";
 import {
   MAX_GRANTS_PER_SUBSCRIBE,
   MAX_KEYS_PER_UNSUBSCRIBE,
@@ -114,8 +114,7 @@ type ShardGrantEntry = {
   keys: string[];
 };
 
-export const actorPairKey = (principal: string, actorId: string): string =>
-  JSON.stringify([principal, actorId]);
+export { actorPairKey };
 export const compareActorRefs = (a: ProfileActorTarget, b: ProfileActorTarget): number =>
   (a.principal < b.principal ? -1 : a.principal > b.principal ? 1 : 0) ||
   (a.actorId < b.actorId ? -1 : a.actorId > b.actorId ? 1 : 0);

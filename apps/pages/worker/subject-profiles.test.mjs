@@ -573,3 +573,153 @@ test("Page host admits unverified registered agents from visible comments and li
     ],
   });
 });
+
+test("Page host admits Page owner, direct ACL members, and Project ACL members without loading comments", async () => {
+  const page = host();
+  page.metadata = {
+    pageId: "page",
+    owner: "owner",
+    deleted: false,
+    acl: {
+      revision: 1,
+      members: {
+        "direct-viewer": { role: "viewer", generation: 1 },
+        "direct-editor": { role: "editor", generation: 1 },
+        "direct-revoked": { role: "none", generation: 2 },
+      },
+    },
+  };
+  let projectSnapshot = {
+    type: "project",
+    id: "prj_1",
+    revision: 1,
+    lifecycle: "active",
+    location: "owner",
+    valid_until: Date.now() + 60_000,
+    members: {
+      "project-commenter": { role: "commenter", generation: 1 },
+      "project-revoked": { role: "none", generation: 2 },
+    },
+    relations: {
+      owner: [{ type: "user", id: "project-owner" }],
+      editor: [{ type: "user", id: "project-editor" }],
+      commenter: [{ type: "user", id: "project-commenter" }],
+      viewer: [{ type: "organization", id: "org-1" }],
+    },
+    container: null,
+  };
+  page.projectAccessForCaller = () => projectSnapshot;
+  page.loadComments = async () => {
+    throw new Error("comments should not be loaded when ACL admits every requested principal");
+  };
+
+  const admitted = await ask(page, {
+    principals: [
+      "owner",
+      "direct-viewer",
+      "direct-editor",
+      "project-owner",
+      "project-commenter",
+      "project-editor",
+    ],
+    actors: [],
+  });
+  assert.equal(admitted.status, 200);
+  assert.deepEqual(await admitted.json(), {
+    principals: [
+      "direct-editor",
+      "direct-viewer",
+      "owner",
+      "project-commenter",
+      "project-editor",
+      "project-owner",
+    ],
+    actors: [],
+  });
+
+  // Revoked ACL rows, organization IDs, strangers, and expired Project snapshots are not admitted.
+  page.loadComments = async () => {};
+  const rejected = await ask(page, {
+    principals: ["direct-revoked", "project-revoked", "org-1", "stranger"],
+    actors: [],
+  });
+  assert.equal(rejected.status, 200);
+  assert.deepEqual(await rejected.json(), { principals: [], actors: [] });
+
+  projectSnapshot = { ...projectSnapshot, lifecycle: "missing" };
+  const inactive = await ask(page, {
+    principals: ["project-commenter", "project-editor"],
+    actors: [],
+  });
+  assert.equal(inactive.status, 200);
+  assert.deepEqual(await inactive.json(), { principals: [], actors: [] });
+
+  projectSnapshot = { ...projectSnapshot, lifecycle: "active", valid_until: Date.now() - 1 };
+  const expired = await ask(page, {
+    principals: ["project-commenter", "project-editor"],
+    actors: [],
+  });
+  assert.equal(expired.status, 200);
+  assert.deepEqual(await expired.json(), { principals: [], actors: [] });
+});
+
+test("Page owner triggers lazy Project access refresh only when needed and surfaces Project unavailability", async () => {
+  const page = host();
+  page.identify = async () => ({ principal: "owner", credentialKind: "oidc" });
+  let refreshed = 0;
+  let snapshot = null;
+  let projectFailed = false;
+  page.projectAccessForCaller = () => snapshot;
+  page.projectAccessResolutionUnavailable = () => projectFailed;
+  page.refreshProjectAccessFor = async () => {
+    refreshed++;
+    if (projectFailed) return;
+    snapshot = {
+      type: "project",
+      id: "prj_owner",
+      revision: 2,
+      lifecycle: "active",
+      location: "owner",
+      valid_until: Date.now() + 60_000,
+      members: { "project-member": { role: "viewer", generation: 1 } },
+      relations: {
+        owner: [{ type: "user", id: "owner" }],
+        editor: [],
+        commenter: [],
+        viewer: [{ type: "user", id: "project-member" }],
+      },
+      container: null,
+    };
+  };
+  page.loadComments = async () => {
+    throw new Error("comments should not be loaded after Project ACL admits the principal");
+  };
+
+  // Requesting only the owner completes from metadata without refreshing Project access.
+  const ownerOnly = await ask(page, { principals: ["owner"], actors: [] });
+  assert.equal(ownerOnly.status, 200);
+  assert.deepEqual(await ownerOnly.json(), { principals: ["owner"], actors: [] });
+  assert.equal(refreshed, 0);
+
+  // Requesting a Project member refreshes Project access for the owner and admits them.
+  const withProjectMember = await ask(page, { principals: ["project-member"], actors: [] });
+  assert.equal(withProjectMember.status, 200);
+  assert.deepEqual(await withProjectMember.json(), {
+    principals: ["project-member"],
+    actors: [],
+  });
+  assert.equal(refreshed, 1);
+
+  // Once a fresh active Project snapshot is held, an unresolved principal does not trigger another refresh.
+  page.loadComments = async () => {};
+  const unresolvedWithFreshSnapshot = await ask(page, { principals: ["stranger"], actors: [] });
+  assert.equal(unresolvedWithFreshSnapshot.status, 200);
+  assert.deepEqual(await unresolvedWithFreshSnapshot.json(), { principals: [], actors: [] });
+  assert.equal(refreshed, 1);
+
+  // When Project access resolution fails without throwing, unresolved principals return 503.
+  snapshot = null;
+  projectFailed = true;
+  await unavailable(await ask(page, { principals: ["project-member"], actors: [] }));
+  assert.equal(refreshed, 2);
+});

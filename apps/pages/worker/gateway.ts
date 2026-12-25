@@ -521,6 +521,11 @@ async function invoke(
         { safe },
       ),
     );
+    if (
+      (operation === "delete_project" || operation === "purge_page") &&
+      catalogArgs.action === "preview"
+    )
+      return enrichAccessProfiles(env, response);
     if (!includeCards || response.status !== 200 || catalogArgs.in_trash === true) return response;
     return await withListedCards(response, env, timing);
   }

@@ -838,6 +838,10 @@ export class Page {
     return pageHibernation.projectAccessForCaller(this, identity);
   }
 
+  projectAccessResolutionUnavailable(identity?: object | null) {
+    return pageHibernation.projectAccessResolutionUnavailable(this, identity);
+  }
+
   projectAccessFor(identity: object, metadata: Parameters<typeof resolveProjectAccess>[1]) {
     return pageHibernation.projectAccessFor(this, identity, metadata);
   }

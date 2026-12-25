@@ -1,6 +1,7 @@
 // Values received over HTTP retain their additional fields for consumers that
 // interpret them. Check the fields used by each route before exposing its type.
 import type { IdentityProviderId } from "../identity-provider-id.ts";
+import { actorPairKey } from "../model/agent-id.ts";
 import type { BrowserSessionValue } from "./browser-session.ts";
 import type { SharingAccessValue } from "./sharing-access.ts";
 
@@ -94,6 +95,11 @@ export type SubjectProfiles = {
   organizations?: Record<string, SubjectProfile>;
 };
 
+export const ownProfileEntry = <T>(
+  map: Readonly<Record<string, T>> | null | undefined,
+  key: string | null | undefined,
+): T | undefined => (map && key && Object.hasOwn(map, key) ? map[key] : undefined);
+
 export function subjectAgentProfile(
   profiles: SubjectProfiles | null | undefined,
   principal: string | null | undefined,
@@ -101,8 +107,8 @@ export function subjectAgentProfile(
 ): SubjectProfile | undefined {
   if (!principal || !actorId || !profiles) return undefined;
   return profiles.agentPairs
-    ? profiles.agentPairs[JSON.stringify([principal, actorId])]
-    : profiles.agents[actorId];
+    ? ownProfileEntry(profiles.agentPairs, actorPairKey(principal, actorId))
+    : ownProfileEntry(profiles.agents, actorId);
 }
 
 export function readProfiles(value: unknown): SubjectProfiles {

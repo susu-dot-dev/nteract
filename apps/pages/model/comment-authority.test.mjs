@@ -21,7 +21,7 @@ const ALICE = "account:alice";
 const BOB = "account:bob";
 const UUID = "0f5db4ee-ab47-48e4-a0e2-facc277a3efe";
 const actor = () => Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("hex");
-const who = (principal) => ({ principal, displayName: principal.slice(8), driver: "Browser" });
+const who = (principal) => ({ principal, displayName: "", driver: "Browser" });
 const page = A.from({
   blocks: { b1: { position: "a0", richText: "One" }, b2: { position: "a1", richText: "Two" } },
 });
@@ -202,7 +202,7 @@ test("a forged author on a new thread or reply is refused", () => {
   );
 });
 
-test("peer admission accepts an empty display name but still rejects forged actors and authors", () => {
+test("peer admission accepts an empty or omitted display name and rejects non-empty displayName, forged actors, and forged authors", () => {
   const { doc } = seed();
   const emptyAuthor = (principal) => ({ principal, displayName: "", driver: "Browser" });
   const add = (d, overrides = {}) => {
@@ -223,6 +223,25 @@ test("peer admission accepts an empty display name but still rejects forged acto
   };
   assert.equal(admit(doc, BOB, "editor", (d) => add(d)).ok, true);
   assert.equal(
+    admit(doc, BOB, "editor", (d) => {
+      d.threads.newthread = {
+        target: { kind: "block", blockId: "b1" },
+        author: { principal: BOB, driver: "Browser" },
+        createdAt: now(),
+        status: { value: "open", at: now() },
+        messages: {
+          m1: {
+            richText: "hello",
+            author: { principal: BOB, driver: "Browser" },
+            createdAt: now(),
+            deletedAt: null,
+          },
+        },
+      };
+    }).ok,
+    true,
+  );
+  assert.equal(
     admit(doc, BOB, "editor", (d) =>
       applyComment(d, { block_id: "b1", body: "via helper" }, who(BOB), null, {
         page,
@@ -231,6 +250,21 @@ test("peer admission accepts an empty display name but still rejects forged acto
     ).ok,
     true,
   );
+  const nonEmptyThreadName = admit(doc, BOB, "editor", (d) =>
+    add(d, { threadAuthor: { displayName: "Bob" } }),
+  );
+  assert.equal(nonEmptyThreadName.ok, false);
+  assert.equal(nonEmptyThreadName.reason.code, REJECTION.INVALID_VALUE);
+  const nonEmptyMessageName = admit(doc, BOB, "editor", (d) =>
+    add(d, { messageAuthor: { displayName: "Bob" } }),
+  );
+  assert.equal(nonEmptyMessageName.ok, false);
+  assert.equal(nonEmptyMessageName.reason.code, REJECTION.INVALID_VALUE);
+  const nonStringName = admit(doc, BOB, "editor", (d) =>
+    add(d, { messageAuthor: { displayName: null } }),
+  );
+  assert.equal(nonStringName.ok, false);
+  assert.equal(nonStringName.reason.code, REJECTION.INVALID_VALUE);
   const forgedActor = admit(doc, BOB, "editor", (d) =>
     add(d, { threadAuthor: { actor: { id: "agent:authsu:x" } } }),
   );

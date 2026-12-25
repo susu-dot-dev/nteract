@@ -1,12 +1,14 @@
-import { normalizeReadAgentId } from "../model/agent-id.ts";
+import { actorPairKey, normalizeReadAgentId } from "../model/agent-id.ts";
 import { isAgentAuthor } from "../model/comment-actor.ts";
 import { agentPictureKey, agentProfileLabel, agentProfileSlug } from "../shared/agent-avatars.ts";
 import {
+  ownProfileEntry,
   subjectAgentProfile,
   type SubjectProfile,
   type SubjectProfiles,
 } from "./response-values.ts";
 
+export { actorPairKey };
 export type { SubjectProfile, SubjectProfiles };
 export type SubjectAuthor = {
   principal?: string;
@@ -14,9 +16,6 @@ export type SubjectAuthor = {
   actor?: { id?: unknown } | null;
   agent?: { name?: unknown } | null;
 };
-
-export const actorPairKey = (principal: string, actorId: string): string =>
-  JSON.stringify([principal, actorId]);
 
 export function subjectTargets(authors: readonly (SubjectAuthor | null | undefined)[]): string {
   const principals = new Set<string>();
@@ -67,7 +66,7 @@ export function liveAccountMenu(
 ): import("./AccountMenu.tsx").MenuAccount | null {
   if (!account || !profiles) return account;
   let next = account;
-  const self = profiles.users[account.principal];
+  const self = ownProfileEntry(profiles.users, account.principal);
   if (self) {
     const displayName = self.displayName?.trim() || "Collaborator";
     const picture = self.pictureUrl ?? undefined;
@@ -78,7 +77,7 @@ export function liveAccountMenu(
   if (orgs && account.organizationRefs?.length) {
     let synced = false;
     const names = account.organizationRefs.flatMap((ref, i) => {
-      const live = orgs[ref.id];
+      const live = ownProfileEntry(orgs, ref.id);
       if (!live) return account.organizations?.[i] ? [account.organizations[i]] : [];
       synced = true;
       const name = live.displayName?.trim();
@@ -95,7 +94,7 @@ export function subjectProfile(
   actor?: unknown,
 ): SubjectProfile | undefined {
   if (!profiles || !principal) return undefined;
-  if (actor === undefined) return profiles.users[principal];
+  if (actor === undefined) return ownProfileEntry(profiles.users, principal);
   const id = normalizeReadAgentId(actor);
   return subjectAgentProfile(profiles, principal, id);
 }
@@ -113,11 +112,20 @@ export function subjectDisplayName(
   principal: string | null | undefined,
   actor?: unknown,
 ): string {
-  const person = principal ? profiles?.users[principal]?.displayName?.trim() : null;
+  const person = ownProfileEntry(profiles?.users, principal)?.displayName?.trim();
   if (actor === undefined) return person || "Collaborator";
   const id = normalizeReadAgentId(actor);
   const agent = subjectAgentProfile(profiles, principal, id)?.displayName?.trim();
   return person ? `${agent || "Agent"} · ${person}` : agent || "Agent";
+}
+
+/** Restrict `profiles` to only `principal`'s own user profile (no other Page users or agents). */
+export function selfOnlyProfiles(
+  profiles: SubjectProfiles | null | undefined,
+  principal: string | null | undefined,
+): SubjectProfiles | null {
+  const self = ownProfileEntry(profiles?.users, principal);
+  return self && principal ? { users: { [principal]: self }, agents: {} } : null;
 }
 
 /** Display label for an agent (verified or unverified), never falling back to "Collaborator". */

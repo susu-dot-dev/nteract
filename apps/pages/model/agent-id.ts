@@ -55,6 +55,10 @@ export function isAgentId(value: unknown): value is AgentId {
   return parseAgentId(value) !== null;
 }
 
+/** Stable map key for an authorized `(principal, actorId)` pair. */
+export const actorPairKey = (principal: string, actorId: string): string =>
+  JSON.stringify([principal, actorId]);
+
 /** Normalize historical actor IDs for display, never for authentication. */
 export function normalizeReadAgentId(value: unknown): AgentId | null {
   if (typeof value !== "string" || !value || value.length > ACTOR_ID_LIMIT) return null;

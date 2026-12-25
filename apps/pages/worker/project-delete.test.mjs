@@ -8,6 +8,7 @@ import { nodeAddresses } from "../model/addresses.ts";
 import { stampFeatures } from "../model/schema-features.ts";
 import { commentsDocumentId } from "./comments-store.ts";
 import { imageAssetKey } from "./image-assets.ts";
+import { seedUserProfile } from "./profiles-fixture.mjs";
 import { world } from "./projects-fixture.mjs";
 
 /** Private asset storage that lists and deletes like R2. */
@@ -769,4 +770,80 @@ test("delete_project keeps its receipt under the caller's account", async (t) =>
   });
   assert.equal(malformed.status, 400, JSON.stringify(malformed.body));
   assert.equal(malformed.body.code, "invalid_nonce");
+});
+
+test("delete_project preview enriches collaborator display names from Profiles DO", async (t) => {
+  const { w, project } = await sharedProject(t);
+  const spaceStorage = w.projects.get(project.project_id).ctx.storage;
+  const record = await spaceStorage.get("space/record");
+  record.acl.members[w.member] = {
+    ...record.acl.members[w.member],
+    displayName: "Stale ACL Name",
+    email: "member@example.test",
+  };
+  await spaceStorage.put("space/record", record);
+  await seedUserProfile(w.env, { principal: w.member, displayName: "Live Profile Name" });
+
+  const previewed = await preview(w, project.project_id);
+  assert.equal(previewed.status, 200, JSON.stringify(previewed.body));
+  assert.deepEqual(previewed.body.collaborators, [
+    {
+      principal: w.member,
+      role: "editor",
+      email: "member@example.test",
+      display_name: "Live Profile Name",
+    },
+  ]);
+
+  // Clearing the profile in Profiles DO removes display_name rather than falling back to ACL.
+  await seedUserProfile(w.env, { principal: w.member, displayName: null });
+  const cleared = await preview(w, project.project_id);
+  assert.equal(cleared.status, 200, JSON.stringify(cleared.body));
+  assert.deepEqual(cleared.body.collaborators, [
+    { principal: w.member, role: "editor", email: "member@example.test" },
+  ]);
+});
+
+test("purge_page preview enriches collaborator display names from Profiles DO", async (t) => {
+  const w = await world(t);
+  const created = await w.call("owner", "create_page", { title: "Standalone", nonce: "p-create" });
+  assert.equal(created.status, 200, JSON.stringify(created.body));
+  const pageId = created.body.page_id;
+  const grant = await w.call("owner", "manage_page_access", {
+    page_id: pageId,
+    action: "set_role",
+    principal: w.member,
+    role: "editor",
+    expected_revision: 0,
+    nonce: "p-grant",
+  });
+  assert.equal(grant.status, 200, JSON.stringify(grant.body));
+  const pageHost = w.pages.get(pageId);
+  pageHost.metadata.acl.members[w.member] = {
+    ...pageHost.metadata.acl.members[w.member],
+    displayName: "Stale Page ACL Name",
+    email: "member@example.test",
+  };
+  await pageHost.ctx.storage.put("page/record", pageHost.metadata);
+  const trashed = await w.call("owner", "delete_page", { page_id: pageId, nonce: "p-trash" });
+  assert.equal(trashed.status, 200, JSON.stringify(trashed.body));
+
+  await seedUserProfile(w.env, { principal: w.member, displayName: "Live Page Profile" });
+  const previewed = await w.call("owner", "purge_page", { page_id: pageId, action: "preview" });
+  assert.equal(previewed.status, 200, JSON.stringify(previewed.body));
+  assert.deepEqual(previewed.body.collaborators, [
+    {
+      principal: w.member,
+      role: "editor",
+      email: "member@example.test",
+      display_name: "Live Page Profile",
+    },
+  ]);
+
+  await seedUserProfile(w.env, { principal: w.member, displayName: null });
+  const cleared = await w.call("owner", "purge_page", { page_id: pageId, action: "preview" });
+  assert.equal(cleared.status, 200, JSON.stringify(cleared.body));
+  assert.deepEqual(cleared.body.collaborators, [
+    { principal: w.member, role: "editor", email: "member@example.test" },
+  ]);
 });

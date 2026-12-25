@@ -1139,6 +1139,14 @@ export function enforcedMetadata(
   return host.recoveryBlocked ? { ...metadata, recoveryBlocked: true } : metadata;
 }
 
+/** Whether this request's Project access resolution failed transiently. */
+export function projectAccessResolutionUnavailable(
+  host: PageHibernationHost,
+  identity?: object | null,
+): boolean {
+  return Boolean(identity && resolvedProjectAccess(host).get(identity)?.unavailable === true);
+}
+
 /** The Project snapshot `identity` is decided against. A caller whose own
  * read of the Project did not finish gets none: the shared snapshot was
  * settled for other callers and may predate this caller's removal. */

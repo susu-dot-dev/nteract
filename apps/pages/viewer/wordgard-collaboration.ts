@@ -648,7 +648,7 @@ export function createWordgardCollaboration({
             : null;
         const who = tool ?? person;
         const name = tool
-          ? subjectDisplayName(getProfiles(), tool.principal, tool.actor ?? undefined)
+          ? agentSubjectDisplayName(getProfiles(), tool.principal, tool.actor)
           : person
             ? subjectDisplayName(getProfiles(), person.principal)
             : null;

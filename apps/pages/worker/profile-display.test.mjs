@@ -221,3 +221,46 @@ test("enrichAccessProfiles returns 503 profile_unavailable when Profiles DO fail
   });
   assert.ok(logs.length > 0, "expected outage to be logged");
 });
+
+test("enrichAccessProfiles replaces collaborator display_name snapshots without disclosing bare grants", async (t) => {
+  const f = createProfilesFixture(t, { installWebSocket: false });
+  await seedUserProfile(f, { principal: "confirmed", displayName: "Live Collaborator" });
+  await seedUserProfile(f, { principal: "bare", displayName: "Private Bare" });
+  const response = await enrichAccessProfiles(
+    { PROFILES: f.namespace, PAGES_AUTHSU_URL: "https://auth.example" },
+    Response.json({
+      collaborators: [
+        { principal: "confirmed", role: "editor", display_name: "Stale Name", email: "c@test" },
+        { principal: "cleared", role: "viewer", display_name: "Old Name" },
+        { principal: "bare", role: "editor" },
+      ],
+    }),
+  );
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), {
+    collaborators: [
+      {
+        principal: "confirmed",
+        role: "editor",
+        email: "c@test",
+        display_name: "Live Collaborator",
+      },
+      { principal: "cleared", role: "viewer" },
+      { principal: "bare", role: "editor" },
+    ],
+  });
+
+  // A bare member row never discloses even when the same principal was fetched for another field.
+  const overlapping = await enrichAccessProfiles(
+    { PROFILES: f.namespace, PAGES_AUTHSU_URL: "https://auth.example" },
+    Response.json({
+      owner: { principal: "bare", displayName: "Owner Snapshot" },
+      members: [{ principal: "bare", role: "editor" }],
+    }),
+  );
+  assert.equal(overlapping.status, 200);
+  assert.deepEqual(await overlapping.json(), {
+    owner: { principal: "bare", displayName: "Private Bare" },
+    members: [{ principal: "bare", role: "editor", displayName: null }],
+  });
+});

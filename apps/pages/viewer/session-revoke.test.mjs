@@ -1694,3 +1694,101 @@ test("a revoked Page doesn't open its sources document on reopen", async (t) => 
   assert.equal(session.sources.doc, undefined);
   assert.deepEqual(session.pageSources.snapshot(), {});
 });
+
+test("revocation keeps only the reader's own synced profile in retired recovery Markdown", async (t) => {
+  const { session, auth } = await openCopy();
+  const blockId = Object.keys(session.doc.blocks)[0];
+  const otherPrincipal = "user:other-collaborator";
+  const selfComment = "Browser comment by the reader";
+  const otherComment = "Comment by another collaborator";
+  session.commentsHandle.change((d) => {
+    applyComment(
+      d,
+      { block_id: blockId, body: selfComment },
+      { principal: auth.identity.principal, displayName: "Snapshot Self", driver: "Browser" },
+      undefined,
+      { page: session.doc, role: "editor" },
+    );
+    applyComment(
+      d,
+      { block_id: blockId, body: otherComment },
+      { principal: otherPrincipal, displayName: "Snapshot Other", driver: "Browser" },
+      undefined,
+      { page: session.doc, role: "editor" },
+    );
+  });
+  session.setSubjectProfiles({
+    users: {
+      [auth.identity.principal]: { displayName: "Reader Self", pictureUrl: null, removed: false },
+      [otherPrincipal]: { displayName: "Alice Collaborator", pictureUrl: null, removed: false },
+    },
+    agents: {},
+  });
+  // While open, both synced profiles appear in recovery export.
+  const openExport = session.exportRecovery(undefined, { allComments: true });
+  assert.match(
+    openExport.markdown,
+    /\*\*Reader Self\*\* · comment · .*\n\n> Browser comment by the reader/,
+  );
+  assert.match(
+    openExport.markdown,
+    /\*\*Alice Collaborator\*\* · comment · .*\n\n> Comment by another collaborator/,
+  );
+
+  // On revocation, retirement strips other Page authors while keeping the reader's own profile.
+  t.after(() => session.close());
+  await session.revoke();
+  const retired = session.exportRecovery();
+  assert.match(
+    retired.markdown,
+    /\*\*Reader Self\*\* · comment · .*\n\n> Browser comment by the reader/,
+  );
+  assert.match(
+    retired.markdown,
+    /\*\*Collaborator\*\* · comment · .*\n\n> Comment by another collaborator/,
+  );
+  assert.doesNotMatch(retired.markdown, /Alice Collaborator|Snapshot Self|Snapshot Other/);
+
+  // Archived recovery records keep the same self-only profile boundary after release.
+  const archived = (await session.listRecoveries()).at(-1);
+  assert.ok(archived, "expected an archived recovery record");
+  const fromArchive = session.exportRecovery(archived);
+  assert.match(
+    fromArchive.markdown,
+    /\*\*Reader Self\*\* · comment · .*\n\n> Browser comment by the reader/,
+  );
+  assert.match(
+    fromArchive.markdown,
+    /\*\*Collaborator\*\* · comment · .*\n\n> Comment by another collaborator/,
+  );
+  assert.doesNotMatch(fromArchive.markdown, /Alice Collaborator|Snapshot Self|Snapshot Other/);
+
+  // A late setSubjectProfiles or explicit profiles override on a retired session
+  // never re-exposes revoked Page collaborators, while allowing live self updates.
+  const fullLateProfiles = {
+    users: {
+      [auth.identity.principal]: { displayName: "Updated Self", pictureUrl: null, removed: false },
+      [otherPrincipal]: { displayName: "Alice Collaborator", pictureUrl: null, removed: false },
+    },
+    agents: {},
+  };
+  session.setSubjectProfiles(fullLateProfiles);
+  assert.deepEqual(session.subjectProfiles, {
+    users: {
+      [auth.identity.principal]: { displayName: "Updated Self", pictureUrl: null, removed: false },
+    },
+    agents: {},
+  });
+  const updatedClosed = session.exportRecovery();
+  assert.match(
+    updatedClosed.markdown,
+    /\*\*Updated Self\*\* · comment · .*\n\n> Browser comment by the reader/,
+  );
+  assert.doesNotMatch(updatedClosed.markdown, /Alice Collaborator/);
+  const updatedArchive = session.exportRecovery(archived, { profiles: fullLateProfiles });
+  assert.match(
+    updatedArchive.markdown,
+    /\*\*Updated Self\*\* · comment · .*\n\n> Browser comment by the reader/,
+  );
+  assert.doesNotMatch(updatedArchive.markdown, /Alice Collaborator/);
+});

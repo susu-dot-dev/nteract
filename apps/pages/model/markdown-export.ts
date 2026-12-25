@@ -13,18 +13,34 @@ import { treeMarkdown } from "./markdown-serializer.ts";
 import { codeTextUnmarked, markerParents } from "./richtext-format.ts";
 import { isKnownBlock, markerType } from "./node-registry.ts";
 import { unknownNodeNotice } from "./richtext-notices.ts";
+import { actorPairKey, normalizeReadAgentId } from "./agent-id.ts";
+import { isAgentAuthor } from "./comment-actor.ts";
 
 export type Span = import("@automerge/automerge/slim").Span;
 export type MarkSet = import("@automerge/automerge/slim").MarkSet;
 export type WordgardNode = import("wordgard/doc").Node;
 export type MarkdownToken = import("./markdown-tokenizer.ts").MarkdownToken;
 export type ProjectedMarkdownBlock = { id: string; markdown: string };
+export type ProjectedCommentAuthor = {
+  principal?: string | null;
+  driver?: string | null;
+  actor?: { id?: unknown } | null;
+  agent?: { name?: unknown; model?: unknown; icon?: unknown } | null;
+};
 export type ProjectedCommentMessage = {
   id: string;
   deletedAt?: string | number | null;
   body?: string | null;
   createdAt?: string | number | null;
-  author?: { displayName?: string | null } | null;
+  author?: ProjectedCommentAuthor | null;
+};
+export type ExportProfile = {
+  displayName?: string | null;
+};
+export type ExportProfiles = {
+  users?: Readonly<Record<string, ExportProfile | undefined>>;
+  agents?: Readonly<Record<string, ExportProfile | undefined>>;
+  agentPairs?: Readonly<Record<string, ExportProfile | undefined>>;
 };
 export type ProjectedCommentThread = {
   id: string;
@@ -97,15 +113,46 @@ const quoted = (text: string) =>
     .map((line) => `> ${line}`.trimEnd())
     .join("\n");
 
+const ownProfile = (
+  map: Readonly<Record<string, ExportProfile | undefined>> | undefined,
+  key: string,
+): ExportProfile | undefined => (map && Object.hasOwn(map, key) ? map[key] : undefined);
+
+function commentAuthorName(
+  author: ProjectedCommentAuthor | null | undefined,
+  profiles: ExportProfiles | null | undefined,
+): string {
+  const principal =
+    typeof author?.principal === "string" && author.principal.length > 0 ? author.principal : null;
+  const person = principal
+    ? singleLine(ownProfile(profiles?.users, principal)?.displayName ?? "")
+    : "";
+  const actorId = normalizeReadAgentId(author?.actor?.id);
+  if (actorId) {
+    const agentProfile =
+      principal && profiles
+        ? profiles.agentPairs
+          ? ownProfile(profiles.agentPairs, actorPairKey(principal, actorId))
+          : ownProfile(profiles.agents, actorId)
+        : undefined;
+    const agentName = singleLine(agentProfile?.displayName ?? "") || "Agent";
+    return person ? `${agentName} for ${person}` : agentName;
+  }
+  if (isAgentAuthor(author)) return person ? `Agent for ${person}` : "Agent";
+  return person || "Collaborator";
+}
+
 /**
  * A Markdown section listing comment messages in `page` that `saved` lacks
  * (new messages, or bodies edited since). Both arguments are projectPage
  * projections; `saved` is the host-acknowledged state, or null when unknown,
- * in which case every comment is listed. Returns "" when nothing is unsent.
+ * in which case every comment is listed. Author names come only from synced
+ * `profiles`, never from Automerge snapshots. Returns "" when nothing is unsent.
  */
 export function unsentCommentsMarkdown(
   page: ProjectedPage,
   saved: ProjectedPage | null | undefined,
+  profiles?: ExportProfiles | null,
 ): string {
   const savedThreads = new Map((saved?.comments ?? []).map((thread) => [thread.id, thread]));
 
@@ -119,7 +166,7 @@ export function unsentCommentsMarkdown(
       const old = before?.messages.find((candidate) => candidate.id === message.id);
       if (old && !old.deletedAt && old.body === message.body) return;
       const kind = old ? "edited" : index === 0 ? "comment" : "reply";
-      const who = singleLine(message.author?.displayName ?? "") || "Collaborator";
+      const who = commentAuthorName(message.author, profiles);
       lines.push(`**${who}** · ${kind} · ${message.createdAt}\n\n${quoted(message.body ?? "")}`);
     });
     if (!lines.length) continue;

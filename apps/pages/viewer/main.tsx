@@ -6,6 +6,7 @@ import React, {
   lazy,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useReducer,
   useRef,
@@ -27,7 +28,12 @@ import {
   X,
 } from "lucide-react";
 import { SubjectProfilesBridge } from "./comment-author-pictures.ts";
-import { liveAccountMenu, subjectTargets, type SubjectAuthor } from "./subject-profile-display.ts";
+import {
+  liveAccountMenu,
+  selfOnlyProfiles,
+  subjectTargets,
+  type SubjectAuthor,
+} from "./subject-profile-display.ts";
 import type { SubjectProfiles } from "./response-values.ts";
 import { clearProfileLocalCache } from "./profile-local-clear.ts";
 import { sharingAvailable } from "./sharing-access.ts";
@@ -441,6 +447,10 @@ function App() {
   const page = session?.snapshot(),
     threads: CommentThread[] = page?.comments ?? [];
   const statusStack = useRef<HTMLDivElement>(null);
+  const selfProfilesRef = useRef<{
+    reader: string | null;
+    selfProfiles: SubjectProfiles | null;
+  }>({ reader: null, selfProfiles: null });
   const preview = useStore(previews);
   const bootPreviewState = useStore(preview.store);
   const prepared = useStore(preview.prepared);
@@ -696,6 +706,13 @@ function App() {
           if (host.current === next) setLocalRecoveries(records);
         })
         .catch(() => {});
+    // Seed the session with the signed-in reader's own synced profile before
+    // the Page-scoped profile effect fires; never carry another Page's profiles.
+    const initialProfiles =
+      next.identity?.principal && selfProfilesRef.current.reader === next.identity.principal
+        ? selfProfilesRef.current.selfProfiles
+        : null;
+    next.setSubjectProfiles?.(initialProfiles);
     // The inline composer's draft lives only here. A refusal reads it into
     // the recovery archive before the UI resets.
     next.watchCommentDrafts(() => {
@@ -758,9 +775,8 @@ function App() {
   ) {
     let draft;
     try {
-      draft = bundle
-        ? host.current?.exportRecoveries(localRecoveries)
-        : host.current?.exportRecovery(record);
+      const current = host.current;
+      draft = bundle ? current?.exportRecoveries(localRecoveries) : current?.exportRecovery(record);
     } catch (error) {
       showError(error);
       return;
@@ -1455,14 +1471,18 @@ function App() {
     session && sharingAvailable(session) && session.identity?.principal === account?.principal
       ? session.pageId
       : undefined;
-  const [extraProfileAuthors, setExtraProfileAuthors] = useState<
-    readonly (SubjectAuthor | null | undefined)[]
-  >([]);
+  const [extraProfileAuthors, setExtraProfileAuthors] = useState<{
+    pageId: string | undefined;
+    authors: readonly (SubjectAuthor | null | undefined)[];
+  }>({ pageId: undefined, authors: [] });
   const updateExtraProfileAuthors = useCallback(
-    (next: readonly (SubjectAuthor | null | undefined)[]) => {
-      setExtraProfileAuthors((prev) =>
-        subjectTargets(prev) === subjectTargets(next) ? prev : next,
-      );
+    (pageId: string | undefined, next: readonly (SubjectAuthor | null | undefined)[]) => {
+      setExtraProfileAuthors((prev) => {
+        if (next.length === 0 && prev.pageId !== pageId) return prev;
+        if (prev.pageId === pageId && subjectTargets(prev.authors) === subjectTargets(next))
+          return prev;
+        return { pageId, authors: next };
+      });
     },
     [],
   );
@@ -1483,13 +1503,29 @@ function App() {
     authorProfilesState.session === session
       ? accountProfiles
       : null;
+  const selfProfiles = useMemo(
+    () => selfOnlyProfiles(accountProfiles, account?.principal),
+    [accountProfiles, account?.principal],
+  );
+  const sessionProfiles =
+    session && account?.principal && session.identity?.principal === account.principal
+      ? (authorProfiles ?? selfProfiles)
+      : null;
+  useLayoutEffect(() => {
+    selfProfilesRef.current = {
+      reader: account?.principal ?? null,
+      selfProfiles,
+    };
+    session?.setSubjectProfiles?.(sessionProfiles);
+  }, [account?.principal, selfProfiles, session, sessionProfiles]);
   const subjectProfileScope = useMemo(
     () =>
       profilePageId && account?.principal
         ? {
             pageId: profilePageId,
             reader: account.principal,
-            setExtraAuthors: updateExtraProfileAuthors,
+            setExtraAuthors: (next: readonly (SubjectAuthor | null | undefined)[]) =>
+              updateExtraProfileAuthors(profilePageId, next),
           }
         : null,
     [profilePageId, account?.principal, updateExtraProfileAuthors],
@@ -2600,7 +2636,11 @@ function App() {
           reader={account.principal}
           session={session}
           threads={threads}
-          extraAuthors={extraProfileAuthors}
+          extraAuthors={
+            profilePageId && extraProfileAuthors.pageId === profilePageId
+              ? extraProfileAuthors.authors
+              : undefined
+          }
           organizations={menuAccount?.organizationRefs}
           onProfiles={setAuthorProfilesState}
         />

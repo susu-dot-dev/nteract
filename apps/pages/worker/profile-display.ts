@@ -1,5 +1,5 @@
 import { identityProvider } from "../identity-provider.ts";
-import { ACTOR_ID_LIMIT, type AgentId } from "../model/agent-id.ts";
+import { actorPairKey, ACTOR_ID_LIMIT, type AgentId } from "../model/agent-id.ts";
 import type { ProfileValues, UserProfile } from "../model/profile-subject.ts";
 import { isMap } from "../model/view-record.ts";
 import { agentProfileSlug } from "../shared/agent-avatars.ts";
@@ -21,9 +21,7 @@ export const PROFILE_READ_TIMEOUT_MS = 2_500;
 export const SUBJECT_PROFILE_LIMIT = 50;
 const SUBJECT_PRINCIPAL_LIMIT = 512;
 
-/** Stable map key for an authorized `(principal, actorId)` pair. */
-export const actorPairKey = (principal: string, actorId: AgentId): string =>
-  JSON.stringify([principal, actorId]);
+export { actorPairKey };
 
 /** Validate the request payload shared by `/api/pages/:id/profile-grants` and `/internal/subject-profiles`. */
 export function parseSubjectProfileRequest(body: unknown): {
@@ -183,7 +181,7 @@ export async function resolveProfileDisplays(
   };
 }
 
-/** Replace display snapshots only after a host has authorized a sharing response. */
+/** Replace display snapshots only after a host has authorized a sharing or deletion-preview response. */
 export async function enrichAccessProfiles(
   env: (PagesEnv & ProfilesEnv) | undefined,
   response: Response,
@@ -200,28 +198,39 @@ export async function enrichAccessProfiles(
   const owner = isMap(body.owner) ? body.owner : null;
   const members = Array.isArray(body.members) ? body.members : null;
   const memberMap = !members && isMap(body.members) ? body.members : null;
+  const collaborators = Array.isArray(body.collaborators) ? body.collaborators : null;
   // Keep the existing sharing disclosure boundary for bare member grants.
   const confirmed = (member: Record<string, unknown>) =>
     (typeof member.displayName === "string" && member.displayName.trim().length > 0) ||
+    (typeof member.display_name === "string" && member.display_name.trim().length > 0) ||
     (typeof member.email === "string" && member.email.trim().length > 0);
   const principals = [
-    ...(typeof owner?.principal === "string" ? [owner.principal] : []),
-    ...(members ?? []).flatMap((member) =>
-      isMap(member) && confirmed(member) && typeof member.principal === "string"
-        ? [member.principal]
-        : [],
-    ),
-    ...Object.entries(memberMap ?? {}).flatMap(([principal, member]) =>
-      isMap(member) && confirmed(member) ? [principal] : [],
-    ),
+    ...new Set([
+      ...(typeof owner?.principal === "string" ? [owner.principal] : []),
+      ...(members ?? []).flatMap((member) =>
+        isMap(member) && confirmed(member) && typeof member.principal === "string"
+          ? [member.principal]
+          : [],
+      ),
+      ...Object.entries(memberMap ?? {}).flatMap(([principal, member]) =>
+        isMap(member) && confirmed(member) ? [principal] : [],
+      ),
+      ...(collaborators ?? []).flatMap((member) =>
+        isMap(member) && confirmed(member) && typeof member.principal === "string"
+          ? [member.principal]
+          : [],
+      ),
+    ]),
   ];
   const options = Array.isArray(body.organizationOptions) ? body.organizationOptions : [];
   const organization = isMap(body.organizationAccess) ? body.organizationAccess : null;
   const ids = [
-    ...options.flatMap((option) =>
-      isMap(option) && typeof option.id === "string" ? [option.id] : [],
-    ),
-    ...(typeof organization?.id === "string" ? [organization.id] : []),
+    ...new Set([
+      ...options.flatMap((option) =>
+        isMap(option) && typeof option.id === "string" ? [option.id] : [],
+      ),
+      ...(typeof organization?.id === "string" ? [organization.id] : []),
+    ]),
   ];
   let userProfiles: ProfileReadResult["users"];
   let orgProfiles: ProfileReadResult["organizations"];
@@ -252,9 +261,9 @@ export async function enrichAccessProfiles(
     userProfiles = empty.users;
     orgProfiles = empty.organizations;
   }
-  const person = (value: Record<string, unknown>, principal: string) => {
+  const person = (value: Record<string, unknown>, principal: string, disclose: boolean) => {
     const { displayName: _name, imageUrl: _image, pictureUrl: _picture, ...rest } = value;
-    const profile = userProfiles.get(principal);
+    const profile = disclose ? userProfiles.get(principal) : undefined;
     return {
       ...rest,
       displayName: profile?.displayName?.trim() || null,
@@ -268,20 +277,30 @@ export async function enrichAccessProfiles(
         ? orgProfiles.get(value.id)?.displayName?.trim() || "Organization"
         : "Organization",
   });
-  if (owner && typeof owner.principal === "string") body.owner = person(owner, owner.principal);
+  if (owner && typeof owner.principal === "string")
+    body.owner = person(owner, owner.principal, true);
   if (members)
     body.members = members.map((member) =>
       isMap(member) && typeof member.principal === "string"
-        ? person(member, member.principal)
+        ? person(member, member.principal, confirmed(member))
         : member,
     );
   if (memberMap)
     body.members = Object.fromEntries(
       Object.entries(memberMap).map(([principal, member]) => [
         principal,
-        isMap(member) ? person(member, principal) : member,
+        isMap(member) ? person(member, principal, confirmed(member)) : member,
       ]),
     );
+  if (collaborators)
+    body.collaborators = collaborators.map((member) => {
+      if (!isMap(member) || typeof member.principal !== "string") return member;
+      const { display_name: _name, ...rest } = member;
+      const liveName = confirmed(member)
+        ? userProfiles.get(member.principal)?.displayName?.trim()
+        : undefined;
+      return liveName ? { ...rest, display_name: liveName } : rest;
+    });
   if (Array.isArray(body.organizationOptions))
     body.organizationOptions = options.map((option) => (isMap(option) ? org(option) : option));
   if (organization) body.organizationAccess = org(organization);

@@ -761,12 +761,13 @@ test("the edit underline takes the editor's caret color only from a host-atteste
   assert.equal(mark.title, "Edited by Editor · Kyle");
 });
 
-test("a tool edit without an agent actor uses the person's profile", () => {
+test("an unverified tool edit attributes the edit as an agent for the owner", () => {
   const h = harness(fixture("Hello world"));
   const [hash] = batch(h, [["a1".repeat(16), (d, path) => A.splice(d, path, 0, 0, "new ")]]);
   h.changeIdentities.set(hash, { principal: "user:person", driver: "API" });
+  assert.equal(marks(h)[0].title, "Edited by a collaborator");
   h.profiles.users["user:person"] = { displayName: "Person", pictureUrl: null, removed: false };
-  assert.equal(marks(h)[0].title, "Edited by Person");
+  assert.equal(marks(h)[0].title, "Edited by Agent · Person");
 });
 
 test("a person's edit is named only for a change hash the host attested to its actor", async () => {

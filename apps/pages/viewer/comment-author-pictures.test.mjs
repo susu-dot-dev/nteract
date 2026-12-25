@@ -21,6 +21,7 @@ import {
   agentSubjectDisplayName,
   liveAccountMenu,
   readProfiles,
+  selfOnlyProfiles,
   sessionSubjectTargets,
   subjectDisplayName,
   subjectPictureUrl,
@@ -232,6 +233,25 @@ test("Page agent profiles require the exact admitted person and canonical actor 
   assert.equal(agentSubjectDisplayName(EMPTY_SUBJECT_PROFILES, "alice", undefined), "Agent");
   assert.equal(agentSubjectDisplayName(profiles, "alice", undefined), "Agent · Alice");
   assert.equal(agentSubjectDisplayName(profiles, "alice", "bot"), "Reviewer · Alice");
+
+  // selfOnlyProfiles retains only the reader's own user profile, stripping other users and agents.
+  const readerOnly = selfOnlyProfiles(
+    {
+      users: {
+        alice: user,
+        bob: { displayName: "Bob", pictureUrl: null, removed: false },
+      },
+      agents: { "agent:authsu:bot": agent },
+      agentPairs: { [actorPairKey("alice", "agent:authsu:bot")]: agent },
+    },
+    "alice",
+  );
+  assert.deepEqual(readerOnly, { users: { alice: user }, agents: {} });
+  assert.equal(subjectProfile(readerOnly, "toString"), undefined);
+  assert.equal(subjectDisplayName(readerOnly, "toString"), "Collaborator");
+  assert.equal(selfOnlyProfiles(profiles, "unknown"), null);
+  assert.equal(selfOnlyProfiles(profiles, "toString"), null);
+  assert.equal(selfOnlyProfiles(null, "alice"), null);
 });
 
 test("targets are bounded to named authors and normalize verified actors", () => {

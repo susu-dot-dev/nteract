@@ -377,10 +377,15 @@ test("cross-site authorization first renders a same-origin sign-in link; no auto
 
 test("explicit consent escapes identity, grants only Pages tokens, rotates, narrows and revokes", async (t) => {
   const env = fixture(t),
-    login = await session(env, { displayName: "<img src=x onerror=alert(1)>" });
+    login = await session(env, { displayName: "Stale Session Name" });
+  await seedUserProfile(env, {
+    principal: "user:anaconda:person",
+    displayName: "<img src=x onerror=alert(1)>",
+  });
   const screen = await consent(env, login);
   assert.match(screen.text, /&lt;img/);
   assert.doesNotMatch(screen.text, /<img/);
+  assert.doesNotMatch(screen.text, /Stale Session Name/);
   assert.match(screen.text, /delete Pages you own/);
   assert.match(screen.text, /Stay connected for up to 30 days/);
   assert.match(screen.text, /<script src="\/theme[.]js"><\/script>/);
@@ -1504,4 +1509,28 @@ test("refresh_token allows omitting resource while still enforcing explicit reso
   );
   assert.equal(narrowed.status, 200);
   assert.equal((await narrowed.json()).scope, "pages:read");
+});
+
+test("OAuth consent renders live Profiles DO display name and never falls back to stale session displayName", async (t) => {
+  const env = fixture(t);
+  const login = await session(env, { displayName: "Stale Session Name" });
+  const withoutProfile = await consent(env, login);
+  assert.match(withoutProfile.text, /Signed in as <strong>your Pages account<\/strong>/);
+  assert.doesNotMatch(withoutProfile.text, /Stale Session Name/);
+
+  await seedUserProfile(env, {
+    principal: "user:anaconda:person",
+    displayName: "Live Profile Name",
+  });
+  const live = await consent(env, login);
+  assert.match(live.text, /Signed in as <strong>Live Profile Name<\/strong>/);
+  assert.doesNotMatch(live.text, /Stale Session Name/);
+
+  await seedUserProfile(env, {
+    principal: "user:anaconda:person",
+    displayName: null,
+  });
+  const cleared = await consent(env, login);
+  assert.match(cleared.text, /Signed in as <strong>your Pages account<\/strong>/);
+  assert.doesNotMatch(cleared.text, /Stale Session Name/);
 });

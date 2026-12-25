@@ -263,14 +263,12 @@ function validateAuthor(
   }
   if (scalar(author.principal) !== principal)
     reject(REJECTION.AUTHOR_MISMATCH, "A new entry's author must be the acting principal", where);
-  for (const key of ["displayName", "driver"])
-    if (own(author, key) && scalar(author[key]) === undefined)
-      reject(REJECTION.INVALID_VALUE, `author.${key} must be a string`, where);
-  if (
-    (scalar(author.displayName ?? "-")?.length ?? Infinity) > 256 ||
-    !boundedString(author.driver ?? "-", 128)
-  )
-    reject(REJECTION.INVALID_VALUE, "author labels are too long", where);
+  if (own(author, "displayName") && scalar(author.displayName) !== "")
+    reject(REJECTION.INVALID_VALUE, "author.displayName must be empty", where);
+  if (own(author, "driver") && scalar(author.driver) === undefined)
+    reject(REJECTION.INVALID_VALUE, "author.driver must be a string", where);
+  if (!boundedString(author.driver ?? "-", 128))
+    reject(REJECTION.INVALID_VALUE, "author.driver is too long", where);
 }
 
 function validateStatus(status: unknown): boolean {

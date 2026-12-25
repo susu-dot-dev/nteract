@@ -68,6 +68,7 @@ import {
 } from "./sharing.ts";
 import { resolveOrganizationMember } from "./organization-members.ts";
 import { pageRelation, pageState } from "./access.ts";
+import { memberRow } from "./authz.ts";
 import { PREVIEW_READ, PREVIEW_MANAGE, publicationHost } from "./published-preview.ts";
 import type { ContentActivity } from "./content-activity.ts";
 import type { PageCardWriter } from "./page-card-writer.ts";
@@ -266,6 +267,7 @@ export interface PageRouterHost {
   ): Promise<Record<string, unknown> | undefined>;
   cacheTitle(identity?: Partial<CompactIdentity> | null): void;
   projectAccessForCaller(identity?: object | null): ProjectAccessSnapshot | null;
+  projectAccessResolutionUnavailable?(identity?: object | null): boolean;
   refreshProjectAccessFor(identity: object, metadata: PageHostRecord): Promise<void>;
   pageTitle(): unknown;
   pageReferences(): PageReferenceStore;
@@ -321,10 +323,26 @@ function firstPreviewView(nodes: unknown[]): string | undefined {
   return undefined;
 }
 
-/** Admit only principals, verified `(principal, actorId)` pairs, and unverified `(principal, agent)` pairs that actually appear on this Page. */
+const PROJECT_ACCESS_ROLES = ["owner", "editor", "commenter", "viewer"] as const;
+
+const compareStrings = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+
+const hasActiveProjectAccess = (
+  project: ProjectAccessSnapshot | null | undefined,
+  now: number = Date.now(),
+): project is ProjectAccessSnapshot =>
+  Boolean(project && project.lifecycle === "active" && project.valid_until > now);
+
+/**
+ * Admit only principals, verified `(principal, actorId)` pairs, and unverified
+ * `(principal, agent)` pairs authorized by this Page's owner/ACL, Project ACL,
+ * live presence/activity, historical references, comments, sources, views, or
+ * document history.
+ */
 async function admitSubjectProfiles(
   host: PageRouterHost,
   request: Request,
+  identity: PageIdentity,
 ): Promise<{
   principals: string[];
   actors: Array<{ principal: string; actorId: string }>;
@@ -348,6 +366,27 @@ async function admitSubjectProfiles(
   const admittedUsers = new Set<string>();
   const admittedActors = new Map<string, { principal: string; actorId: string }>();
   const admittedAgents = new Map<string, { principal: string; agent: string }>();
+  const admitPrincipal = (principal: unknown) => {
+    if (typeof principal === "string" && wanted.has(principal)) admittedUsers.add(principal);
+  };
+  const admitAclMembers = (members: Record<string, unknown> | null | undefined) => {
+    if (!isMap(members)) return;
+    for (const principal of Object.keys(members)) {
+      if (!wanted.has(principal) || admittedUsers.has(principal)) continue;
+      const row = memberRow(members, principal);
+      if (row && row.role !== "none") admittedUsers.add(principal);
+    }
+  };
+  const admitProjectAccess = (project: ProjectAccessSnapshot | null | undefined): boolean => {
+    if (!hasActiveProjectAccess(project)) return false;
+    admitAclMembers(project.members);
+    for (const role of PROJECT_ACCESS_ROLES) {
+      for (const subject of project.relations?.[role] ?? []) {
+        if (subject.type === "user") admitPrincipal(subject.id);
+      }
+    }
+    return true;
+  };
   const admit = (value: unknown) => {
     if (!isMap(value) || typeof value.principal !== "string") return;
     if (wanted.has(value.principal)) admittedUsers.add(value.principal);
@@ -374,33 +413,22 @@ async function admitSubjectProfiles(
     pairs.size === admittedActors.size &&
     wantedAgents.size === admittedAgents.size;
   const result = () => {
-    const agentsList = [...admittedAgents.values()].sort((a, b) =>
-      a.principal < b.principal
-        ? -1
-        : a.principal > b.principal
-          ? 1
-          : a.agent < b.agent
-            ? -1
-            : a.agent > b.agent
-              ? 1
-              : 0,
+    const agentsList = [...admittedAgents.values()].sort(
+      (a, b) => compareStrings(a.principal, b.principal) || compareStrings(a.agent, b.agent),
     );
     return {
       principals: [...admittedUsers].sort(),
-      actors: [...admittedActors.values()].sort((a, b) =>
-        a.principal < b.principal
-          ? -1
-          : a.principal > b.principal
-            ? 1
-            : a.actorId < b.actorId
-              ? -1
-              : a.actorId > b.actorId
-                ? 1
-                : 0,
+      actors: [...admittedActors.values()].sort(
+        (a, b) => compareStrings(a.principal, b.principal) || compareStrings(a.actorId, b.actorId),
       ),
       ...(agentsList.length > 0 && { agents: agentsList }),
     };
   };
+  if (complete()) return result();
+
+  // Page owner and direct ACL members are authorized subjects of this Page.
+  admitPrincipal(host.metadata?.owner);
+  admitAclMembers(host.metadata?.acl?.members);
   if (complete()) return result();
 
   let unavailable = false;
@@ -416,6 +444,15 @@ async function admitSubjectProfiles(
     }
   } catch {
     unavailable = true;
+  }
+  let hasFreshProjectAccess = false;
+  if (wanted.size > admittedUsers.size) {
+    try {
+      hasFreshProjectAccess = admitProjectAccess(host.projectAccessForCaller?.(identity));
+      if (host.projectAccessResolutionUnavailable?.(identity)) unavailable = true;
+    } catch {
+      unavailable = true;
+    }
   }
   if (complete()) return result();
 
@@ -435,6 +472,26 @@ async function admitSubjectProfiles(
     unavailable = true;
   }
   if (complete()) return result();
+
+  // For the Page owner, identify() skips refreshing Project access because
+  // ownership grants access unconditionally. Refresh lazily when no fresh
+  // Project snapshot was already consulted and principals remain unadmitted.
+  if (
+    wanted.size > admittedUsers.size &&
+    !hasFreshProjectAccess &&
+    host.metadata &&
+    identity.principal === host.metadata.owner &&
+    typeof host.refreshProjectAccessFor === "function"
+  ) {
+    try {
+      await host.refreshProjectAccessFor(identity, host.metadata);
+      admitProjectAccess(host.projectAccessForCaller?.(identity));
+      if (host.projectAccessResolutionUnavailable?.(identity)) unavailable = true;
+    } catch {
+      unavailable = true;
+    }
+    if (complete()) return result();
+  }
 
   try {
     await host.loadComments();
@@ -996,7 +1053,7 @@ export async function run(
         throw new HttpError(403, "A signed-in browser session is required");
       if (!loadedPageValue(host.policy, "access policy").account(identity).canRead)
         throw new HttpError(403, "Document access denied");
-      return json(await admitSubjectProfiles(host, request));
+      return json(await admitSubjectProfiles(host, request, identity));
     }
     if (url.pathname === DOWNLOAD_AUTHORIZE_PATH) {
       if (pageState(host.metadata) !== "active")
