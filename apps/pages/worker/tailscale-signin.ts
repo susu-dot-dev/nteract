@@ -16,8 +16,11 @@
  * retried, so it can't end a session that someone on the tailnet is still
  * using. */
 import { createServerSession, ServerSessionGrantRejected } from "@nteract/session";
-import { logFailure } from "./auth.ts";
-import { browserSessionOptions, upsertSignInProfiles } from "./browser-account.ts";
+import {
+  browserSessionOptions,
+  settleProfileWrite,
+  upsertSignInProfiles,
+} from "./browser-account.ts";
 import { recordOidcEvent } from "./auth-events.ts";
 import { html } from "./oauth.ts";
 import { safeReturnTo } from "./http-safety.ts";
@@ -87,24 +90,6 @@ function signInRefused(reason: TailscaleRefusalReason, returnTo: string): Respon
   );
 }
 
-function signInUnavailable(reason: string, returnTo: string): Response {
-  recordOidcEvent({
-    type: "sign_in_failed",
-    reason,
-    phase: "tailscale",
-    kind: "tailscale",
-    outcome: "failure_page",
-  });
-  const retry = `${LOGIN_PATH}?return_to=${encodeURIComponent(returnTo)}`;
-  return noStore(
-    html(
-      "Sign-in didn't finish",
-      `<p>Pages couldn't finish signing you in right now. Try again in a moment.</p><p class="setup-actions"><a class="primary setup-action" href="${retry}">Try again</a></p>`,
-      503,
-    ),
-  );
-}
-
 /**
  * The grant a requester stands for, with the login as the only bundle.
  */
@@ -127,16 +112,15 @@ async function syncTailscaleUserProfile(
   ctx?: WaitUntilContext | null,
 ): Promise<void> {
   if (requester.name === null && !requester.pictureUrl) return;
-  await upsertSignInProfiles(
-    env,
-    {
+  await settleProfileWrite(
+    ctx,
+    upsertSignInProfiles(env, {
       user: {
         principal: tailscalePrincipal(config.namespace, requester.login),
         ...(requester.name !== null && { displayName: requester.name }),
         ...(requester.pictureUrl && { pictureUrl: requester.pictureUrl }),
       },
-    },
-    ctx,
+    }),
   );
 }
 
@@ -158,12 +142,7 @@ async function signIn(
   const returnTo = safeReturnTo(new URL(request.url).searchParams.get("return_to"), config.origin);
   const requester = tailscaleRequester(config, request);
   if (requester.refused) return signInRefused(requester.refused, returnTo);
-  try {
-    await syncTailscaleUserProfile(env, config, requester, ctx);
-  } catch (error) {
-    logFailure(error, "gateway");
-    return signInUnavailable("profile_unrecorded", returnTo);
-  }
+  await syncTailscaleUserProfile(env, config, requester, ctx);
   const cookie = await createServerSession(
     request,
     env as unknown as ProviderSessionEnvironment,

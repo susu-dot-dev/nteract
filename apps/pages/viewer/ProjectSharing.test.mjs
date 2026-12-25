@@ -35,18 +35,22 @@ const { ProjectSharing, projectSharingTransition: step } = await import(
 );
 
 test("Project sharing transitions reject out-of-order completions and duplicate saves", () => {
-  const states = ["idle", "loading", "ready", "saving", "failed"];
-  const events = ["load", "save", "loaded", "failed"];
+  const states = ["idle", "loading", "ready", "saving", "refreshing", "failed"];
+  const events = ["load", "save", "saved", "loaded", "failed"];
   for (const name of states)
     for (const type of events) {
       const state = { name, value: { revision: 1 } };
       const next = step(state, { type, value: { revision: 2 }, request: {}, error: "Denied" });
       const allowed =
         type === "load"
-          ? !["loading", "saving"].includes(name)
+          ? !["loading", "saving", "refreshing"].includes(name)
           : type === "save"
             ? name === "ready"
-            : ["loading", "saving"].includes(name);
+            : type === "saved"
+              ? name === "saving"
+              : type === "loaded"
+                ? ["loading", "refreshing"].includes(name)
+                : ["loading", "saving", "refreshing"].includes(name);
       assert.equal(next === state, !allowed, `${name}/${type}`);
     }
 });
@@ -67,6 +71,7 @@ test("owner shares Project by email with revision fencing; members never fetch t
   }
   const root = createRoot(document.getElementById("root"));
   const calls = [];
+  const lastChange = () => calls.findLast(([name]) => name === "manage_project_access");
   const project = { project_id: "prj_3b160b47-6df1-4983-81eb-489ca5a26812", role: "owner" };
   const tool = async (name, args) => {
     calls.push([name, args]);
@@ -146,8 +151,8 @@ test("owner shares Project by email with revision fencing; members never fetch t
     await act(async () =>
       document.querySelector('button[aria-label="Remove pending@example.com"]').click(),
     );
-    assert.equal(calls.at(-1)[1].action, "revoke_invite");
-    assert.equal(calls.at(-1)[1].invite_id, "pending");
+    assert.equal(lastChange()[1].action, "revoke_invite");
+    assert.equal(lastChange()[1].invite_id, "pending");
     const input = document.querySelector("input");
     await act(async () => {
       Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value").set.call(
@@ -165,9 +170,9 @@ test("owner shares Project by email with revision fencing; members never fetch t
         .querySelector("form")
         .dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true })),
     );
-    assert.equal(calls.at(-1)[1].action, "invite");
-    assert.equal(calls.at(-1)[1].email, "person@example.com");
-    assert.equal(calls.at(-1)[1].principal, undefined);
+    assert.equal(lastChange()[1].action, "invite");
+    assert.equal(lastChange()[1].email, "person@example.com");
+    assert.equal(lastChange()[1].principal, undefined);
     const beforeInvalid = calls.length;
     await act(async () => props.onChange({ target: { value: "not-an-email" } }));
     await act(async () =>
@@ -181,9 +186,9 @@ test("owner shares Project by email with revision fencing; members never fetch t
       memberRole.value = "commenter";
       memberRole.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
     });
-    assert.equal(calls.at(-1)[1].action, "set_role");
-    assert.equal(calls.at(-1)[1].principal, "account:member");
-    assert.equal(calls.at(-1)[1].role, "commenter");
+    assert.equal(lastChange()[1].action, "set_role");
+    assert.equal(lastChange()[1].principal, "account:member");
+    assert.equal(lastChange()[1].role, "commenter");
     await act(async () =>
       root.render(
         createElement(ProjectSharing, {
@@ -378,6 +383,7 @@ const roleSelect = () => document.querySelector(".page-organization-role");
 
 test("a Project's owner shares it with an organization, sets the role, and Restricted withdraws it", async (t) => {
   const calls = [];
+  const lastChange = () => calls.findLast(([name]) => name === "manage_project_access");
   let current = projectLedger(null);
   const { choose } = await ownerPanel(t, async (name, args) => {
     calls.push([name, args]);
@@ -393,7 +399,7 @@ test("a Project's owner shares it with an organization, sets the role, and Restr
   );
   assert.equal(roleSelect(), null);
   await choose(linkSelect(), "org:org-acme");
-  const [name, args] = calls.at(-1);
+  const [name, args] = lastChange();
   assert.equal(name, "manage_project_access");
   assert.deepEqual(
     { ...args, nonce: undefined },
@@ -410,16 +416,16 @@ test("a Project's owner shares it with an organization, sets the role, and Restr
   assert.match(document.body.textContent, /Can view\. Members of Acme Research who sign in/);
   await choose(roleSelect(), "editor");
   assert.deepEqual(
-    { action: calls.at(-1)[1].action, role: calls.at(-1)[1].role },
+    { action: lastChange()[1].action, role: lastChange()[1].role },
     { action: "set_organization_access", role: "editor" },
   );
   assert.match(document.body.textContent, /Can edit\. Members of Acme Research/);
   await choose(linkSelect(), "");
   assert.deepEqual(
     {
-      action: calls.at(-1)[1].action,
-      organization_id: calls.at(-1)[1].organization_id,
-      expected_revision: calls.at(-1)[1].expected_revision,
+      action: lastChange()[1].action,
+      organization_id: lastChange()[1].organization_id,
+      expected_revision: lastChange()[1].expected_revision,
     },
     { action: "set_organization_access", organization_id: null, expected_revision: 3 },
   );
@@ -429,6 +435,7 @@ test("a Project's owner shares it with an organization, sets the role, and Restr
 
 test("a Project organization the owner can no longer prove stays shared, with sign-in and Restricted", async (t) => {
   const calls = [];
+  const lastChange = () => calls.findLast(([name]) => name === "manage_project_access");
   let current = projectLedger({ role: "commenter" }, { proof: "expired" });
   const { choose } = await ownerPanel(t, async (name, args) => {
     calls.push([name, args]);
@@ -447,13 +454,31 @@ test("a Project organization the owner can no longer prove stays shared, with si
   assert.equal(linkSelect().options[0].textContent, "Restricted");
   assert.equal(linkSelect().options[0].disabled, false);
   await choose(linkSelect(), "");
-  const [name, args] = calls.at(-1);
+  const [name, args] = lastChange();
   assert.equal(name, "manage_project_access");
   assert.deepEqual(
     { action: args.action, organization_id: args.organization_id, role: args.role },
     { action: "set_organization_access", organization_id: null, role: undefined },
   );
   assert.equal(args.expected_revision, 1);
+});
+
+test("an applied Project change says so when the members can't be read again", async (t) => {
+  let applied = false;
+  const { choose } = await ownerPanel(t, async (name) => {
+    if (name === "manage_project_access") {
+      applied = true;
+      return { revision: 2 };
+    }
+    if (applied) throw new Error("Unavailable");
+    return projectLedger(null);
+  });
+  await choose(linkSelect(), "org:org-acme");
+  assert.match(
+    document.querySelector('[role="alert"]').textContent,
+    /Project access updated, but the members could not be reloaded/,
+  );
+  assert.match(document.body.textContent, /Reload members/);
 });
 
 test("a Project owner in no organization sees no link access row", async (t) => {
@@ -470,6 +495,7 @@ test("a Project's owner adds a colleague found by name; the grant names only the
     });
   });
   const calls = [];
+  const lastChange = () => calls.findLast(([name]) => name === "manage_project_access");
   let current = { ...projectLedger(null), memberSearch: true };
   await ownerPanel(t, async (name, args) => {
     calls.push([name, args]);
@@ -493,7 +519,7 @@ test("a Project's owner adds a colleague found by name; the grant names only the
   ]);
   await act(async () => document.querySelector(".member-picker-results button").click());
   await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
-  const [name, args] = calls.at(-1);
+  const [name, args] = lastChange();
   assert.equal(name, "manage_project_access");
   assert.deepEqual(
     { ...args, nonce: undefined },

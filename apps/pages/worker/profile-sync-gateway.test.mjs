@@ -214,6 +214,7 @@ test("gateway profile grants + in-band WS sync + live Authsu push + OIDC session
   assert.equal(accessRead.status, 200);
   const accessBody = await accessRead.json();
 
+  // The change commits and answers while Profiles is down.
   const shareRes = await worker.fetch(
     new Request(`${fx.origin}${accessPath}`, {
       method: "POST",
@@ -230,9 +231,19 @@ test("gateway profile grants + in-band WS sync + live Authsu push + OIDC session
         nonce: "n-share-bob",
       }),
     }),
-    fx.env,
+    {
+      ...fx.env,
+      PROFILES: {
+        getByName: () => ({
+          fetch: async () => {
+            throw new Error("Profiles is down");
+          },
+        }),
+      },
+    },
   );
   assert.equal(shareRes.status, 200);
+  assert.deepEqual(await shareRes.json(), { revision: accessBody.access.revision + 1 });
 
   // Carol (no Page access) gets 403 on profile-grants.
   const carolRes = await worker.fetch(

@@ -5,6 +5,7 @@ import { ChevronRight, Image, Share2 } from "lucide-react";
 import { SharingPanel, nativePrimitives } from "@nteract/sharing-panel";
 import { copyLinkPath } from "../shared/routes.ts";
 import { sessionTitle, type TitleSessionLike } from "./address-slug.ts";
+import type { SharingReceipt } from "./response-values.ts";
 import { ROLE_LABELS } from "./sharing-roles.ts";
 import {
   type DirectMemberNameEntry,
@@ -68,11 +69,14 @@ export type ProjectSharingState =
   | { name: "idle"; value: null }
   | { name: "loading"; value: null }
   | { name: "saving"; value: ProjectAccessValue; request: ProjectSharingRequest }
+  // The host applied `request`; the access list is being read again.
+  | { name: "refreshing"; value: ProjectAccessValue; request: ProjectSharingRequest }
   | { name: "ready"; value: ProjectAccessValue; message: string }
   | { name: "failed"; value: null; error: string };
 export type ProjectSharingEvent =
   | { type: "load" }
   | { type: "save"; request: ProjectSharingRequest }
+  | { type: "saved" }
   | { type: "loaded"; value: ProjectAccessValue }
   | { type: "failed"; error: string };
 export type ProjectSharingProject = {
@@ -91,10 +95,10 @@ export type ProjectSharingSession = {
   } | null;
   authRequired?: boolean;
 };
-export type ProjectSharingTool = (
-  operation: "get_project_access" | "manage_project_access",
-  args: Record<string, unknown>,
-) => Promise<ProjectAccessValue>;
+export type ProjectSharingTool = {
+  (operation: "get_project_access", args: Record<string, unknown>): Promise<ProjectAccessValue>;
+  (operation: "manage_project_access", args: Record<string, unknown>): Promise<SharingReceipt>;
+};
 export type ProjectSharingProps = {
   project: ProjectSharingProject;
   session?: ProjectSharingSession | null;
@@ -113,18 +117,28 @@ export function projectSharingTransition(
   state: ProjectSharingState,
   event: ProjectSharingEvent,
 ): ProjectSharingState {
-  if (event.type === "load" && state.name !== "loading" && state.name !== "saving")
-    return { name: "loading", value: null };
+  const pending =
+    state.name === "loading" || state.name === "saving" || state.name === "refreshing";
+  if (event.type === "load" && !pending) return { name: "loading", value: null };
   if (event.type === "save" && state.name === "ready")
     return { name: "saving", value: state.value, request: event.request };
-  if (event.type === "loaded" && (state.name === "loading" || state.name === "saving"))
+  if (event.type === "saved" && state.name === "saving")
+    return { name: "refreshing", value: state.value, request: state.request };
+  if (event.type === "loaded" && (state.name === "loading" || state.name === "refreshing"))
     return {
       name: "ready",
       value: event.value,
-      message: state.name === "saving" ? "Project access updated." : "",
+      message: state.name === "refreshing" ? "Project access updated." : "",
     };
-  if (event.type === "failed" && (state.name === "loading" || state.name === "saving"))
-    return { name: "failed", value: null, error: event.error };
+  if (event.type === "failed" && pending)
+    return {
+      name: "failed",
+      value: null,
+      error:
+        state.name === "refreshing"
+          ? "Project access updated, but the members could not be reloaded."
+          : event.error,
+    };
   return state;
 }
 
@@ -275,17 +289,22 @@ export function ProjectSharing({
     if (open) panel.current?.focus();
   }, [open, owner]);
   useEffect(() => {
-    if (!owner || (state.name !== "loading" && state.name !== "saving")) return;
-    const request = state.name === "saving" ? state.request : undefined;
-    const subscription = defer(() =>
-      tool(state.name === "loading" ? "get_project_access" : "manage_project_access", {
-        project_id: project.project_id,
-        ...request,
-      }),
-    ).subscribe({
-      next: (value) => {
-        if (request?.action === "invite") setEmail("");
-        dispatch({ type: "loaded", value });
+    if (
+      !owner ||
+      (state.name !== "loading" && state.name !== "saving" && state.name !== "refreshing")
+    )
+      return;
+    const { project_id } = project;
+    const step = async (): Promise<ProjectSharingEvent> => {
+      if (state.name !== "saving")
+        return { type: "loaded", value: await tool("get_project_access", { project_id }) };
+      await tool("manage_project_access", { project_id, ...state.request });
+      return { type: "saved" };
+    };
+    const subscription = defer(step).subscribe({
+      next: (event) => {
+        if (state.name === "saving" && state.request.action === "invite") setEmail("");
+        dispatch(event);
       },
       error: (error) => {
         const message = exceptionMessage(error ?? "");
@@ -319,12 +338,13 @@ export function ProjectSharing({
     };
   }, [open]);
   // The member picker's pending grant: resolved true when the save it
-  // started is applied, false when it fails.
+  // started is applied, whether or not the list then reloads, and false when
+  // it fails.
 
   const picking: import("react").RefObject<((applied: boolean) => void) | null> = useRef(null);
   useEffect(() => {
-    if (!picking.current || (state.name !== "ready" && state.name !== "failed")) return;
-    picking.current(state.name === "ready");
+    if (!picking.current || (state.name !== "refreshing" && state.name !== "failed")) return;
+    picking.current(state.name === "refreshing");
     picking.current = null;
   }, [state.name]);
 
@@ -367,7 +387,7 @@ export function ProjectSharing({
       setCopyStatus("Could not copy the Project link.");
     }
   };
-  const request = state.name === "saving" ? state.request : null;
+  const request = state.name === "saving" || state.name === "refreshing" ? state.request : null;
   // Non-null for every save: the panel disables each row's role menu while
   // this is set. A save that names no principal or invitation (link access,
   // an organization grant) reads as its action.
@@ -389,7 +409,7 @@ export function ProjectSharing({
     (failed && state.error) ||
     copyStatus ||
     stateMessage ||
-    (state.name === "saving" ? "Updating Project access…" : "");
+    (request ? "Updating Project access…" : "");
   const organizations = state.value?.organizationOptions ?? [];
   const viewer = useContext(ViewerProfile);
   const ownerIdentity =

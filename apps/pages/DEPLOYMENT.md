@@ -1100,8 +1100,11 @@ as `authsu-sync-dlq` when configuring `dead_letter_queue` on the consumer) and
 attach the `authsu-sync` consumer in the deployment's Wrangler file. The live
 queue must work during and after the backfill to keep profiles current. Set
 `PAGES_AUTHSU_ADMIN_API_KEY` before live traffic arrives on the queue: failed
-messages are retried and, without a dead-letter queue, Cloudflare discards them
-after the retry limit. The Worker does not create the key or the queues.
+messages are retried after 30 seconds, doubling to an hour, and, without a
+dead-letter queue, Cloudflare discards them after the retry limit. Set
+`max_retries` to 24 on the consumer so retries span about 18 hours; the default
+of 3 spans under 4 minutes. Nothing replays the dead-letter queue: a subject
+whose message lands there stays stale until authsu next reports a change to it. The Worker does not create the key or the queues.
 
 #### authsu directory token exchange
 

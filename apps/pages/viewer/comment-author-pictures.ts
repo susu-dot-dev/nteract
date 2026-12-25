@@ -50,7 +50,7 @@ export type SubjectAgentProfile = SubjectProfile;
 export type UseSubjectProfilesOptions = Partial<
   Pick<
     ProfileSyncClientOptions,
-    "fetch" | "createSocket" | "store" | "now" | "includeSelf" | "organizations"
+    "fetch" | "createSocket" | "store" | "now" | "includeSelf" | "organizations" | "refreshSession"
   >
 >;
 
@@ -309,6 +309,7 @@ export function SubjectProfilesBridge({
   extraAuthors,
   inboxAuthors,
   organizations,
+  refreshSession,
   options,
   onProfiles,
 }: {
@@ -322,6 +323,8 @@ export function SubjectProfilesBridge({
   extraAuthors?: readonly (SubjectAuthor | null | undefined)[];
   inboxAuthors?: readonly (SubjectAuthor | null | undefined)[];
   organizations?: readonly OrganizationProfileRef[];
+  /** Must be stable: a new function starts a new client. */
+  refreshSession?: ProfileSyncClientOptions["refreshSession"];
   options?: UseSubjectProfilesOptions;
   onProfiles: (
     value: {
@@ -370,8 +373,9 @@ export function SubjectProfilesBridge({
         ...(createSocketOpt && { createSocket: createSocketOpt }),
         ...(storeOpt !== undefined && { store: storeOpt }),
         ...(nowOpt && { now: nowOpt }),
+        ...(refreshSession && { refreshSession }),
       }),
-    [reader, fetchOpt, createSocketOpt, storeOpt, nowOpt],
+    [reader, fetchOpt, createSocketOpt, storeOpt, nowOpt, refreshSession],
   );
   useEffect(() => bridge.setScope(scope), [bridge, scope]);
   useEffect(() => bridge.setTargets(targets), [bridge, scopeKey, targets]);

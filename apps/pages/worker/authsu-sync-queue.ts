@@ -7,13 +7,31 @@ type PagesEnv = import("../types/pages.d.ts").PagesEnv;
 
 export type AuthsuQueueMessage = {
   body: unknown;
+  /** Deliveries so far, this one included. */
+  attempts: number;
   ack(): void;
-  retry(): void;
+  retry(options?: { delaySeconds?: number }): void;
 };
 
 export type AuthsuQueueBatch = {
   messages: readonly AuthsuQueueMessage[];
 };
+
+const RETRY_BASE_SECONDS = 30;
+const RETRY_MAX_SECONDS = 60 * 60;
+
+/**
+ * Seconds to wait before redelivery: 30 seconds, doubling to an hour. With the
+ * consumer's `max_retries` this spans an authsu outage of about 18 hours before
+ * a message reaches the dead-letter queue.
+ */
+export function authsuRetryDelaySeconds(attempts: number): number {
+  return Math.min(RETRY_BASE_SECONDS * 2 ** Math.max(0, attempts - 1), RETRY_MAX_SECONDS);
+}
+
+function retryLater(message: AuthsuQueueMessage): void {
+  message.retry({ delaySeconds: authsuRetryDelaySeconds(message.attempts) });
+}
 
 type SyncFailureReason =
   | "config_invalid"
@@ -51,7 +69,7 @@ function logSyncFailure(error: unknown): void {
 }
 
 /**
- * Acknowledge committed refreshes and obsolete v1 messages; mark failures for retry.
+ * Acknowledge committed refreshes and obsolete v1 messages; retry failures with backoff.
  * Duplicate notifications for the same subject in one batch share a single
  * authoritative refresh on the `Profiles` Durable Object because every message
  * in the batch was enqueued before that refresh begins.
@@ -68,7 +86,7 @@ export async function handleAuthsuSyncQueue(
         message.ack();
       } catch (error) {
         logSyncFailure(error);
-        message.retry();
+        retryLater(message);
       }
     }
     return;
@@ -81,7 +99,7 @@ export async function handleAuthsuSyncQueue(
       subject = await verifyAuthsuSyncMessage(env, message.body);
     } catch (error) {
       logSyncFailure(error);
-      message.retry();
+      retryLater(message);
       continue;
     }
     if (subject === null) {
@@ -103,7 +121,7 @@ export async function handleAuthsuSyncQueue(
       for (const message of messages) message.ack();
     } catch (error) {
       logSyncFailure(error);
-      for (const message of messages) message.retry();
+      for (const message of messages) retryLater(message);
     }
   }
 }

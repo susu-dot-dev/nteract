@@ -6,7 +6,7 @@ import { formatAgentId } from "../model/agent-id.ts";
 import { profileDisplayChanged, userProfileKey } from "../model/profile-subject.ts";
 import { AuthsuConfigError, authsuPrincipal } from "./authsu-config.ts";
 import { AuthsuProtocolError, AuthsuUnavailable } from "./authsu-http.ts";
-import { handleAuthsuSyncQueue } from "./authsu-sync-queue.ts";
+import { authsuRetryDelaySeconds, handleAuthsuSyncQueue } from "./authsu-sync-queue.ts";
 import {
   getOrganizationProfiles,
   getUserProfile,
@@ -617,4 +617,53 @@ test("profileDisplayChanged detects display transitions and respects tombstone f
     profileDisplayChanged(tombstoned, { displayName: "Renamed", pictureUrl: null, removed: true }),
     true,
   );
+});
+
+test("failed notifications back off by their own delivery count, up to an hour", async (t) => {
+  assert.deepEqual(
+    [1, 2, 3, 7, 8, 24, 100].map(authsuRetryDelaySeconds),
+    [30, 60, 120, 1920, 3600, 3600, 3600],
+  );
+
+  const issuer = "https://queue-backoff.auth.example";
+  const profiles = createProfilesFixture(t, {
+    env: {
+      PAGES_AUTHSU_URL: issuer,
+      PAGES_AUTHSU_ADMIN_API_KEY: "admin-key-for-test",
+      NOTEBOOK_CLOUD_PUBLIC_ORIGIN: AUDIENCE,
+    },
+    installWebSocket: false,
+  });
+  const { jwk, signHint } = makeSigner(issuer);
+  t.mock.method(console, "error", () => {});
+  t.mock.method(globalThis, "fetch", async (url) => {
+    if (url === `${issuer}/.well-known/openid-configuration`)
+      return Response.json({ issuer, jwks_uri: `${issuer}/keys` });
+    if (url === `${issuer}/keys`) return Response.json({ keys: [jwk] });
+    return new Response("unavailable", { status: 503 });
+  });
+  const retries = [];
+  const message = (label, body, attempts) => ({
+    body,
+    attempts,
+    ack: () => assert.fail(`${label} must not be acknowledged`),
+    retry: (options) => retries.push([label, options]),
+  });
+  const hint = signHint("user", "11111111-1111-4111-8111-111111111111");
+  // Two deliveries share one failed refresh but keep their own delays.
+  await handleAuthsuSyncQueue(
+    {
+      messages: [
+        message("unverified", "not-a-jws", 2),
+        message("new", hint, 1),
+        message("old", hint, 5),
+      ],
+    },
+    profiles.env,
+  );
+  assert.deepEqual(retries, [
+    ["unverified", { delaySeconds: 60 }],
+    ["new", { delaySeconds: 30 }],
+    ["old", { delaySeconds: 480 }],
+  ]);
 });

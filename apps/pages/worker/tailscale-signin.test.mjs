@@ -182,7 +182,7 @@ test("Tailscale does not store login fallbacks or refused requesters as profile 
   assert.equal(await getUserProfile(env, "user:tailscale:relative%40example.test"), null);
 });
 
-test("a profile write failure aborts Tailscale sign-in with 503 without creating a session and fails renewal", async (t) => {
+test("a profile write failure stops neither Tailscale sign-in nor renewal", async (t) => {
   const { env, profiles, lines } = fixture(t);
   t.mock.method(console, "error", () => {});
   const fetchProfiles = profiles.profiles.fetch.bind(profiles.profiles);
@@ -195,23 +195,14 @@ test("a profile write failure aborts Tailscale sign-in with 503 without creating
     request("/api/auth/login?return_to=%2Fp%2Fabc", { login: person, name: "Person" }),
     env,
   );
-  assert.equal(response.status, 503);
-  assert.equal(sessionCookie(response), undefined);
-  assert.deepEqual(refusals(lines), ["profile_unrecorded"]);
-  assert.equal(
-    env.DB.sqlite
-      .prepare("SELECT name FROM sqlite_master WHERE name = 'oidc_server_sessions'")
-      .get(),
-    undefined,
-  );
-  await assert.rejects(
-    () =>
-      tailscaleSessionProvider(env, request("/", { login: person, name: "Person" })).refresh({
-        kind: "tailscale",
-        login: person,
-      }),
-    /profile store unavailable/,
-  );
+  assert.equal(response.status, 303);
+  assert.ok(sessionCookie(response));
+  assert.deepEqual(refusals(lines), []);
+  const renewed = await tailscaleSessionProvider(
+    env,
+    request("/", { login: person, name: "Person" }),
+  ).refresh({ kind: "tailscale", login: person });
+  assert.equal(renewed.bundle.login, person);
 });
 
 test("a name Tailscale sends Q-encoded is decoded, and a login with no address carries no proof", async (t) => {

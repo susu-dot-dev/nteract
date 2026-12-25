@@ -78,7 +78,7 @@ import {
 import { HOST_SENDER_ID, PlainSync, clearPrefixes } from "./plain-sync.ts";
 import { PageReferenceStore } from "./page-reference-store.ts";
 import { logSyncRefused, logSyncRounds } from "./plain-sync-log.ts";
-import { BLOCKING as BLOCKING_COMMENT_CODES } from "../sync/comments.ts";
+import { FORBIDDEN as FORBIDDEN_COMMENT_CODES } from "../sync/comments.ts";
 import { DocumentPolicy, PermissionDenied } from "./policy.ts";
 import { withAdmissionReason } from "./admission-reasons.ts";
 import type { ProjectLease } from "./project-lease.ts";
@@ -1762,7 +1762,7 @@ export class Page {
           repeats,
         });
         // Comment queries read this event.
-        if (!repeats && BLOCKING_COMMENT_CODES.has(refusal.code))
+        if (!repeats && FORBIDDEN_COMMENT_CODES.has(refusal.code))
           logCommentRefused(metadata?.pageId, { code: refusal.code });
       },
       onRounds: (conn, summary) =>

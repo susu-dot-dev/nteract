@@ -244,8 +244,12 @@ for (const role of ["editor", "commenter", "viewer"])
     };
     const invited = await w.call("owner", "manage_project_access", args);
     assert.equal(invited.status, 200, JSON.stringify(invited.body));
-    assert.equal(invited.body.invites.length, 1);
-    assert.equal(invited.body.members[w.member], undefined);
+    assert.deepEqual(invited.body, { revision: 1 });
+    const pending = (
+      await w.call("owner", "get_project_access", { project_id: project.project_id })
+    ).body;
+    assert.equal(pending.invites.length, 1);
+    assert.equal(pending.members[w.member], undefined);
     assert.deepEqual(
       await invitedProjects(w.env, { principal: w.member, namespace: "user:anaconda-fixture" }),
       [],
@@ -294,8 +298,10 @@ for (const role of ["editor", "commenter", "viewer"])
       nonce: w.key(),
     });
     assert.equal(changed.status, 200);
-    assert.equal(changed.body.members[w.member].role, "viewer");
-    assert.equal(changed.body.invites.length, 0);
+    const direct = (await w.call("owner", "get_project_access", { project_id: project.project_id }))
+      .body;
+    assert.equal(direct.members[w.member].role, "viewer");
+    assert.equal(direct.invites.length, 0);
     const removed = await w.call("owner", "manage_project_access", {
       project_id: project.project_id,
       action: "set_role",
@@ -407,7 +413,10 @@ test("revoked and nonmatching exact-email invites never discover or authorize Pr
     expected_revision: 1,
     nonce: w.key(),
   });
-  const invite = pending.body.invites.find((row) => row.email === "fixture@example.invalid");
+  const { invites } = (
+    await w.call("owner", "get_project_access", { project_id: project.project_id })
+  ).body;
+  const invite = invites.find((row) => row.email === "fixture@example.invalid");
   const capture = captureConsole(t);
   const revoked = await w.call("owner", "manage_project_access", {
     project_id: project.project_id,
@@ -616,7 +625,13 @@ test("Project sharing output hides tombstones and internal ACL fields including 
     nonce: w.key(),
   };
   const added = await w.call("owner", "manage_project_access", args);
-  assert.deepEqual(added.body.members[w.member], { role: "viewer", displayName: null });
+  assert.deepEqual(added.body, { revision: 1 });
+  assert.deepEqual(
+    (await w.call("owner", "get_project_access", { project_id: project.project_id })).body.members[
+      w.member
+    ],
+    { role: "viewer", displayName: null },
+  );
   const removal = {
     ...args,
     role: null,
@@ -624,8 +639,15 @@ test("Project sharing output hides tombstones and internal ACL fields including 
     nonce: w.key(),
   };
   const removed = await w.call("owner", "manage_project_access", removal);
-  assert.deepEqual(removed.body.members, {});
-  assert.deepEqual((await w.call("owner", "manage_project_access", removal)).body.members, {});
+  assert.deepEqual(removed.body, { revision: 2 });
+  // A receipt an earlier build stored held the roster; its replay doesn't.
+  const { storage } = w.projects.get(project.project_id).ctx;
+  for (const [key, entry] of await storage.list({ prefix: "host/receipt/" }))
+    if (entry.receipt.revision === 2)
+      await storage.put(key, { ...entry, receipt: { ...entry.receipt, members: {}, invites: [] } });
+  assert.deepEqual((await w.call("owner", "manage_project_access", removal)).body, {
+    revision: 2,
+  });
   assert.deepEqual(
     (await w.call("owner", "get_project_access", { project_id: project.project_id })).body.members,
     {},
@@ -677,7 +699,10 @@ test("revoking an invitation drops its index row and leaves other invitations", 
   const pending = await inviteTo(w, first.project_id, "other@example.invalid", 1);
   await inviteTo(w, second.project_id, "fixture@example.invalid", 0);
   assert.equal((await indexRows(w)).length, 3);
-  const invite = pending.body.invites.find((row) => row.email === "fixture@example.invalid");
+  const { invites } = (
+    await w.call("owner", "get_project_access", { project_id: first.project_id })
+  ).body;
+  const invite = invites.find((row) => row.email === "fixture@example.invalid");
   const capture = captureConsole(t);
   const args = {
     project_id: first.project_id,
@@ -687,7 +712,7 @@ test("revoking an invitation drops its index row and leaves other invitations", 
     nonce: w.key(),
   };
   assert.equal((await w.call("owner", "manage_project_access", args)).status, 200);
-  const remaining = pending.body.invites.find((row) => row.email === "other@example.invalid");
+  const remaining = invites.find((row) => row.email === "other@example.invalid");
   const expected = [
     { project_id: first.project_id, invite_id: remaining.id, email: "other@example.invalid" },
     {
@@ -730,7 +755,8 @@ test("a revocation whose index removal fails finishes the removal on retry", asy
   const args = {
     project_id: project.project_id,
     action: "revoke_invite",
-    invite_id: pending.body.invites[0].id,
+    invite_id: (await w.call("owner", "get_project_access", { project_id: project.project_id }))
+      .body.invites[0].id,
     expected_revision: pending.body.revision,
     nonce: w.key(),
   };
@@ -739,7 +765,10 @@ test("a revocation whose index removal fails finishes the removal on retry", asy
   assert.equal((await indexRows(w)).length, 1);
   const retried = await w.call("owner", "manage_project_access", args);
   assert.equal(retried.status, 200);
-  assert.deepEqual(retried.body.invites, []);
+  assert.deepEqual(
+    (await w.call("owner", "get_project_access", { project_id: project.project_id })).body.invites,
+    [],
+  );
   assert.deepEqual(await indexRows(w), []);
   assert.equal(capture.find("invitation.revoked").length, 1);
 });
@@ -748,11 +777,14 @@ test("accepting an invitation drops its index row and leaves other invitations",
   const w = await world(t);
   const project = await w.createProject("Accepted");
   await inviteTo(w, project.project_id, "fixture@example.invalid", 0);
-  const pending = await inviteTo(w, project.project_id, "other@example.invalid", 1);
+  await inviteTo(w, project.project_id, "other@example.invalid", 1);
+  const { invites } = (
+    await w.call("owner", "get_project_access", { project_id: project.project_id })
+  ).body;
   const capture = captureConsole(t);
   const listed = await w.call("member", "list_projects");
   assert.equal(listed.body.projects[0]?.project_id, project.project_id);
-  const other = pending.body.invites.find((row) => row.email === "other@example.invalid");
+  const other = invites.find((row) => row.email === "other@example.invalid");
   assert.deepEqual(await indexRows(w), [
     { project_id: project.project_id, invite_id: other.id, email: "other@example.invalid" },
   ]);
@@ -810,7 +842,10 @@ test("Space sharing mutations keep host/receipt/ keys bounded to 64 entries in b
     nonce: w.key(),
   });
   assert.equal(revoked.status, 200, JSON.stringify(revoked.body));
-  assert.deepEqual(revoked.body.members, {});
+  assert.deepEqual(
+    (await w.call("owner", "get_project_access", { project_id: project.project_id })).body.members,
+    {},
+  );
   assert.equal((await w.catalogStorage(w.member).list({ prefix: "project-discovery/" })).size, 0);
 });
 
@@ -859,7 +894,11 @@ test("a failing Catalog discovery removal does not turn a committed member remov
       nonce: w.key(),
     });
     assert.equal(revoked.status, 200, `${mode}: ${JSON.stringify(revoked.body)}`);
-    assert.deepEqual(revoked.body.members, {});
+    assert.deepEqual(
+      (await w.call("owner", "get_project_access", { project_id: project.project_id })).body
+        .members,
+      {},
+    );
     if (mode === "status-500") assert.equal(canceled, true);
     assert.equal(
       (await w.call("member", "get_project", { project_id: project.project_id })).status,

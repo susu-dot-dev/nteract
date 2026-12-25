@@ -1564,7 +1564,10 @@ The rest of this list is what every other deployment, and
     only when `epoch` matches the DO's `store_epoch`; missing or mismatched
     epochs send a full snapshot) and live `update` pushes while the DO
     periodically revalidates the OIDC session and organization leases with
-    bounded concurrency.
+    bounded concurrency. An ended session closes the socket with `4401`
+    `sign_in_required` ([shared/admission.ts](shared/admission.ts)): the client
+    refreshes the browser session and reconnects with backoff, and stops only
+    when that check finds the reader signed out or changed.
   `ProfileSyncClient` (`viewer/profile-sync-client.ts`) is plain JS with zero
   Automerge WASM, running one WebSocket per shard across Home, `/inbox`,
   Projects, `AccountMenu`, `SourcesPanel`, and open Pages. It drives capability
@@ -1832,8 +1835,8 @@ and the associated resource limits. Sharing
 receipts retain the latest 256 results; older retries must still pass the revision
 guard, and receipt capacity never prevents revocation. Comment `driver` labels
 are editable data, not an audit log; `author.principal` is checked against the
-sending account, new records write `displayName: ""` (and peer admission rejects
-non-empty `author.displayName`), and presentation resolves display names from
+sending account, new records write `displayName: ""` (peer admission still accepts
+a name of up to 256 characters from an earlier build's tab), and presentation resolves display names from
 the `Profiles` Durable Object (see [Comments document](#comments-document)).
 
 ## Comments document
@@ -1900,12 +1903,10 @@ change before storing it ([sync/comments.ts](sync/comments.ts),
   Non-conforming writes fail with `outdated_form`.
 
 A refused change is never stored or delivered, and every other connection
-stays up. When the sender broke a rule, its principal is blocked from
-authoring comments, durably (`host/comments-blocked/<principal>`), and only
-its connection closes. A missing dependency, an unreadable change, a checker
-error or a form only an earlier build writes (`outdated_form`: a stale tab
-that hasn't reloaded) refuses the frame without blocking anyone. An honest
-client never writes a refused change.
+stays up. When the sender broke a rule, only its connection closes; the
+account can reconnect and comment. A missing dependency, an unreadable change,
+a checker error or a form only an earlier build writes (`outdated_form`: a
+stale tab that hasn't reloaded) refuses the frame and leaves the socket open.
 
 Uploads need edit access. Asset storage has no per-Page aggregate byte or
 object quota yet, so comment access alone doesn't open it: commenters comment
@@ -3413,13 +3414,12 @@ stored:
    but those two. Admission applies no marker rule to the text: a merge of
    a delete and concurrent typing can leave content no marker opens
    (unmarked text), and every reader reads it. Deleting and moving
-   blocks pass. A refusal is `invalid_block`, not fatal: the socket stays open, the
-   principal isn't blocked, and the browser stops offering the refused heads
+   blocks pass. A refusal is `invalid_block`, not fatal: the socket stays open, and
+   the browser stops offering the refused heads
    until it synchronizes again. The cost follows the change, not the number of
    blocks. Trusted host writes skip this check.
    For the comments document, `admitCommentChanges`. A comment rule refusal
-   blocks the principal's comment writes (`host/comments-blocked/<principal>`)
-   and closes the socket.
+   closes the socket.
 6. Persist, publish who wrote the changes (`actor-profiles`, ahead of the
    changes), reply, then fan out.
 
@@ -5180,7 +5180,7 @@ Library navigation, grouping, drafts, and view modes:
 | `manage_project` | `action` (`create` or `update`), `project_id` & `expected_revision` (update), `title?`, `description?`, `nonce` | `create` (host `create_project`): new Project + `document_id`; `update` (host `update_project`): updated Project or `superseded` |
 | `delete_project` | `project_id`, `action` (`preview` or `confirm`), `preview_token` (confirm), `nonce` (confirm) | preview: `title`, `collaborators`, `pending_invitations`, `comment_count`, `preview_token`; confirm: `{ project_id, deleted: true }` |
 | `get_access` | `page_id` or `project_id` (never both; `pages:share`) | effective access, `revision`, `members`, `invites`, domain/org options (host `get_page_access` / `get_project_access`) |
-| `manage_access` | `page_id` or `project_id` (never both), `action`, `expected_revision`, `nonce`, action fields (`pages:share`) | updated sharing roster (host `manage_page_access` / `manage_project_access`) |
+| `manage_access` | `page_id` or `project_id` (never both), `action`, `expected_revision`, `nonce`, action fields (`pages:share`) | `revision`, the next change's `expected_revision`; read `get_access` for the roster (host `manage_page_access` / `manage_project_access`) |
 | `create_page` | adds `project_id?`, `parent_id?` | adds `project_id`, `parent_id` (`null` at the top level) |
 | `list_pages` | adds `project_id?`, `parent_id?` (`null` = top level), `kind?` | owned rows add `project_id`, `parent_id`, `position`; never the content document |
 | `read_page` and every other tool taking `page_id` | `project_id` in place of `page_id` addresses the Project's content (exactly one; both is `invalid_arguments`) | adds `kind` (`page` or `project`), `project_id`, `parent_id`, `breadcrumbs`; content reads carry its `page_id` (= `document_id`) |

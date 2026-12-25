@@ -1,4 +1,4 @@
-import { sharingAccessResponse } from "./response-values.ts";
+import { sharingAccessResponse, sharingReceiptResponse } from "./response-values.ts";
 import { request } from "./request.ts";
 import { monotonicNow } from "./monotonic.ts";
 
@@ -68,11 +68,11 @@ export function sharingAvailable(session: SharingSessionLike): boolean {
 export function createSharingAccess(
   session: SharingSessionLike,
   {
-    request: send = (url, options) => request(url, options).then(sharingAccessResponse),
+    request: send = request,
     now = monotonicNow,
     freshMs = SHARING_FRESH_MS,
   }: {
-    request?: (url: string, options?: RequestInit) => Promise<SharingAccessValue>;
+    request?: (url: string, options?: RequestInit) => Promise<unknown>;
     now?: () => number;
     freshMs?: number;
   } = {},
@@ -108,8 +108,11 @@ export function createSharingAccess(
     publish({ value: null, error: null, refreshing: false, busy: null });
   }
 
+  const load = async (signal: AbortSignal) =>
+    sharingAccessResponse(await send(endpoint, { signal }));
+
   function operation(
-    options: RequestInit,
+    run: (signal: AbortSignal) => Promise<SharingAccessValue>,
     { busy = null, preserveError = false }: { busy?: string | null; preserveError?: boolean } = {},
   ): Promise<SharingAccessValue | null> {
     const revision = ++generation,
@@ -117,7 +120,7 @@ export function createSharingAccess(
       previousError = preserveError ? snapshot.error : null;
     publish({ refreshing: !busy, busy, error: previousError });
     const work = Promise.resolve()
-      .then(() => send(endpoint, { ...options, signal: controller.signal }))
+      .then(() => run(controller.signal))
       .then((value) => {
         if (!current() || revision !== generation) return null;
         // Owner ledgers are private. A cookie/account change must not install
@@ -159,34 +162,56 @@ export function createSharingAccess(
     if (pending) return pending.work;
     if (!force && snapshot.value && !snapshot.error && now() - updatedAt < freshMs)
       return Promise.resolve(snapshot.value);
-    return operation({}, { preserveError });
+    return operation(load, { preserveError });
   }
 
-  async function mutate(
-    action: Record<string, unknown>,
-    key: string,
-  ): Promise<SharingAccessValue | null> {
+  /**
+   * Make one sharing change, then read the access list again; `busy` covers
+   * both. Resolves true once the host applied the change. A failed read after
+   * that is the snapshot's error, never the change's.
+   */
+  async function mutate(action: Record<string, unknown>, key: string): Promise<boolean> {
     if (!current() || !session.canManageAccess || !snapshot.value?.access?.canManageAccess)
-      return null;
-    if (snapshot.busy) return null;
+      return false;
+    if (snapshot.busy) return false;
+    const body = JSON.stringify({
+      ...action,
+      expected_revision: snapshot.value.access.revision,
+      nonce: crypto.randomUUID(),
+    });
+    let applied = false;
     // A GET begun before this write must not overwrite its newer response.
     pending?.controller.abort();
     pending = null;
     updatedAt = -Infinity;
     try {
-      return await operation(
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            ...action,
-            expected_revision: snapshot.value.access.revision,
-            nonce: crypto.randomUUID(),
-          }),
+      await operation(
+        async (signal) => {
+          const { revision } = sharingReceiptResponse(
+            await send(endpoint, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body,
+              signal,
+            }),
+          );
+          applied = true;
+          signal.throwIfAborted();
+          // If the read below fails, the next change still names this revision.
+          const { value } = snapshot;
+          if (value) publish({ value: { ...value, access: { ...value.access, revision } } });
+          try {
+            return await load(signal);
+          } catch (error) {
+            if (accessError(error)) throw error;
+            throw Error("Access updated, but the list could not be refreshed.", { cause: error });
+          }
         },
         { busy: key },
       );
+      return applied;
     } catch (error) {
+      if (applied) return true;
       const err =
         error !== null && typeof error === "object"
           ? (error as { status?: unknown; code?: unknown })

@@ -42,7 +42,7 @@ export type ToolResponses = {
   };
   get_project: Project;
   get_project_access: ProjectAccess;
-  manage_project_access: ProjectAccess;
+  manage_project_access: import("./response-values.ts").SharingReceipt;
   create_page: Pick<CatalogEntry, "page_id"> & Record<string, unknown>;
   delete_page: import("../worker/operation-intent.ts").OperationReceipt &
     Pick<CatalogEntry, "state"> & { trashed?: boolean; applied?: boolean };

@@ -765,9 +765,9 @@ ${part.sharingScopeParagraph}${emailInviteNote}
   invitation records in invites for the owner. Members are keyed by principal,
   with role and optional displayName/email; removed members and internal signing
   generations are omitted. Invites contain id, email, role and expiresAt (epoch
-  milliseconds); check expiry before treating an invitation as pending. Sharing
-  mutation receipts use the same public fields; an old receipt is not a fresh
-  roster, so read get_access for current access.
+  milliseconds); check expiry before treating an invitation as pending. A sharing
+  change returns only its receipt, revision: the next change's
+  expected_revision. Read get_access for the current members and invitations.
   ${
     provider.emailInvitationsClaimable
       ? `To share, call manage_access with project_id,

@@ -325,8 +325,10 @@ function PageSharing({
     try {
       const result = await cache.mutate(action, key);
       if (!result || revision !== epoch.current) return;
+      if (key === "invite") setEmail("");
+      // The change was applied but the list wasn't read again: show that error alone.
+      if (cache.getSnapshot().error) return;
       if (key === "invite") {
-        setEmail("");
         setMessage("Access updated. Copy the link to share it.");
       } else if (action.action === "set_role") {
         setMessage("Access updated.");
@@ -351,7 +353,7 @@ function PageSharing({
     try {
       const result = await cache.mutate({ action: "grant_organization_member", ...change }, "pick");
       if (!result || revision !== epoch.current) return false;
-      setMessage("Access updated. Copy the link to share it.");
+      if (!cache.getSnapshot().error) setMessage("Access updated. Copy the link to share it.");
       return true;
     } catch {
       return false;

@@ -1479,6 +1479,7 @@ function App() {
     sessionPrincipal: session?.identity?.principal,
     sessionSharingAvailable: !!session && sharingAvailable(session),
   });
+  const refreshProfileSession = useCallback(async () => auth.current?.refresh(), []);
   const [extraProfileAuthors, setExtraProfileAuthors] = useState<{
     pageId: string | undefined;
     authors: readonly (SubjectAuthor | null | undefined)[];
@@ -1957,8 +1958,8 @@ function App() {
   /** The host has ended this browser's session: forget the account here. */
   async function leaveSignedOut() {
     let failed;
-    // Close active Page/profile sync before wiping device cache so in-flight
-    // profile updates cannot write back after sign-out.
+    // Close the Page before wiping the device cache. Profile sync may still be
+    // running: the wipe itself ends its cache writes (profile-local-clear.ts).
     await host.close(host.current, { onError: (error) => (failed = error) });
     // The device cache's removal lands before the page goes (bounded).
     await forgetAccountData();
@@ -2695,6 +2696,7 @@ function App() {
               : undefined
           }
           organizations={profileOrganizations}
+          refreshSession={refreshProfileSession}
           onProfiles={setAuthorProfilesState}
         />
       )}

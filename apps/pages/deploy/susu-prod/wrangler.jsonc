@@ -67,7 +67,10 @@
   ],
   "r2_buckets": [{ "binding": "PAGES_ASSETS", "bucket_name": "pages-prod-assets" }],
   "queues": {
-    "consumers": [{ "queue": "authsu-sync", "dead_letter_queue": "authsu-sync-dlq" }],
+    // The Worker sets each retry's delay (worker/authsu-sync-queue.ts): 24 retries span about 18 hours.
+    "consumers": [
+      { "queue": "authsu-sync", "dead_letter_queue": "authsu-sync-dlq", "max_retries": 24 },
+    ],
   },
   "vars": {
     // Structural vars.

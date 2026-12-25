@@ -438,7 +438,8 @@ test("guide distinguishes whole Project sharing from direct Page grants and edit
   );
   assert.match(prose, /removed members and internal signing generations are omitted/);
   assert.match(prose, /Invites contain id, email, role and expiresAt \(epoch milliseconds\)/);
-  assert.match(prose, /an old receipt is not a fresh roster/);
+  assert.match(prose, /A sharing change returns only its receipt, revision/);
+  assert.match(prose, /Read get_access for the current members and invitations/);
   assert.match(prose, /Project company-domain sharing is not supported/);
   assert.match(prose, /manage_access takes action: set_organization_access/);
   assert.match(prose, /list_projects shows the Project only after they open its url once/);

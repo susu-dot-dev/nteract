@@ -41,6 +41,8 @@ export const PROFILES_UPSERT_PATH = "/internal/profiles/upsert";
 export const PROFILES_REFRESH_AUTHSU_PATH = "/internal/profiles/refresh-authsu";
 export const PROFILES_LIST_AUTHSU_PATH = "/internal/profiles/list-authsu";
 export const PROFILES_SYNC_PATH = "/internal/profiles/sync";
+/** Bounds each JSON call to the Profiles object. Presentation reads use a shorter bound. */
+export const PROFILES_CALL_TIMEOUT_MS = 20_000;
 export const PROFILES_IDENTITY_HEADER = "x-pages-profiles-identity";
 
 export type UserProfile = BaseUserProfile & {
@@ -230,6 +232,31 @@ function normalizeOrganizationQuery(query: OrganizationQuery | undefined): {
 }
 
 async function postProfilesJson<T>(
+  stub: PagesDurableObjectStub,
+  path: string,
+  body: unknown,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () =>
+        reject(
+          Object.assign(new Error(`Profiles DO ${path} timed out`), {
+            status: 503,
+            code: "profile_unavailable",
+            retryable: true,
+          }),
+        ),
+      PROFILES_CALL_TIMEOUT_MS,
+    );
+  });
+  // The deadline stops the wait, not the call: a write may still land after it.
+  return Promise.race([sendProfilesJson<T>(stub, path, body), deadline]).finally(() =>
+    clearTimeout(timer),
+  );
+}
+
+async function sendProfilesJson<T>(
   stub: PagesDurableObjectStub,
   path: string,
   body: unknown,

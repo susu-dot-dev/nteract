@@ -38,7 +38,11 @@ import {
   ServerSessionGrantRejected,
 } from "@nteract/session";
 import { IDENTITY_PROVIDER } from "../identity-provider.ts";
-import { browserSessionOptions, upsertSignInProfiles } from "./browser-account.ts";
+import {
+  browserSessionOptions,
+  settleProfileWrite,
+  upsertSignInProfiles,
+} from "./browser-account.ts";
 import { recordOidcEvent } from "./auth-events.ts";
 import { migrateSchema } from "./catalog-index.ts";
 import { isolateSetup } from "./isolate-setup.ts";
@@ -364,26 +368,21 @@ async function completeHandoff(
   } catch {
     return signInFailed(503, "membership_unrecorded", returnTo);
   }
-  try {
-    await upsertSignInProfiles(
-      env,
-      {
-        user: {
-          principal: identity.principal,
-          displayName: account.name,
-          pictureUrl: account.imageUrl,
-        },
-        organizations: account.organizations.map((organization) => ({
-          provider: IDENTITY_PROVIDER.KILO,
-          organizationId: organization.id,
-          displayName: organization.name,
-        })),
+  await settleProfileWrite(
+    ctx,
+    upsertSignInProfiles(env, {
+      user: {
+        principal: identity.principal,
+        displayName: account.name,
+        pictureUrl: account.imageUrl,
       },
-      ctx,
-    );
-  } catch {
-    return signInFailed(503, "profile_unrecorded", returnTo);
-  }
+      organizations: account.organizations.map((organization) => ({
+        provider: IDENTITY_PROVIDER.KILO,
+        organizationId: organization.id,
+        displayName: organization.name,
+      })),
+    }),
+  );
   const sessionCookie = await createServerSession(
     request,
     env as unknown as ProviderSessionEnvironment,

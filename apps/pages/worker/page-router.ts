@@ -1239,14 +1239,9 @@ export async function run(
       // Replays repeat persistence: an earlier barrier may have failed after
       // installing the in-memory ACL and receipt.
       await host.installAccess(result.metadata);
-      return json({
-        ...(await sharingProjection(
-          loadedPageValue(host.metadata, "metadata"),
-          identity,
-          host.env,
-        )),
-        receipt: result.receipt,
-      });
+      // Only the receipt: nothing after the commit can fail the change. The
+      // caller reads the access list again when it needs it.
+      return json({ revision: result.receipt.revision });
     }
     if (url.pathname === "/api/connect" && request.method === "GET") {
       if (state === "active") await host.observeMemberName(identity);

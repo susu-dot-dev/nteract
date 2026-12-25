@@ -80,6 +80,12 @@ function isSharingAccess(value: unknown): value is SharingAccessValue {
   );
 }
 export const sharingAccessResponse = checked(isSharingAccess);
+/** What a sharing change answers: the access revision it left. */
+export type SharingReceipt = { revision: number };
+export const sharingReceiptResponse = checked(
+  (value: unknown): value is SharingReceipt =>
+    isResponseObject(value) && Number.isSafeInteger(value.revision),
+);
 
 export type SubjectProfile = {
   displayName: string | null;

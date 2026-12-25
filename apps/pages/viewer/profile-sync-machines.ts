@@ -22,13 +22,21 @@ export type ProfileShardState =
   | Readonly<{ status: "fatal"; reason: ProfileShardFatalReason }>
   | Readonly<{ status: "connecting"; attempt: number; senderId: string }>
   | Readonly<{ status: "connected"; senderId: string; attempt: number }>
+  // The host said to sign in: the session is being checked before a reconnect.
+  | Readonly<{ status: "authenticating"; attempt: number }>
   | Readonly<{ status: "reconnecting"; attempt: number; delayMs: number }>;
 
 export type ProfileShardEvent =
   | Readonly<{ type: "start"; senderId: string }>
   | Readonly<{ type: "open" }>
   | Readonly<{ type: "synced" }>
-  | Readonly<{ type: "close"; fatal?: boolean; fatalReason?: ProfileShardFatalReason }>
+  | Readonly<{
+      type: "close";
+      fatal?: boolean;
+      fatalReason?: ProfileShardFatalReason;
+      signInRequired?: boolean;
+    }>
+  | Readonly<{ type: "session_checked"; signedOut: boolean }>
   | Readonly<{ type: "online"; senderId: string }>
   | Readonly<{ type: "retry"; senderId: string }>
   | Readonly<{ type: "stop" }>;
@@ -45,6 +53,25 @@ export const PROFILE_SHARD_PROTOCOL_FATAL: ProfileShardState = Object.freeze({
 
 function fatalShardState(reason?: ProfileShardFatalReason): ProfileShardState {
   return reason === "protocol" ? PROFILE_SHARD_PROTOCOL_FATAL : PROFILE_SHARD_FATAL;
+}
+
+function closedShardState(
+  attempts: number,
+  event: Extract<ProfileShardEvent, { type: "close" }>,
+): ProfileShardState {
+  if (event.fatal) return fatalShardState(event.fatalReason);
+  const attempt = attempts + 1;
+  return event.signInRequired
+    ? Object.freeze({ status: "authenticating", attempt })
+    : reconnectingShardState(attempt);
+}
+
+function reconnectingShardState(attempt: number): ProfileShardState {
+  return Object.freeze({
+    status: "reconnecting",
+    attempt,
+    delayMs: profileShardBackoffMs(attempt),
+  });
 }
 
 export function profileShardStep(
@@ -77,15 +104,7 @@ export function profileShardStep(
           attempt: state.attempt,
         });
       }
-      if (event.type === "close") {
-        if (event.fatal) return fatalShardState(event.fatalReason);
-        const attempt = state.attempt + 1;
-        return Object.freeze({
-          status: "reconnecting",
-          attempt,
-          delayMs: profileShardBackoffMs(attempt),
-        });
-      }
+      if (event.type === "close") return closedShardState(state.attempt, event);
       return state;
     }
     case "connected": {
@@ -98,16 +117,12 @@ export function profileShardStep(
               attempt: 0,
             });
       }
-      if (event.type === "close") {
-        if (event.fatal) return fatalShardState(event.fatalReason);
-        const attempt = state.attempt + 1;
-        return Object.freeze({
-          status: "reconnecting",
-          attempt,
-          delayMs: profileShardBackoffMs(attempt),
-        });
-      }
+      if (event.type === "close") return closedShardState(state.attempt, event);
       return state;
+    }
+    case "authenticating": {
+      if (event.type !== "session_checked") return state;
+      return event.signedOut ? PROFILE_SHARD_FATAL : reconnectingShardState(state.attempt);
     }
     case "reconnecting": {
       if (event.type === "retry") {

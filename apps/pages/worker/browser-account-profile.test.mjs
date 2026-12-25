@@ -1,14 +1,22 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { createLocalOidcIssuer } from "@nteract/local-oidc";
+import {
+  beginServerOidcLogin,
+  completeServerOidcLogin,
+  SERVER_SESSION_COOKIE,
+} from "@nteract/session";
+import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import {
   browserAccountMenu,
   browserSessionOptions,
+  browserSessionStatus,
   localPictureOrigin,
   oidcUserProfileInitializer,
   initializeOidcUserProfile,
   upsertSignInProfiles,
 } from "./browser-account.ts";
-import { getUserProfile } from "./profiles-client.ts";
+import { getUserProfile, PROFILES_CALL_TIMEOUT_MS } from "./profiles-client.ts";
 import { createProfilesFixture, seedUserProfile } from "./profiles-fixture.mjs";
 
 const identity = (metadata) => ({
@@ -187,19 +195,28 @@ test("blank and whitespace-only display names do not burn initialization or stor
   assert.equal((await getUserProfile(env, padded)).displayName, "Ada Lovelace");
 });
 
-test("a profile storage failure propagates to fail authentication", async (t) => {
+test("a failed or slow profile write never holds an OIDC sign-in or renewal", async (t) => {
   const profiles = createProfilesFixture(t, { installWebSocket: false });
-  t.mock.method(profiles.profiles, "fetch", () => {
+  const logged = t.mock.method(console, "error", () => {});
+  const env = { PROFILES: profiles.namespace, NOTEBOOK_CLOUD_OIDC_ISSUER: "https://id.example" };
+  const person = identity({ displayName: "Person" });
+  const fetchProfiles = t.mock.method(profiles.profiles, "fetch", () => {
     throw new Error("injected PROFILES outage");
   });
-  await assert.rejects(
-    () =>
-      initializeOidcUserProfile(
-        { PROFILES: profiles.namespace, NOTEBOOK_CLOUD_OIDC_ISSUER: "https://id.example" },
-        identity({ displayName: "Person", email: "private@example.test" }),
-      ),
-    /injected PROFILES outage/,
+  await oidcUserProfileInitializer(env)(person);
+  assert.equal(logged.mock.callCount(), 1);
+
+  fetchProfiles.mock.mockImplementation(() => new Promise(() => {}));
+  const held = [];
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  // Resolves with the write still pending: the host keeps it running.
+  await oidcUserProfileInitializer(env, undefined, { waitUntil: (work) => held.push(work) })(
+    person,
   );
+  assert.equal(held.length, 1);
+  t.mock.timers.tick(PROFILES_CALL_TIMEOUT_MS);
+  await held[0];
+  assert.equal(logged.mock.callCount(), 2);
 });
 
 test("browserAccountMenu preserves configured links and profile picture when no server session cookie is remembered", async (t) => {
@@ -351,4 +368,87 @@ test("loopback and non-HTTPS pictures are rejected outside local OIDC mode or fr
     0,
   );
   assert.equal(await getUserProfile(nonLoopbackEnv, "user:non-loopback"), null);
+});
+
+test("a renewal saves the provider's rotated refresh token when Profiles is down", async (t) => {
+  const origin = "https://pages-renewal.example";
+  const issuerUrl = `https://issuer-${crypto.randomUUID()}.example/auth`;
+  const issuer = createLocalOidcIssuer({
+    issuerUrl,
+    clientId: "pages-client",
+    users: { sub: "ada", email: "ada@example.com", name: "Ada" },
+    allowRedirectUri: (uri) => uri === `${origin}/oidc`,
+  });
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
+  const env = {
+    PROFILES: profiles.namespace,
+    DB: sqliteD1(t).open(),
+    NOTEBOOK_CLOUD_OIDC_FLOW: "server",
+    NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
+    NOTEBOOK_CLOUD_OIDC_ISSUER: issuerUrl,
+    NOTEBOOK_CLOUD_OIDC_CLIENT_ID: "pages-client",
+    NOTEBOOK_CLOUD_OIDC_PRINCIPAL_NAMESPACE: "user:example",
+    NOTEBOOK_CLOUD_OIDC_JWKS_JSON: JSON.stringify(await issuer.jwks()),
+    NOTEBOOK_CLOUD_OIDC_TOKEN_AUTH_METHOD: "none",
+    NOTEBOOK_CLOUD_APP_SESSION_SECRET: "browser-account-renewal-secret-0123456789abcdef",
+  };
+  // A provider whose refresh tokens work once.
+  const live = new Map();
+  let refreshes = 0;
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const request = new Request(input, init);
+    if (!new URL(request.url).pathname.endsWith("/token")) return issuer.handle(request);
+    const form = new URLSearchParams(await request.text());
+    if (form.get("grant_type") === "refresh_token") {
+      refreshes++;
+      const presented = form.get("refresh_token");
+      const token = live.get(presented);
+      if (!token) return Response.json({ error: "invalid_grant" }, { status: 400 });
+      live.delete(presented);
+      form.set("refresh_token", token);
+    }
+    const response = await issuer.handle(
+      new Request(request.url, { method: "POST", headers: request.headers, body: form }),
+    );
+    if (!response.ok) return response;
+    const tokens = await response.json();
+    const opaque = `refresh-${crypto.randomUUID()}`;
+    live.set(opaque, tokens.refresh_token);
+    return Response.json({ ...tokens, refresh_token: opaque });
+  });
+  const cookieOf = (response, name) =>
+    response.headers
+      .getSetCookie()
+      .find((value) => !name || value.startsWith(`${name}=`))
+      .split(";", 1)[0];
+
+  const started = await beginServerOidcLogin(new Request(`${origin}/api/auth/login`), env);
+  const authorized = await issuer.handle(new Request(started.headers.get("location")));
+  const completed = await completeServerOidcLogin(
+    new Request(authorized.headers.get("location"), { headers: { cookie: cookieOf(started) } }),
+    env,
+    oidcUserProfileInitializer(env),
+  );
+  const cookie = cookieOf(completed, SERVER_SESSION_COOKIE);
+
+  t.mock.method(console, "error", () => {});
+  t.mock.method(profiles.profiles, "fetch", () => {
+    throw new Error("injected PROFILES outage");
+  });
+  // The second renewal succeeds only if the first saved its rotated token.
+  for (const expected of [1, 2]) {
+    const expiry = Math.floor(Date.now() / 1000) + 30;
+    env.DB.sqlite
+      .prepare(
+        "UPDATE oidc_server_sessions SET access_expires_at = ?, session_json = json_set(session_json, '$.expiresAt', ?)",
+      )
+      .run(expiry, expiry);
+    const response = await browserSessionStatus(
+      new Request(`${origin}/api/auth/session`, { headers: { cookie, origin } }),
+      env,
+    );
+    assert.equal(response.status, 200);
+    assert.ok((await response.json()).session);
+    assert.equal(refreshes, expected);
+  }
 });

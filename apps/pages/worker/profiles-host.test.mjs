@@ -1,6 +1,17 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import {
+  createServerAppSession,
+  oidcDatabase,
+  randomSecret,
+  sealServerSecret,
+  serverSessionContext,
+  serverSessionId,
+  serverSessionLookup,
+  SERVER_SESSION_COOKIE,
+} from "@nteract/session";
 import { IDENTITY_PROVIDER } from "../identity-provider.ts";
+import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import { formatAgentId } from "../model/agent-id.ts";
 import {
   orgProfileKey,
@@ -553,7 +564,7 @@ test("readProfiles returns empty maps when PROFILES is unbound", async () => {
   assert.equal(result.organizations.size, 0);
 });
 
-test("subscribe clamps grant expiry to socket expiry and drops writes if socket closes mid-subscribe", async (t) => {
+test("subscribe keeps the grant's own expiry past the socket's and drops writes if socket closes mid-subscribe", async (t) => {
   let now = 1_700_000_000_000;
   const fixture = createProfilesFixture(t, {
     now: () => now,
@@ -569,9 +580,13 @@ test("subscribe clamps grant expiry to socket expiry and drops writes if socket 
     now,
   );
 
-  // Socket expires in 60s (< 15m grant TTL): subscription row must clamp to socket expiry.
+  // The socket expires first. A session renewal can extend it, and the client renews by the
+  // grant's expiry, so the row keeps that.
   const shortExp = now + 60_000;
-  const { ws } = await openClientSocket(fixture, { principal: ALICE, expiresAt: shortExp });
+  const { ws, messages } = await openClientSocket(fixture, {
+    principal: ALICE,
+    expiresAt: shortExp,
+  });
   ws.send(JSON.stringify({ type: "subscribe", grants: [bobGrant.token] }));
   await fixture.flush();
   const rows = fixture.storage.rows(
@@ -579,7 +594,12 @@ test("subscribe clamps grant expiry to socket expiry and drops writes if socket 
     bobKey,
   );
   assert.equal(rows.length, 1);
-  assert.equal(rows[0].expires_at, shortExp);
+  assert.equal(rows[0].expires_at, bobGrant.exp);
+  now = shortExp;
+  const sent = messages.length;
+  await upsertProfiles(fixture.env, { users: [{ principal: BOB, displayName: "Bob v2" }] });
+  await fixture.flush();
+  assert.equal(messages.length, sent, "an expired socket receives nothing");
   ws.close(1000, "done");
   await fixture.flush();
 
@@ -748,4 +768,92 @@ test("chunked SQL queries stay strictly under Cloudflare's 100-parameter limit f
   await new Promise((resolve) => setTimeout(resolve, 30));
 
   assert.ok(maxParams <= 100, `observed max bound params ${maxParams} <= 100`);
+});
+
+test("a session renewed while a grant is active keeps the granted profile live past the first expiry", async (t) => {
+  const origin = "https://pages-profiles.example";
+  const seconds = Math.floor(Date.now() / 1000);
+  let now = seconds * 1000;
+  const fixture = createProfilesFixture(t, {
+    now: () => now,
+    env: {
+      NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
+      NOTEBOOK_CLOUD_OIDC_FLOW: "server",
+      NOTEBOOK_CLOUD_OIDC_ISSUER: "https://issuer.example",
+      NOTEBOOK_CLOUD_OIDC_CLIENT_ID: "oidc-client",
+      NOTEBOOK_CLOUD_OIDC_PRINCIPAL_NAMESPACE: "user:authsu",
+      NOTEBOOK_CLOUD_APP_SESSION_SECRET: SESSION_SECRET,
+      DB: sqliteD1(t).open(),
+    },
+  });
+  const { env } = fixture;
+  const db = await oidcDatabase(env);
+  const token = randomSecret();
+  const id = await serverSessionId(env, token);
+  const context = serverSessionContext(env, origin);
+  const sessionUntil = async (expiresAt) =>
+    JSON.stringify(
+      await createServerAppSession(
+        env,
+        {
+          principal: ALICE,
+          metadata: { provider: "oidc", principalNamespace: "user:authsu" },
+        },
+        id,
+        expiresAt,
+        seconds,
+      ),
+    );
+  await db
+    .prepare(
+      "INSERT INTO oidc_server_sessions (id,context,session_json,sealed,access_expires_at,idle_expires_at,absolute_expires_at) VALUES (?,?,?,?,?,?,?)",
+    )
+    .bind(
+      id,
+      context,
+      await sessionUntil(seconds + 180),
+      await sealServerSecret(env, {}, `session:${id}:${context}`),
+      seconds + 180,
+      seconds + 7200,
+      seconds + 86400,
+    )
+    .run();
+  const sessionCheck = await serverSessionLookup(
+    env,
+    new Request(origin, { headers: { cookie: `${SERVER_SESSION_COOKIE}=${token}` } }),
+  );
+
+  await initializeProfiles(env, { users: [{ principal: BOB, displayName: "Bob v1" }] });
+  const grant = await signProfileGrant(
+    env,
+    {
+      reader: ALICE,
+      pageId: "p1",
+      shard: DEFAULT_PROFILE_SHARD,
+      docs: [await userProfileKey(BOB)],
+    },
+    now,
+  );
+  const { ws, messages } = await openClientSocket(fixture, {
+    principal: ALICE,
+    sessionCheck,
+    expiresAt: now + 180_000,
+  });
+  ws.send(JSON.stringify({ type: "subscribe", grants: [grant.token] }));
+  await fixture.flush();
+
+  await db
+    .prepare("UPDATE oidc_server_sessions SET session_json = ?, access_expires_at = ? WHERE id = ?")
+    .bind(await sessionUntil(seconds + 3600), seconds + 3600, id)
+    .run();
+  now += 61_000;
+  await fixture.profiles.alarm();
+  // Past the first session expiry, inside the grant's.
+  now += 180_000;
+  await fixture.profiles.alarm();
+  assert.equal(ws.closed, null);
+  await upsertProfiles(env, { users: [{ principal: BOB, displayName: "Bob v2" }] });
+  await fixture.flush();
+  assert.equal(messages.at(-1).type, "update");
+  assert.equal(messages.at(-1).profiles[0].displayName, "Bob v2");
 });

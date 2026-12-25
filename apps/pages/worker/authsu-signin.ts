@@ -49,7 +49,7 @@ import {
   sealServerSecret,
   secretHash,
 } from "@nteract/session";
-import { browserSessionOptions } from "./browser-account.ts";
+import { browserSessionOptions, settleProfileWrite } from "./browser-account.ts";
 import { initializeProfiles } from "./profiles-client.ts";
 import { recordOidcEvent } from "./auth-events.ts";
 import { migrateSchema } from "./catalog-index.ts";
@@ -424,6 +424,7 @@ async function completeLogin(
   env: PagesEnv,
   config: AuthsuSignInConfig,
   fetcher: typeof fetch,
+  ctx?: import("./request-hold.ts").WaitUntilContext,
 ): Promise<Response> {
   const params = new URL(request.url).searchParams;
   const state = params.get("state");
@@ -600,13 +601,12 @@ async function completeLogin(
     const displayName = grant.identity.metadata.displayName?.trim() || null;
     const pictureUrl = grant.identity.metadata.avatarUrl || null;
     if (displayName || pictureUrl) {
-      try {
-        await initializeProfiles(env, {
+      await settleProfileWrite(
+        ctx,
+        initializeProfiles(env, {
           users: [{ principal: grant.identity.principal, displayName, pictureUrl }],
-        });
-      } catch {
-        return finish(signInFailed(503, "profile_unrecorded", returnTo));
-      }
+        }),
+      );
     }
     let sessionCookie;
     try {
@@ -735,7 +735,7 @@ export async function handleAuthsuSignIn(
   await ready(db, ctx);
   return pathname === LOGIN_PATH
     ? beginLogin(request, env, config, fetcher)
-    : completeLogin(request, env, config, fetcher);
+    : completeLogin(request, env, config, fetcher, ctx);
 }
 
 /**

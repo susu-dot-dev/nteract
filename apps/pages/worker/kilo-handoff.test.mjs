@@ -409,8 +409,9 @@ test("Kilo sign-in upserts user and multiple organizations in one Profiles batch
   );
 });
 
-test("a Kilo profile write failure aborts browser sign-in with 503 and creates no session or partial profiles", async (t) => {
+test("a Kilo profile write failure still signs the person in", async (t) => {
   const { env, kilo, profiles } = await fixture(t);
+  t.mock.method(console, "error", () => {});
   const fetchProfiles = profiles.profiles.fetch.bind(profiles.profiles);
   t.mock.method(profiles.profiles, "fetch", (request) => {
     if (new URL(request.url).pathname === PROFILES_UPSERT_PATH)
@@ -420,8 +421,8 @@ test("a Kilo profile write failure aborts browser sign-in with 503 and creates n
   kilo.signIn({ ...user, organizations: [{ id: "org-one", name: "One" }] });
   const started = await begin(env);
   const response = await callback(env, await throughKilo(started.enter), started.cookie);
-  assert.equal(response.status, 503);
-  assert.equal(response.headers.get("set-cookie"), null);
+  assert.equal(response.status, 303);
+  assert.ok(response.headers.get("set-cookie"));
   assert.equal(await getOrganizationProfile(env, IDENTITY_PROVIDER.KILO, "org-one"), null);
   assert.equal(await getUserProfile(env, "user:kilo:person%3Aone"), null);
 });

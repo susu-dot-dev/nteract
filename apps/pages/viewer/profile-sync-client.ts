@@ -26,9 +26,11 @@ import {
   agentProfileSlug,
   normalizeAgentAvatarPath,
 } from "../shared/agent-avatars.ts";
+import { admissionCloseOutcome } from "../shared/admission.ts";
 import { LocalStore } from "./local-store.ts";
 import {
   PROFILE_LOCAL_CACHE_DATABASE,
+  captureProfileCacheWriteEpoch,
   deleteCachedProfileRecords,
   mergeCachedProfileRecords,
   readCachedProfileRecords,
@@ -105,6 +107,11 @@ export type ProfileSyncClientOptions = {
   now?: () => number;
   origin?: string;
   negativeAdmissionTtlMs?: number;
+  /**
+   * Refreshes the browser session after the host asks for sign-in, and resolves
+   * with who is signed in. Without it the client reconnects with backoff alone.
+   */
+  refreshSession?: () => Promise<{ identity?: { principal?: string } | null } | null | undefined>;
   onError?: (error: ProfileSyncError) => void;
 };
 
@@ -137,7 +144,6 @@ export { actorPairKey };
 export const compareActorRefs = (a: ProfileActorTarget, b: ProfileActorTarget): number =>
   (a.principal < b.principal ? -1 : a.principal > b.principal ? 1 : 0) ||
   (a.actorId < b.actorId ? -1 : a.actorId > b.actorId ? 1 : 0);
-const FATAL_CLOSE_CODES = new Set([4401, 4403]);
 const WS_OPEN = 1;
 
 function randomConnectionId(): string {
@@ -208,6 +214,7 @@ class ShardConnection {
   #onUpdate: (records: readonly ProfileRecord[], epoch: string | undefined) => void;
   #onRejectedGrants: (tokens: readonly string[]) => void;
   #onAuthFailed: () => void;
+  #checkSignedOut: () => Promise<boolean>;
   #onError: (error: ProfileSyncError) => void;
   #getKnownState: (key: string) => { version: number; epoch?: string } | null;
 
@@ -233,6 +240,7 @@ class ShardConnection {
     onUpdate: (records: readonly ProfileRecord[], epoch: string | undefined) => void;
     onRejectedGrants: (tokens: readonly string[]) => void;
     onAuthFailed: () => void;
+    checkSignedOut: () => Promise<boolean>;
     onError: (error: ProfileSyncError) => void;
     getKnownState: (key: string) => { version: number; epoch?: string } | null;
   }) {
@@ -244,6 +252,7 @@ class ShardConnection {
     this.#onUpdate = options.onUpdate;
     this.#onRejectedGrants = options.onRejectedGrants;
     this.#onAuthFailed = options.onAuthFailed;
+    this.#checkSignedOut = options.checkSignedOut;
     this.#onError = options.onError;
     this.#getKnownState = options.getKnownState;
   }
@@ -474,9 +483,8 @@ class ShardConnection {
     };
 
     const onClose = (event: Event) => {
-      const code =
-        typeof (event as CloseEvent).code === "number" ? (event as CloseEvent).code : 1006;
-      this.#handleClose(generation, code);
+      const { code, reason } = event as CloseEvent;
+      this.#handleClose(generation, typeof code === "number" ? code : 1006, reason);
     };
 
     const onError = () => {
@@ -513,11 +521,27 @@ class ShardConnection {
     this.#onError({ shard: this.shard, code, message, recoverable: false });
   }
 
-  #handleClose(generation: number, code: number): void {
+  #handleClose(generation: number, code: number, reason?: string): void {
     if (generation !== this.#generation) return;
     this.#socket = null;
-    const fatal = FATAL_CLOSE_CODES.has(code);
-    const next = this.#transition({ type: "close", fatal, fatalReason: "auth" });
+    const retry = admissionCloseOutcome({ code, reason })?.retry;
+    const next = this.#transition({
+      type: "close",
+      fatal: retry === "stop",
+      fatalReason: "auth",
+      signInRequired: retry === "refresh",
+    });
+    if (next.status !== "authenticating") {
+      this.#settleClose(next);
+      return;
+    }
+    void this.#checkSignedOut().then((signedOut) => {
+      if (generation !== this.#generation || this.#state.status !== "authenticating") return;
+      this.#settleClose(this.#transition({ type: "session_checked", signedOut }));
+    });
+  }
+
+  #settleClose(next: ProfileShardState): void {
     if (next.status === "fatal") {
       this.#cancelRetry();
       this.#onAuthFailed();
@@ -644,10 +668,15 @@ export class ProfileSyncClient {
   #createSocket: (url: string) => ProfileSocketLike;
   #store: Pick<LocalStore, "run"> | null;
   #ownedStore: LocalStore | null = null;
+  // A sign-out in any tab clears the cache and ends this client's writes to it,
+  // even while its socket still delivers updates.
+  readonly #cacheWriteEpoch = captureProfileCacheWriteEpoch();
   #now: () => number;
   #origin: string;
   #negativeAdmissionTtlMs: number;
   #onError?: (error: ProfileSyncError) => void;
+  #refreshSession: ProfileSyncClientOptions["refreshSession"];
+  #sessionCheck: Promise<boolean> | null = null;
 
   #started = false;
   #stopped = false;
@@ -705,6 +734,7 @@ export class ProfileSyncClient {
     this.#negativeAdmissionTtlMs =
       options.negativeAdmissionTtlMs ?? PROFILE_NEGATIVE_ADMISSION_TTL_MS;
     this.#onError = options.onError;
+    this.#refreshSession = options.refreshSession;
 
     if (options.store === null) {
       this.#store = null;
@@ -793,6 +823,7 @@ export class ProfileSyncClient {
           }
         },
         onAuthFailed: () => this.#handleAuthFailed(),
+        checkSignedOut: () => this.#checkSignedOut(),
         onError: (error) => this.#handleShardError(error),
         getKnownState: (key) => {
           const record = this.#records.get(key);
@@ -821,6 +852,28 @@ export class ProfileSyncClient {
     } else if (!error.recoverable) {
       console.error(`Profile sync protocol error (${error.code}): ${error.message}`);
     }
+  }
+
+  /**
+   * Refresh the browser session and say whether this reader is no longer the
+   * one signed in. A check that gets no answer is not a sign-out. The socket
+   * and an admission share one check. Never rejects.
+   */
+  #checkSignedOut(): Promise<boolean> {
+    const refresh = this.#refreshSession;
+    if (!refresh) return Promise.resolve(false);
+    this.#sessionCheck ??= (async () => {
+      try {
+        const session = await refresh();
+        return Boolean(session) && session?.identity?.principal !== this.readerPrincipal;
+      } catch (error) {
+        const status = isObject(error) ? error.status : undefined;
+        return status === 401 || status === 403;
+      }
+    })().finally(() => {
+      this.#sessionCheck = null;
+    });
+    return this.#sessionCheck;
   }
 
   #handleAuthFailed(): void {
@@ -1299,12 +1352,14 @@ export class ProfileSyncClient {
       if (forwardRecords.length > 0) {
         void mergeCachedProfileRecords(this.#store, this.readerPrincipal, forwardRecords, {
           epoch,
+          writeEpoch: this.#cacheWriteEpoch,
         }).then((winners) => this.#adoptTabWinners(winners));
       }
       if (rollbackRecords.length > 0) {
         void mergeCachedProfileRecords(this.#store, this.readerPrincipal, rollbackRecords, {
           forceReplace: true,
           epoch,
+          writeEpoch: this.#cacheWriteEpoch,
         });
       }
       if (evictedKeys.length > 0) {
@@ -1358,6 +1413,7 @@ export class ProfileSyncClient {
       if (this.#store) {
         void mergeCachedProfileRecords(this.#store, this.readerPrincipal, changedRecords, {
           epoch: effectiveEpoch,
+          writeEpoch: this.#cacheWriteEpoch,
         }).then((winners) => this.#adoptTabWinners(winners));
       }
     }
@@ -1519,12 +1575,13 @@ export class ProfileSyncClient {
 
         if (this.#stopped || generation !== this.#admitGeneration) return;
 
-        if (
-          response.status === 401 ||
-          response.status === 403 ||
-          response.status === 404 ||
-          response.status === 409
-        ) {
+        if (response.status === 401) {
+          const signedOut = await this.#checkSignedOut();
+          if (this.#stopped || generation !== this.#admitGeneration) return;
+          this.#dispatchGrant({ type: signedOut ? "revoked" : "failed" });
+          return;
+        }
+        if (response.status === 403 || response.status === 404 || response.status === 409) {
           this.#dispatchGrant({ type: "revoked" });
           return;
         }
@@ -1577,6 +1634,9 @@ export class ProfileSyncClient {
         const hasWantedRemaining =
           userEntries.some(([principal]) => this.#wantedPrincipals.has(principal)) ||
           actorEntries.some(([pairKey]) => this.#wantedActors.has(pairKey));
+        // This grant is discarded, so a subject an older grant still covers needs
+        // a new one too: the follow-up skips anyone still marked admitted.
+        this.#revokeAdmissionsForKeys([...userEntries, ...actorEntries].map(([, key]) => key));
         if (hasWantedRemaining) needsFollowUp = true;
       } else {
         for (const [principal, key] of userEntries) {

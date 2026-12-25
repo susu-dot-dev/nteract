@@ -768,8 +768,10 @@ test("an owner grants a Page to a colleague Kilo confirms, under the name Kilo s
   };
   const granted = await hostAccess(w, "owner", pageAccess(w, page_id), args);
   assert.equal(granted.status, 200, JSON.stringify(granted.body));
+  const roster = async () =>
+    (await hostAccess(w, "owner", pageAccess(w, page_id), { read: true })).body.members;
   assert.deepEqual(
-    granted.body.members.map(({ principal, role, displayName }) => ({
+    (await roster()).map(({ principal, role, displayName }) => ({
       principal,
       role,
       displayName,
@@ -783,18 +785,19 @@ test("an owner grants a Page to a colleague Kilo confirms, under the name Kilo s
   // A retry replays the receipt without asking Kilo again.
   const replay = await hostAccess(w, "owner", pageAccess(w, page_id), args);
   assert.equal(replay.status, 200, JSON.stringify(replay.body));
-  assert.deepEqual(replay.body.receipt, granted.body.receipt);
+  assert.deepEqual(granted.body, { revision: 1 });
+  assert.deepEqual(replay.body, granted.body);
   assert.equal(w.kilo.memberCalls().length, 1);
   // The grant is a plain member row: removing it is set_role.
   const removed = await hostAccess(w, "owner", pageAccess(w, page_id), {
     action: "set_role",
     principal: "user:kilo:jesse-person",
     role: null,
-    expected_revision: granted.body.access.revision,
+    expected_revision: granted.body.revision,
     nonce: w.key(),
   });
   assert.equal(removed.status, 200, JSON.stringify(removed.body));
-  assert.deepEqual(removed.body.members, []);
+  assert.deepEqual(await roster(), []);
 });
 
 test("a pick Kilo doesn't confirm grants nothing", async (t) => {
@@ -930,10 +933,12 @@ test("an owner grants a Project to a colleague Kilo confirms, and it reaches the
   };
   const granted = await hostAccess(w, "owner", project, args);
   assert.equal(granted.status, 200, JSON.stringify(granted.body));
-  assert.deepEqual(granted.body.members["user:kilo:member-person"].role, "editor");
-  assert.equal(granted.body.members["user:kilo:member-person"].displayName, "Member Person");
+  const { members } = (await hostAccess(w, "owner", project, { space_id: project_id, read: true }))
+    .body;
+  assert.equal(members["user:kilo:member-person"].role, "editor");
+  assert.equal(members["user:kilo:member-person"].displayName, "Member Person");
   const replay = await hostAccess(w, "owner", project, args);
-  assert.deepEqual(replay.body.members, granted.body.members);
+  assert.deepEqual(replay.body, granted.body);
   assert.equal(w.kilo.memberCalls().length, 1, "a retry doesn't ask Kilo again");
   const listed = await w.call("member", "list_projects", {});
   assert.equal(listed.status, 200, JSON.stringify(listed.body));
@@ -976,7 +981,7 @@ test("only the owner picks: an editor's pick is refused before the directory is 
     organization_id: acme.id,
     member_id: "jesse-person",
     role: "viewer",
-    expected_revision: shared.body.access.revision,
+    expected_revision: shared.body.revision,
     nonce: w.key(),
   });
   assert.equal(refused.status, 403);
@@ -1096,7 +1101,8 @@ test("a pick Kilo is slow to confirm holds no other request on the Project", asy
   held.release();
   const granted = await grant;
   assert.equal(granted.status, 200, JSON.stringify(granted.body));
-  assert.equal(granted.body.members["user:kilo:jesse-person"].displayName, "Jesse Doe");
+  const after = await hostAccess(w, "owner", project, { space_id: project_id, read: true });
+  assert.equal(after.body.members["user:kilo:jesse-person"].displayName, "Jesse Doe");
 });
 
 test("granting a Kilo colleague captures their image_url and enriches Page and Project access reads", async (t) => {

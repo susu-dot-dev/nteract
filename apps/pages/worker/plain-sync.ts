@@ -33,7 +33,6 @@ export type WireSocket = import("../sync/wire.ts").WireSocket;
 export type WireTransport = import("../sync/wire.ts").WireTransport;
 export type PageAccessProjection = import("./access.ts").PageAccessProjection;
 export type DocumentModule = import("./document-modules.ts").DocumentModule;
-export type DocumentModuleHost = import("./document-modules.ts").DocumentModuleHost;
 export type DocumentPolicy = import("./policy.ts").DocumentPolicy;
 export type RoundsState = import("./plain-sync-log.ts").RoundsState;
 export type RoundsEvent = import("./plain-sync-log.ts").RoundsEvent;
@@ -89,7 +88,8 @@ export type PlainConnection = HostConnection & {
 // client that doesn't read it still syncs the Page and its comments.
 
 const PREFIX = "plain/";
-const BLOCKED = "host/comments-blocked/";
+// Earlier builds stored comment blocks here. Nothing reads them; a purge deletes them.
+const LEGACY_BLOCKED = "host/comments-blocked/";
 export const HOST_SENDER_ID = "pages-host";
 const PUT_KEYS = 128;
 
@@ -166,10 +166,10 @@ const accessChanged = (
 
 /**
  * Delete every key plain sync stores for a Page: history, orphaned parts,
- * actor claims and comment blocks. Idempotent.
+ * actor claims and comment blocks an earlier build left. Idempotent.
  */
 async function clearPlainStorage(storage: PagesDurableObjectStorage) {
-  await clearPrefixes(storage, [PREFIX, BLOCKED]);
+  await clearPrefixes(storage, [PREFIX, LEGACY_BLOCKED]);
 }
 
 /**
@@ -329,7 +329,6 @@ export class PlainSync {
   declare onRounds;
   declare onActors;
   declare onWrite;
-  declare blocked: Set<string>;
   declare recent: Map<string, string>;
   declare hostActorPrefix: string | undefined;
   declare repo: HostRepo | undefined;
@@ -399,19 +398,11 @@ export class PlainSync {
     this.onActors = onActors;
     this.onWrite = onWrite;
 
-    this.blocked = new Set();
-
     this.recent = new Map();
 
     this.hostActorPrefix = undefined;
 
     this.repo = undefined;
-    // What a module's hooks may act on.
-
-    const family: DocumentModuleHost = {
-      isBlocked: (principal) => this.blocked.has(principal),
-      block: (principal, code) => this.#block(principal, code),
-    };
     this.host = new SyncHost({
       bytes: new PlainByteStore(storage),
       hostId: HOST_SENDER_ID,
@@ -483,7 +474,7 @@ export class PlainSync {
             throw hostOnly(doc);
           this.#gate(conn, module, doc, live, fresh);
           if (!module.admit) throw hostOnly(doc);
-          return module.admit(conn, doc, live, fresh, preview, actorPrincipal, family);
+          return module.admit(conn, doc, live, fresh, preview, actorPrincipal);
         },
         admitTrusted: (doc, live, fresh, preview, _context, conn, origin) => {
           if (!conn.trusted || !["mutate", "replay", "retry", "bridge"].includes(origin))
@@ -502,7 +493,7 @@ export class PlainSync {
         joined: (conn, doc) => {
           if (!conn.trusted) onJoined(conn, doc, Boolean(this.#moduleOf(doc)?.hostMessages));
         },
-        refused: (conn, doc, refusal) => this.#refused(conn, doc, refusal, family),
+        refused: (conn, doc, refusal) => this.#refused(conn, doc, refusal),
         synced: (conn, _doc, round) => {
           if (!conn.trusted) this.#rounds(conn, { type: "round", ...round });
         },
@@ -513,7 +504,7 @@ export class PlainSync {
   }
 
   /**
-   * Load claims and blocks, serve `documentIds`, and expose the host handles.
+   * Load claims, serve `documentIds`, and expose the host handles.
    */
   async load(
     documentIds: Array<readonly [string, string]>,
@@ -532,8 +523,6 @@ export class PlainSync {
       await bytes.saveMany([["host-actor-prefix", cbor.encode(this.hostActorPrefix)]]);
     this.host.hostActorPrefix = this.hostActorPrefix;
     await this.host.load();
-    for (const key of (await this.storage.list({ prefix: BLOCKED })).keys())
-      this.blocked.add(key.slice(BLOCKED.length));
     this.repo = new HostRepo(this.host);
     for (const [documentId, kind] of documentIds) this.serve(documentId, kind);
     return this;
@@ -860,13 +849,12 @@ export class PlainSync {
   /**
    * Purge: wait for the host's queued writes on `documentIds`, then delete
    * every key this mode stores for the Page (history, orphaned parts, actor
-   * claims, comment blocks). Each delete is idempotent, so a retry after a
+   * claims, legacy comment blocks). Each delete is idempotent, so a retry after a
    * crash or a failed delete finishes the job.
    */
   async forget(documentIds: readonly string[]) {
     for (const documentId of documentIds) await this.host.durableHeads(treeOf(documentId));
     await clearPlainStorage(this.storage);
-    this.blocked.clear();
   }
 
   /**
@@ -1091,17 +1079,7 @@ export class PlainSync {
     this.onActors({ actorProfiles, attestedChanges: attested });
   }
 
-  /**
-   * Block a principal's comment writes on this Page, durably. Idempotent.
-   */
-  #block(principal: string, code: string) {
-    if (this.blocked.has(principal)) return;
-    this.blocked.add(principal);
-    void this.storage.put(BLOCKED + principal, { code, at: this.now() }).catch(() => {});
-  }
-
-  #refused(conn: PlainConnection, doc: HostDocument, refusal: Refusal, family: DocumentModuleHost) {
-    this.#moduleOf(doc)?.refused?.(conn, doc, refusal, family);
+  #refused(conn: PlainConnection, doc: HostDocument, refusal: Refusal) {
     // A client that retries a refused frame refuses again; log the first,
     // count the rest until the closed connection is released.
     const refusals = !conn.trusted && !conn.released ? conn.refusals : undefined;

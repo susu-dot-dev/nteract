@@ -241,8 +241,10 @@ test("an owner shares a Project only with an organization they hold a lease for,
   };
   const set = await w.call("owner", "manage_project_access", args);
   assert.equal(set.status, 200, JSON.stringify(set.body));
-  assert.equal(set.body.revision, 1);
-  assert.deepEqual(set.body.organizationAccess, { ...acme, role: "editor" });
+  assert.deepEqual(set.body, { revision: 1 });
+  const sharedWith = async () =>
+    (await w.call("owner", "get_project_access", { project_id })).body.organizationAccess;
+  assert.deepEqual(await sharedWith(), { ...acme, role: "editor" });
   assert.deepEqual((await w.call("owner", "manage_project_access", args)).body, set.body);
   const stored = await w.projects.get(project_id).ctx.storage.get("space/record");
   assert.deepEqual(stored.acl.organizationAccess, grant("editor"));
@@ -254,7 +256,7 @@ test("an owner shares a Project only with an organization they hold a lease for,
   w.organizations("owner", []);
   const cleared = await share(w, project_id, null, undefined, 1);
   assert.equal(cleared.status, 200, JSON.stringify(cleared.body));
-  assert.equal(cleared.body.organizationAccess, null);
+  assert.equal(await sharedWith(), null);
 });
 
 test("an organization member reaches the Project and its Pages at the grant's role, and finds it after opening it", async (t) => {

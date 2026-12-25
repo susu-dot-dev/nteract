@@ -12,6 +12,7 @@ import {
 } from "../identity-provider.ts";
 import type { ProfileValues } from "../model/profile-subject.ts";
 import { authsuIssuer } from "./authsu-config.ts";
+import { logFailure } from "./auth.ts";
 import { recordOidcEvent } from "./auth-events.ts";
 import { isLoopbackHost } from "./http-safety.ts";
 import {
@@ -125,6 +126,24 @@ function buildSignInBatch(
 }
 
 /**
+ * Let a sign-in or renewal go on without its profile write. Profiles are
+ * display data: a failure is logged, and the next write or the provider's
+ * change feed fills it in. With `ctx` the caller doesn't wait at all, so a
+ * slow write can't hold a login or a rotated refresh token.
+ */
+export async function settleProfileWrite(
+  ctx: WaitUntilContext | null | undefined,
+  write: Promise<unknown>,
+): Promise<void> {
+  const settled = write.then(
+    () => {},
+    (error) => logFailure(error, "profiles"),
+  );
+  if (ctx?.waitUntil) ctx.waitUntil(settled);
+  else await settled;
+}
+
+/**
  * One-shot initialization of the signed-in user and any observed organizations
  * (insert-if-absent, never overwriting existing rows or tombstones).
  */
@@ -134,7 +153,6 @@ export async function initializeSignInProfiles(
     user?: ObservedUserProfile;
     organizations?: readonly ObservedOrganizationProfile[];
   },
-  _ctx?: WaitUntilContext | null,
 ): Promise<number> {
   if (!profilesStub(env)) return 0;
   const batch = buildSignInBatch(observation, localPictureOrigin(env));
@@ -154,7 +172,6 @@ export async function upsertSignInProfiles(
     user?: ObservedUserProfile;
     organizations?: readonly ObservedOrganizationProfile[];
   },
-  _ctx?: WaitUntilContext | null,
 ): Promise<number> {
   if (!profilesStub(env)) return 0;
   const batch = buildSignInBatch(observation, localPictureOrigin(env));
@@ -167,7 +184,6 @@ export async function upsertSignInProfiles(
 export async function initializeOidcUserProfile(
   env: PagesEnv,
   identity: AuthenticatedConnection,
-  _ctx?: WaitUntilContext | null,
 ): Promise<boolean> {
   if (!identityProvider(env).serverOidcSignIn) return false;
   const written = await upsertSignInProfiles(env, {
@@ -188,7 +204,7 @@ export function oidcUserProfileInitializer(
 ): (identity: AuthenticatedConnection) => Promise<void> {
   if (provider) return async () => {};
   return async (identity) => {
-    await initializeOidcUserProfile(env, identity, ctx);
+    await settleProfileWrite(ctx, initializeOidcUserProfile(env, identity));
   };
 }
 

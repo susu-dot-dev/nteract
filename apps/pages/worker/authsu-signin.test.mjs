@@ -309,8 +309,9 @@ test("authsu sign-in records absent profile fields without inventing a name", as
   });
 });
 
-test("authsu sign-in fails without a session when profile initialization fails", async (t) => {
+test("authsu sign-in succeeds when profile initialization fails, and a later sign-in fills it in", async (t) => {
   const f = await fixture(t);
+  t.mock.method(console, "error", () => {});
   const started = await begin(f);
   const address = await throughAuthsu(started.authorize);
   const fetchProfiles = f.profiles.profiles.fetch.bind(f.profiles.profiles);
@@ -320,9 +321,8 @@ test("authsu sign-in fails without a session when profile initialization fails",
     return fetchProfiles(request);
   });
   const failed = await callback(f, address, started.cookie);
-  assert.equal(failed.status, 503);
-  assert.equal(setCookie(failed, SERVER_SESSION_COOKIE), undefined);
-  assert.equal(reasons(f.lines).at(-1).reason, "profile_unrecorded");
+  assert.equal(failed.status, 303);
+  assert.ok(setCookie(failed, SERVER_SESSION_COOKIE));
   mock.mock.restore();
 
   const retry = await begin(f);

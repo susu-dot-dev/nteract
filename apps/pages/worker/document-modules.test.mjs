@@ -28,9 +28,9 @@ import { REVISION_DOCS, REVISION_PATTERN, formatRevision, parseRevision } from "
 const NOTES_FEATURE = "test.notes-v1";
 
 /** A test-only type the host has never heard of. It records what the host
- * asked it, refuses a change that sets `refuse`, and records refusals. */
+ * asked it and refuses a change that sets `refuse`. */
 function notesModule(kind = "notes") {
-  const asked = { admit: 0, refused: [] };
+  const asked = { admit: 0 };
   return {
     asked,
     module: {
@@ -47,9 +47,6 @@ function notesModule(kind = "notes") {
         asked.admit++;
         if (preview.refuse) throw new Refusal("notes_refused", "Notes refuse this change");
         return preview;
-      },
-      refused(conn, _doc, refusal) {
-        asked.refused.push({ principal: conn.principal, code: refusal.code });
       },
     },
   };
@@ -142,7 +139,6 @@ test("the host admits, refuses, accounts and gates a third type by asking its mo
     assert.equal(refused.code, "notes_refused");
     assert.equal(refused.fatal, false);
     assert.equal((await f.plain.host.document(treeOf(id))).refuse, undefined);
-    assert.deepEqual(notes.asked.refused, [{ principal: "account:alice", code: "notes_refused" }]);
     assert.deepEqual(f.refusals, [{ kind: "notes", code: "notes_refused" }]);
 
     // The module's own stamp gates writes: a build without its feature is
@@ -158,7 +154,7 @@ test("the host admits, refuses, accounts and gates a third type by asking its mo
   }
 });
 
-test("the sources module refuses every browser change, blocks no one, and admits the host", async () => {
+test("the sources module refuses every browser change and admits the host", async () => {
   const id = docId(8);
   const seed = A.from({ sources: {} }, { actor: "00".repeat(16) });
   const f = await fixture({
@@ -181,7 +177,6 @@ test("the sources module refuses every browser change, blocks no one, and admits
     assert.deepEqual(f.writes, []);
     assert.deepEqual(f.accounted, [], "no browser holds write access to it, so none is asked");
     assert.deepEqual(f.refusals, [{ kind: "sources", code: "request_rejected" }]);
-    assert.equal(f.plain.blocked.size, 0, "a refused source change blocks no principal");
 
     // The socket stays open: a later frame is answered.
     const later = await writer.write(id, seed, (d) => (d.sources.y = { name: "again" }));
@@ -222,7 +217,6 @@ test("the view module refuses every browser change to a view, blocks no one, and
     );
     assert.deepEqual(f.writes, []);
     assert.deepEqual(f.accounted, [], "no browser holds write access to it, so none is asked");
-    assert.equal(f.plain.blocked.size, 0, "a refused view change blocks no principal");
     const handle = await f.plain.repo.find(id);
     await handle.change((d) => (d.title = "host"));
     assert.equal((await f.plain.host.document(treeOf(id))).title, "host");

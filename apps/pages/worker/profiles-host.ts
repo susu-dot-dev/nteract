@@ -35,6 +35,7 @@ import {
   type ProfileSnapshot,
   type ProfileSubscribeMessage,
 } from "../model/profile-subject.ts";
+import { ADMISSION_OUTCOMES } from "../shared/admission.ts";
 import { HttpError, json, logFailure, revalidateOidcSession, type PagesEnv } from "./auth.ts";
 import {
   AuthsuConfigError,
@@ -667,6 +668,15 @@ function sendFrame(ws: WorkerSocket, message: ProfileServerMessage): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+/** The session ended: the client refreshes it, then reconnects (shared/admission.ts). */
+function closeSignedOut(ws: WorkerSocket): void {
+  try {
+    ws.close(ADMISSION_OUTCOMES.sign_in_required.close, "sign_in_required");
+  } catch {
+    /* ignore */
   }
 }
 
@@ -1671,11 +1681,7 @@ export class Profiles {
   async #handleSubscribe(entry: LiveSocketEntry, msg: ProfileSubscribeMessage): Promise<void> {
     const now = this.#now();
     if (entry.attachment.expiresAt <= now) {
-      try {
-        entry.ws.close(4401, "session_expired");
-      } catch {
-        /* ignore */
-      }
+      closeSignedOut(entry.ws);
       this.#removeSocket(entry.ws);
       await this.#scheduleAlarm();
       return;
@@ -1700,16 +1706,7 @@ export class Profiles {
         try {
           const checked = await revalidateOidcSession(entry.attachment.sessionCheck, pagesEnv, now);
           if (checked.principal !== entry.attachment.principal || checked.expiresAt <= now) {
-            try {
-              entry.ws.close(
-                4401,
-                checked.principal !== entry.attachment.principal
-                  ? "session_revoked"
-                  : "session_expired",
-              );
-            } catch {
-              /* ignore */
-            }
+            closeSignedOut(entry.ws);
             this.#removeSocket(entry.ws);
             await this.#scheduleAlarm();
             return;
@@ -1717,11 +1714,7 @@ export class Profiles {
           effectiveExpiresAt = Math.min(checked.expiresAt, now + DEFAULT_SOCKET_SESSION_TTL_MS);
         } catch (error) {
           if (error instanceof HttpError && (error.status === 401 || error.status === 403)) {
-            try {
-              entry.ws.close(4401, "session_revoked");
-            } catch {
-              /* ignore */
-            }
+            closeSignedOut(entry.ws);
             this.#removeSocket(entry.ws);
             await this.#scheduleAlarm();
             return;
@@ -1787,9 +1780,9 @@ export class Profiles {
           rejectedGrants.push(token);
           continue;
         }
-        for (const key of claims.docs) {
-          addKey(key, Math.min(claims.exp, effectiveExpiresAt));
-        }
+        // The grant's own expiry, which the client renews by. The socket's expiry
+        // ends delivery separately, and a session renewal can extend it.
+        for (const key of claims.docs) addKey(key, claims.exp);
       }
     }
 
@@ -1799,11 +1792,7 @@ export class Profiles {
     if (this.#socketsById.get(socketId) !== entry) return;
     const commitNow = this.#now();
     if (effectiveExpiresAt <= commitNow) {
-      try {
-        entry.ws.close(4401, "session_expired");
-      } catch {
-        /* ignore */
-      }
+      closeSignedOut(entry.ws);
       this.#removeSocket(entry.ws);
       await this.#scheduleAlarm();
       return;
@@ -1983,11 +1972,7 @@ export class Profiles {
     const dueEntries: LiveSocketEntry[] = [];
     for (const entry of Array.from(this.#socketsByWs.values())) {
       if (entry.attachment.expiresAt <= now) {
-        try {
-          entry.ws.close(4401, "session_expired");
-        } catch {
-          /* ignore */
-        }
+        closeSignedOut(entry.ws);
         this.#removeSocket(entry.ws);
         continue;
       }
@@ -2090,18 +2075,10 @@ export class Profiles {
             outcome.status === "invalid" ||
             (outcome.status === "valid" && outcome.principal !== entry.attachment.principal)
           ) {
-            try {
-              entry.ws.close(4401, "session_revoked");
-            } catch {
-              /* ignore */
-            }
+            closeSignedOut(entry.ws);
             this.#removeSocket(entry.ws);
           } else if (outcome.status === "valid" && outcome.expiresAt <= postNow) {
-            try {
-              entry.ws.close(4401, "session_expired");
-            } catch {
-              /* ignore */
-            }
+            closeSignedOut(entry.ws);
             this.#removeSocket(entry.ws);
           } else {
             // On "valid" or transient "error", defer next check by OIDC_REAUTH_MS.

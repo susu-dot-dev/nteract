@@ -19,6 +19,7 @@ import {
 } from "./profile-local-clear.ts";
 
 export {
+  captureProfileCacheWriteEpoch,
   PROFILE_LOCAL_CACHE_DATABASE,
   PROFILE_LOCAL_CACHE_PREFIX,
   PROFILE_LOCAL_CLEAR_DEADLINE_MS,
@@ -140,12 +141,14 @@ export async function readCachedProfileRecords(
  * Returns a Map of the winning `CachedProfileRecord` per incoming key (even if a
  * newer version was already persisted by another tab). Respects the sign-out /
  * account-switch write-epoch fence so cleared profiles are never resurrected.
+ * `writeEpoch` is when the writer started; without it only a clear that lands
+ * during this call is fenced.
  */
 export async function mergeCachedProfileRecords(
   store: Pick<LocalStore, "run">,
   readerPrincipal: string,
   incoming: readonly CachedProfileRecord[],
-  options: { forceReplace?: boolean; epoch?: string } = {},
+  options: { forceReplace?: boolean; epoch?: string; writeEpoch?: number } = {},
 ): Promise<Map<string, CachedProfileRecord>> {
   const merged = new Map<string, CachedProfileRecord>();
   if (!nonempty(readerPrincipal) || incoming.length === 0) return merged;
@@ -168,7 +171,7 @@ export async function mergeCachedProfileRecords(
   }
   if (latestIncoming.size === 0) return merged;
 
-  const writeEpoch = captureProfileCacheWriteEpoch();
+  const writeEpoch = options.writeEpoch ?? captureProfileCacheWriteEpoch();
   try {
     await awaitPendingProfileCacheClear(readerPrincipal);
     if (!isProfileCacheWriteCurrent(readerPrincipal, writeEpoch)) return merged;

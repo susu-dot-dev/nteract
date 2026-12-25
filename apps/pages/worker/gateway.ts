@@ -453,13 +453,13 @@ async function invoke(
       const response = await env.CATALOGS.getByName(identity.principal).fetch(
         forwarded(request, "/internal/catalog", { operation, arguments: { ...args, read } }),
       );
-      return enrichAccessProfiles(env, response);
+      return read ? enrichAccessProfiles(env, response) : response;
     }
     const pageId = requirePageIdArgument(args.page_id);
     const response = await env.PAGES.getByName(pageId).fetch(
       forwarded(request, "/internal/access", { ...args, read }),
     );
-    return enrichAccessProfiles(env, response);
+    return read ? enrichAccessProfiles(env, response) : response;
   }
   if (!READ_OPERATIONS.includes(operation)) requireWrite(identity);
   if (call) checkArguments(call, identity);
@@ -2042,7 +2042,8 @@ const gateway = {
             new URL(env.NOTEBOOK_CLOUD_PUBLIC_ORIGIN || request.url).origin,
           );
         const response = await env.PAGES.getByName(pageId).fetch(internal);
-        return enrichAccessProfiles(env, response);
+        // A change answers with its receipt, which names nobody.
+        return request.method === "GET" ? enrichAccessProfiles(env, response) : response;
       }
       if (ADMISSION_ROUTES.includes(url.pathname)) {
         let identity;

@@ -4,7 +4,7 @@ import { documentFeatures } from "../model/schema-features.ts";
 import { sourcesGenesis } from "../model/sources-doc.ts";
 import { viewGenesis } from "../model/view-doc.ts";
 import { SOURCES_LABEL, VIEW_LABEL } from "../shared/document-ids.ts";
-import { BLOCKING, commentAdmission } from "../sync/comments.ts";
+import { commentAdmission } from "../sync/comments.ts";
 import { Refusal } from "../sync/host.ts";
 import { COMMENTS_LABEL } from "./comments-store.ts";
 
@@ -12,10 +12,6 @@ export type HostAutomergeDoc = import("../sync/host.ts").HostAutomergeDoc;
 export type HostConnection = import("../sync/host.ts").HostConnection;
 export type HostDocument = import("../sync/host.ts").HostDocument;
 export type ActorPrincipalLookup = import("../sync/host.ts").ActorPrincipalLookup;
-export type DocumentModuleHost = {
-  isBlocked: (principal: string) => boolean;
-  block: (principal: string, code: string) => void;
-};
 export type DocumentModule = {
   type: "pages.page" | "pages.comments" | "pages.sources" | "pages.view";
   kind: string;
@@ -36,14 +32,7 @@ export type DocumentModule = {
     fresh: Uint8Array[],
     preview: HostAutomergeDoc,
     actorPrincipal: ActorPrincipalLookup,
-    host: DocumentModuleHost,
   ) => HostAutomergeDoc;
-  refused?: (
-    conn: HostConnection,
-    doc: HostDocument,
-    refusal: Refusal,
-    host: DocumentModuleHost,
-  ) => void;
 };
 
 // The Page host's document type modules. The host serves a document by its
@@ -100,12 +89,6 @@ export type DocumentModule = {
 //                   of, each derived from the Page ID and its own key (a
 //                   view id). Its journal entries name the document as
 //                   `<kind>:<key>` (keyedDoc)
-//   refused(conn, doc, refusal, host)
-//                   optional: what the document's type does after a browser
-//                   frame to it is refused (PlainSync's SyncHost `refused`)
-//
-// `host` is PlainSync's state a module may act on: `isBlocked(principal)`
-// and `block(principal, code)` over the Page's comment-blocked principals.
 
 /** The Page document: rich text blocks, written by editors.
  * @satisfies {Readonly<DocumentModule>}
@@ -123,8 +106,7 @@ export const PAGE_MODULE = Object.freeze({
   /**
    * The block shape the changes leave (model/block-shape.ts). A refusal is
    * not fatal: an out-of-shape block is a client bug, so the socket stays
-   * open and the principal is not blocked. Host writes produce valid blocks
-   * and skip this check.
+   * open. Host writes produce valid blocks and skip this check.
    */
   admit(_conn, _doc, _live, fresh, preview) {
     const refused = blockChangeRefusal(preview, fresh);
@@ -150,20 +132,8 @@ export const COMMENTS_MODULE = Object.freeze({
   derived: Object.freeze({ label: COMMENTS_LABEL, genesis: commentsGenesis }),
   /** The comments document's own schema stamp gates its writes too. */
   featureStamps: (live) => [documentFeatures(live)],
-  /** The comment rules (sync/comments.ts). A blocked principal's frames
-   * are refused, and so is a change the rules forbid. */
-  admit(conn, doc, live, fresh, preview, actorPrincipal, host) {
-    return commentAdmission({
-      isBlocked: (blocked) =>
-        typeof blocked.principal === "string" && host.isBlocked(blocked.principal),
-    })(conn, doc, live, fresh, preview, actorPrincipal);
-  },
-  /** A refusal that means the principal authored a forbidden comment change
-   * blocks its comment writes on this Page. */
-  refused(conn, _doc, refusal, host) {
-    if (BLOCKING.has(refusal.code) && typeof conn.principal === "string")
-      host.block(conn.principal, refusal.code);
-  },
+  /** The comment rules (sync/comments.ts). */
+  admit: commentAdmission,
 } satisfies Readonly<DocumentModule>);
 
 /** The Page's named sources (model/sources-doc.ts): written by the host

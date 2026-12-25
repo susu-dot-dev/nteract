@@ -13,7 +13,11 @@ import {
   seedVerifiedAgentProfile,
 } from "../worker/profiles-fixture.mjs";
 import { LocalStore } from "./local-store.ts";
-import { mergeCachedProfileRecords, readCachedProfileRecord } from "./profile-local-cache.ts";
+import {
+  clearProfileLocalCache,
+  mergeCachedProfileRecords,
+  readCachedProfileRecord,
+} from "./profile-local-cache.ts";
 import { ProfileSyncClient } from "./profile-sync-client.ts";
 
 const SESSION_SECRET = "profile-sync-client-test-secret-0123456789abcdef";
@@ -320,7 +324,64 @@ test("negative admissions expire after TTL and are cleared when targets change",
   assert.deepEqual(client.notAdmitted.principals, []);
 });
 
-test("4401 WebSocket close transitions shard to fatal and revokes grantState without restarting", async (t) => {
+test("4401 refreshes the session and reconnects for the same reader", async (t) => {
+  const store = makeStore();
+  t.after(() => store.close());
+  const h = createHarness(t);
+  let refreshes = 0;
+  const client = new ProfileSyncClient({
+    pageId: "page-1",
+    readerPrincipal: READER,
+    includeSelf: true,
+    fetch: h.mockFetch,
+    createSocket: h.createSocket,
+    refreshSession: async () => {
+      refreshes++;
+      return { identity: { principal: READER } };
+    },
+    store,
+  });
+  t.after(() => client.stop());
+  client.start();
+  client.setTargets({ principals: [ALICE], actors: [] });
+  await waitFor(
+    () => client.shardState().status === "connected" && client.grantState.status === "granted",
+    "connected with a grant",
+  );
+  h.sockets[0].server.close(4401, "sign_in_required");
+  await waitFor(
+    () => h.socketCount === 2 && client.shardState().status === "connected",
+    "reconnected after the session refresh",
+    4_000,
+  );
+  assert.equal(refreshes, 1);
+  assert.equal(client.grantState.status, "granted");
+});
+
+test("a 401 grant request refreshes the session and retries", async (t) => {
+  const store = makeStore();
+  t.after(() => store.close());
+  const h = createHarness(t);
+  let signedIn = false;
+  const client = new ProfileSyncClient({
+    pageId: "page-1",
+    readerPrincipal: READER,
+    fetch: async (url, init) =>
+      signedIn ? h.mockFetch(url, init) : new Response("{}", { status: 401 }),
+    createSocket: h.createSocket,
+    refreshSession: async () => {
+      signedIn = true;
+      return { identity: { principal: READER } };
+    },
+    store,
+  });
+  t.after(() => client.stop());
+  client.start();
+  client.setTargets({ principals: [ALICE], actors: [] });
+  await waitFor(() => client.grantState.status === "granted", "granted after a refresh", 5_000);
+});
+
+test("4401 stops sync only when the session check finds the reader signed out", async (t) => {
   const store = makeStore();
   t.after(() => store.close());
   const h = createHarness(t);
@@ -332,6 +393,7 @@ test("4401 WebSocket close transitions shard to fatal and revokes grantState wit
     includeSelf: true,
     fetch: h.mockFetch,
     createSocket: h.createSocket,
+    refreshSession: async () => ({ identity: null }),
     store,
   });
   t.after(() => client.stop());
@@ -339,7 +401,7 @@ test("4401 WebSocket close transitions shard to fatal and revokes grantState wit
   client.setTargets({ principals: [ALICE], actors: [] });
 
   await waitFor(() => client.shardState().status === "connected", "connected shard");
-  h.sockets[0].server.close(4401, "session_revoked");
+  h.sockets[0].server.close(4401, "sign_in_required");
 
   await waitFor(
     () => client.shardState().status === "fatal" && client.grantState.status === "revoked",
@@ -1177,4 +1239,97 @@ test("negative retry expiring while another admission is in flight still runs a 
     "Alice resolved in automatic follow-up pass after in-flight batch settled",
   );
   assert.equal(callCount, 3, "batch 1 + batch 2 + automatic follow-up for expired negative retry");
+});
+
+test("a subject an older grant covers is granted again when its renewal is discarded", async (t) => {
+  // RxJS timers run on setInterval; waitFor keeps the real setTimeout.
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  let now = 1_700_000_000_000;
+  const BOB = "user:authsu:019c0000-0000-7000-8000-000000000003";
+  const store = makeStore();
+  t.after(() => store.close());
+  const h = createHarness(t, { admittedUsers: [ALICE, BOB], admittedActors: [], now: () => now });
+  const requests = [];
+  let hold = null;
+  const client = new ProfileSyncClient({
+    pageId: "page-1",
+    readerPrincipal: READER,
+    fetch: async (url, init) => {
+      requests.push(JSON.parse(init.body).principals);
+      const response = await h.mockFetch(url, init);
+      if (hold) await hold;
+      return response;
+    },
+    createSocket: h.createSocket,
+    store,
+    now: () => now,
+  });
+  t.after(() => client.stop());
+  client.start();
+  // Two grants: one for Alice, then one for Bob.
+  client.setTargets({ principals: [ALICE], actors: [] });
+  await waitFor(() => client.grantState.status === "granted", "Alice's grant");
+  client.setTargets({ principals: [ALICE, BOB], actors: [] });
+  await waitFor(
+    () => requests.length === 2 && client.grantState.status === "granted",
+    "Bob's grant",
+  );
+  // The renewal covers both, and Bob leaves while it is in flight.
+  let release;
+  hold = new Promise((resolve) => {
+    release = resolve;
+  });
+  now += 13 * 60_000 + 1_000;
+  t.mock.timers.tick(13 * 60_000 + 1_000);
+  await waitFor(() => requests.length === 3, "the renewal request");
+  assert.deepEqual([...requests[2]].sort(), [ALICE, BOB].sort());
+  client.setTargets({ principals: [ALICE], actors: [] });
+  hold = null;
+  release();
+  await waitFor(() => requests.length === 4, "a follow-up for Alice");
+  assert.deepEqual(requests[3], [ALICE]);
+  await waitFor(() => client.grantState.status === "granted", "Alice's new grant");
+  assert.ok(client.grantState.exp > now + 10 * 60_000, "the state follows the new grant");
+});
+
+test("updates delivered after a sign-out clear are never cached, and a later client caches again", async (t) => {
+  const store = makeStore();
+  t.after(() => store.close());
+  const h = createHarness(t);
+  const readerKey = await userProfileKey(READER);
+  const cachedName = async () =>
+    (await readCachedProfileRecord(store, READER, readerKey))?.displayName ?? null;
+  const untilCached = async (name) => {
+    for (let i = 0; i < 200; i++) {
+      if ((await cachedName()) === name) return;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.fail(`${name} was not cached`);
+  };
+  const start = () => {
+    const client = new ProfileSyncClient({
+      readerPrincipal: READER,
+      includeSelf: true,
+      fetch: h.mockFetch,
+      createSocket: h.createSocket,
+      store,
+    });
+    t.after(() => client.stop());
+    client.start();
+    return client;
+  };
+  await seedUserProfile(h.fixture, { principal: READER, displayName: "Before" });
+  const client = start();
+  await untilCached("Before");
+
+  // Signing out clears the cache while this client's socket is still open.
+  assert.equal(await clearProfileLocalCache({ store }), true);
+  await upsertProfiles(h.fixture.env, { users: [{ principal: READER, displayName: "After" }] });
+  await waitFor(() => client.snapshot.users[READER]?.displayName === "After", "the live update");
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(await cachedName(), null);
+
+  client.stop();
+  start();
+  await untilCached("After");
 });

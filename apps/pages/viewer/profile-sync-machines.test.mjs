@@ -43,6 +43,7 @@ test("profileShardStep covers every state × event transition", () => {
   const protocolFatal = PROFILE_SHARD_PROTOCOL_FATAL;
   const connecting = Object.freeze({ status: "connecting", attempt: 2, senderId: "s-conn" });
   const connected = Object.freeze({ status: "connected", senderId: "s-live", attempt: 2 });
+  const authenticating = Object.freeze({ status: "authenticating", attempt: 3 });
   const reconnecting = Object.freeze({ status: "reconnecting", attempt: 3, delayMs: 4_000 });
 
   const states = [
@@ -51,6 +52,7 @@ test("profileShardStep covers every state × event transition", () => {
     ["fatal(protocol)", protocolFatal],
     ["connecting", connecting],
     ["connected", connected],
+    ["authenticating", authenticating],
     ["reconnecting", reconnecting],
   ];
 
@@ -62,6 +64,9 @@ test("profileShardStep covers every state × event transition", () => {
     ["close(fatal:false)", { type: "close", fatal: false }],
     ["close(fatal:true)", { type: "close", fatal: true }],
     ["close(fatal:protocol)", { type: "close", fatal: true, fatalReason: "protocol" }],
+    ["close(signIn)", { type: "close", signInRequired: true }],
+    ["checked(same)", { type: "session_checked", signedOut: false }],
+    ["checked(out)", { type: "session_checked", signedOut: true }],
     ["online", { type: "online", senderId: "s-online" }],
     ["retry", { type: "retry", senderId: "s-retry" }],
     ["stop", { type: "stop" }],
@@ -76,6 +81,9 @@ test("profileShardStep covers every state × event transition", () => {
       "close(fatal:false)": stopped,
       "close(fatal:true)": stopped,
       "close(fatal:protocol)": stopped,
+      "close(signIn)": stopped,
+      "checked(same)": stopped,
+      "checked(out)": stopped,
       online: stopped,
       retry: stopped,
       stop: stopped,
@@ -88,6 +96,9 @@ test("profileShardStep covers every state × event transition", () => {
       "close(fatal:false)": fatal,
       "close(fatal:true)": fatal,
       "close(fatal:protocol)": fatal,
+      "close(signIn)": fatal,
+      "checked(same)": fatal,
+      "checked(out)": fatal,
       online: fatal,
       retry: fatal,
       stop: { status: "stopped" },
@@ -100,6 +111,9 @@ test("profileShardStep covers every state × event transition", () => {
       "close(fatal:false)": protocolFatal,
       "close(fatal:true)": protocolFatal,
       "close(fatal:protocol)": protocolFatal,
+      "close(signIn)": protocolFatal,
+      "checked(same)": protocolFatal,
+      "checked(out)": protocolFatal,
       online: protocolFatal,
       retry: protocolFatal,
       stop: { status: "stopped" },
@@ -112,6 +126,9 @@ test("profileShardStep covers every state × event transition", () => {
       "close(fatal:false)": { status: "reconnecting", attempt: 3, delayMs: 4_000 },
       "close(fatal:true)": { status: "fatal", reason: "auth" },
       "close(fatal:protocol)": { status: "fatal", reason: "protocol" },
+      "close(signIn)": authenticating,
+      "checked(same)": connecting,
+      "checked(out)": connecting,
       online: connecting,
       retry: connecting,
       stop: { status: "stopped" },
@@ -124,8 +141,26 @@ test("profileShardStep covers every state × event transition", () => {
       "close(fatal:false)": { status: "reconnecting", attempt: 3, delayMs: 4_000 },
       "close(fatal:true)": { status: "fatal", reason: "auth" },
       "close(fatal:protocol)": { status: "fatal", reason: "protocol" },
+      "close(signIn)": authenticating,
+      "checked(same)": connected,
+      "checked(out)": connected,
       online: connected,
       retry: connected,
+      stop: { status: "stopped" },
+    },
+    authenticating: {
+      start: authenticating,
+      open: authenticating,
+      synced: authenticating,
+      close: authenticating,
+      "close(fatal:false)": authenticating,
+      "close(fatal:true)": authenticating,
+      "close(fatal:protocol)": authenticating,
+      "close(signIn)": authenticating,
+      online: authenticating,
+      retry: authenticating,
+      "checked(same)": reconnecting,
+      "checked(out)": fatal,
       stop: { status: "stopped" },
     },
     reconnecting: {
@@ -136,6 +171,9 @@ test("profileShardStep covers every state × event transition", () => {
       "close(fatal:false)": reconnecting,
       "close(fatal:true)": reconnecting,
       "close(fatal:protocol)": reconnecting,
+      "close(signIn)": reconnecting,
+      "checked(same)": reconnecting,
+      "checked(out)": reconnecting,
       online: { status: "connecting", attempt: 0, senderId: "s-online" },
       retry: { status: "connecting", attempt: 3, senderId: "s-retry" },
       stop: { status: "stopped" },
