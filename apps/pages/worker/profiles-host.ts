@@ -20,7 +20,7 @@ import type {
 } from "@cloudflare/workers-types";
 import { isIdentityProviderId, type IdentityProviderId } from "../identity-provider-id.ts";
 import { identityProvider } from "../identity-provider.ts";
-import { isAgentId, type AgentId } from "../model/agent-id.ts";
+import { isAgentId, parseAgentId, type AgentId } from "../model/agent-id.ts";
 import {
   MAX_CLIENT_FRAME_BYTES,
   agentProfileKey,
@@ -36,7 +36,12 @@ import {
   type ProfileSubscribeMessage,
 } from "../model/profile-subject.ts";
 import { HttpError, json, logFailure, revalidateOidcSession, type PagesEnv } from "./auth.ts";
-import { AuthsuConfigError, authsuPrincipal, authsuPrincipalNamespace } from "./authsu-config.ts";
+import {
+  AuthsuConfigError,
+  authsuIssuer,
+  authsuPrincipal,
+  authsuPrincipalNamespace,
+} from "./authsu-config.ts";
 import { AuthsuProtocolError, AuthsuUnavailable } from "./authsu-http.ts";
 import {
   readAuthsuSyncProfile,
@@ -51,10 +56,13 @@ import { DEFAULT_PROFILE_SHARD, verifyProfileGrant } from "./profile-grants.ts";
 import {
   PROFILES_IDENTITY_HEADER,
   PROFILES_INITIALIZE_PATH,
+  PROFILES_LIST_AUTHSU_PATH,
   PROFILES_READ_PATH,
   PROFILES_REFRESH_AUTHSU_PATH,
   PROFILES_SYNC_PATH,
   PROFILES_UPSERT_PATH,
+  type AuthsuExpectedIdentity,
+  type AuthsuProfileCursor,
   type OrganizationProfile,
   type ProfilesOrgRef,
   type ProfilesSyncIdentity,
@@ -135,6 +143,7 @@ export const DEFAULT_SOCKET_SESSION_TTL_MS = 24 * 60 * 60 * 1_000;
 const SQL_IN_CHUNK = 90;
 const MAX_READ_ITEMS = 500;
 const MAX_WRITE_ITEMS = 200;
+const MAX_AUTHSU_INVENTORY_PAGE = 100;
 const OIDC_REAUTH_CONCURRENCY = 8;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 
@@ -242,6 +251,7 @@ type SubjectRefreshSlot = {
   waiters: Array<{
     resolve: (result: { changed: boolean; removed: boolean; version?: number }) => void;
     reject: (error: unknown) => void;
+    expectedIdentity?: AuthsuExpectedIdentity;
   }>;
 };
 
@@ -482,6 +492,36 @@ function parseAuthsuSubject(body: unknown): AuthsuSyncSubject {
     throw new HttpError(400, "Invalid Authsu subject id", "invalid_arguments");
   }
   return { kind, id };
+}
+
+function parseExpectedAuthsuIdentity(
+  body: Record<string, unknown>,
+): AuthsuExpectedIdentity | undefined {
+  const value = body.expectedIdentity;
+  if (value === undefined) return undefined;
+  if (
+    !isObject(value) ||
+    typeof value.issuer !== "string" ||
+    !value.issuer ||
+    typeof value.namespace !== "string" ||
+    !value.namespace
+  ) {
+    throw new HttpError(400, "Invalid expected Authsu identity", "invalid_arguments");
+  }
+  return { issuer: value.issuer, namespace: value.namespace };
+}
+
+function assertExpectedAuthsuIdentity(env: PagesEnv, expected: AuthsuExpectedIdentity): void {
+  if (
+    authsuIssuer(env) !== expected.issuer ||
+    authsuPrincipalNamespace(env) !== expected.namespace
+  ) {
+    throw new HttpError(
+      409,
+      "Authsu identity does not match Profiles configuration",
+      "authsu_identity_mismatch",
+    );
+  }
 }
 
 function parseSyncIdentityHeader(raw: string | null): ProfilesSyncIdentity {
@@ -1327,6 +1367,7 @@ export class Profiles {
     namespace: string,
     subject: AuthsuSyncSubject,
     slotKey: string,
+    expectedIdentity?: AuthsuExpectedIdentity,
   ): Promise<{ changed: boolean; removed: boolean; version?: number }> {
     const subjectKey = await resolveSubjectKey(authsuSubjectKey(namespace, subject));
 
@@ -1338,7 +1379,7 @@ export class Profiles {
 
     const promise = new Promise<{ changed: boolean; removed: boolean; version?: number }>(
       (resolve, reject) => {
-        slot!.waiters.push({ resolve, reject });
+        slot!.waiters.push({ resolve, reject, expectedIdentity });
       },
     );
 
@@ -1350,8 +1391,27 @@ export class Profiles {
       try {
         while (slot && (slot.state === "fetching" || slot.state === "fetching-dirty")) {
           const batchWaiters = slot.waiters.splice(0, slot.waiters.length);
+          const expectedIdentities = batchWaiters.flatMap((waiter) =>
+            waiter.expectedIdentity ? [waiter.expectedIdentity] : [],
+          );
+          const checkExpectedIdentities = (currentEnv: PagesEnv) => {
+            for (const identity of expectedIdentities) {
+              assertExpectedAuthsuIdentity(env, identity);
+              assertExpectedAuthsuIdentity(currentEnv, identity);
+              if (namespace !== identity.namespace) {
+                throw new HttpError(
+                  409,
+                  "Authsu identity does not match Profiles configuration",
+                  "authsu_identity_mismatch",
+                );
+              }
+            }
+          };
           let fetched: AuthsuSyncProfile | null;
           try {
+            if (expectedIdentities.length) {
+              checkExpectedIdentities((await withPagesSecrets(this.env)) as PagesEnv);
+            }
             fetched = await readAuthsuSyncProfile(env, subject, this.#fetcher);
           } catch (error) {
             slot.state = authsuRefreshStep(slot.state, "failed");
@@ -1365,6 +1425,9 @@ export class Profiles {
 
           let result: { changed: boolean; removed: boolean; version?: number };
           try {
+            if (expectedIdentities.length) {
+              checkExpectedIdentities((await withPagesSecrets(this.env)) as PagesEnv);
+            }
             result = this.#commitAuthsuProfile(namespace, subject, subjectKey, fetched);
           } catch (error) {
             slot.state = authsuRefreshStep(slot.state, "failed");
@@ -1390,11 +1453,19 @@ export class Profiles {
 
   async #handleRefreshAuthsu(body: unknown): Promise<Response> {
     const subject = parseAuthsuSubject(body);
+    const expectedIdentity = parseExpectedAuthsuIdentity(body as Record<string, unknown>);
     const securedEnv = (await withPagesSecrets(this.env)) as PagesEnv;
+    if (expectedIdentity) assertExpectedAuthsuIdentity(securedEnv, expectedIdentity);
     const namespace = authsuPrincipalNamespace(securedEnv);
     const slotKey = `${subject.kind}:${subject.id}`;
     try {
-      const result = await this.#driveAuthsuRefresh(securedEnv, namespace, subject, slotKey);
+      const result = await this.#driveAuthsuRefresh(
+        securedEnv,
+        namespace,
+        subject,
+        slotKey,
+        expectedIdentity,
+      );
       return json(result);
     } catch (error) {
       if (error instanceof AuthsuConfigError) {
@@ -1411,6 +1482,83 @@ export class Profiles {
       }
       throw error;
     }
+  }
+
+  async #handleListAuthsu(body: unknown): Promise<Response> {
+    if (!isObject(body)) throw new HttpError(400, "Expected JSON object body", "invalid_arguments");
+    const limit = body.limit ?? MAX_AUTHSU_INVENTORY_PAGE;
+    if (
+      typeof limit !== "number" ||
+      !Number.isInteger(limit) ||
+      limit < 1 ||
+      limit > MAX_AUTHSU_INVENTORY_PAGE
+    ) {
+      throw new HttpError(400, "Invalid inventory limit", "invalid_arguments");
+    }
+    let cursor: AuthsuProfileCursor = { kind: "user", after: null };
+    if (body.cursor !== undefined && body.cursor !== null) {
+      const value = body.cursor;
+      if (
+        !isObject(value) ||
+        (value.kind !== "user" && value.kind !== "agent" && value.kind !== "org") ||
+        (value.after !== null && (typeof value.after !== "string" || value.after.length > 512))
+      ) {
+        throw new HttpError(400, "Invalid inventory cursor", "invalid_arguments");
+      }
+      cursor = { kind: value.kind, after: value.after };
+    }
+
+    const securedEnv = (await withPagesSecrets(this.env)) as PagesEnv;
+    const expectedIdentity = parseExpectedAuthsuIdentity(body);
+    if (expectedIdentity) assertExpectedAuthsuIdentity(securedEnv, expectedIdentity);
+    const namespace = authsuPrincipalNamespace(securedEnv);
+    const prefix = cursor.kind === "user" ? `${namespace}:` : "agent:authsu:";
+    let rows: { id: string }[];
+    if (cursor.kind === "org") {
+      rows = this.ctx.storage.sql
+        .exec<{ id: string }>(
+          `SELECT organization_id AS id FROM organizations
+         WHERE provider = ? AND organization_id > ? ORDER BY organization_id LIMIT ?`,
+          "authsu",
+          cursor.after ?? "",
+          limit,
+        )
+        .toArray();
+    } else {
+      if (cursor.after !== null && !cursor.after.startsWith(prefix)) {
+        throw new HttpError(400, "Invalid inventory cursor", "invalid_arguments");
+      }
+      const table = cursor.kind === "user" ? "users" : "agents";
+      const column = cursor.kind === "user" ? "principal" : "agent_id";
+      // UUIDs start with 0-9 or a-f; range bounds do not interpret namespace wildcards.
+      rows = this.ctx.storage.sql
+        .exec<{ id: string }>(
+          `SELECT ${column} AS id FROM ${table}
+         WHERE ${column} > ? AND ${column} < ? ORDER BY ${column} LIMIT ?`,
+          cursor.after ?? prefix,
+          `${prefix}g`,
+          limit,
+        )
+        .toArray();
+    }
+    const subjects: AuthsuSyncSubject[] = [];
+    for (const row of rows) {
+      const id =
+        cursor.kind === "org"
+          ? row.id
+          : cursor.kind === "user"
+            ? row.id.slice(prefix.length)
+            : parseAgentId(row.id)?.providerAgentId;
+      if (typeof id === "string" && UUID_PATTERN.test(id)) subjects.push({ kind: cursor.kind, id });
+    }
+    const nextKind = cursor.kind === "user" ? "agent" : cursor.kind === "agent" ? "org" : null;
+    const nextCursor: AuthsuProfileCursor | null =
+      rows.length === limit
+        ? { kind: cursor.kind, after: rows[rows.length - 1]!.id }
+        : nextKind
+          ? { kind: nextKind, after: null }
+          : null;
+    return json({ subjects, nextCursor });
   }
 
   async #handleSyncUpgrade(request: Request): Promise<Response> {
@@ -2133,6 +2281,10 @@ export class Profiles {
       if (url.pathname === PROFILES_REFRESH_AUTHSU_PATH && request.method === "POST") {
         const body = await request.json().catch(() => null);
         return await this.#handleRefreshAuthsu(body);
+      }
+      if (url.pathname === PROFILES_LIST_AUTHSU_PATH && request.method === "POST") {
+        const body = await request.json().catch(() => null);
+        return await this.#handleListAuthsu(body);
       }
       if (url.pathname === PROFILES_SYNC_PATH && request.method === "GET") {
         return await this.#handleSyncUpgrade(request);

@@ -6,6 +6,7 @@
  * - `POST /internal/profiles/initialize` — one-shot insert-if-absent seeding
  * - `POST /internal/profiles/upsert` — authoritative insert/update for providers without push feeds
  * - `POST /internal/profiles/refresh-authsu` — authoritative Authsu queue refresh
+ * - `POST /internal/profiles/list-authsu` — bounded internal reconciliation inventory
  * - `GET  /internal/profiles/sync` — Hibernatable WebSocket upgrade (in-band JSON protocol)
  *
  * Reads return empty Maps and `initializeProfiles`/`upsertProfiles` return zero
@@ -38,6 +39,7 @@ export const PROFILES_READ_PATH = "/internal/profiles/read";
 export const PROFILES_INITIALIZE_PATH = "/internal/profiles/initialize";
 export const PROFILES_UPSERT_PATH = "/internal/profiles/upsert";
 export const PROFILES_REFRESH_AUTHSU_PATH = "/internal/profiles/refresh-authsu";
+export const PROFILES_LIST_AUTHSU_PATH = "/internal/profiles/list-authsu";
 export const PROFILES_SYNC_PATH = "/internal/profiles/sync";
 export const PROFILES_IDENTITY_HEADER = "x-pages-profiles-identity";
 
@@ -119,6 +121,21 @@ export type RefreshAuthsuResult = {
   changed: boolean;
   removed: boolean;
   version?: number;
+};
+
+export type AuthsuExpectedIdentity = {
+  issuer: string;
+  namespace: string;
+};
+
+export type AuthsuProfileCursor = {
+  kind: AuthsuSyncSubject["kind"];
+  after: string | null;
+};
+
+export type AuthsuProfilePage = {
+  subjects: AuthsuSyncSubject[];
+  nextCursor: AuthsuProfileCursor | null;
 };
 
 export type ProfilesOrgRef = {
@@ -416,12 +433,30 @@ export async function profileAutoKeys(
 export async function refreshAuthsuSubject(
   env: ProfilesEnv | null | undefined,
   subject: AuthsuSyncSubject,
+  expectedIdentity?: AuthsuExpectedIdentity,
 ): Promise<RefreshAuthsuResult> {
   const stub = requireProfilesStub(env, profileShardFor());
   return postProfilesJson<RefreshAuthsuResult>(stub, PROFILES_REFRESH_AUTHSU_PATH, {
     kind: subject.kind,
     id: subject.id,
+    ...(expectedIdentity !== undefined && { expectedIdentity }),
   });
+}
+
+/**
+ * Internal reconciliation inventory ordered by kind then stored ID. Empty pages
+ * can still have a next cursor. This is a live keyset scan, not a snapshot.
+ */
+export async function listAuthsuProfileSubjects(
+  env: ProfilesEnv | null | undefined,
+  options: {
+    cursor?: AuthsuProfileCursor | null;
+    limit?: number;
+    expectedIdentity?: AuthsuExpectedIdentity;
+  } = {},
+): Promise<AuthsuProfilePage> {
+  const stub = requireProfilesStub(env, profileShardFor());
+  return postProfilesJson<AuthsuProfilePage>(stub, PROFILES_LIST_AUTHSU_PATH, options);
 }
 
 /**

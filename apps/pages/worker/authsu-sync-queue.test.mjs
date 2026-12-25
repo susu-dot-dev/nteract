@@ -14,13 +14,23 @@ import {
 } from "./profiles-client.ts";
 import { createProfilesFixture, seedUserProfile } from "./profiles-fixture.mjs";
 
-function makeSigner() {
+const AUDIENCE = "https://app.susu.dev";
+
+function makeSigner(issuer) {
   const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const encode = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
   const jwk = { ...publicKey.export({ format: "jwk" }), kid: "key", alg: "RS256" };
-  const signHint = (kind, id) => {
+  const signHint = (kind, id, changes = {}) => {
     const header = encode({ alg: "RS256", kid: "key" });
-    const payload = encode({ typ: "authsu.change.v1", v: 1, kind, id });
+    const payload = encode({
+      typ: "authsu.change",
+      v: 2,
+      iss: issuer,
+      aud: AUDIENCE,
+      kind,
+      id,
+      ...changes,
+    });
     const input = `${header}.${payload}`;
     return `${input}.${createSign("RSA-SHA256").update(input).sign(privateKey).toString("base64url")}`;
   };
@@ -33,10 +43,14 @@ test("a signed Authsu notification refreshes the Pages profile before acknowledg
   const key = "admin-key-for-test";
   const principal = authsuPrincipal("user:authsu", id);
   const profiles = createProfilesFixture(t, {
-    env: { PAGES_AUTHSU_URL: issuer, PAGES_AUTHSU_ADMIN_API_KEY: key },
+    env: {
+      PAGES_AUTHSU_URL: issuer,
+      PAGES_AUTHSU_ADMIN_API_KEY: key,
+      NOTEBOOK_CLOUD_PUBLIC_ORIGIN: AUDIENCE,
+    },
     installWebSocket: false,
   });
-  const { jwk, signHint } = makeSigner();
+  const { jwk, signHint } = makeSigner(issuer);
   const body = signHint("user", id);
   t.mock.method(globalThis, "fetch", async (url, init) => {
     if (url === `${issuer}/.well-known/openid-configuration`)
@@ -85,6 +99,201 @@ test("a signed Authsu notification refreshes the Pages profile before acknowledg
   ]);
 });
 
+test("invalid signed claims and signatures retry without joining a valid subject refresh", async (t) => {
+  const issuer = "https://queue-claims.auth.example";
+  const id = "11111111-1111-4111-8111-111111111111";
+  const profiles = createProfilesFixture(t, {
+    env: {
+      PAGES_AUTHSU_URL: issuer,
+      PAGES_AUTHSU_ADMIN_API_KEY: "admin-key-for-test",
+      NOTEBOOK_CLOUD_PUBLIC_ORIGIN: AUDIENCE,
+    },
+    installWebSocket: false,
+  });
+  const { jwk, signHint } = makeSigner(issuer);
+  const good = signHint("user", id);
+  const [header, payload, signature] = good.split(".");
+  const tamperedPayload = Buffer.from(
+    JSON.stringify({
+      typ: "authsu.change",
+      v: 2,
+      iss: issuer,
+      aud: AUDIENCE,
+      kind: "user",
+      id: "22222222-2222-4222-8222-222222222222",
+    }),
+  ).toString("base64url");
+  const bodies = [
+    ["issuer", signHint("user", id, { iss: "https://other.auth.example" })],
+    ["audience", signHint("user", id, { aud: "https://other.example" })],
+    ["missing-audience", signHint("user", id, { aud: undefined })],
+    ["version", signHint("user", id, { v: 1 })],
+    ["type", signHint("user", id, { typ: "authsu.change.v1" })],
+    ["signature", `${header}.${tamperedPayload}.${signature}`],
+    ["valid", `${header}.${payload}.${signature}`],
+  ];
+  const reads = [];
+  t.mock.method(console, "error", () => {});
+  t.mock.method(globalThis, "fetch", async (url) => {
+    if (url === `${issuer}/.well-known/openid-configuration`)
+      return Response.json({ issuer, jwks_uri: `${issuer}/keys` });
+    if (url === `${issuer}/keys`) return Response.json({ keys: [jwk] });
+    reads.push(url);
+    return Response.json({ id, name: "Ada", status: "active" });
+  });
+  const actions = [];
+  await handleAuthsuSyncQueue(
+    {
+      messages: bodies.map(([label, body]) => ({
+        body,
+        ack: () => actions.push(`ack:${label}`),
+        retry: () => actions.push(`retry:${label}`),
+      })),
+    },
+    profiles.env,
+  );
+  assert.deepEqual(actions, [
+    "retry:issuer",
+    "retry:audience",
+    "retry:missing-audience",
+    "retry:version",
+    "retry:type",
+    "retry:signature",
+    "ack:valid",
+  ]);
+  assert.deepEqual(reads, [`${issuer}/api/user/${id}`]);
+  assert.deepEqual(await getUserProfile(profiles.env, authsuPrincipal("user:authsu", id)), {
+    principal: authsuPrincipal("user:authsu", id),
+    displayName: "Ada",
+    pictureUrl: null,
+    removed: false,
+  });
+});
+
+test("legacy messages are acknowledged independently of mixed v2 refresh outcomes", async (t) => {
+  const issuer = "https://queue-legacy.auth.example";
+  const goodId = "11111111-1111-4111-8111-111111111111";
+  const failingId = "22222222-2222-4222-8222-222222222222";
+  const legacyOnlyId = "33333333-3333-4333-8333-333333333333";
+  const profiles = createProfilesFixture(t, {
+    env: {
+      PAGES_AUTHSU_URL: issuer,
+      PAGES_AUTHSU_ADMIN_API_KEY: "admin-key-for-test",
+      NOTEBOOK_CLOUD_PUBLIC_ORIGIN: AUDIENCE,
+    },
+    installWebSocket: false,
+  });
+  const { jwk, signHint } = makeSigner(issuer);
+  const legacy = (id) =>
+    signHint("user", id, { typ: "authsu.change.v1", v: 1, iss: undefined, aud: undefined });
+  const [header, , signature] = legacy(goodId).split(".");
+  const [, tamperedPayload] = legacy(legacyOnlyId).split(".");
+  const bodies = [
+    ["legacy-failing-subject", legacy(failingId)],
+    ["v2-good", signHint("user", goodId)],
+    ["legacy-only", legacy(legacyOnlyId)],
+    ["tampered-legacy", `${header}.${tamperedPayload}.${signature}`],
+    ["v2-invalid", signHint("user", goodId, { aud: "https://other.example" })],
+    ["v2-failing", signHint("user", failingId)],
+    ["legacy-good-subject", legacy(goodId)],
+  ];
+  const reads = [];
+  t.mock.method(console, "error", () => {});
+  t.mock.method(globalThis, "fetch", async (url) => {
+    if (url === `${issuer}/.well-known/openid-configuration`)
+      return Response.json({ issuer, jwks_uri: `${issuer}/keys` });
+    if (url === `${issuer}/keys`) return Response.json({ keys: [jwk] });
+    reads.push(url);
+    if (url === `${issuer}/api/user/${failingId}`)
+      return new Response("unavailable", { status: 503 });
+    assert.equal(url, `${issuer}/api/user/${goodId}`);
+    return Response.json({ id: goodId, name: "Ada", status: "active" });
+  });
+  const actions = [];
+  await handleAuthsuSyncQueue(
+    {
+      messages: bodies.map(([label, body]) => ({
+        body,
+        ack: () => actions.push(`ack:${label}`),
+        retry: () => actions.push(`retry:${label}`),
+      })),
+    },
+    profiles.env,
+  );
+  assert.deepEqual(actions, [
+    "ack:legacy-failing-subject",
+    "ack:legacy-only",
+    "retry:tampered-legacy",
+    "retry:v2-invalid",
+    "ack:legacy-good-subject",
+    "ack:v2-good",
+    "retry:v2-failing",
+  ]);
+  assert.deepEqual(reads, [`${issuer}/api/user/${goodId}`, `${issuer}/api/user/${failingId}`]);
+  assert.equal(
+    await getUserProfile(profiles.env, authsuPrincipal("user:authsu", legacyOnlyId)),
+    null,
+  );
+});
+
+test("missing queue audience still drops verified legacy messages and retries v2", async (t) => {
+  const issuer = "https://queue-no-audience.auth.example";
+  const { jwk, signHint } = makeSigner(issuer);
+  const id = "11111111-1111-4111-8111-111111111111";
+  const legacy = signHint("user", id, {
+    typ: "authsu.change.v1",
+    v: 1,
+    iss: undefined,
+    aud: undefined,
+  });
+  const [header, , signature] = legacy.split(".");
+  const [, changedPayload] = signHint("user", "22222222-2222-4222-8222-222222222222", {
+    typ: "authsu.change.v1",
+    v: 1,
+    iss: undefined,
+    aud: undefined,
+  }).split(".");
+  const actions = [];
+  const logs = [];
+  const reads = [];
+  t.mock.method(console, "error", (...args) => logs.push(args));
+  t.mock.method(globalThis, "fetch", async (url) => {
+    reads.push(url);
+    if (url === `${issuer}/.well-known/openid-configuration`)
+      return Response.json({ issuer, jwks_uri: `${issuer}/keys` });
+    if (url === `${issuer}/keys`) return Response.json({ keys: [jwk] });
+    throw new Error("unexpected fetch");
+  });
+  await handleAuthsuSyncQueue(
+    {
+      messages: [
+        {
+          body: legacy,
+          ack: () => actions.push("ack:legacy"),
+          retry: () => actions.push("retry:legacy"),
+        },
+        {
+          body: `${header}.${changedPayload}.${signature}`,
+          ack: () => actions.push("ack:tampered"),
+          retry: () => actions.push("retry:tampered"),
+        },
+        {
+          body: signHint("user", id),
+          ack: () => actions.push("ack:v2"),
+          retry: () => actions.push("retry:v2"),
+        },
+      ],
+    },
+    { PAGES_AUTHSU_URL: issuer },
+  );
+  assert.deepEqual(actions, ["ack:legacy", "retry:tampered", "retry:v2"]);
+  assert.deepEqual(
+    logs.map(([, entry]) => entry.reason),
+    ["protocol_error", "config_invalid"],
+  );
+  assert.deepEqual(reads, [`${issuer}/.well-known/openid-configuration`, `${issuer}/keys`]);
+});
+
 test("Authsu agent profile IDs are qualified independently of the user principal namespace", async (t) => {
   const issuer = "https://queue-custom.auth.example";
   const namespace = "user:authsu-custom";
@@ -96,11 +305,12 @@ test("Authsu agent profile IDs are qualified independently of the user principal
       PAGES_AUTHSU_URL: issuer,
       PAGES_AUTHSU_ADMIN_API_KEY: "admin-key-for-test",
       PAGES_AUTHSU_PRINCIPAL_NAMESPACE: namespace,
+      NOTEBOOK_CLOUD_PUBLIC_ORIGIN: AUDIENCE,
     },
     installWebSocket: false,
   });
   const env = profiles.env;
-  const { jwk, signHint } = makeSigner();
+  const { jwk, signHint } = makeSigner(issuer);
   t.mock.method(globalThis, "fetch", async (url, init) => {
     if (url === `${issuer}/.well-known/openid-configuration`)
       return Response.json({ issuer, jwks_uri: `${issuer}/keys` });
@@ -177,7 +387,11 @@ test("a 404 from Authsu tombstones profiles while preserving existing display fi
   const unseenPrincipal = authsuPrincipal("user:authsu", unseenId);
   const pictureUrl = `${issuer}/api/pictures/ada`;
   const profiles = createProfilesFixture(t, {
-    env: { PAGES_AUTHSU_URL: issuer, PAGES_AUTHSU_ADMIN_API_KEY: "admin-key-for-test" },
+    env: {
+      PAGES_AUTHSU_URL: issuer,
+      PAGES_AUTHSU_ADMIN_API_KEY: "admin-key-for-test",
+      NOTEBOOK_CLOUD_PUBLIC_ORIGIN: AUDIENCE,
+    },
     installWebSocket: false,
   });
   await seedUserProfile(profiles, {
@@ -186,7 +400,7 @@ test("a 404 from Authsu tombstones profiles while preserving existing display fi
     pictureUrl,
     removed: false,
   });
-  const { jwk, signHint } = makeSigner();
+  const { jwk, signHint } = makeSigner(issuer);
   t.mock.method(globalThis, "fetch", async (url) => {
     if (url === `${issuer}/.well-known/openid-configuration`)
       return Response.json({ issuer, jwks_uri: `${issuer}/keys` });
@@ -252,10 +466,11 @@ test("duplicate notifications for the same subject in one batch coalesce into on
     env: {
       PAGES_AUTHSU_URL: issuer,
       PAGES_AUTHSU_ADMIN_API_KEY: "admin-key-for-test",
+      NOTEBOOK_CLOUD_PUBLIC_ORIGIN: AUDIENCE,
     },
     installWebSocket: false,
   });
-  const { jwk, signHint } = makeSigner();
+  const { jwk, signHint } = makeSigner(issuer);
   await seedUserProfile(profiles, {
     principal,
     displayName: "Preserved Name",
@@ -312,8 +527,12 @@ test("duplicate notifications for the same subject in one batch coalesce into on
 test("missing PROFILES binding retries verified notifications with config_invalid", async (t) => {
   const issuer = "https://queue-no-profiles.auth.example";
   const userId = "11111111-1111-4111-8111-111111111111";
-  const env = { PAGES_AUTHSU_URL: issuer, PAGES_AUTHSU_ADMIN_API_KEY: "admin-key-for-test" };
-  const { jwk, signHint } = makeSigner();
+  const env = {
+    PAGES_AUTHSU_URL: issuer,
+    PAGES_AUTHSU_ADMIN_API_KEY: "admin-key-for-test",
+    NOTEBOOK_CLOUD_PUBLIC_ORIGIN: AUDIENCE,
+  };
+  const { jwk, signHint } = makeSigner(issuer);
   const logs = [];
   t.mock.method(console, "error", (...args) => logs.push(args));
   const fetched = [];

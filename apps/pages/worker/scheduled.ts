@@ -1,5 +1,6 @@
 import { scheduledTasks } from "../shared/schedule.ts";
 import { runAuthMaintenance } from "./auth-maintenance.ts";
+import { runAuthsuBackfill } from "./authsu-backfill.ts";
 import { runBlockStatsBackfill, type BlockStatsEnv } from "./block-stats.ts";
 import { runUsageMaintenance } from "./usage-store.ts";
 
@@ -10,6 +11,7 @@ export type ScheduledTaskMap = Record<string, (env: PagesEnv) => Promise<unknown
 const SCHEDULED_TASKS: ScheduledTaskMap = {
   usage: (env) => runUsageMaintenance(env),
   auth: (env) => runAuthMaintenance(env),
+  authsuBackfill: (env) => runAuthsuBackfill(env),
   blockStats: (env) => runBlockStatsBackfill(env as BlockStatsEnv),
 };
 

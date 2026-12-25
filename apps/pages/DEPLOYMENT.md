@@ -39,6 +39,7 @@ state, find out which kind it is.
 | Normative, in a Durable Object | `Profiles` object (`PROFILES` binding, `v4` migration `new_sqlite_classes: ["Profiles"]`): `users`, `agents`, `organizations`, `profiles_meta`, and `profile_subscriptions` SQLite tables (versioned in `profiles_schema`) | Versioned per-subject profile rows ([profile-subject.ts](model/profile-subject.ts)) holding display name, picture URL, removal state, verified-agent owner, monotonic `version`, and `store_epoch` for batched HTTP/MCP reads and in-band JSON WebSocket delta sync; ephemeral per-socket subscriptions | Backup only for profile rows (providers without a push feed also upsert on sign-in); `profile_subscriptions` rows are ephemeral per open WebSocket. After restoring a backup/rollback, rotate `profiles_meta.store_epoch` (delete or replace the `store_epoch` row) so cached browser profiles refresh cleanly |
 | Normative, in D1 only | `pages_quota_rules`, `pages_organization_memberships`, `pages_project_invitations`, and the session and `pages_oauth_*` tables | Quota overrides, organization evidence, invitations, sign-in sessions and OAuth grants | Backup. Sessions, grants and memberships also renew when the person signs in again; deleting session or grant rows signs people out or revokes agents |
 | Normative, in D1 only | `authsu_user_grants` | Each authsu person's one grant: the sealed refresh and access tokens, a generation counter, the refresh lease and the cached authsu API token. Only on authsu deployments | Backup. Nothing can rebuild a row. Deleting one ends that person's sessions at their next renewal and member search until they sign in again |
+| Normative, in D1 only | `pages_authsu_backfill` | The one-time authsu profile scan's progress, pending IDs, and completion per issuer and principal namespace | Backup. Losing it starts the scan again and loses any unprocessed IDs held only by the pending page |
 
 For the first two rows the Durable Object is the source of truth and D1 is kept
 in sync with it as a projection; D1 chooses listing candidates and never grants
@@ -1064,16 +1065,38 @@ issues.
 #### authsu profile sync
 
 The Pages Worker can consume authsu's profile-change queue and write updates
-into the `Profiles` Durable Object (`PROFILES` binding), committing each
-subject's Automerge profile document and co-located SQLite row and fanning
-changes out to subscribed browsers over `GET /api/profiles/sync`. Set the Worker
-secret `PAGES_AUTHSU_ADMIN_API_KEY` to an unsandboxed platform administrator
-key with `user:read`, `agent:read`, and `org:read` scopes. This is separate
-from the client secret used for directory token exchange. Pages uses it to read
-the current subject after receiving a signed change notification.
+into the `Profiles` Durable Object (`PROFILES` binding), storing subject rows
+in SQLite and fanning changes out to subscribed browsers over
+`GET /api/profiles/sync`. Set the Worker secret `PAGES_AUTHSU_ADMIN_API_KEY` to
+an unsandboxed platform administrator key with `user:read`, `agent:read`, and
+`org:read` scopes. This is separate from the client secret used for directory
+token exchange. Pages uses it to read the current subject after receiving a
+signed change notification.
+
+The consumer accepts signed version 2 `authsu.change` messages, checking
+`iss` against `PAGES_AUTHSU_URL` and `aud` against
+`NOTEBOOK_CLOUD_PUBLIC_ORIGIN`. The public origin must be configured for queue
+consumption because a queue invocation has no request origin to fall back to.
+Verified obsolete version 1 messages are acknowledged without a refresh. The
+one-time backfill reads current subjects and reconciles existing Pages profiles.
+
+Setting `PAGES_AUTHSU_URL` also opts into a one-time automatic profile backfill
+using that admin credential and the existing hourly scheduled trigger. Each run
+processes one page of up to 10 subjects: first scanning authsu users, agents,
+and standard organizations, then reconciling the Pages profile inventory and
+tombstoning subjects authsu reports missing. Sandbox expiry is still not
+signalled. Pages persists progress and completion per issuer and principal
+namespace in D1's `pages_authsu_backfill`; errors are retried, and after
+completion the backfill stops making authsu requests. Monitor
+`pages.authsu_backfill` logs for progress and completion; the scan can take
+hours or weeks for a large population. See [authsu-backfill.ts](worker/authsu-backfill.ts) for the exact
+semantics. Profile IDs are not scoped by issuer: a deployment with backfill
+state for one issuer refuses to start a scan for another. Changing issuers
+requires a separate profile migration, not clearing the backfill state.
 
 The operator must attach the authsu queue to the Pages Worker and configure a
-dead-letter queue. Set the secret before attaching the consumer: failed
+dead-letter queue. The live queue must work during and after the backfill to
+keep profiles current. Set the secret before attaching the consumer: failed
 messages are retried and, without a dead-letter queue, Cloudflare discards them
 after the retry limit. The Worker does not create the key or attach the queue.
 

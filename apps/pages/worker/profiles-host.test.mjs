@@ -13,6 +13,7 @@ import {
   getUserProfile,
   getVerifiedAgentProfiles,
   initializeProfiles,
+  listAuthsuProfileSubjects,
   openProfilesSync,
   readProfiles,
   refreshAuthsuSubject,
@@ -59,6 +60,192 @@ test("authsuRefreshStep coalesces concurrent hints into at most one follow-up fe
   state = authsuRefreshStep(state, "committed");
   assert.equal(state, "idle");
   assert.equal(authsuRefreshStep("fetching", "failed"), "idle");
+});
+
+test("Authsu inventory pages through configured namespace, including tombstones but not foreign or malformed IDs", async (t) => {
+  const namespace = "team_%:authsu";
+  const fixture = createProfilesFixture(t, {
+    installWebSocket: false,
+    env: { PAGES_AUTHSU_PRINCIPAL_NAMESPACE: namespace },
+  });
+  const user1 = "019c0000-0000-7000-8000-000000000001";
+  const user2 = "019c0000-0000-7000-8000-000000000002";
+  const agent1 = "019c0000-0000-7000-8000-00000000a001";
+  await initializeProfiles(fixture.env, {
+    users: [
+      { principal: `${namespace}:${user1}`, displayName: "One" },
+      { principal: `${namespace}:${user2}`, removed: true },
+      { principal: `team_AB:authsu:${user1}`, displayName: "Foreign" },
+      { principal: `${namespace}:0%broken`, displayName: "Malformed" },
+      { principal: `${namespace}:nested:${user1}`, displayName: "Nested" },
+    ],
+    agents: [
+      { agentId: formatAgentId(IDENTITY_PROVIDER.AUTHSU, agent1), removed: true },
+      { agentId: formatAgentId(IDENTITY_PROVIDER.KILO, agent1), removed: true },
+      { agentId: formatAgentId(IDENTITY_PROVIDER.AUTHSU, "0not-a-uuid"), removed: true },
+    ],
+    organizations: [
+      { provider: IDENTITY_PROVIDER.AUTHSU, organizationId: ORG_1, removed: true },
+      { provider: IDENTITY_PROVIDER.AUTHSU, organizationId: "0invalid", removed: true },
+      { provider: IDENTITY_PROVIDER.KILO, organizationId: ORG_1, removed: true },
+    ],
+  });
+  // A noncanonical legacy row must not abort a scan.
+  fixture.storage.sql.exec(
+    "INSERT INTO agents (agent_id, subject_key, removed, updated_at) VALUES (?, ?, 1, 0)",
+    "agent:authsu:0%broken",
+    "malformed-agent",
+  );
+  const subjects = [];
+  let cursor = null;
+  let pages = 0;
+  do {
+    const page = await listAuthsuProfileSubjects(fixture.env, { cursor, limit: 1 });
+    assert.ok(page.subjects.length <= 1);
+    subjects.push(...page.subjects);
+    cursor = page.nextCursor;
+    assert.ok(++pages < 20, "cursor must advance past malformed rows");
+  } while (cursor);
+  assert.deepEqual(subjects, [
+    { kind: "user", id: user1 },
+    { kind: "user", id: user2 },
+    { kind: "agent", id: agent1 },
+    { kind: "org", id: ORG_1 },
+  ]);
+  await assert.rejects(
+    () => listAuthsuProfileSubjects(fixture.env, { limit: 101 }),
+    /Invalid inventory limit/,
+  );
+  await assert.rejects(
+    () => listAuthsuProfileSubjects(fixture.env, { limit: 0 }),
+    /Invalid inventory limit/,
+  );
+  await assert.rejects(
+    () => listAuthsuProfileSubjects(fixture.env, { cursor: { kind: "user", after: "foreign" } }),
+    /Invalid inventory cursor/,
+  );
+  await assert.rejects(() => listAuthsuProfileSubjects({}, {}), /not configured/);
+});
+
+test("Authsu inventory and refresh reject a mismatched expected identity before reading or fetching", async (t) => {
+  const identity = { issuer: "https://auth.example", namespace: "user:authsu" };
+  let fetches = 0;
+  const fixture = createProfilesFixture(t, {
+    installWebSocket: false,
+    env: { PAGES_AUTHSU_URL: identity.issuer, PAGES_AUTHSU_ADMIN_API_KEY: "secret-admin-key" },
+    fetcher: async () => {
+      fetches++;
+      return Response.json({ error: { code: "user_not_found" } }, { status: 404 });
+    },
+  });
+  await initializeProfiles(fixture.env, { users: [{ principal: ALICE, displayName: "Alice" }] });
+  const subject = { kind: "user", id: ALICE.split(":").at(-1) };
+  assert.deepEqual(
+    (await listAuthsuProfileSubjects(fixture.env, { expectedIdentity: identity })).subjects,
+    [subject],
+  );
+  for (const expectedIdentity of [
+    { ...identity, issuer: "https://other.example" },
+    { ...identity, namespace: "user:other" },
+  ]) {
+    const mismatch = (error) => error.status === 409 && error.code === "authsu_identity_mismatch";
+    await assert.rejects(
+      () => listAuthsuProfileSubjects(fixture.env, { expectedIdentity }),
+      mismatch,
+    );
+    await assert.rejects(
+      () => refreshAuthsuSubject(fixture.env, subject, expectedIdentity),
+      mismatch,
+    );
+  }
+  await assert.rejects(
+    () => listAuthsuProfileSubjects(fixture.env, { expectedIdentity: null }),
+    /Invalid expected Authsu identity/,
+  );
+  await assert.rejects(
+    () => refreshAuthsuSubject(fixture.env, subject, { issuer: identity.issuer }),
+    /Invalid expected Authsu identity/,
+  );
+  assert.equal(fetches, 0);
+  assert.equal((await getUserProfile(fixture.env, ALICE)).removed, false);
+  assert.equal((await refreshAuthsuSubject(fixture.env, subject, identity)).removed, true);
+  assert.equal(fetches, 1);
+});
+
+test("a backfill refresh rechecks identity before committing even when queue work coalesces", async (t) => {
+  const identity = { issuer: "https://auth.example", namespace: "user:authsu" };
+  const subject = { kind: "user", id: ALICE.split(":").at(-1) };
+  let releaseFetch;
+  let signalFetch;
+  const started = new Promise((resolve) => {
+    signalFetch = resolve;
+  });
+  const gate = new Promise((resolve) => {
+    releaseFetch = resolve;
+  });
+  const fixture = createProfilesFixture(t, {
+    installWebSocket: false,
+    env: { PAGES_AUTHSU_URL: identity.issuer, PAGES_AUTHSU_ADMIN_API_KEY: "secret-admin-key" },
+    fetcher: async () => {
+      signalFetch();
+      await gate;
+      return Response.json({ error: { code: "user_not_found" } }, { status: 404 });
+    },
+  });
+  await initializeProfiles(fixture.env, { users: [{ principal: ALICE, displayName: "Alice" }] });
+  const backfill = refreshAuthsuSubject(fixture.env, subject, identity);
+  const rejected = assert.rejects(
+    backfill,
+    (error) => error.status === 409 && error.code === "authsu_identity_mismatch",
+  );
+  await started;
+  const queue = refreshAuthsuSubject(fixture.env, subject);
+  const queueRejected = assert.rejects(
+    queue,
+    (error) => error.status === 409 && error.code === "authsu_identity_mismatch",
+  );
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  fixture.env.PAGES_AUTHSU_URL = "https://other.example";
+  releaseFetch();
+  await Promise.all([rejected, queueRejected]);
+  assert.equal((await getUserProfile(fixture.env, ALICE)).removed, false);
+});
+
+test("a backfill joining a queue refresh rechecks identity before its follow-up fetch", async (t) => {
+  const identity = { issuer: "https://auth.example", namespace: "user:authsu" };
+  const subject = { kind: "user", id: ALICE.split(":").at(-1) };
+  let releaseFetch;
+  let signalFetch;
+  let fetches = 0;
+  const started = new Promise((resolve) => {
+    signalFetch = resolve;
+  });
+  const gate = new Promise((resolve) => {
+    releaseFetch = resolve;
+  });
+  const fixture = createProfilesFixture(t, {
+    installWebSocket: false,
+    env: { PAGES_AUTHSU_URL: identity.issuer, PAGES_AUTHSU_ADMIN_API_KEY: "secret-admin-key" },
+    fetcher: async () => {
+      fetches++;
+      signalFetch();
+      await gate;
+      return Response.json({ error: { code: "user_not_found" } }, { status: 404 });
+    },
+  });
+  const queue = refreshAuthsuSubject(fixture.env, subject);
+  await started;
+  const backfill = refreshAuthsuSubject(fixture.env, subject, identity);
+  const rejected = assert.rejects(
+    backfill,
+    (error) => error.status === 409 && error.code === "authsu_identity_mismatch",
+  );
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  fixture.env.PAGES_AUTHSU_PRINCIPAL_NAMESPACE = "user:other";
+  releaseFetch();
+  assert.equal((await queue).removed, true);
+  await rejected;
+  assert.equal(fetches, 1);
 });
 
 test("initializeProfiles is write-once, upsertProfiles updates active rows and preserves tombstones", async (t) => {

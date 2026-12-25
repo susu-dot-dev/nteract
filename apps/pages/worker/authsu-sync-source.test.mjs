@@ -10,7 +10,12 @@ const AGENT = "33333333-3333-4333-8333-333333333333";
 const ORG = "22222222-2222-4222-8222-222222222222";
 const SECRET = "test-admin-secret-never-logged";
 const ISSUER = "https://sync.auth.example";
-const env = { PAGES_AUTHSU_URL: ISSUER, PAGES_AUTHSU_ADMIN_API_KEY: SECRET };
+const AUDIENCE = "https://app.susu.dev";
+const env = {
+  PAGES_AUTHSU_URL: ISSUER,
+  PAGES_AUTHSU_ADMIN_API_KEY: SECRET,
+  NOTEBOOK_CLOUD_PUBLIC_ORIGIN: AUDIENCE,
+};
 
 // Authsu's checked-in internal/syncout/testdata/messages.json contract fixture.
 const fixtureKey = {
@@ -25,17 +30,17 @@ const fixtureMessages = [
   [
     "user",
     USER,
-    "eyJhbGciOiJSUzI1NiIsImtpZCI6ImxVck5aX2ltdmowIiwidHlwIjoiSldUIn0.eyJ0eXAiOiJhdXRoc3UuY2hhbmdlLnYxIiwidiI6MSwia2luZCI6InVzZXIiLCJpZCI6IjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMSJ9.kOGUBo4740aFLeHpJegFmem0bGf_KHPWldjVjO5h8XFBTxlD3WqCaqJVoPwiuEk94_ge7wPrzCVdplZ9r3IeXyqClc9RWnSpMu-YMKFckGqw_NCeB39EXJ7o3aA9BedmEf-PP1F7EIp7V2XOU6FE2J5ps45SBhuvvMSApGrxJm_YQj3UQEwofMRlmMvKbCyJ4RFK32C4SPjQQwPYBXM4TiG2-XP_CoTOMSYkaa9yZ5zgYVf0LtTx_3THZ6TizNukeo0HNnNtlLuxY9coD60YYUr1N165XiR0V8NkANQGkCKgeGJiKe-wa94R8VFTliC30AhxrspV1ZF7gdkquyxBxQ",
+    "eyJhbGciOiJSUzI1NiIsImtpZCI6ImxVck5aX2ltdmowIiwidHlwIjoiSldUIn0.eyJ0eXAiOiJhdXRoc3UuY2hhbmdlIiwidiI6MiwiaXNzIjoiaHR0cHM6Ly9hdXRoLnN1c3UuZGV2IiwiYXVkIjoiaHR0cHM6Ly9hcHAuc3VzdS5kZXYiLCJraW5kIjoidXNlciIsImlkIjoiMTExMTExMTEtMTExMS00MTExLTgxMTEtMTExMTExMTExMTExIn0.FZhHXxO5_tWazznTOiuQiaVXnJWqHHfF8LDxTI5CSVbp7v2pJEDkjgS5wUA54YleUIFuZC2_twZhvqNpOMIRekahEa39hNB-Zp2FqVWYhm7UcPNDZwMatN8CASYBZvj8rRmJ1-0A11L-r-BHA1au_DT3R6xgyTvrWyoI5DXkeg5cPcKXsL-y4khJytPz_8SGVHzF4nF0hMF3txoe6bGT8X7ylROvw9WTboI_0P1EJvkhMxDq3XC3PhEx359mtRATSyDTTAucoAWmWsK1Xh86hWZrQaauy3Bzn2eHWYmC7linrKYfVB6nPXKz-CSw30gYVcxs42JpwpMOAPjIGOpplw",
   ],
   [
     "agent",
     AGENT,
-    "eyJhbGciOiJSUzI1NiIsImtpZCI6ImxVck5aX2ltdmowIiwidHlwIjoiSldUIn0.eyJ0eXAiOiJhdXRoc3UuY2hhbmdlLnYxIiwidiI6MSwia2luZCI6ImFnZW50IiwiaWQiOiIzMzMzMzMzMy0zMzMzLTQzMzMtODMzMy0zMzMzMzMzMzMzMzMifQ.umRynN0kx7NHUm9eS7-Z8oOX53mXzRe6JNk0p4ZdGX42h6s6GsFCATnFWVuFNRqucxlDvaBgsDCv7uonNDbqSZLC7QSvnYQHXzIOBYwRIfe8buC16kfRHa_7IGZ9HJHhIzS3D_GOaqaRFfxDTrP711g0gPy2w1Uv30MecSnpgrnCUiG6XRnrmU3zfxWyo39-X0zDUHk4imZ3jE74nNH68NWK_u5wqr3RvwbGTU613QO-GfG9hBrut9Xi3vtt0KJa59Hd8zYmu6XyIU_5cOrotqvqA-BxwyGHzu7nharoKRNwB8rU6GppZP-XbRAZmpHqz1JiZ1Eb0_cPjK2DJd1F3g",
+    "eyJhbGciOiJSUzI1NiIsImtpZCI6ImxVck5aX2ltdmowIiwidHlwIjoiSldUIn0.eyJ0eXAiOiJhdXRoc3UuY2hhbmdlIiwidiI6MiwiaXNzIjoiaHR0cHM6Ly9hdXRoLnN1c3UuZGV2IiwiYXVkIjoiaHR0cHM6Ly9hcHAuc3VzdS5kZXYiLCJraW5kIjoiYWdlbnQiLCJpZCI6IjMzMzMzMzMzLTMzMzMtNDMzMy04MzMzLTMzMzMzMzMzMzMzMyJ9.kyUEe9m2wwM8LAVHR9f8HLLMqKi71pyuwe_OwE3-KHbCcpY8mZVFJ8VTQ544G2mnegVZjnYwrVW1kYdKvug1r9SbG037-9-VCjgwrHXGE7oyCSp7T6sGJClcy_m6r9p5VrjqJby3ikoiKgoWC83uEmXgSuVapQmMXdx8ljxq-lIQQ3GIklkHVMNQhorvjo4m0GBw1eaAPoySdbvZy9Xb94AVQqY5IIYwmlF2Jk9tcaMVsHIUNkKS5nW6iLqV_W1KqbQoZJRN1r351jytCIRJihW-6s2pfm1UFWg0_fX1GfRcP0kFkeulrb3XYi2YE2F_F79gI9AvYiO57OlxmRN2Ow",
   ],
   [
     "org",
     ORG,
-    "eyJhbGciOiJSUzI1NiIsImtpZCI6ImxVck5aX2ltdmowIiwidHlwIjoiSldUIn0.eyJ0eXAiOiJhdXRoc3UuY2hhbmdlLnYxIiwidiI6MSwia2luZCI6Im9yZyIsImlkIjoiMjIyMjIyMjItMjIyMi00MjIyLTgyMjItMjIyMjIyMjIyMjIyIn0.D9Q5kfdopR9GdTpQe6OZoMQI90Lt2pQZmvgPmRVTRljX7aeS7XWTsSr50Yuj_4HDTLfANz9wWEyMAlQEKF8ASMK-UyFk9ZEc-utmfffo_qidN5ZGhWzGCpBW3F27jObcKeaW-DTB5m8WDgntMu6g5ghZyqurC_3ZkqrAGilYvyCXrHwZ6GaZkE7MgAxWI-D4088v0O9qKcO3YTn-SCMKQBvWfc8Hxh5YFOP5E6jxv91bYZBmqjDo4cVJLLLBEPtxdExehL_oUg3_E5FLWaXWuyjH1Y-B-sEiIq06DiGPRcSMk73I4HTI9aw3tNZ613GquT38GZmAMVzn69ViX3YXCw",
+    "eyJhbGciOiJSUzI1NiIsImtpZCI6ImxVck5aX2ltdmowIiwidHlwIjoiSldUIn0.eyJ0eXAiOiJhdXRoc3UuY2hhbmdlIiwidiI6MiwiaXNzIjoiaHR0cHM6Ly9hdXRoLnN1c3UuZGV2IiwiYXVkIjoiaHR0cHM6Ly9hcHAuc3VzdS5kZXYiLCJraW5kIjoib3JnIiwiaWQiOiIyMjIyMjIyMi0yMjIyLTQyMjItODIyMi0yMjIyMjIyMjIyMjIifQ.FouRiSsrtyq35-W8Ea_NTY5ZXdHnhQkDeSzIrMn8HVzz_wASviyvN3eF-gxjXyMPyt7CUOsyR-rFw9Hu2ykRkUlNkN68W3-_Mad5IPjRApdmp8a_NmFsf63rx-V0F_MzA7AiqDZub4zFkyVLLAOwcQgvY0xpo7DPw7NNQP44uopxfMwRVq5NJ8h8qLW0NmuLv3ArXP1Q-lcGZLAUF7zyXTQlMjobBl4vpltGu1renaDEzfETWNlBTuWAnHFpeuLBdMt9MpNHaAQ2jIUkRk_KmaB0CK7NpHrrbUU1VIaEMqEZRNJc_34NcQLnGcwYpAiEgv5iglyNe1C-Pb3Xjy66VA",
   ],
 ];
 
@@ -49,15 +54,24 @@ function mockJwks(t, issuer, key) {
 }
 
 test("verifies Authsu's signed user, agent and org fixtures", async (t) => {
-  mockJwks(t, ISSUER, fixtureKey);
+  const issuer = "https://auth.susu.dev";
+  const fixtureEnv = { ...env, PAGES_AUTHSU_URL: issuer };
+  mockJwks(t, issuer, fixtureKey);
   for (const [kind, id, jws] of fixtureMessages)
-    assert.deepEqual(await verifyAuthsuSyncMessage(env, jws), { kind, id });
+    assert.deepEqual(await verifyAuthsuSyncMessage(fixtureEnv, jws), { kind, id });
   const [header, payload, signature] = fixtureMessages[0][2].split(".");
   const tampered = Buffer.from(
-    JSON.stringify({ typ: "authsu.change.v1", v: 1, kind: "user", id: ORG }),
+    JSON.stringify({
+      typ: "authsu.change",
+      v: 2,
+      iss: issuer,
+      aud: AUDIENCE,
+      kind: "user",
+      id: ORG,
+    }),
   ).toString("base64url");
-  await assert.rejects(verifyAuthsuSyncMessage(env, `${header}.${tampered}.${signature}`));
-  await assert.rejects(verifyAuthsuSyncMessage(env, `${header}.${payload}.!`));
+  await assert.rejects(verifyAuthsuSyncMessage(fixtureEnv, `${header}.${tampered}.${signature}`));
+  await assert.rejects(verifyAuthsuSyncMessage(fixtureEnv, `${header}.${payload}.!`));
 });
 
 test("checks event claims only after signature verification, and refuses other algorithms and keys", async (t) => {
@@ -69,18 +83,78 @@ test("checks event claims only after signature verification, and refuses other a
     const input = `${encode(header)}.${encode(claims)}`;
     return `${input}.${createSign("RSA-SHA256").update(input).sign(privateKey).toString("base64url")}`;
   };
-  const event = { typ: "authsu.change.v1", v: 1, kind: "user", id: USER };
+  const event = { typ: "authsu.change", v: 2, iss: issuer, aud: AUDIENCE, kind: "user", id: USER };
   const local = { ...env, PAGES_AUTHSU_URL: issuer };
   assert.deepEqual(await verifyAuthsuSyncMessage(local, sign(event)), { kind: "user", id: USER });
+  assert.deepEqual(
+    await verifyAuthsuSyncMessage({ ...local, PAGES_AUTHSU_URL: `${issuer}/` }, sign(event)),
+    { kind: "user", id: USER },
+  );
+  const legacy = { typ: "authsu.change.v1", v: 1, kind: "user", id: USER };
+  const signedLegacy = sign(legacy);
+  assert.equal(await verifyAuthsuSyncMessage(local, signedLegacy), null);
+  assert.equal(
+    await verifyAuthsuSyncMessage(
+      { ...local, NOTEBOOK_CLOUD_PUBLIC_ORIGIN: undefined },
+      signedLegacy,
+    ),
+    null,
+  );
+  const [legacyHeader, , legacySignature] = signedLegacy.split(".");
+  const tamperedLegacy = `${legacyHeader}.${encode({ ...legacy, id: ORG })}.${legacySignature}`;
+  await assert.rejects(verifyAuthsuSyncMessage(local, tamperedLegacy), AuthsuProtocolError);
+  await assert.rejects(
+    verifyAuthsuSyncMessage({ ...local, NOTEBOOK_CLOUD_PUBLIC_ORIGIN: undefined }, tamperedLegacy),
+    AuthsuProtocolError,
+  );
   for (const changes of [
+    { typ: "authsu.change.v1" },
+    { typ: "authsu.change.v1", v: "1" },
     { typ: "JWT" },
-    { v: 2 },
-    { v: "1" },
+    { typ: undefined },
+    { typ: 2 },
+    { v: 1 },
+    { v: "2" },
+    { v: undefined },
+    { iss: "https://other.auth.example" },
+    { iss: `${issuer}/` },
+    { iss: undefined },
+    { iss: null },
+    { iss: 42 },
+    { aud: "https://other.example" },
+    { aud: undefined },
+    { aud: null },
+    { aud: 42 },
+    { aud: [AUDIENCE] },
+    { aud: ["https://other.example", AUDIENCE] },
+    { aud: [] },
     { kind: "other" },
     { id: USER.toUpperCase().replace("11111111", "ABCDEF12") },
     { id: "../admin" },
   ])
-    await assert.rejects(verifyAuthsuSyncMessage(local, sign({ ...event, ...changes })));
+    await assert.rejects(
+      verifyAuthsuSyncMessage(local, sign({ ...event, ...changes })),
+      AuthsuProtocolError,
+      JSON.stringify(changes),
+    );
+  await assert.rejects(
+    verifyAuthsuSyncMessage(
+      { ...local, NOTEBOOK_CLOUD_PUBLIC_ORIGIN: "https://other.example" },
+      sign(event),
+    ),
+    AuthsuProtocolError,
+  );
+  await assert.rejects(
+    verifyAuthsuSyncMessage({ ...local, NOTEBOOK_CLOUD_PUBLIC_ORIGIN: undefined }, sign(event)),
+    AuthsuConfigError,
+  );
+  await assert.rejects(
+    verifyAuthsuSyncMessage(
+      { ...local, PAGES_AUTHSU_RESOURCE: "https://other.example" },
+      sign(event),
+    ),
+    AuthsuConfigError,
+  );
   await assert.rejects(verifyAuthsuSyncMessage(local, sign(event, { alg: "HS256", kid: "test" })));
   await assert.rejects(
     verifyAuthsuSyncMessage(local, sign(event, { alg: "RS256", kid: "missing" })),
@@ -296,14 +370,14 @@ test("distinguishes configuration, availability, and protocol errors and honors 
   const unavailableIssuer = "https://jwks-down.auth.example";
   await assert.rejects(
     verifyAuthsuSyncMessage(
-      { PAGES_AUTHSU_URL: unavailableIssuer, PAGES_AUTHSU_SIGNING_ALGORITHMS: "HS256" },
+      { ...env, PAGES_AUTHSU_URL: unavailableIssuer, PAGES_AUTHSU_SIGNING_ALGORITHMS: "HS256" },
       fixtureMessages[0][2],
     ),
     AuthsuConfigError,
   );
   t.mock.method(globalThis, "fetch", async () => new Response("down", { status: 503 }));
   await assert.rejects(
-    verifyAuthsuSyncMessage({ PAGES_AUTHSU_URL: unavailableIssuer }, fixtureMessages[0][2]),
+    verifyAuthsuSyncMessage({ ...env, PAGES_AUTHSU_URL: unavailableIssuer }, fixtureMessages[0][2]),
     AuthsuUnavailable,
   );
 });

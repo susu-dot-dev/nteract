@@ -596,9 +596,44 @@ test("scheduled tasks run independently and the handler still reports failure", 
 });
 
 test("cron selection keeps the daily usage rollup on any non-auth trigger", () => {
-  assert.deepEqual(scheduledTasks(USAGE_CRON), { usage: true, auth: true, blockStats: false });
-  assert.deepEqual(scheduledTasks(AUTH_CRON), { usage: false, auth: true, blockStats: true });
-  assert.deepEqual(scheduledTasks(undefined), { usage: true, auth: true, blockStats: false });
+  const daily = { usage: true, auth: true, authsuBackfill: false, blockStats: false };
+  assert.deepEqual(scheduledTasks(USAGE_CRON), daily);
+  assert.deepEqual(scheduledTasks(AUTH_CRON), {
+    usage: false,
+    auth: true,
+    authsuBackfill: true,
+    blockStats: true,
+  });
+  assert.deepEqual(scheduledTasks(undefined), daily);
+  assert.deepEqual(scheduledTasks("unknown"), daily);
+});
+
+test("authsu backfill runs only hourly and its failure does not stop other tasks", async (t) => {
+  const warnings = [];
+  t.mock.method(console, "warn", (line) => warnings.push(JSON.parse(line)));
+  const env = {};
+  const ran = [];
+  const tasks = {
+    auth: async () => ran.push("auth"),
+    authsuBackfill: async (receivedEnv) => {
+      assert.equal(receivedEnv, env);
+      ran.push("authsuBackfill");
+      throw new Error("backfill failed");
+    },
+    blockStats: async () => ran.push("blockStats"),
+  };
+
+  await assert.rejects(runScheduled({ cron: AUTH_CRON }, env, tasks), /failed: authsuBackfill/);
+  assert.deepEqual(ran, ["auth", "authsuBackfill", "blockStats"]);
+  assert.deepEqual(warnings, [
+    { event: "pages.scheduled_task_failed", task: "authsuBackfill", error: "Error" },
+  ]);
+
+  for (const controller of [{ cron: USAGE_CRON }, {}, null, { cron: "unknown" }]) {
+    ran.length = 0;
+    await runScheduled(controller, env, tasks);
+    assert.deepEqual(ran, ["auth"]);
+  }
 });
 
 test("a Worker without the auth database skips the sweep", async () => {

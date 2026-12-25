@@ -51,7 +51,7 @@ function logSyncFailure(error: unknown): void {
 }
 
 /**
- * Acknowledge only committed refreshes; mark failures for retry.
+ * Acknowledge committed refreshes and obsolete v1 messages; mark failures for retry.
  * Duplicate notifications for the same subject in one batch share a single
  * authoritative refresh on the `Profiles` Durable Object because every message
  * in the batch was enqueued before that refresh begins.
@@ -76,12 +76,16 @@ export async function handleAuthsuSyncQueue(
 
   const grouped = new Map<string, { subject: AuthsuSyncSubject; messages: AuthsuQueueMessage[] }>();
   for (const message of batch.messages) {
-    let subject: AuthsuSyncSubject;
+    let subject: AuthsuSyncSubject | null;
     try {
       subject = await verifyAuthsuSyncMessage(env, message.body);
     } catch (error) {
       logSyncFailure(error);
       message.retry();
+      continue;
+    }
+    if (subject === null) {
+      message.ack();
       continue;
     }
     const id = `${subject.kind}:${subject.id}`;

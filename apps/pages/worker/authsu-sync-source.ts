@@ -1,7 +1,9 @@
 import { issuerProfilePicture, verifyOidcJwtSignature } from "@nteract/session";
+import { pagesPublicOrigin } from "../shared/public-origin.ts";
 import {
   AuthsuConfigError,
   authsuIssuer,
+  authsuResource,
   authsuSigningAlgorithms,
   type PagesEnv,
 } from "./authsu-config.ts";
@@ -59,7 +61,21 @@ function issuerFor(env: PagesEnv): string {
   return issuer;
 }
 
-function adminApiKeyFor(env: PagesEnv): string {
+function audienceFor(env: PagesEnv): string {
+  const origin = env.NOTEBOOK_CLOUD_PUBLIC_ORIGIN;
+  if (typeof origin !== "string" || !origin.trim()) {
+    throw new AuthsuConfigError("NOTEBOOK_CLOUD_PUBLIC_ORIGIN is required for authsu profile sync");
+  }
+  let publicOrigin: string;
+  try {
+    publicOrigin = pagesPublicOrigin({ NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin.trim() });
+  } catch {
+    throw new AuthsuConfigError("NOTEBOOK_CLOUD_PUBLIC_ORIGIN is invalid for authsu profile sync");
+  }
+  return authsuResource(env, publicOrigin);
+}
+
+export function adminApiKeyFor(env: PagesEnv): string {
   const secret = env.PAGES_AUTHSU_ADMIN_API_KEY;
   if (
     typeof secret !== "string" ||
@@ -129,11 +145,11 @@ function parseProfileResponse(
   return { kind, ...base };
 }
 
-/** A signed invalidation is only a request to read current state, never state itself. */
+/** A signed invalidation requests current state; null means the obsolete v1 message was dropped. */
 export async function verifyAuthsuSyncMessage(
   env: PagesEnv,
   body: unknown,
-): Promise<AuthsuSyncSubject> {
+): Promise<AuthsuSyncSubject | null> {
   if (typeof body !== "string" || body.length > MAX_MESSAGE_BYTES || !COMPACT_JWS.test(body)) {
     throw new AuthsuProtocolError();
   }
@@ -158,7 +174,16 @@ export async function verifyAuthsuSyncMessage(
     // Verification errors can contain untrusted input. All failures must be retried.
     throw new AuthsuProtocolError("authsu change signature could not be verified");
   }
-  if (!isObjectRecord(payload) || payload.typ !== "authsu.change.v1" || payload.v !== 1) {
+  if (isObjectRecord(payload) && payload.typ === "authsu.change.v1" && payload.v === 1) {
+    return null;
+  }
+  if (
+    !isObjectRecord(payload) ||
+    payload.typ !== "authsu.change" ||
+    payload.v !== 2 ||
+    payload.iss !== issuer ||
+    payload.aud !== audienceFor(env)
+  ) {
     throw new AuthsuProtocolError();
   }
   return subject(payload);
