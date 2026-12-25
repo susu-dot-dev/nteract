@@ -235,11 +235,43 @@ test("in-band subscribe authorizes auto + granted keys, performs version delta s
     },
   ]);
 
-  // Re-subscribing with known version 1 transfers zero rows.
+  const storeEpoch = messages[2].epoch;
+  assert.equal(typeof storeEpoch, "string");
+  assert.ok(storeEpoch.length > 0);
+
+  // Re-subscribing with known version 1 WITHOUT an epoch forces a full snapshot.
   ws.send(JSON.stringify({ type: "subscribe", grants: [bobGrant.token], known: { [bobKey]: 1 } }));
   await fixture.flush();
   assert.equal(messages.length, 4);
-  assert.deepEqual(messages[3].profiles, []);
+  assert.equal(messages[3].profiles.length, 1);
+  assert.equal(messages[3].profiles[0].displayName, "Bob v1");
+
+  // Re-subscribing with known version 1 AND a mismatched epoch also forces a full snapshot.
+  ws.send(
+    JSON.stringify({
+      type: "subscribe",
+      grants: [bobGrant.token],
+      epoch: "stale-epoch",
+      known: { [bobKey]: 1 },
+    }),
+  );
+  await fixture.flush();
+  assert.equal(messages.length, 5);
+  assert.equal(messages[4].profiles.length, 1);
+  assert.equal(messages[4].profiles[0].displayName, "Bob v1");
+
+  // Re-subscribing with known version 1 AND the matching store epoch transfers zero rows.
+  ws.send(
+    JSON.stringify({
+      type: "subscribe",
+      grants: [bobGrant.token],
+      epoch: storeEpoch,
+      known: { [bobKey]: 1 },
+    }),
+  );
+  await fixture.flush();
+  assert.equal(messages.length, 6);
+  assert.deepEqual(messages[5].profiles, []);
 
   // Simulate hibernation cold wake: live update to Bob fans out from SQLite profile_subscriptions.
   await fixture.restart();
@@ -247,9 +279,9 @@ test("in-band subscribe authorizes auto + granted keys, performs version delta s
     users: [{ principal: BOB, displayName: "Bob v2", pictureUrl: "https://cdn.example/b2.png" }],
   });
   await fixture.flush();
-  assert.equal(messages.length, 5);
-  assert.equal(messages[4].type, "update");
-  assert.deepEqual(messages[4].profiles, [
+  assert.equal(messages.length, 7);
+  assert.equal(messages[6].type, "update");
+  assert.deepEqual(messages[6].profiles, [
     {
       key: bobKey,
       kind: "user",
@@ -267,7 +299,7 @@ test("in-band subscribe authorizes auto + granted keys, performs version delta s
     users: [{ principal: BOB, displayName: "Bob v3" }],
   });
   await fixture.flush();
-  assert.equal(messages.length, 5);
+  assert.equal(messages.length, 7);
 
   // Unsubscribe removes rows and socket close clears all subscriptions.
   ws.send(JSON.stringify({ type: "unsubscribe", keys: [orgKey] }));

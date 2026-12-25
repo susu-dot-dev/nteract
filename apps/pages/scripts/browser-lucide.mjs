@@ -53,7 +53,10 @@ function lucideNamesIn(source, iconMap) {
   if (!source.includes("lucide-react")) return names;
   for (const match of source.matchAll(LUCIDE_IMPORT)) {
     for (const raw of match[1].split(",")) {
-      const item = raw.replace(/\/\/[^\n]*/g, "").replace(/\/\*[\s\S]*?\*\//g, "").trim();
+      const item = raw
+        .replace(/\/\/[^\n]*/g, "")
+        .replace(/\/\*[\s\S]*?\*\//g, "")
+        .trim();
       if (!item || item.startsWith("type ")) continue;
       const spec = item.match(/^(\w+)(?:\s+as\s+\w+)?$/);
       if (spec && iconMap.has(spec[1])) names.add(spec[1]);
@@ -143,7 +146,10 @@ export function rewriteLucideImports(source, iconMap, shellIconFiles) {
     /** @type {string[]} */
     const remaining = [];
     for (const raw of specifiers.split(",")) {
-      const item = raw.replace(/\/\/[^\n]*/g, "").replace(/\/\*[\s\S]*?\*\//g, "").trim();
+      const item = raw
+        .replace(/\/\/[^\n]*/g, "")
+        .replace(/\/\*[\s\S]*?\*\//g, "")
+        .trim();
       if (!item) continue;
       if (item.startsWith("type ")) {
         remaining.push(item);

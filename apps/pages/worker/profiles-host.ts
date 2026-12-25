@@ -19,6 +19,7 @@ import type {
   WebSocket as WorkerSocket,
 } from "@cloudflare/workers-types";
 import { isIdentityProviderId, type IdentityProviderId } from "../identity-provider-id.ts";
+import { identityProvider } from "../identity-provider.ts";
 import { isAgentId, type AgentId } from "../model/agent-id.ts";
 import {
   MAX_CLIENT_FRAME_BYTES,
@@ -45,6 +46,7 @@ import {
 import { ATTACHMENT_MAX_BYTES, OIDC_REAUTH_MS } from "./hibernation.ts";
 import type { HostEnv } from "./host-env.ts";
 import { migrateObjectSchema, type ObjectSchemaMigration } from "./object-sql-schema.ts";
+import { organizationDirectory, organizationLeases } from "./organization-memberships.ts";
 import { DEFAULT_PROFILE_SHARD, verifyProfileGrant } from "./profile-grants.ts";
 import {
   PROFILES_IDENTITY_HEADER,
@@ -62,6 +64,7 @@ import {
 import { socketPair } from "./socket-upgrade.ts";
 import { withPagesSecrets } from "./sts-secrets.ts";
 
+type PagesIdentity = import("../types/pages.d.ts").PagesIdentity;
 type PagesSessionCheck = import("../types/pages.d.ts").PagesSessionCheck;
 
 export const PROFILES_SCHEMA_TABLE = "profiles_schema";
@@ -222,6 +225,7 @@ type SocketAttachment = {
   socketId: string;
   principal: string;
   orgs: ProfilesOrgRef[];
+  auto?: boolean;
   sessionCheck?: PagesSessionCheck;
   reauthAt: number;
   expiresAt: number;
@@ -611,6 +615,7 @@ function isValidAttachment(value: unknown): value is SocketAttachment {
     typeof value.principal === "string" &&
     value.principal.length > 0 &&
     Array.isArray(value.orgs) &&
+    (value.auto === undefined || typeof value.auto === "boolean") &&
     typeof value.reauthAt === "number" &&
     typeof value.expiresAt === "number"
   );
@@ -1467,6 +1472,54 @@ export class Profiles {
     return new Response(null, init as unknown as ResponseInit);
   }
 
+  #persistAttachment(entry: LiveSocketEntry): boolean {
+    if (!entry.hibernated || !this.#socketsByWs.has(entry.ws)) return true;
+    const encoded = textEncoder.encode(JSON.stringify(entry.attachment));
+    if (encoded.byteLength > ATTACHMENT_MAX_BYTES) {
+      // Attachment outgrew the Hibernatable WebSocket limit; ask the client to
+      // reconnect cleanly so `#handleSyncUpgrade` can place it in resident mode.
+      try {
+        entry.ws.close(4000, "resync_identity");
+      } catch {
+        /* ignore */
+      }
+      this.#removeSocket(entry.ws);
+      return false;
+    }
+    try {
+      entry.ws.serializeAttachment(entry.attachment);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async #readFreshOrgRefs(
+    securedEnv: PagesEnv,
+    principal: string,
+    expiresAt: number,
+    now: number,
+  ): Promise<ProfilesOrgRef[] | null> {
+    if (!securedEnv.DB) return null;
+    const directory = organizationDirectory(securedEnv);
+    if (!directory || !principal.startsWith(`${directory.namespace}:`)) return null;
+    const leases = await organizationLeases(
+      securedEnv,
+      {
+        principal,
+        namespace: directory.namespace,
+        expiresAt,
+      } as PagesIdentity,
+      now,
+    );
+    const provider = identityProvider(securedEnv).id;
+    return leases.map((lease) => ({
+      provider,
+      id: lease.id,
+      expiresAt: lease.expiresAt,
+    }));
+  }
+
   async #handleSubscribe(entry: LiveSocketEntry, msg: ProfileSubscribeMessage): Promise<void> {
     const now = this.#now();
     if (entry.attachment.expiresAt <= now) {
@@ -1486,22 +1539,94 @@ export class Profiles {
       if (prev === undefined || exp > prev) toGrant.set(key, exp);
     };
 
+    const needsEnv = Boolean(msg.auto || (msg.grants && msg.grants.length > 0));
+    const securedEnv = needsEnv ? await withPagesSecrets(this.env) : null;
+    const pagesEnv = securedEnv as PagesEnv | null;
+
+    let effectiveExpiresAt = entry.attachment.expiresAt;
+    let nextAttachment: SocketAttachment | null = null;
+    const removedOrgKeys: string[] = [];
+
     if (msg.auto) {
+      if (entry.attachment.sessionCheck && pagesEnv?.DB) {
+        try {
+          const checked = await revalidateOidcSession(entry.attachment.sessionCheck, pagesEnv, now);
+          if (checked.principal !== entry.attachment.principal || checked.expiresAt <= now) {
+            try {
+              entry.ws.close(
+                4401,
+                checked.principal !== entry.attachment.principal
+                  ? "session_revoked"
+                  : "session_expired",
+              );
+            } catch {
+              /* ignore */
+            }
+            this.#removeSocket(entry.ws);
+            await this.#scheduleAlarm();
+            return;
+          }
+          effectiveExpiresAt = Math.min(checked.expiresAt, now + DEFAULT_SOCKET_SESSION_TTL_MS);
+        } catch (error) {
+          if (error instanceof HttpError && (error.status === 401 || error.status === 403)) {
+            try {
+              entry.ws.close(4401, "session_revoked");
+            } catch {
+              /* ignore */
+            }
+            this.#removeSocket(entry.ws);
+            await this.#scheduleAlarm();
+            return;
+          }
+          logFailure(error, "profiles");
+        }
+      }
+
+      let freshOrgs: ProfilesOrgRef[] | null = null;
+      if (pagesEnv) {
+        try {
+          freshOrgs = await this.#readFreshOrgRefs(
+            pagesEnv,
+            entry.attachment.principal,
+            effectiveExpiresAt,
+            now,
+          );
+        } catch (error) {
+          logFailure(error, "profiles");
+        }
+      }
+
+      const prevOrgs = entry.attachment.orgs;
+      const effectiveOrgs = freshOrgs ?? prevOrgs;
+      if (freshOrgs !== null) {
+        const freshIds = new Set(freshOrgs.map((o) => `${o.provider}\0${o.id}`));
+        for (const oldOrg of prevOrgs) {
+          if (!freshIds.has(`${oldOrg.provider}\0${oldOrg.id}`)) {
+            removedOrgKeys.push(await orgProfileKey(oldOrg.provider, oldOrg.id));
+          }
+        }
+      }
+      nextAttachment = {
+        ...entry.attachment,
+        auto: true,
+        expiresAt: effectiveExpiresAt,
+        ...(freshOrgs !== null && { orgs: freshOrgs }),
+      };
+
       const selfKey = await userProfileKey(entry.attachment.principal);
-      addKey(selfKey, entry.attachment.expiresAt);
-      for (const org of entry.attachment.orgs) {
+      addKey(selfKey, effectiveExpiresAt);
+      for (const org of effectiveOrgs) {
         const orgExp =
           typeof org.expiresAt === "number" && Number.isFinite(org.expiresAt)
-            ? Math.min(org.expiresAt, entry.attachment.expiresAt)
-            : entry.attachment.expiresAt;
+            ? Math.min(org.expiresAt, effectiveExpiresAt)
+            : effectiveExpiresAt;
         if (orgExp <= now) continue;
         addKey(await orgProfileKey(org.provider, org.id), orgExp);
       }
     }
 
     const rejectedGrants: string[] = [];
-    if (msg.grants && msg.grants.length > 0) {
-      const securedEnv = await withPagesSecrets(this.env);
+    if (msg.grants && msg.grants.length > 0 && securedEnv) {
       for (const token of msg.grants) {
         const claims = await verifyProfileGrant(
           securedEnv,
@@ -1515,7 +1640,7 @@ export class Profiles {
           continue;
         }
         for (const key of claims.docs) {
-          addKey(key, Math.min(claims.exp, entry.attachment.expiresAt));
+          addKey(key, Math.min(claims.exp, effectiveExpiresAt));
         }
       }
     }
@@ -1525,7 +1650,7 @@ export class Profiles {
     const socketId = entry.attachment.socketId;
     if (this.#socketsById.get(socketId) !== entry) return;
     const commitNow = this.#now();
-    if (entry.attachment.expiresAt <= commitNow) {
+    if (effectiveExpiresAt <= commitNow) {
       try {
         entry.ws.close(4401, "session_expired");
       } catch {
@@ -1536,18 +1661,36 @@ export class Profiles {
       return;
     }
 
+    if (nextAttachment) {
+      entry.attachment = nextAttachment;
+      if (!this.#persistAttachment(entry)) {
+        await this.#scheduleAlarm();
+        return;
+      }
+    }
+
     for (const [key, exp] of toGrant) {
       if (exp <= commitNow) toGrant.delete(key);
     }
     const keys = [...toGrant.keys()];
+    const keysToDelete = removedOrgKeys.filter((k) => !toGrant.has(k));
 
-    if (keys.length > 0) {
+    if (keys.length > 0 || keysToDelete.length > 0) {
       this.ctx.storage.transactionSync(() => {
         this.ctx.storage.sql.exec(
           "DELETE FROM profile_subscriptions WHERE socket_id = ? AND expires_at <= ?",
           socketId,
           commitNow,
         );
+        for (let i = 0; i < keysToDelete.length; i += SQL_IN_CHUNK) {
+          const chunk = keysToDelete.slice(i, i + SQL_IN_CHUNK);
+          const placeholders = chunk.map(() => "?").join(", ");
+          this.ctx.storage.sql.exec(
+            `DELETE FROM profile_subscriptions WHERE socket_id = ? AND subject_key IN (${placeholders})`,
+            socketId,
+            ...chunk,
+          );
+        }
         for (const [subjectKey, exp] of toGrant) {
           this.ctx.storage.sql.exec(
             `INSERT INTO profile_subscriptions (socket_id, subject_key, expires_at)
@@ -1572,8 +1715,10 @@ export class Profiles {
       });
     }
 
-    const epochChanged = typeof msg.epoch === "string" && msg.epoch !== this.#storeEpoch;
-    const known = epochChanged ? {} : (msg.known ?? {});
+    // Only honor `known` version deltas when the client proves it holds the
+    // current store epoch; missing or mismatched epochs force a full snapshot.
+    const epochMatches = typeof msg.epoch === "string" && msg.epoch === this.#storeEpoch;
+    const known = epochMatches ? (msg.known ?? {}) : {};
     const stored = this.#readRecordsByKeys(keys);
     const profiles: ProfileRecord[] = [];
     const missing: string[] = [];
@@ -1757,6 +1902,38 @@ export class Profiles {
       }
 
       const postNow = this.#now();
+      const orgResults = new Map<string, ProfilesOrgRef[] | null>();
+      if (securedEnv?.DB) {
+        const uniqueOrgChecks = new Map<string, { principal: string; expiresAt: number }>();
+        for (const [key] of byCheckKey) {
+          const outcome = outcomes.get(key);
+          if (outcome?.status !== "valid" || outcome.expiresAt <= postNow) continue;
+          const nextExpiresAt = Math.min(
+            outcome.expiresAt,
+            postNow + DEFAULT_SOCKET_SESSION_TTL_MS,
+          );
+          const orgKey = `${outcome.principal}\0${nextExpiresAt}`;
+          if (!uniqueOrgChecks.has(orgKey)) {
+            uniqueOrgChecks.set(orgKey, { principal: outcome.principal, expiresAt: nextExpiresAt });
+          }
+        }
+        await runWithConcurrency(
+          [...uniqueOrgChecks.entries()],
+          OIDC_REAUTH_CONCURRENCY,
+          async ([orgKey, { principal, expiresAt }]) => {
+            try {
+              orgResults.set(
+                orgKey,
+                await this.#readFreshOrgRefs(securedEnv, principal, expiresAt, postNow),
+              );
+            } catch (error) {
+              logFailure(error, "profiles");
+              orgResults.set(orgKey, null);
+            }
+          },
+        );
+      }
+
       for (const [key, { entries }] of byCheckKey) {
         const outcome = outcomes.get(key) ?? { status: "error" as const };
         for (const entry of entries) {
@@ -1781,18 +1958,24 @@ export class Profiles {
           } else {
             // On "valid" or transient "error", defer next check by OIDC_REAUTH_MS.
             const prevExpiresAt = entry.attachment.expiresAt;
+            const prevOrgs = entry.attachment.orgs;
             const nextExpiresAt =
               outcome.status === "valid"
                 ? Math.min(outcome.expiresAt, postNow + DEFAULT_SOCKET_SESSION_TTL_MS)
                 : prevExpiresAt;
+            const freshOrgs =
+              outcome.status === "valid"
+                ? (orgResults.get(`${outcome.principal}\0${nextExpiresAt}`) ?? null)
+                : null;
             entry.attachment = {
               ...entry.attachment,
               reauthAt: postNow + OIDC_REAUTH_MS,
               expiresAt: nextExpiresAt,
+              ...(freshOrgs !== null && { orgs: freshOrgs }),
             };
+            if (!this.#persistAttachment(entry)) continue;
+
             if (outcome.status === "valid" && nextExpiresAt > prevExpiresAt) {
-              // Extend only the reader's own self subscription; organization
-              // subscriptions remain bounded by their original membership lease.
               const selfKey = await userProfileKey(entry.attachment.principal);
               if (this.#socketsByWs.has(entry.ws)) {
                 this.ctx.storage.sql.exec(
@@ -1805,11 +1988,110 @@ export class Profiles {
                 );
               }
             }
-            if (entry.hibernated && this.#socketsByWs.has(entry.ws)) {
-              try {
-                entry.ws.serializeAttachment(entry.attachment);
-              } catch {
-                /* ignore */
+
+            if (freshOrgs !== null && this.#socketsByWs.has(entry.ws)) {
+              const socketId = entry.attachment.socketId;
+              const freshIds = new Set(freshOrgs.map((o) => `${o.provider}\0${o.id}`));
+              const removedOrgKeys: string[] = [];
+              for (const oldOrg of prevOrgs) {
+                if (!freshIds.has(`${oldOrg.provider}\0${oldOrg.id}`)) {
+                  removedOrgKeys.push(await orgProfileKey(oldOrg.provider, oldOrg.id));
+                }
+              }
+              const activeOrgs: Array<{ key: string; exp: number }> = [];
+              for (const org of freshOrgs) {
+                const orgExp =
+                  typeof org.expiresAt === "number" && Number.isFinite(org.expiresAt)
+                    ? Math.min(org.expiresAt, nextExpiresAt)
+                    : nextExpiresAt;
+                if (orgExp <= postNow) continue;
+                activeOrgs.push({ key: await orgProfileKey(org.provider, org.id), exp: orgExp });
+              }
+              if (!this.#socketsByWs.has(entry.ws)) continue;
+
+              const newlySubscribedKeys: string[] = [];
+              this.ctx.storage.transactionSync(() => {
+                for (let i = 0; i < removedOrgKeys.length; i += SQL_IN_CHUNK) {
+                  const chunk = removedOrgKeys.slice(i, i + SQL_IN_CHUNK);
+                  const placeholders = chunk.map(() => "?").join(", ");
+                  this.ctx.storage.sql.exec(
+                    `DELETE FROM profile_subscriptions WHERE socket_id = ? AND subject_key IN (${placeholders})`,
+                    socketId,
+                    ...chunk,
+                  );
+                }
+                if (activeOrgs.length === 0) return;
+
+                if (entry.attachment.auto) {
+                  const existingSet = new Set<string>();
+                  const activeKeys = activeOrgs.map((o) => o.key);
+                  for (let i = 0; i < activeKeys.length; i += SQL_IN_CHUNK) {
+                    const chunk = activeKeys.slice(i, i + SQL_IN_CHUNK);
+                    const placeholders = chunk.map(() => "?").join(", ");
+                    for (const row of this.ctx.storage.sql
+                      .exec<{ subject_key: string }>(
+                        `SELECT subject_key FROM profile_subscriptions
+                         WHERE socket_id = ? AND subject_key IN (${placeholders})`,
+                        socketId,
+                        ...chunk,
+                      )
+                      .toArray()) {
+                      existingSet.add(row.subject_key);
+                    }
+                  }
+                  let currentCount =
+                    this.ctx.storage.sql
+                      .exec<{ n: number }>(
+                        "SELECT COUNT(*) AS n FROM profile_subscriptions WHERE socket_id = ?",
+                        socketId,
+                      )
+                      .toArray()[0]?.n ?? 0;
+                  for (const { key: orgKey, exp: orgExp } of activeOrgs) {
+                    if (existingSet.has(orgKey)) {
+                      this.ctx.storage.sql.exec(
+                        `UPDATE profile_subscriptions
+                         SET expires_at = MAX(expires_at, ?)
+                         WHERE socket_id = ? AND subject_key = ?`,
+                        orgExp,
+                        socketId,
+                        orgKey,
+                      );
+                    } else if (currentCount < MAX_GRANTS_PER_SOCKET) {
+                      this.ctx.storage.sql.exec(
+                        `INSERT INTO profile_subscriptions (socket_id, subject_key, expires_at)
+                         VALUES (?, ?, ?)
+                         ON CONFLICT (socket_id, subject_key) DO UPDATE SET
+                           expires_at = MAX(profile_subscriptions.expires_at, excluded.expires_at)`,
+                        socketId,
+                        orgKey,
+                        orgExp,
+                      );
+                      currentCount++;
+                      newlySubscribedKeys.push(orgKey);
+                    }
+                  }
+                } else {
+                  for (const { key: orgKey, exp: orgExp } of activeOrgs) {
+                    this.ctx.storage.sql.exec(
+                      `UPDATE profile_subscriptions
+                       SET expires_at = MAX(expires_at, ?)
+                       WHERE socket_id = ? AND subject_key = ?`,
+                      orgExp,
+                      socketId,
+                      orgKey,
+                    );
+                  }
+                }
+              });
+
+              if (newlySubscribedKeys.length > 0 && this.#socketsByWs.has(entry.ws)) {
+                const stored = this.#readRecordsByKeys(newlySubscribedKeys);
+                const profiles = [...stored.values()];
+                if (profiles.length > 0) {
+                  if (!sendFrame(entry.ws, { type: "update", profiles })) {
+                    this.#removeSocket(entry.ws);
+                  }
+                }
               }
             }
           }

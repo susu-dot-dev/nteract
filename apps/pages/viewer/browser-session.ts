@@ -21,6 +21,7 @@ export type BrowserSessionValue = {
   organizationRefs?: Array<{
     provider: import("../identity-provider-id.ts").IdentityProviderId;
     id: string;
+    expiresAt?: number;
   }>;
   canWrite?: boolean;
   [key: string]: unknown;

@@ -14,9 +14,9 @@ import { authsuClientDocument, authsuSignIn, AUTHSU_CLIENT_PATH } from "./authsu
 import { handleAuthsuSignIn } from "./authsu-signin.ts";
 import { OIDC_REAUTH_MS } from "./hibernation.ts";
 import worker from "./index.ts";
-import { resetMembershipCache } from "./organization-memberships.ts";
+import { recordOrganizationMemberships, resetMembershipCache } from "./organization-memberships.ts";
 import { DEFAULT_PROFILE_SHARD, verifyProfileGrant } from "./profile-grants.ts";
-import { refreshAuthsuSubject } from "./profiles-client.ts";
+import { refreshAuthsuSubject, upsertProfiles } from "./profiles-client.ts";
 import {
   createProfilesFixture,
   seedOrganizationProfile,
@@ -364,4 +364,126 @@ test("retired /api/profiles/grants route returns 404", async (t) => {
     fx.env,
   );
   assert.equal(res.status, 404);
+});
+
+test("organization auto subscriptions refresh newly joined, renewed, and removed memberships without reconnect", async (t) => {
+  const fx = await createGatewayFixture(t);
+  const bobCookie = await fx.signIn(BOB);
+  const ORG_2_ID = "88888888-8888-4888-8888-888888888888";
+
+  await seedOrganizationProfile(fx.profiles, {
+    provider: IDENTITY_PROVIDER.AUTHSU,
+    organizationId: ORG_ID,
+    displayName: "Acme Org",
+  });
+  await seedOrganizationProfile(fx.profiles, {
+    provider: IDENTITY_PROVIDER.AUTHSU,
+    organizationId: ORG_2_ID,
+    displayName: "Beta Org",
+  });
+
+  // /api/auth/session exposes organizationRefs with lease expiresAt.
+  const sessionRes = await worker.fetch(
+    new Request(`${fx.origin}/api/auth/session`, { headers: { cookie: bobCookie } }),
+    fx.env,
+  );
+  assert.equal(sessionRes.status, 200);
+  const sessionBody = await sessionRes.json();
+  assert.equal(sessionBody.organizationRefs?.length, 1);
+  assert.equal(sessionBody.organizationRefs[0].id, ORG_ID);
+  assert.equal(typeof sessionBody.organizationRefs[0].expiresAt, "number");
+
+  const org1Key = await orgProfileKey(IDENTITY_PROVIDER.AUTHSU, ORG_ID);
+  const org2Key = await orgProfileKey(IDENTITY_PROVIDER.AUTHSU, ORG_2_ID);
+
+  // Open WS while Bob only belongs to ORG_ID.
+  const wsRes = await worker.fetch(
+    new Request(`${fx.origin}/api/profiles/sync`, {
+      headers: {
+        cookie: bobCookie,
+        origin: fx.origin,
+        upgrade: "websocket",
+      },
+    }),
+    fx.env,
+  );
+  assert.equal(wsRes.status, 101);
+  const ws = wsRes.webSocket;
+  const frames = collectJsonFrames(ws);
+
+  ws.send(JSON.stringify({ type: "subscribe", auto: true }));
+  await fx.profiles.flush();
+  assert.equal(frames.length, 1);
+  const initialKeys = frames[0].profiles.map((p) => p.key);
+  assert.equal(initialKeys.includes(org1Key), true);
+  assert.equal(initialKeys.includes(org2Key), false);
+
+  const initialOrg1Sub = fx.profiles.storage.rows(
+    "SELECT expires_at FROM profile_subscriptions WHERE subject_key = ?",
+    org1Key,
+  );
+  assert.equal(initialOrg1Sub.length, 1);
+
+  // Bob joins ORG_2 and renews evidence in D1 -> re-subscribing auto: true subscribes ORG_2
+  // immediately and extends ORG_1's lease without reconnecting the WebSocket.
+  fx.advanceNow(5_000);
+  const renewedAt = Date.now() + 5_000;
+  await recordOrganizationMemberships(
+    fx.env,
+    BOB_PRINCIPAL,
+    [
+      { id: ORG_ID, name: "Acme Org" },
+      { id: ORG_2_ID, name: "Beta Org" },
+    ],
+    renewedAt,
+  );
+  resetMembershipCache();
+
+  ws.send(JSON.stringify({ type: "subscribe", auto: true, epoch: frames[0].epoch }));
+  await fx.profiles.flush();
+  assert.equal(frames.length, 2);
+  const joinedKeys = frames[1].profiles.map((p) => p.key);
+  assert.equal(joinedKeys.includes(org2Key), true, "newly joined org delivered on open socket");
+
+  const extendedOrg1Sub = fx.profiles.storage.rows(
+    "SELECT expires_at FROM profile_subscriptions WHERE subject_key = ?",
+    org1Key,
+  );
+  assert.ok(
+    extendedOrg1Sub[0].expires_at >= initialOrg1Sub[0].expires_at,
+    "org1 lease refreshed on auto resubscribe",
+  );
+
+  // Live update to ORG_2 fans out on the same socket.
+  await upsertProfiles(fx.env, {
+    organizations: [
+      { provider: IDENTITY_PROVIDER.AUTHSU, organizationId: ORG_2_ID, displayName: "Beta Renamed" },
+    ],
+  });
+  await fx.profiles.flush();
+  assert.equal(frames.at(-1)?.type, "update");
+  assert.equal(frames.at(-1)?.profiles[0]?.key, org2Key);
+  assert.equal(frames.at(-1)?.profiles[0]?.displayName, "Beta Renamed");
+
+  // Bob leaves ORG_2 -> 60s alarm revalidation drops ORG_2 from profile_subscriptions so
+  // subsequent updates to ORG_2 no longer push to this socket.
+  await recordOrganizationMemberships(
+    fx.env,
+    BOB_PRINCIPAL,
+    [{ id: ORG_ID, name: "Acme Org" }],
+    renewedAt + OIDC_REAUTH_MS + 1_000,
+  );
+  resetMembershipCache();
+  fx.advanceNow(OIDC_REAUTH_MS + 1_000);
+  await fx.profiles.profiles.alarm();
+  await fx.profiles.flush();
+
+  const countBefore = frames.length;
+  await upsertProfiles(fx.env, {
+    organizations: [
+      { provider: IDENTITY_PROVIDER.AUTHSU, organizationId: ORG_2_ID, displayName: "Beta Secret" },
+    ],
+  });
+  await fx.profiles.flush();
+  assert.equal(frames.length, countBefore, "removed org must not push live updates after alarm");
 });

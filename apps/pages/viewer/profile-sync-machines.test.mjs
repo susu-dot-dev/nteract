@@ -7,6 +7,7 @@ import {
   PROFILE_GRANT_REVOKED,
   PROFILE_SHARD_BACKOFF_MS,
   PROFILE_SHARD_FATAL,
+  PROFILE_SHARD_PROTOCOL_FATAL,
   PROFILE_SHARD_STOPPED,
   profileGrantRenewDelayMs,
   profileGrantStep,
@@ -39,13 +40,15 @@ test("profileShardBackoffMs follows the frozen backoff schedule and clamps edge 
 test("profileShardStep covers every state × event transition", () => {
   const stopped = PROFILE_SHARD_STOPPED;
   const fatal = PROFILE_SHARD_FATAL;
+  const protocolFatal = PROFILE_SHARD_PROTOCOL_FATAL;
   const connecting = Object.freeze({ status: "connecting", attempt: 2, senderId: "s-conn" });
-  const connected = Object.freeze({ status: "connected", senderId: "s-live" });
+  const connected = Object.freeze({ status: "connected", senderId: "s-live", attempt: 2 });
   const reconnecting = Object.freeze({ status: "reconnecting", attempt: 3, delayMs: 4_000 });
 
   const states = [
     ["stopped", stopped],
-    ["fatal", fatal],
+    ["fatal(auth)", fatal],
+    ["fatal(protocol)", protocolFatal],
     ["connecting", connecting],
     ["connected", connected],
     ["reconnecting", reconnecting],
@@ -54,9 +57,11 @@ test("profileShardStep covers every state × event transition", () => {
   const events = [
     ["start", { type: "start", senderId: "s-start" }],
     ["open", { type: "open" }],
+    ["synced", { type: "synced" }],
     ["close", { type: "close" }],
     ["close(fatal:false)", { type: "close", fatal: false }],
     ["close(fatal:true)", { type: "close", fatal: true }],
+    ["close(fatal:protocol)", { type: "close", fatal: true, fatalReason: "protocol" }],
     ["online", { type: "online", senderId: "s-online" }],
     ["retry", { type: "retry", senderId: "s-retry" }],
     ["stop", { type: "stop" }],
@@ -66,29 +71,47 @@ test("profileShardStep covers every state × event transition", () => {
     stopped: {
       start: { status: "connecting", attempt: 0, senderId: "s-start" },
       open: stopped,
+      synced: stopped,
       close: stopped,
       "close(fatal:false)": stopped,
       "close(fatal:true)": stopped,
+      "close(fatal:protocol)": stopped,
       online: stopped,
       retry: stopped,
       stop: stopped,
     },
-    fatal: {
+    "fatal(auth)": {
       start: fatal,
       open: fatal,
+      synced: fatal,
       close: fatal,
       "close(fatal:false)": fatal,
       "close(fatal:true)": fatal,
+      "close(fatal:protocol)": fatal,
       online: fatal,
       retry: fatal,
       stop: { status: "stopped" },
     },
+    "fatal(protocol)": {
+      start: protocolFatal,
+      open: protocolFatal,
+      synced: protocolFatal,
+      close: protocolFatal,
+      "close(fatal:false)": protocolFatal,
+      "close(fatal:true)": protocolFatal,
+      "close(fatal:protocol)": protocolFatal,
+      online: protocolFatal,
+      retry: protocolFatal,
+      stop: { status: "stopped" },
+    },
     connecting: {
       start: connecting,
-      open: { status: "connected", senderId: "s-conn" },
+      open: { status: "connected", senderId: "s-conn", attempt: 2 },
+      synced: connecting,
       close: { status: "reconnecting", attempt: 3, delayMs: 4_000 },
       "close(fatal:false)": { status: "reconnecting", attempt: 3, delayMs: 4_000 },
-      "close(fatal:true)": { status: "fatal" },
+      "close(fatal:true)": { status: "fatal", reason: "auth" },
+      "close(fatal:protocol)": { status: "fatal", reason: "protocol" },
       online: connecting,
       retry: connecting,
       stop: { status: "stopped" },
@@ -96,9 +119,11 @@ test("profileShardStep covers every state × event transition", () => {
     connected: {
       start: connected,
       open: connected,
-      close: { status: "reconnecting", attempt: 1, delayMs: 1_000 },
-      "close(fatal:false)": { status: "reconnecting", attempt: 1, delayMs: 1_000 },
-      "close(fatal:true)": { status: "fatal" },
+      synced: { status: "connected", senderId: "s-live", attempt: 0 },
+      close: { status: "reconnecting", attempt: 3, delayMs: 4_000 },
+      "close(fatal:false)": { status: "reconnecting", attempt: 3, delayMs: 4_000 },
+      "close(fatal:true)": { status: "fatal", reason: "auth" },
+      "close(fatal:protocol)": { status: "fatal", reason: "protocol" },
       online: connected,
       retry: connected,
       stop: { status: "stopped" },
@@ -106,9 +131,11 @@ test("profileShardStep covers every state × event transition", () => {
     reconnecting: {
       start: reconnecting,
       open: reconnecting,
+      synced: reconnecting,
       close: reconnecting,
       "close(fatal:false)": reconnecting,
       "close(fatal:true)": reconnecting,
+      "close(fatal:protocol)": reconnecting,
       online: { status: "connecting", attempt: 0, senderId: "s-online" },
       retry: { status: "connecting", attempt: 3, senderId: "s-retry" },
       stop: { status: "stopped" },
@@ -123,12 +150,17 @@ test("profileShardStep covers every state × event transition", () => {
   }
 });
 
-test("profileShardStep escalates backoff across retries and resets on open or online", () => {
+test("profileShardStep escalates backoff across retries and resets on synced or online", () => {
   let state = profileShardStep(PROFILE_SHARD_STOPPED, { type: "start", senderId: "s0" });
   assert.deepEqual(state, { status: "connecting", attempt: 0, senderId: "s0" });
 
   const expectedDelays = [1_000, 2_000, 4_000, 8_000, 15_000, 30_000, 30_000];
   for (let i = 0; i < expectedDelays.length; i += 1) {
+    // Even if open succeeds, closing before `synced` (e.g. subscribe_failed) escalates backoff.
+    if (i % 2 === 1) {
+      state = profileShardStep(state, { type: "open" });
+      assert.deepEqual(state, { status: "connected", senderId: `s${i}`, attempt: i });
+    }
     state = profileShardStep(state, { type: "close" });
     assert.deepEqual(state, {
       status: "reconnecting",
@@ -145,9 +177,16 @@ test("profileShardStep escalates backoff across retries and resets on open or on
   state = profileShardStep(state, { type: "online", senderId: "s-online" });
   assert.deepEqual(state, { status: "connecting", attempt: 0, senderId: "s-online" });
 
-  // Open then drop: reconnect starts back at attempt 1 (1_000 ms)
+  // Open -> close without synced escalates, then open -> synced -> drop resets to attempt 1 (1_000 ms)
   state = profileShardStep(state, { type: "open" });
-  assert.deepEqual(state, { status: "connected", senderId: "s-online" });
+  assert.deepEqual(state, { status: "connected", senderId: "s-online", attempt: 0 });
+  state = profileShardStep(state, { type: "close" });
+  assert.deepEqual(state, { status: "reconnecting", attempt: 1, delayMs: 1_000 });
+  state = profileShardStep(state, { type: "retry", senderId: "s-retry" });
+  state = profileShardStep(state, { type: "open" });
+  assert.deepEqual(state, { status: "connected", senderId: "s-retry", attempt: 1 });
+  state = profileShardStep(state, { type: "synced" });
+  assert.deepEqual(state, { status: "connected", senderId: "s-retry", attempt: 0 });
   state = profileShardStep(state, { type: "close" });
   assert.deepEqual(state, { status: "reconnecting", attempt: 1, delayMs: 1_000 });
 });

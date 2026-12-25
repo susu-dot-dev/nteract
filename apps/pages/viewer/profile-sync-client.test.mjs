@@ -351,7 +351,7 @@ test("4401 WebSocket close transitions shard to fatal and revokes grantState wit
   assert.equal(h.socketCount, countBefore, "fatal shard must not restart");
 });
 
-test("seed cache pre-populates known versions for delta sync", async (t) => {
+test("seed cache uses matching store epoch for delta sync and replaces stale/un-epoched records on cold start", async (t) => {
   const store = makeStore();
   t.after(() => store.close());
   const h = createHarness(t);
@@ -361,36 +361,113 @@ test("seed cache pre-populates known versions for delta sync", async (t) => {
     displayName: "Server Org v1",
   });
   const orgKey = await orgProfileKey(IDENTITY_PROVIDER.AUTHSU, ORG_1);
+  const storeEpoch = h.fixture.storage.rows(
+    "SELECT value FROM profiles_meta WHERE key = 'store_epoch'",
+  )[0]?.value;
+  assert.equal(typeof storeEpoch, "string");
+
+  // 1. Cached record with NO epoch (legacy/cold start with unknown epoch) and same version 1:
+  //    server ignores `known` and sends full snapshot; client overwrites stale v1 in memory & IndexedDB.
   await mergeCachedProfileRecords(store, READER, [
     {
       key: orgKey,
       kind: "org",
       version: 1,
-      displayName: "Cached Org",
+      displayName: "Stale Unknown-Epoch Org",
       pictureUrl: null,
       removed: false,
     },
   ]);
 
-  const client = new ProfileSyncClient({
+  const client1 = new ProfileSyncClient({
     readerPrincipal: READER,
     organizations: [{ provider: IDENTITY_PROVIDER.AUTHSU, id: ORG_1 }],
     fetch: h.mockFetch,
     createSocket: h.createSocket,
     store,
   });
-  t.after(() => client.stop());
-  client.start();
-  // Because client sends `known: { [orgKey]: 1 }`, server omits v1 from snapshot
-  // and the hydrated cached display name stays untouched until v2 arrives.
+  t.after(() => client1.stop());
+  client1.start();
   await waitFor(
     () =>
-      client.shardState().status === "connected" &&
-      client.snapshot.organizations?.[ORG_1]?.displayName === "Cached Org",
-    "hydrated cached org",
+      client1.shardState().status === "connected" &&
+      client1.snapshot.organizations?.[ORG_1]?.displayName === "Server Org v1",
+    "un-epoched same-version cache replaced by server snapshot",
+  );
+  await waitFor(
+    async () => (await readCachedProfileRecord(store, READER, orgKey))?.epoch === storeEpoch,
+    "store epoch persisted to IndexedDB",
+  );
+  client1.stop();
+
+  // 2. Cached record with MATCHING epoch keeps 0-row delta sync on cold start.
+  await mergeCachedProfileRecords(
+    store,
+    READER,
+    [
+      {
+        key: orgKey,
+        kind: "org",
+        version: 1,
+        displayName: "Cached Same-Epoch Org",
+        pictureUrl: null,
+        removed: false,
+      },
+    ],
+    { forceReplace: true, epoch: storeEpoch },
+  );
+  const client2 = new ProfileSyncClient({
+    readerPrincipal: READER,
+    organizations: [{ provider: IDENTITY_PROVIDER.AUTHSU, id: ORG_1 }],
+    fetch: h.mockFetch,
+    createSocket: h.createSocket,
+    store,
+  });
+  t.after(() => client2.stop());
+  client2.start();
+  await waitFor(
+    () =>
+      client2.shardState().status === "connected" &&
+      client2.snapshot.organizations?.[ORG_1]?.displayName === "Cached Same-Epoch Org",
+    "hydrated matching-epoch cached org",
   );
   await new Promise((resolve) => setTimeout(resolve, 25));
-  assert.equal(client.snapshot.organizations?.[ORG_1]?.displayName, "Cached Org");
+  assert.equal(client2.snapshot.organizations?.[ORG_1]?.displayName, "Cached Same-Epoch Org");
+  client2.stop();
+
+  // 3. Cached record with MISMATCHED epoch (DO reset/restore) replaces same-version value.
+  await mergeCachedProfileRecords(
+    store,
+    READER,
+    [
+      {
+        key: orgKey,
+        kind: "org",
+        version: 1,
+        displayName: "Pre-Reset Org",
+        pictureUrl: null,
+        removed: false,
+      },
+    ],
+    { forceReplace: true, epoch: "old-reset-epoch" },
+  );
+  const client3 = new ProfileSyncClient({
+    readerPrincipal: READER,
+    organizations: [{ provider: IDENTITY_PROVIDER.AUTHSU, id: ORG_1 }],
+    fetch: h.mockFetch,
+    createSocket: h.createSocket,
+    store,
+  });
+  t.after(() => client3.stop());
+  client3.start();
+  await waitFor(
+    () => client3.snapshot.organizations?.[ORG_1]?.displayName === "Server Org v1",
+    "mismatched-epoch same-version cache replaced by full snapshot",
+  );
+  await waitFor(
+    async () => (await readCachedProfileRecord(store, READER, orgKey))?.epoch === storeEpoch,
+    "updated epoch persisted to IndexedDB",
+  );
 });
 
 test("in-flight admission coalesces concurrent target additions without aborting first batch", async (t) => {
@@ -711,13 +788,393 @@ test("removing a target unsubscribes it on the DO and revokes local admission", 
     "Alice and Bob subscribed",
   );
 
-  // Drop ALICE from targets -> server unsubscribes aliceKey while keeping bobKey.
+  // Drop ALICE from targets -> server unsubscribes aliceKey while keeping bobKey,
+  // discards the partial [ALICE, BOB] grant, and reacquires a clean [BOB] grant so
+  // reconnecting the WebSocket never re-subscribes ALICE.
+  const callsBeforeDrop = h.grantCalls;
   client.setTargets({ principals: [BOB], actors: [] });
   assert.equal(client.snapshot.users[ALICE], undefined);
   await waitFor(() => {
     const keys = h.fixture.storage
       .rows("SELECT subject_key FROM profile_subscriptions")
       .map((r) => r.subject_key);
-    return !keys.includes(aliceKey) && keys.includes(bobKey);
-  }, "aliceKey unsubscribed on DO");
+    return !keys.includes(aliceKey) && keys.includes(bobKey) && h.grantCalls > callsBeforeDrop;
+  }, "aliceKey unsubscribed and Bob grant reacquired");
+  await waitFor(() => client.grantState.status === "granted", "clean Bob grant settled");
+
+  // Force a WebSocket drop & reconnect (non-fatal close code 4000).
+  const socketsBefore = h.socketCount;
+  h.sockets.at(-1).server.close(4000, "simulated_drop");
+  await waitFor(
+    () => h.socketCount > socketsBefore && client.shardState().status === "connected",
+    "reconnected after drop",
+  );
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const keysAfterReconnect = h.fixture.storage
+    .rows("SELECT subject_key FROM profile_subscriptions")
+    .map((r) => r.subject_key);
+  assert.equal(
+    keysAfterReconnect.includes(aliceKey),
+    false,
+    "removed Alice must not replay on reconnect",
+  );
+  assert.equal(keysAfterReconnect.includes(bobKey), true, "Bob remains subscribed after reconnect");
+});
+
+test("navigation during response.json() aborts and fences stale Page A admission (resolve and reject)", async (t) => {
+  const store = makeStore();
+  t.after(() => store.close());
+  const h = createHarness(t, { admittedUsers: [ALICE] });
+  await seedUserProfile(h.fixture, { principal: ALICE, displayName: "Alice" });
+  const aliceKey = await userProfileKey(ALICE);
+
+  let releaseJsonA;
+  let signalA;
+  let pageBCalls = 0;
+  const delayedBodyFetch = async (url, init) => {
+    const pathname = new URL(url).pathname;
+    if (pathname.includes("/page-a/")) {
+      signalA = init.signal;
+      const real = await h.mockFetch(url, init);
+      const payload = await real.json();
+      return {
+        ok: true,
+        status: 200,
+        json: () =>
+          new Promise((resolve) => {
+            releaseJsonA = () => resolve(payload);
+          }),
+      };
+    }
+    if (pathname.includes("/page-b/")) {
+      pageBCalls++;
+      // Page B refuses ALICE (notAdmitted).
+      return Response.json({
+        shard: DEFAULT_PROFILE_SHARD,
+        grant: null,
+        exp: null,
+        keys: { users: {}, agentPairs: {} },
+        readerPrincipal: READER,
+        admittedActors: [],
+        notAdmitted: { principals: [ALICE], actors: [] },
+      });
+    }
+    return h.mockFetch(url, init);
+  };
+
+  const client = new ProfileSyncClient({
+    pageId: "page-a",
+    readerPrincipal: READER,
+    includeSelf: true,
+    fetch: delayedBodyFetch,
+    createSocket: h.createSocket,
+    store,
+  });
+  t.after(() => client.stop());
+  client.start();
+  client.setTargets({ principals: [ALICE], actors: [] });
+  await waitFor(() => typeof releaseJsonA === "function", "Page A response.json() suspended");
+
+  // Navigate from Page A to Page B while Page A's body is still loading.
+  client.setPage("page-b");
+  assert.equal(signalA.aborted, true, "Page A AbortController aborted on setPage");
+
+  // Now Page A's body finally resolves -> must NOT attach A's grant or mark Alice admitted on B.
+  releaseJsonA();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  const subKeys = h.fixture.storage
+    .rows("SELECT subject_key FROM profile_subscriptions")
+    .map((r) => r.subject_key);
+  assert.equal(
+    subKeys.includes(aliceKey),
+    false,
+    "Page A grant must not attach after navigating to B",
+  );
+
+  // Setting ALICE as a target on Page B must make Page B's own admission request.
+  client.setTargets({ principals: [ALICE], actors: [] });
+  await waitFor(() => pageBCalls === 1, "Page B issues its own admission request");
+  await waitFor(
+    () => client.notAdmitted.principals.includes(ALICE),
+    "Page B enforces its own notAdmitted",
+  );
+
+  // Error path: rejecting body from Page B after navigating to Page C must not put Page C in retrying.
+  let rejectJsonB;
+  const rejectBodyFetch = async (url) => {
+    if (new URL(url).pathname.includes("/page-c/")) {
+      return {
+        ok: true,
+        status: 200,
+        json: () =>
+          new Promise((_, reject) => {
+            rejectJsonB = () => reject(new Error("aborted body"));
+          }),
+      };
+    }
+    return h.mockFetch(url);
+  };
+  const client2 = new ProfileSyncClient({
+    pageId: "page-c",
+    readerPrincipal: READER,
+    fetch: rejectBodyFetch,
+    createSocket: h.createSocket,
+    store,
+  });
+  t.after(() => client2.stop());
+  client2.start();
+  client2.setTargets({ principals: [ALICE], actors: [] });
+  await waitFor(() => typeof rejectJsonB === "function", "Page C body suspended");
+  client2.setPage("page-d");
+  rejectJsonB();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(client2.grantState.status, "idle", "stale body rejection must not fail Page D");
+});
+
+test("recoverable subscribe_failed reconnects and recovers; invalid_message fails closed and surfaces error", async (t) => {
+  const store = makeStore();
+  t.after(() => store.close());
+  const h = createHarness(t);
+  await seedUserProfile(h.fixture, { principal: READER, displayName: "Reader Live" });
+
+  // 1. First socket replies with subscribe_failed instead of forwarding to DO; second succeeds.
+  const errors = [];
+  let attempt = 0;
+  const flakySocket = (url) => {
+    attempt++;
+    if (attempt === 1) {
+      const pair = new WebSocketPair();
+      pair[1].addEventListener("message", () => {
+        pair[1].send(
+          JSON.stringify({
+            type: "error",
+            code: "subscribe_failed",
+            message: "Transient storage error",
+          }),
+        );
+      });
+      return pair[0];
+    }
+    return h.createSocket(url);
+  };
+
+  const client = new ProfileSyncClient({
+    readerPrincipal: READER,
+    includeSelf: true,
+    fetch: h.mockFetch,
+    createSocket: flakySocket,
+    store,
+    onError: (err) => errors.push(err),
+  });
+  t.after(() => client.stop());
+  client.start();
+
+  await waitFor(
+    () => attempt >= 2 && client.snapshot.users[READER]?.displayName === "Reader Live",
+    "recovered after subscribe_failed reconnect",
+    3_000,
+  );
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].code, "subscribe_failed");
+  assert.equal(errors[0].recoverable, true);
+  assert.equal(client.lastError, null, "recoverable lastError clears after healthy snapshot");
+
+  // 2. Permanent invalid_message transitions shard to protocol-fatal without reconnecting.
+  const protoErrors = [];
+  let protoSockets = 0;
+  const invalidMsgSocket = () => {
+    protoSockets++;
+    const pair = new WebSocketPair();
+    pair[1].addEventListener("message", () => {
+      pair[1].send(
+        JSON.stringify({
+          type: "error",
+          code: "invalid_message",
+          message: "Malformed profile sync message",
+        }),
+      );
+    });
+    return pair[0];
+  };
+
+  const client2 = new ProfileSyncClient({
+    readerPrincipal: READER,
+    includeSelf: true,
+    fetch: h.mockFetch,
+    createSocket: invalidMsgSocket,
+    store,
+    onError: (err) => protoErrors.push(err),
+  });
+  t.after(() => client2.stop());
+  client2.start();
+
+  await waitFor(
+    () => client2.shardState().status === "fatal" && client2.shardState().reason === "protocol",
+    "protocol-fatal shard on invalid_message",
+  );
+  assert.equal(protoErrors.length, 1);
+  assert.equal(protoErrors[0].code, "invalid_message");
+  assert.equal(protoErrors[0].recoverable, false);
+  assert.equal(client2.lastError?.code, "invalid_message");
+  assert.notEqual(
+    client2.grantState.status,
+    "revoked",
+    "protocol error does not claim auth revocation",
+  );
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(protoSockets, 1, "must not reconnect after permanent invalid_message");
+});
+
+test("setOrganizations re-subscribes auto when an existing org lease expiresAt renews", async (t) => {
+  const store = makeStore();
+  t.after(() => store.close());
+  const h = createHarness(t);
+  await seedOrganizationProfile(h.fixture, {
+    provider: IDENTITY_PROVIDER.AUTHSU,
+    organizationId: ORG_1,
+    displayName: "Acme Org",
+  });
+
+  const sentFrames = [];
+  const spyCreateSocket = (url) => {
+    const ws = h.createSocket(url);
+    const origSend = ws.send.bind(ws);
+    ws.send = (data) => {
+      sentFrames.push(JSON.parse(String(data)));
+      return origSend(data);
+    };
+    return ws;
+  };
+
+  const client = new ProfileSyncClient({
+    readerPrincipal: READER,
+    organizations: [{ provider: IDENTITY_PROVIDER.AUTHSU, id: ORG_1, expiresAt: 1_000_000 }],
+    fetch: h.mockFetch,
+    createSocket: spyCreateSocket,
+    store,
+  });
+  t.after(() => client.stop());
+  client.start();
+
+  await waitFor(
+    () => client.snapshot.organizations?.[ORG_1]?.displayName === "Acme Org",
+    "initial org synced",
+  );
+  const autoCountBefore = sentFrames.filter(
+    (f) => f.type === "subscribe" && f.auto === true,
+  ).length;
+  assert.equal(autoCountBefore, 1);
+
+  // Same org ID, same expiresAt -> no redundant subscribe.
+  client.setOrganizations([
+    { provider: IDENTITY_PROVIDER.AUTHSU, id: ORG_1, expiresAt: 1_000_000 },
+  ]);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(
+    sentFrames.filter((f) => f.type === "subscribe" && f.auto === true).length,
+    autoCountBefore,
+  );
+
+  // Same org ID, renewed expiresAt -> sends a fresh subscribe { auto: true }.
+  client.setOrganizations([
+    { provider: IDENTITY_PROVIDER.AUTHSU, id: ORG_1, expiresAt: 2_000_000 },
+  ]);
+  await waitFor(
+    () =>
+      sentFrames.filter((f) => f.type === "subscribe" && f.auto === true).length > autoCountBefore,
+    "auto resubscribe sent on org lease renewal",
+  );
+});
+
+test("negative retry expiring while another admission is in flight still runs a follow-up pass", async (t) => {
+  const store = makeStore();
+  t.after(() => store.close());
+  // 51 targets -> 2 admission batches (PROFILE_GRANT_BATCH = 50).
+  // Batch 1 returns ALICE notAdmitted (60ms TTL) and schedules the negative retry timer while
+  // batch 2 is still in flight (`grantState.status === "admitting"`).
+  const others = Array.from(
+    { length: 50 },
+    (_, i) => `user:authsu:019c0000-0000-7000-8000-${String(i + 100).padStart(12, "0")}`,
+  );
+  const admitted = new Set(others);
+  const h = createHarness(t, { admittedUsers: [ALICE, ...others] });
+  await seedUserProfile(h.fixture, { principal: ALICE, displayName: "Alice Newly Admitted" });
+
+  let releaseBatch2;
+  let batch2Started = false;
+  let callCount = 0;
+  const customFetch = async (_url, init) => {
+    callCount++;
+    const body = JSON.parse(init.body);
+    if (callCount === 2) {
+      batch2Started = true;
+      await new Promise((resolve) => {
+        releaseBatch2 = resolve;
+      });
+    }
+    const users = {};
+    const notAdmittedPrincipals = [];
+    for (const p of body.principals ?? []) {
+      if (admitted.has(p)) users[p] = await userProfileKey(p);
+      else notAdmittedPrincipals.push(p);
+    }
+    const docs = Object.values(users);
+    let grant = null;
+    let exp = null;
+    if (docs.length > 0) {
+      const signed = await signProfileGrant(
+        h.fixture.env,
+        { reader: READER, pageId: "page-neg-race", shard: DEFAULT_PROFILE_SHARD, docs },
+        Date.now(),
+      );
+      grant = signed.token;
+      exp = signed.exp;
+    }
+    return Response.json({
+      shard: DEFAULT_PROFILE_SHARD,
+      grant,
+      exp,
+      keys: { users, agentPairs: {} },
+      readerPrincipal: READER,
+      admittedActors: [],
+      notAdmitted: { principals: notAdmittedPrincipals, actors: [] },
+    });
+  };
+
+  const client = new ProfileSyncClient({
+    pageId: "page-neg-race",
+    readerPrincipal: READER,
+    fetch: customFetch,
+    createSocket: h.createSocket,
+    store,
+    negativeAdmissionTtlMs: 60,
+  });
+  t.after(() => client.stop());
+  client.start();
+
+  client.setTargets({ principals: [ALICE, ...others], actors: [] });
+  await waitFor(() => batch2Started && typeof releaseBatch2 === "function", "batch 2 in flight");
+  assert.equal(client.grantState.status, "admitting");
+
+  // Wait past ALICE's 60ms negative TTL while batch 2 is still in flight so the
+  // negative-retry timer fires during `admitting` and sets `dirty: true`.
+  await new Promise((resolve) => setTimeout(resolve, 90));
+  assert.equal(client.grantState.status, "admitting");
+  assert.equal(
+    client.grantState.dirty,
+    true,
+    "expired negative retry marks in-flight admission dirty",
+  );
+
+  // Now admit ALICE on the server and release batch 2: follow-up admission runs automatically.
+  admitted.add(ALICE);
+  releaseBatch2();
+
+  await waitFor(
+    () =>
+      client.snapshot.users[ALICE]?.displayName === "Alice Newly Admitted" &&
+      client.grantState.status === "granted",
+    "Alice resolved in automatic follow-up pass after in-flight batch settled",
+  );
+  assert.equal(callCount, 3, "batch 1 + batch 2 + automatic follow-up for expired negative retry");
 });

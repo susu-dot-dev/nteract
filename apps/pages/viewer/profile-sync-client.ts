@@ -32,6 +32,7 @@ import {
   deleteCachedProfileRecords,
   mergeCachedProfileRecords,
   readCachedProfileRecords,
+  type CachedProfileRecord,
 } from "./profile-local-cache.ts";
 import {
   PROFILE_GRANT_IDLE,
@@ -73,6 +74,13 @@ export type ProfileSocketLike = {
   removeEventListener(type: string, listener: EventListenerOrEventListenerObject): void;
 };
 
+export type ProfileSyncError = {
+  shard: string;
+  code: string;
+  message: string;
+  recoverable: boolean;
+};
+
 export type ProfileSyncClientOptions = {
   /** Optional open Page ID. Omit on Home/Inbox/Shell routes for self + org live push only. */
   pageId?: string;
@@ -87,6 +95,7 @@ export type ProfileSyncClientOptions = {
   now?: () => number;
   origin?: string;
   negativeAdmissionTtlMs?: number;
+  onError?: (error: ProfileSyncError) => void;
 };
 
 type PageGrantResponse = {
@@ -186,10 +195,11 @@ class ShardConnection {
   #createSocket: (url: string) => ProfileSocketLike;
   #now: () => number;
   #onSnapshot: (msg: ProfileSnapshotMessage) => void;
-  #onUpdate: (records: readonly ProfileRecord[]) => void;
+  #onUpdate: (records: readonly ProfileRecord[], epoch: string | undefined) => void;
   #onRejectedGrants: (tokens: readonly string[]) => void;
   #onAuthFailed: () => void;
-  #getKnownVersion: (key: string) => number;
+  #onError: (error: ProfileSyncError) => void;
+  #getKnownState: (key: string) => { version: number; epoch?: string } | null;
 
   #state: ProfileShardState = PROFILE_SHARD_STOPPED;
   #socket: ProfileSocketLike | null = null;
@@ -210,10 +220,11 @@ class ShardConnection {
     createSocket: (url: string) => ProfileSocketLike;
     now: () => number;
     onSnapshot: (msg: ProfileSnapshotMessage) => void;
-    onUpdate: (records: readonly ProfileRecord[]) => void;
+    onUpdate: (records: readonly ProfileRecord[], epoch: string | undefined) => void;
     onRejectedGrants: (tokens: readonly string[]) => void;
     onAuthFailed: () => void;
-    getKnownVersion: (key: string) => number;
+    onError: (error: ProfileSyncError) => void;
+    getKnownState: (key: string) => { version: number; epoch?: string } | null;
   }) {
     this.shard = options.shard;
     this.#origin = options.origin;
@@ -223,7 +234,8 @@ class ShardConnection {
     this.#onUpdate = options.onUpdate;
     this.#onRejectedGrants = options.onRejectedGrants;
     this.#onAuthFailed = options.onAuthFailed;
-    this.#getKnownVersion = options.getKnownVersion;
+    this.#onError = options.onError;
+    this.#getKnownState = options.getKnownState;
   }
 
   get state(): ProfileShardState {
@@ -283,13 +295,30 @@ class ShardConnection {
     }
   }
 
-  #buildKnownMap(keys: Iterable<string>): Record<string, number> {
-    const known: Record<string, number> = {};
-    for (const key of keys) {
-      const version = this.#getKnownVersion(key);
-      if (version > 0) known[key] = version;
+  #buildKnownPayload(keys: Iterable<string>): {
+    epoch: string | undefined;
+    known: Record<string, number>;
+  } {
+    let epoch = this.#serverEpoch;
+    if (!epoch) {
+      for (const key of keys) {
+        const candidate = this.#getKnownState(key)?.epoch;
+        if (candidate) {
+          epoch = candidate;
+          break;
+        }
+      }
     }
-    return known;
+    const known: Record<string, number> = {};
+    if (epoch) {
+      for (const key of keys) {
+        const state = this.#getKnownState(key);
+        if (state && state.version > 0 && state.epoch === epoch) {
+          known[key] = state.version;
+        }
+      }
+    }
+    return { epoch, known };
   }
 
   #sendUnsubscribe(keys: readonly string[]): void {
@@ -308,12 +337,12 @@ class ShardConnection {
     if (!includeAuto && tokens.length === 0) return;
 
     const sendChunk = (chunkAuto: boolean, chunkTokens: string[], chunkKeys: Set<string>) => {
-      const known = this.#buildKnownMap(chunkKeys);
+      const { epoch, known } = this.#buildKnownPayload(chunkKeys);
       const sent = this.#send({
         type: "subscribe",
         ...(chunkAuto && { auto: true }),
         ...(chunkTokens.length > 0 && { grants: chunkTokens }),
-        ...(this.#serverEpoch && { epoch: this.#serverEpoch }),
+        ...(epoch && { epoch }),
         ...(Object.keys(known).length > 0 && { known }),
       });
       if (sent) {
@@ -401,6 +430,7 @@ class ShardConnection {
       const msg = parseProfileServerMessage(text);
       if (!msg) return;
       if (msg.type === "snapshot") {
+        this.#transition({ type: "synced" });
         if (msg.epoch) this.#serverEpoch = msg.epoch;
         this.#onSnapshot(msg);
         if (msg.rejectedGrants && msg.rejectedGrants.length > 0) {
@@ -411,12 +441,25 @@ class ShardConnection {
           this.#onRejectedGrants(msg.rejectedGrants);
         }
       } else if (msg.type === "update") {
-        if (msg.profiles.length > 0) this.#onUpdate(msg.profiles);
-      } else if (msg.type === "error" && msg.code === "grant_limit_exceeded") {
-        // Force a clean reconnect so stale server-side subscription rows are
-        // discarded and only active deduplicated grants are re-subscribed.
-        this.#closeSocket(4000, "resync_grants");
-        this.#handleClose(generation, 4000);
+        if (msg.profiles.length > 0) this.#onUpdate(msg.profiles, this.#serverEpoch);
+      } else if (msg.type === "error") {
+        if (msg.code === "invalid_message") {
+          // Permanent protocol mismatch: stop reconnecting and surface the failure.
+          this.#closeSocket(4400, "invalid_message");
+          this.#handleProtocolError(generation, msg.code, msg.message);
+        } else {
+          // Recoverable server error (`subscribe_failed`, `grant_limit_exceeded`, etc.):
+          // reconnect with backoff so active subscriptions are cleanly re-established.
+          this.#onError({
+            shard: this.shard,
+            code: msg.code,
+            message: msg.message,
+            recoverable: true,
+          });
+          const reason = msg.code === "grant_limit_exceeded" ? "resync_grants" : "resync_subscribe";
+          this.#closeSocket(4000, reason);
+          this.#handleClose(generation, 4000);
+        }
       }
     };
 
@@ -452,11 +495,19 @@ class ShardConnection {
     }
   }
 
+  #handleProtocolError(generation: number, code: string, message: string): void {
+    if (generation !== this.#generation) return;
+    this.#socket = null;
+    this.#cancelRetry();
+    this.#transition({ type: "close", fatal: true, fatalReason: "protocol" });
+    this.#onError({ shard: this.shard, code, message, recoverable: false });
+  }
+
   #handleClose(generation: number, code: number): void {
     if (generation !== this.#generation) return;
     this.#socket = null;
     const fatal = FATAL_CLOSE_CODES.has(code);
-    const next = this.#transition({ type: "close", fatal });
+    const next = this.#transition({ type: "close", fatal, fatalReason: "auth" });
     if (next.status === "fatal") {
       this.#cancelRetry();
       this.#onAuthFailed();
@@ -473,7 +524,7 @@ class ShardConnection {
     }
   }
 
-  setAutoKeys(keys: readonly string[]): void {
+  setAutoKeys(keys: readonly string[], forceResubscribe = false): void {
     const nextKeys = new Set(keys);
     const dropped: string[] = [];
     for (const key of this.#autoKeys) {
@@ -506,7 +557,7 @@ class ShardConnection {
     }
 
     this.#wantAuto = true;
-    if (added) this.#pendingAuto = true;
+    if (added || forceResubscribe) this.#pendingAuto = true;
     this.#ensureStarted();
     if (this.#state.status === "connected") this.#flushSubscriptions(false);
   }
@@ -515,15 +566,12 @@ class ShardConnection {
     if (this.#state.status === "fatal") return;
     this.#pruneExpiredGrants();
     const newKeySet = new Set(keys);
-    // Drop superseded keys from older grants with <= expiry so reconnects never accumulate redundant tokens.
+    // Drop fully superseded older grants with <= expiry so reconnects never accumulate redundant tokens.
     for (const [oldToken, oldEntry] of this.#grants) {
       if (oldToken === token || oldEntry.exp > exp) continue;
-      const remaining = oldEntry.keys.filter((k) => !newKeySet.has(k));
-      if (remaining.length === 0) {
+      if (oldEntry.keys.every((k) => newKeySet.has(k))) {
         this.#grants.delete(oldToken);
         this.#pendingTokens.delete(oldToken);
-      } else if (remaining.length !== oldEntry.keys.length) {
-        oldEntry.keys = remaining;
       }
     }
     this.#grants.set(token, { token, exp, keys: [...newKeySet] });
@@ -532,20 +580,33 @@ class ShardConnection {
     if (this.#state.status === "connected") this.#flushSubscriptions(false);
   }
 
-  unsubscribeKeys(keys: readonly string[]): void {
-    if (keys.length === 0) return;
+  /**
+   * Unsubscribe `keys` on the open socket and discard any retained grant that
+   * authorized a dropped key so reconnects never replay removed subjects.
+   * Returns any remaining keys from discarded grants that are no longer covered
+   * by another retained grant or `#autoKeys`, so the caller can re-admit them.
+   */
+  unsubscribeKeys(keys: readonly string[]): string[] {
+    if (keys.length === 0) return [];
     const dropSet = new Set(keys);
+    const candidateOrphans = new Set<string>();
     for (const [token, entry] of this.#grants) {
-      const remaining = entry.keys.filter((k) => !dropSet.has(k));
-      if (remaining.length === 0) {
-        this.#grants.delete(token);
-        this.#pendingTokens.delete(token);
-      } else if (remaining.length !== entry.keys.length) {
-        entry.keys = remaining;
+      if (!entry.keys.some((k) => dropSet.has(k))) continue;
+      this.#grants.delete(token);
+      this.#pendingTokens.delete(token);
+      for (const k of entry.keys) {
+        if (!dropSet.has(k)) candidateOrphans.add(k);
       }
     }
     const toUnsubscribe = [...dropSet].filter((k) => !this.#autoKeys.has(k));
     this.#sendUnsubscribe(toUnsubscribe);
+
+    if (candidateOrphans.size === 0) return [];
+    const covered = new Set<string>(this.#autoKeys);
+    for (const entry of this.#grants.values()) {
+      for (const k of entry.keys) covered.add(k);
+    }
+    return [...candidateOrphans].filter((k) => !covered.has(k));
   }
 
   stop(): void {
@@ -576,6 +637,7 @@ export class ProfileSyncClient {
   #now: () => number;
   #origin: string;
   #negativeAdmissionTtlMs: number;
+  #onError?: (error: ProfileSyncError) => void;
 
   #started = false;
   #stopped = false;
@@ -586,8 +648,10 @@ export class ProfileSyncClient {
   #negativeRetrySub: Subscription | null = null;
   #onlineSub: Subscription | null = null;
   #admitGeneration = 0;
+  #admitController: AbortController | null = null;
   #autoSyncGeneration = 0;
   #serverEpoch: string | null = null;
+  #lastError: ProfileSyncError | null = null;
 
   // Target sets & forward indices from subjects to opaque 32-hex subject keys.
   #wantedPrincipals: Set<string> = new Set();
@@ -607,8 +671,9 @@ export class ProfileSyncClient {
   #notAdmittedActors: Map<string, number> = new Map();
   #notAdmittedAgents: Map<string, number> = new Map();
 
-  // Live & cached records keyed by opaque subjectKey.
+  // Live & cached records keyed by opaque subjectKey, with per-record store epoch.
   #records: Map<string, ProfileRecord> = new Map();
+  #recordEpochs: Map<string, string> = new Map();
   #hydratedKeys: Set<string> = new Set();
 
   #profiles$ = new BehaviorSubject<SubjectProfiles>(EMPTY_SUBJECT_PROFILES);
@@ -624,6 +689,7 @@ export class ProfileSyncClient {
     this.#origin = options.origin ?? defaultOrigin();
     this.#negativeAdmissionTtlMs =
       options.negativeAdmissionTtlMs ?? PROFILE_NEGATIVE_ADMISSION_TTL_MS;
+    this.#onError = options.onError;
 
     if (options.store === null) {
       this.#store = null;
@@ -651,6 +717,10 @@ export class ProfileSyncClient {
 
   get grantState(): ProfileGrantState {
     return this.#grantState;
+  }
+
+  get lastError(): ProfileSyncError | null {
+    return this.#lastError;
   }
 
   get notAdmitted(): {
@@ -697,30 +767,75 @@ export class ProfileSyncClient {
         createSocket: this.#createSocket,
         now: this.#now,
         onSnapshot: (msg) => this.#applySnapshotMessage(msg),
-        onUpdate: (records) => this.#applyIncomingRecords(records),
+        onUpdate: (records, epoch) => this.#applyIncomingRecords(records, epoch),
         onRejectedGrants: () => {
           if (this.pageId && !this.#stopped && this.#grantState.status !== "revoked") {
             this.#scheduleRenewNow();
           }
         },
         onAuthFailed: () => this.#handleAuthFailed(),
-        getKnownVersion: (key) => this.#records.get(key)?.version ?? 0,
+        onError: (error) => this.#handleShardError(error),
+        getKnownState: (key) => {
+          const record = this.#records.get(key);
+          if (!record) return null;
+          const epoch = this.#recordEpochs.get(key);
+          return epoch ? { version: record.version, epoch } : { version: record.version };
+        },
       });
       this.#shards.set(shard, conn);
     }
     return conn;
   }
 
+  #cancelInFlightAdmission(): void {
+    this.#admitGeneration++;
+    const controller = this.#admitController;
+    this.#admitController = null;
+    if (controller) controller.abort();
+  }
+
+  #handleShardError(error: ProfileSyncError): void {
+    if (this.#stopped) return;
+    this.#lastError = error;
+    if (this.#onError) {
+      this.#onError(error);
+    } else if (!error.recoverable) {
+      console.error(`Profile sync protocol error (${error.code}): ${error.message}`);
+    }
+  }
+
   #handleAuthFailed(): void {
     this.#cancelGrantTimers();
     this.#cancelNegativeRetry();
-    this.#admitGeneration++;
+    this.#cancelInFlightAdmission();
     const next = profileGrantStep(this.#grantState, { type: "revoked" });
     if (next !== this.#grantState) {
       this.#grantState = next;
       this.#clearPageAdmissions(false);
       this.#emitSnapshot();
     }
+  }
+
+  #revokeAdmissionsForKeys(keys: readonly string[]): boolean {
+    if (keys.length === 0) return false;
+    const keySet = new Set(keys);
+    let unmarkedWanted = false;
+    for (const principal of this.#admittedPrincipals) {
+      if (this.#includeSelf && principal === this.readerPrincipal) continue;
+      const key = this.#principalToKey.get(principal);
+      if (key && keySet.has(key)) {
+        this.#admittedPrincipals.delete(principal);
+        if (this.#wantedPrincipals.has(principal)) unmarkedWanted = true;
+      }
+    }
+    for (const pair of this.#admittedActorPairs) {
+      const key = this.#actorPairToKey.get(pair);
+      if (key && keySet.has(key)) {
+        this.#admittedActorPairs.delete(pair);
+        if (this.#wantedActors.has(pair)) unmarkedWanted = true;
+      }
+    }
+    return unmarkedWanted;
   }
 
   #clearPageAdmissions(unsubscribeOnShards: boolean): void {
@@ -751,7 +866,7 @@ export class ProfileSyncClient {
    */
   setPage(nextPageId: string | undefined): void {
     if (this.#stopped || nextPageId === this.#pageId) return;
-    this.#admitGeneration++;
+    this.#cancelInFlightAdmission();
     this.#cancelGrantTimers();
     this.#cancelNegativeRetry();
     this.#clearPageAdmissions(true);
@@ -763,8 +878,10 @@ export class ProfileSyncClient {
     this.#notAdmittedAgents.clear();
     this.#pageId = nextPageId;
 
-    const anyFatal = [...this.#shards.values()].some((s) => s.state.status === "fatal");
-    this.#grantState = anyFatal
+    const anyAuthFatal = [...this.#shards.values()].some(
+      (s) => s.state.status === "fatal" && s.state.reason === "auth",
+    );
+    this.#grantState = anyAuthFatal
       ? profileGrantStep(this.#grantState, { type: "revoked" })
       : profileGrantStep(this.#grantState, { type: "reset" });
     this.#emitSnapshot();
@@ -805,7 +922,10 @@ export class ProfileSyncClient {
       this.#negativeRetrySub = null;
       if (this.#stopped || !this.pageId) return;
       if (
-        (this.#grantState.status === "idle" || this.#grantState.status === "granted") &&
+        (this.#grantState.status === "idle" ||
+          this.#grantState.status === "granted" ||
+          this.#grantState.status === "admitting" ||
+          this.#grantState.status === "renewing") &&
         this.#hasUnadmittedTargets()
       ) {
         this.#dispatchGrant({ type: "targets_changed" });
@@ -879,7 +999,7 @@ export class ProfileSyncClient {
   stop(): void {
     if (this.#stopped) return;
     this.#stopped = true;
-    this.#admitGeneration++;
+    this.#cancelInFlightAdmission();
     this.#cancelGrantTimers();
     this.#cancelNegativeRetry();
     this.#onlineSub?.unsubscribe();
@@ -901,11 +1021,12 @@ export class ProfileSyncClient {
       next.every(
         (org, i) =>
           org.provider === this.#organizations[i]?.provider &&
-          org.id === this.#organizations[i]?.id,
+          org.id === this.#organizations[i]?.id &&
+          org.expiresAt === this.#organizations[i]?.expiresAt,
       );
     if (same) return;
     this.#organizations = next;
-    if (this.#started) void this.#syncAutoSubjects();
+    if (this.#started) void this.#syncAutoSubjects(true);
   }
 
   setTargets(targets: ProfileTargets): void {
@@ -974,7 +1095,13 @@ export class ProfileSyncClient {
       const stillReferenced = this.#activeReferencedKeys();
       const unsubKeys = [...candidateDroppedKeys].filter((k) => !stillReferenced.has(k));
       if (unsubKeys.length > 0) {
-        for (const shard of this.#shards.values()) shard.unsubscribeKeys(unsubKeys);
+        const orphanedKeys: string[] = [];
+        for (const shard of this.#shards.values()) {
+          orphanedKeys.push(...shard.unsubscribeKeys(unsubKeys));
+        }
+        if (orphanedKeys.length > 0) {
+          this.#revokeAdmissionsForKeys(orphanedKeys);
+        }
       }
     }
 
@@ -1018,7 +1145,7 @@ export class ProfileSyncClient {
     return false;
   }
 
-  async #syncAutoSubjects(): Promise<void> {
+  async #syncAutoSubjects(forceResubscribe = false): Promise<void> {
     const generation = ++this.#autoSyncGeneration;
     if (!this.#includeSelf && this.#organizations.length === 0) {
       this.#shards.get(DEFAULT_PROFILE_SHARD)?.setAutoKeys([]);
@@ -1041,7 +1168,7 @@ export class ProfileSyncClient {
     }
     await this.#hydrateKeysFromCache(keys);
     if (this.#stopped || generation !== this.#autoSyncGeneration) return;
-    this.#getOrCreateShard(DEFAULT_PROFILE_SHARD).setAutoKeys(keys);
+    this.#getOrCreateShard(DEFAULT_PROFILE_SHARD).setAutoKeys(keys, forceResubscribe);
     this.#emitSnapshot();
   }
 
@@ -1078,9 +1205,21 @@ export class ProfileSyncClient {
 
     let changed = false;
     for (const record of cached.values()) {
+      // Never hydrate stale-epoch records after a live server epoch is known.
+      if (this.#serverEpoch !== null && record.epoch !== this.#serverEpoch) continue;
       const prev = this.#records.get(record.key);
-      if (!prev || record.version > prev.version) {
-        this.#records.set(record.key, record);
+      const prevEpoch = this.#recordEpochs.get(record.key);
+      const canAdopt =
+        !prev ||
+        (record.epoch !== undefined &&
+          (prevEpoch === undefined ||
+            (prevEpoch === record.epoch && record.version > prev.version))) ||
+        (record.epoch === undefined && prevEpoch === undefined && record.version > prev.version);
+      if (canAdopt) {
+        const { epoch, ...plain } = record;
+        this.#records.set(record.key, plain);
+        if (epoch) this.#recordEpochs.set(record.key, epoch);
+        else this.#recordEpochs.delete(record.key);
         changed = true;
       }
     }
@@ -1089,8 +1228,9 @@ export class ProfileSyncClient {
 
   #applySnapshotMessage(msg: ProfileSnapshotMessage): void {
     if (this.#stopped) return;
-    const epochChanged = Boolean(msg.epoch && this.#serverEpoch && msg.epoch !== this.#serverEpoch);
-    if (msg.epoch) this.#serverEpoch = msg.epoch;
+    const epoch = msg.epoch;
+    if (epoch) this.#serverEpoch = epoch;
+    if (this.#lastError?.recoverable) this.#lastError = null;
 
     const forwardRecords: ProfileRecord[] = [];
     const rollbackRecords: ProfileRecord[] = [];
@@ -1098,12 +1238,19 @@ export class ProfileSyncClient {
 
     for (const record of msg.profiles) {
       const prev = this.#records.get(record.key);
-      if (epochChanged || (prev && record.version < prev.version)) {
+      const prevEpoch = this.#recordEpochs.get(record.key);
+      // Treat a missing or differing per-record epoch as an epoch transition so
+      // cold starts with un-epoched or pre-reset cache rows accept same-version
+      // server snapshots unconditionally.
+      const recordEpochChanged = Boolean(epoch && prevEpoch !== epoch);
+      if (recordEpochChanged || (prev && record.version < prev.version)) {
         this.#records.set(record.key, record);
+        if (epoch) this.#recordEpochs.set(record.key, epoch);
         rollbackRecords.push(record);
         changed = true;
       } else if (!prev || record.version > prev.version) {
         this.#records.set(record.key, record);
+        if (epoch) this.#recordEpochs.set(record.key, epoch);
         forwardRecords.push(record);
         changed = true;
       }
@@ -1112,6 +1259,7 @@ export class ProfileSyncClient {
     const missingKeys = msg.missing ?? [];
     const evictedKeys: string[] = [];
     for (const key of missingKeys) {
+      this.#recordEpochs.delete(key);
       if (this.#records.delete(key)) {
         evictedKeys.push(key);
         changed = true;
@@ -1122,13 +1270,14 @@ export class ProfileSyncClient {
 
     if (this.#store) {
       if (forwardRecords.length > 0) {
-        void mergeCachedProfileRecords(this.#store, this.readerPrincipal, forwardRecords).then(
-          (winners) => this.#adoptTabWinners(winners),
-        );
+        void mergeCachedProfileRecords(this.#store, this.readerPrincipal, forwardRecords, {
+          epoch,
+        }).then((winners) => this.#adoptTabWinners(winners));
       }
       if (rollbackRecords.length > 0) {
         void mergeCachedProfileRecords(this.#store, this.readerPrincipal, rollbackRecords, {
           forceReplace: true,
+          epoch,
         });
       }
       if (evictedKeys.length > 0) {
@@ -1137,35 +1286,52 @@ export class ProfileSyncClient {
     }
   }
 
-  #adoptTabWinners(winners: Map<string, ProfileRecord>): void {
+  #adoptTabWinners(winners: Map<string, CachedProfileRecord>): void {
     if (this.#stopped) return;
     let updatedFromOtherTab = false;
     for (const winner of winners.values()) {
+      if (this.#serverEpoch !== null && winner.epoch && winner.epoch !== this.#serverEpoch) {
+        continue;
+      }
       const cur = this.#records.get(winner.key);
-      if (!cur || winner.version > cur.version) {
-        this.#records.set(winner.key, winner);
+      const curEpoch = this.#recordEpochs.get(winner.key);
+      const shouldAdopt =
+        !cur ||
+        (winner.epoch !== undefined && curEpoch === undefined) ||
+        (winner.epoch === curEpoch && winner.version > cur.version);
+      if (shouldAdopt) {
+        const { epoch, ...plain } = winner;
+        this.#records.set(winner.key, plain);
+        if (epoch) this.#recordEpochs.set(winner.key, epoch);
         updatedFromOtherTab = true;
       }
     }
     if (updatedFromOtherTab) this.#emitSnapshot();
   }
 
-  #applyIncomingRecords(records: readonly ProfileRecord[]): void {
+  #applyIncomingRecords(records: readonly ProfileRecord[], epoch: string | undefined): void {
     if (this.#stopped || records.length === 0) return;
+    const effectiveEpoch = epoch ?? this.#serverEpoch ?? undefined;
     const changedRecords: ProfileRecord[] = [];
     for (const record of records) {
       const prev = this.#records.get(record.key);
-      if (!prev || record.version > prev.version) {
+      const prevEpoch = this.#recordEpochs.get(record.key);
+      if (
+        !prev ||
+        (effectiveEpoch && prevEpoch !== effectiveEpoch) ||
+        record.version > prev.version
+      ) {
         this.#records.set(record.key, record);
+        if (effectiveEpoch) this.#recordEpochs.set(record.key, effectiveEpoch);
         changedRecords.push(record);
       }
     }
     if (changedRecords.length > 0) {
       this.#emitSnapshot();
       if (this.#store) {
-        void mergeCachedProfileRecords(this.#store, this.readerPrincipal, changedRecords).then(
-          (winners) => this.#adoptTabWinners(winners),
-        );
+        void mergeCachedProfileRecords(this.#store, this.readerPrincipal, changedRecords, {
+          epoch: effectiveEpoch,
+        }).then((winners) => this.#adoptTabWinners(winners));
       }
     }
   }
@@ -1209,7 +1375,7 @@ export class ProfileSyncClient {
         this.#dispatchGrant({ type: "retry" });
       });
     } else if (next.status === "revoked") {
-      this.#admitGeneration++;
+      this.#cancelInFlightAdmission();
       this.#cancelNegativeRetry();
       this.#clearPageAdmissions(true);
       this.#emitSnapshot();
@@ -1218,29 +1384,49 @@ export class ProfileSyncClient {
 
   async #runAdmission(renewAll: boolean): Promise<void> {
     if (!this.pageId || this.#stopped) return;
-    const generation = ++this.#admitGeneration;
-    const now = this.#now();
+    this.#cancelInFlightAdmission();
+    const generation = this.#admitGeneration;
+    const startNow = this.#now();
+
+    const skippedNegPrincipals: string[] = [];
+    const skippedNegActors: string[] = [];
+    const skippedNegAgents: string[] = [];
 
     const principals = [...this.#wantedPrincipals]
-      .filter(
-        (p) =>
-          renewAll ||
-          (!this.#admittedPrincipals.has(p) && (this.#notAdmittedPrincipals.get(p) ?? 0) <= now),
-      )
+      .filter((p) => {
+        if (renewAll) return true;
+        if (this.#admittedPrincipals.has(p)) return false;
+        const negExp = this.#notAdmittedPrincipals.get(p) ?? 0;
+        if (negExp > startNow) {
+          skippedNegPrincipals.push(p);
+          return false;
+        }
+        return true;
+      })
       .sort();
     const actors = [...this.#wantedActors.entries()]
-      .filter(
-        ([pair]) =>
-          renewAll ||
-          (!this.#admittedActorPairs.has(pair) && (this.#notAdmittedActors.get(pair) ?? 0) <= now),
-      )
+      .filter(([pair]) => {
+        if (renewAll) return true;
+        if (this.#admittedActorPairs.has(pair)) return false;
+        const negExp = this.#notAdmittedActors.get(pair) ?? 0;
+        if (negExp > startNow) {
+          skippedNegActors.push(pair);
+          return false;
+        }
+        return true;
+      })
       .map(([, ref]) => ref);
     const agents = [...this.#wantedAgents.entries()]
-      .filter(
-        ([key]) =>
-          renewAll ||
-          (!this.#admittedAgentKeys.has(key) && (this.#notAdmittedAgents.get(key) ?? 0) <= now),
-      )
+      .filter(([key]) => {
+        if (renewAll) return true;
+        if (this.#admittedAgentKeys.has(key)) return false;
+        const negExp = this.#notAdmittedAgents.get(key) ?? 0;
+        if (negExp > startNow) {
+          skippedNegAgents.push(key);
+          return false;
+        }
+        return true;
+      })
       .map(([, ref]) => ref);
 
     if (principals.length === 0 && actors.length === 0 && agents.length === 0) {
@@ -1249,6 +1435,7 @@ export class ProfileSyncClient {
           ? this.#grantState.exp
           : null;
       this.#dispatchGrant({ type: "admitted", exp: existingExp });
+      this.#scheduleNegativeRetry();
       return;
     }
 
@@ -1260,6 +1447,7 @@ export class ProfileSyncClient {
 
     let earliestExp: number | null =
       this.#grantState.status === "admitting" ? this.#grantState.exp : null;
+    let needsFollowUp = false;
 
     for (let i = 0; i < totalBatches; i++) {
       if (this.#stopped || generation !== this.#admitGeneration) return;
@@ -1275,54 +1463,61 @@ export class ProfileSyncClient {
         this.#origin,
       ).toString();
       const controller = new AbortController();
+      this.#admitController = controller;
       const timeout = setTimeout(() => controller.abort(), PROFILE_ADMISSION_TIMEOUT_MS);
 
       let response: Response;
+      let rawBody: unknown;
       try {
-        response = await this.#fetch(url, {
-          method: "POST",
-          credentials: "same-origin",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            expectedPrincipal: this.readerPrincipal,
-            principals: batchPrincipals,
-            actors: batchActors,
-            ...(batchAgents.length > 0 && { agents: batchAgents }),
-          }),
-          signal: controller.signal,
-        });
-      } catch {
-        clearTimeout(timeout);
+        try {
+          response = await this.#fetch(url, {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              expectedPrincipal: this.readerPrincipal,
+              principals: batchPrincipals,
+              actors: batchActors,
+              ...(batchAgents.length > 0 && { agents: batchAgents }),
+            }),
+            signal: controller.signal,
+          });
+        } catch {
+          if (this.#stopped || generation !== this.#admitGeneration) return;
+          this.#dispatchGrant({ type: "failed" });
+          return;
+        }
+
         if (this.#stopped || generation !== this.#admitGeneration) return;
-        this.#dispatchGrant({ type: "failed" });
-        return;
+
+        if (
+          response.status === 401 ||
+          response.status === 403 ||
+          response.status === 404 ||
+          response.status === 409
+        ) {
+          this.#dispatchGrant({ type: "revoked" });
+          return;
+        }
+        if (!response.ok) {
+          this.#dispatchGrant({ type: "failed" });
+          return;
+        }
+
+        try {
+          rawBody = await response.json();
+        } catch {
+          if (this.#stopped || generation !== this.#admitGeneration) return;
+          this.#dispatchGrant({ type: "failed" });
+          return;
+        }
       } finally {
         clearTimeout(timeout);
+        if (this.#admitController === controller) this.#admitController = null;
       }
 
       if (this.#stopped || generation !== this.#admitGeneration) return;
 
-      if (
-        response.status === 401 ||
-        response.status === 403 ||
-        response.status === 404 ||
-        response.status === 409
-      ) {
-        this.#dispatchGrant({ type: "revoked" });
-        return;
-      }
-      if (!response.ok) {
-        this.#dispatchGrant({ type: "failed" });
-        return;
-      }
-
-      let rawBody: unknown;
-      try {
-        rawBody = await response.json();
-      } catch {
-        this.#dispatchGrant({ type: "failed" });
-        return;
-      }
       const parsed = parseGrantResponse(rawBody);
       if (!parsed) {
         this.#dispatchGrant({ type: "failed" });
@@ -1333,28 +1528,49 @@ export class ProfileSyncClient {
         return;
       }
 
+      // Check whether any subject covered by the signed grant was removed from
+      // targets while this admission request was in flight. If so, avoid
+      // retaining a partially stale grant token and re-admit the remaining ones.
+      const userEntries = Object.entries(parsed.keys.users);
+      const actorEntries = Object.entries(parsed.keys.agentPairs);
+      for (const [principal, key] of userEntries) this.#principalToKey.set(principal, key);
+      for (const [pairKey, key] of actorEntries) this.#actorPairToKey.set(pairKey, key);
+
+      const hasDroppedSubject =
+        userEntries.some(
+          ([principal]) =>
+            !this.#wantedPrincipals.has(principal) &&
+            !(this.#includeSelf && principal === this.readerPrincipal),
+        ) || actorEntries.some(([pairKey]) => !this.#wantedActors.has(pairKey));
+
       const grantedKeys: string[] = [];
-      for (const [principal, key] of Object.entries(parsed.keys.users)) {
-        this.#principalToKey.set(principal, key);
-        this.#admittedPrincipals.add(principal);
-        this.#notAdmittedPrincipals.delete(principal);
-        grantedKeys.push(key);
-      }
-      for (const [pairKey, key] of Object.entries(parsed.keys.agentPairs)) {
-        this.#actorPairToKey.set(pairKey, key);
-        this.#admittedActorPairs.add(pairKey);
-        this.#notAdmittedActors.delete(pairKey);
-        grantedKeys.push(key);
+      if (hasDroppedSubject) {
+        const hasWantedRemaining =
+          userEntries.some(([principal]) => this.#wantedPrincipals.has(principal)) ||
+          actorEntries.some(([pairKey]) => this.#wantedActors.has(pairKey));
+        if (hasWantedRemaining) needsFollowUp = true;
+      } else {
+        for (const [principal, key] of userEntries) {
+          this.#admittedPrincipals.add(principal);
+          this.#notAdmittedPrincipals.delete(principal);
+          grantedKeys.push(key);
+        }
+        for (const [pairKey, key] of actorEntries) {
+          this.#admittedActorPairs.add(pairKey);
+          this.#notAdmittedActors.delete(pairKey);
+          grantedKeys.push(key);
+        }
       }
       for (const agent of parsed.admittedAgents ?? []) {
         const key = agentPictureKey(agent.principal, agent.agent);
-        if (key) {
+        if (key && this.#wantedAgents.has(key)) {
           this.#admittedAgentKeys.add(key);
           this.#notAdmittedAgents.delete(key);
         }
       }
       if (parsed.agentAvatars) {
         for (const [key, avatarPath] of Object.entries(parsed.agentAvatars)) {
+          if (!this.#wantedAgents.has(key)) continue;
           const safe = normalizeAgentAvatarPath(avatarPath);
           if (safe) this.#agentAvatars.set(key, safe);
         }
@@ -1369,7 +1585,7 @@ export class ProfileSyncClient {
             if (key) revokedKeys.add(key);
           }
         }
-        this.#notAdmittedPrincipals.set(p, negativeUntil);
+        if (this.#wantedPrincipals.has(p)) this.#notAdmittedPrincipals.set(p, negativeUntil);
       }
       for (const a of parsed.notAdmitted?.actors ?? []) {
         const normalized = normalizeReadAgentId(a.actorId);
@@ -1379,7 +1595,7 @@ export class ProfileSyncClient {
             const key = this.#actorPairToKey.get(pair);
             if (key) revokedKeys.add(key);
           }
-          this.#notAdmittedActors.set(pair, negativeUntil);
+          if (this.#wantedActors.has(pair)) this.#notAdmittedActors.set(pair, negativeUntil);
         }
       }
       for (const a of parsed.notAdmitted?.agents ?? []) {
@@ -1387,18 +1603,24 @@ export class ProfileSyncClient {
         if (key) {
           this.#admittedAgentKeys.delete(key);
           this.#agentAvatars.delete(key);
-          this.#notAdmittedAgents.set(key, negativeUntil);
+          if (this.#wantedAgents.has(key)) this.#notAdmittedAgents.set(key, negativeUntil);
         }
       }
       if (revokedKeys.size > 0) {
         const stillReferenced = this.#activeReferencedKeys();
         const unsubKeys = [...revokedKeys].filter((k) => !stillReferenced.has(k));
         if (unsubKeys.length > 0) {
-          for (const shard of this.#shards.values()) shard.unsubscribeKeys(unsubKeys);
+          const orphanedKeys: string[] = [];
+          for (const shard of this.#shards.values()) {
+            orphanedKeys.push(...shard.unsubscribeKeys(unsubKeys));
+          }
+          if (orphanedKeys.length > 0 && this.#revokeAdmissionsForKeys(orphanedKeys)) {
+            needsFollowUp = true;
+          }
         }
       }
 
-      if (parsed.grant && parsed.exp !== null && grantedKeys.length > 0) {
+      if (!hasDroppedSubject && parsed.grant && parsed.exp !== null && grantedKeys.length > 0) {
         if (earliestExp === null || parsed.exp < earliestExp) earliestExp = parsed.exp;
         this.#getOrCreateShard(parsed.shard).attachGrant(parsed.grant, parsed.exp, grantedKeys);
       }
@@ -1407,7 +1629,35 @@ export class ProfileSyncClient {
     }
 
     if (this.#stopped || generation !== this.#admitGeneration) return;
+
+    // Carry any negative admission that expired while this pass was in flight
+    // into the follow-up admission transition so it is never dropped.
+    const endNow = this.#now();
+    const skippedNegativeExpired =
+      skippedNegPrincipals.some(
+        (p) =>
+          this.#wantedPrincipals.has(p) &&
+          !this.#admittedPrincipals.has(p) &&
+          (this.#notAdmittedPrincipals.get(p) ?? 0) <= endNow,
+      ) ||
+      skippedNegActors.some(
+        (pair) =>
+          this.#wantedActors.has(pair) &&
+          !this.#admittedActorPairs.has(pair) &&
+          (this.#notAdmittedActors.get(pair) ?? 0) <= endNow,
+      ) ||
+      skippedNegAgents.some(
+        (key) =>
+          this.#wantedAgents.has(key) &&
+          !this.#admittedAgentKeys.has(key) &&
+          (this.#notAdmittedAgents.get(key) ?? 0) <= endNow,
+      );
+
+    if (needsFollowUp || skippedNegativeExpired) {
+      this.#dispatchGrant({ type: "targets_changed" });
+    }
     this.#dispatchGrant({ type: "admitted", exp: earliestExp });
+    this.#scheduleNegativeRetry();
   }
 
   #emitSnapshot(): void {

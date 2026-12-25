@@ -65,7 +65,9 @@ export async function decodeArrow(
   const maxColumnsLimit = limit(maxColumns, 256, "maxColumns");
   const maxDecodedLimit = limit(maxDecodedBytes, 128 * 1024 * 1024, "maxDecodedBytes");
   if (bytes.byteLength > maxBytesLimit) {
-    throw new Error(`Table file exceeds input bytes limit (${bytes.byteLength} > ${maxBytesLimit})`);
+    throw new Error(
+      `Table file exceeds input bytes limit (${bytes.byteLength} > ${maxBytesLimit})`,
+    );
   }
   if (bytes.byteLength === 0) throw new Error("Table file is empty");
   // Own a snapshot before the first await, matching Sift's parquetToArrowStream.

@@ -36,6 +36,8 @@ export const browserSessionResponse = checked(isBrowserSession);
 export type OrganizationProfileRef = {
   provider: IdentityProviderId;
   id: string;
+  /** Membership lease expiry in epoch ms, when carried by `/api/auth/session`. */
+  expiresAt?: number;
 };
 
 const AGENT_AVATAR_PATH = /^\/api\/agent-avatars\/av_[A-Za-z0-9_-]{22}$/;
@@ -52,7 +54,9 @@ function isBrowserSession(value: unknown): value is BrowserSessionValue {
         typeof o.provider === "string" &&
         o.provider.length > 0 &&
         typeof o.id === "string" &&
-        o.id.length > 0,
+        o.id.length > 0 &&
+        (o.expiresAt === undefined ||
+          (typeof o.expiresAt === "number" && Number.isFinite(o.expiresAt))),
     )
   )
     return false;

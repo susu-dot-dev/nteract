@@ -1605,7 +1605,12 @@ const gateway = {
           identity?.credentialKind === "oidc" && identity.organizations?.length
             ? identity.organizations
                 .filter((org) => typeof org?.id === "string" && org.id.length > 0)
-                .map((org) => ({ provider: identityProvider(env).id, id: org.id }))
+                .map((org) => ({
+                  provider: identityProvider(env).id,
+                  id: org.id,
+                  ...(typeof org.expiresAt === "number" &&
+                    Number.isFinite(org.expiresAt) && { expiresAt: org.expiresAt }),
+                }))
             : [];
         const response = json(
           identity

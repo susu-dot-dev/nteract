@@ -4,11 +4,7 @@
 import * as A from "@automerge/automerge/slim";
 import { orderedBlockIds } from "../model/order.ts";
 import { markerParents } from "../model/richtext-format.ts";
-import type {
-  CommentDisplayDoc,
-  ThreadLike,
-  ThreadTargetLike,
-} from "./comment-thread-display.ts";
+import type { CommentDisplayDoc, ThreadLike, ThreadTargetLike } from "./comment-thread-display.ts";
 
 export type HeadingOutline = { level: number; offset: number; text?: string };
 export type BlockOutline = { kind: string; headings: HeadingOutline[] };

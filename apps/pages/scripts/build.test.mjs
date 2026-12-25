@@ -418,11 +418,19 @@ test("browser-lucide splits shell and deferred icon imports and preserves types"
   assert.ok(shellIconFiles.has(iconMap.get("Plus") ?? ""));
   assert.equal(shellIconFiles.has(iconMap.get("Strikethrough") ?? ""), false);
   assert.equal(
-    rewriteLucideImports('import type { LucideIcon } from "lucide-react";', iconMap, shellIconFiles),
+    rewriteLucideImports(
+      'import type { LucideIcon } from "lucide-react";',
+      iconMap,
+      shellIconFiles,
+    ),
     null,
   );
   assert.equal(
-    rewriteLucideImports('import { type LucideIcon } from "lucide-react";', iconMap, shellIconFiles),
+    rewriteLucideImports(
+      'import { type LucideIcon } from "lucide-react";',
+      iconMap,
+      shellIconFiles,
+    ),
     null,
   );
   const rewritten = rewriteLucideImports(

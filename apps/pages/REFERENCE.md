@@ -1547,20 +1547,23 @@ The rest of this list is what every other deployment, and
     `sessionKeyring`).
   - `GET /api/profiles/sync`: same-origin Hibernatable WebSocket upgrade to the
     `Profiles` DO (`shard`). Clients send in-band JSON `subscribe` frames
-    carrying `{ auto, grants, known }` (`auto: true` implicitly subscribes the
-    caller's own user and organization profiles) and `unsubscribe` frames,
-    receiving incremental `snapshot` frames (`row.version > known[key]`) and
-    live `update` pushes while the DO periodically revalidates the OIDC session
-    with bounded concurrency.
+    carrying `{ auto, grants, epoch, known }` (`auto: true` implicitly subscribes
+    the caller's own user and refreshed organization leases) and `unsubscribe`
+    frames, receiving incremental `snapshot` frames (`row.version !== known[key]`
+    only when `epoch` matches the DO's `store_epoch`; missing or mismatched
+    epochs send a full snapshot) and live `update` pushes while the DO
+    periodically revalidates the OIDC session and organization leases with
+    bounded concurrency.
   `ProfileSyncClient` (`viewer/profile-sync-client.ts`) is plain JS with zero
   Automerge WASM, running one WebSocket per shard across Home, `/inbox`,
   Projects, `AccountMenu`, `SourcesPanel`, and open Pages. It drives capability
   requests, retry backoffs, and renewals with explicit state machines
-  (`viewer/profile-sync-machines.ts`) and persists versioned JSON records in the
-  multi-tab `LocalStore` IndexedDB cache (`pages-profile-cache`) under
-  `profiles-v1/<readerHash>/<subjectKey>` (`viewer/profile-local-cache.ts`,
-  merging `incoming.version > existing.version` inside one readwrite transaction
-  and cleared via reader-scoped epoch-fenced `viewer/profile-local-clear.ts`).
+  (`viewer/profile-sync-machines.ts`) and persists epoch-tagged versioned JSON
+  records in the multi-tab `LocalStore` IndexedDB cache (`pages-profile-cache`)
+  under `profiles-v1/<readerHash>/<subjectKey>` (`viewer/profile-local-cache.ts`,
+  merging `incoming.version > existing.version` within an epoch inside one
+  readwrite transaction, force-replacing on epoch transitions or rollbacks, and
+  cleared via reader-scoped epoch-fenced `viewer/profile-local-clear.ts`).
 
 `Browser` is the one driver a bearer credential can't claim: viewers show a
 browser session by the person's name alone, so on a request with an API key or

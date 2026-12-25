@@ -66,6 +66,54 @@ test("version-based merge keeps higher versions across concurrent/out-of-order w
   assert.deepEqual(await readCachedProfileRecord(store, alice, key), v3);
 });
 
+test("epoch-tagged cache records upgrade un-epoched entries and replace across epochs only on forceReplace", async (t) => {
+  const store = createStore();
+  t.after(() => store.close());
+
+  const reader = "user:authsu:reader";
+  const key = await userProfileKey("user:authsu:alice");
+
+  const legacyV1 = {
+    key,
+    kind: "user",
+    version: 1,
+    displayName: "Legacy Alice",
+    pictureUrl: null,
+    removed: false,
+  };
+  await mergeCachedProfileRecords(store, reader, [legacyV1]);
+  assert.equal((await readCachedProfileRecord(store, reader, key))?.epoch, undefined);
+
+  // Epoched write upgrades un-epoched entry even at the same version.
+  const epoch1V1 = { ...legacyV1, displayName: "Epoch 1 Alice" };
+  await mergeCachedProfileRecords(store, reader, [epoch1V1], { epoch: "epoch-1" });
+  assert.deepEqual(await readCachedProfileRecord(store, reader, key), {
+    ...epoch1V1,
+    epoch: "epoch-1",
+  });
+
+  // Un-epoched write cannot downgrade an epoched entry.
+  await mergeCachedProfileRecords(store, reader, [
+    { ...legacyV1, version: 5, displayName: "No Epoch v5" },
+  ]);
+  assert.equal((await readCachedProfileRecord(store, reader, key))?.epoch, "epoch-1");
+  assert.equal((await readCachedProfileRecord(store, reader, key))?.version, 1);
+
+  // Unforced write from a different epoch does not clobber; forceReplace replaces same-version record.
+  const epoch2V1 = { ...legacyV1, version: 1, displayName: "Epoch 2 Alice" };
+  await mergeCachedProfileRecords(store, reader, [epoch2V1], { epoch: "epoch-2" });
+  assert.equal((await readCachedProfileRecord(store, reader, key))?.displayName, "Epoch 1 Alice");
+
+  await mergeCachedProfileRecords(store, reader, [epoch2V1], {
+    epoch: "epoch-2",
+    forceReplace: true,
+  });
+  assert.deepEqual(await readCachedProfileRecord(store, reader, key), {
+    ...epoch2V1,
+    epoch: "epoch-2",
+  });
+});
+
 test("reader isolation and reader-scoped clearing protect incoming accounts on account switch", async (t) => {
   const store = createStore();
   t.after(() => store.close());

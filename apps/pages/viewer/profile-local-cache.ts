@@ -25,18 +25,57 @@ export {
   clearProfileLocalCache,
 };
 
+export type CachedProfileRecord = ProfileRecord & {
+  /** Store epoch from the `Profiles` DO that produced `version`, if known. */
+  epoch?: string;
+};
+
 const nonempty = (value: unknown): value is string => typeof value === "string" && value.length > 0;
+const isValidEpoch = (value: unknown): value is string =>
+  typeof value === "string" && value.length > 0 && value.length <= 64;
+
+function parseCachedProfileRecord(
+  value: unknown,
+  expectedKey?: string,
+): CachedProfileRecord | null {
+  if (!isProfileRecord(value)) return null;
+  if (expectedKey !== undefined && value.key !== expectedKey) return null;
+  const rawEpoch = (value as { epoch?: unknown }).epoch;
+  return {
+    key: value.key,
+    kind: value.kind,
+    version: value.version,
+    displayName: value.displayName,
+    pictureUrl: value.pictureUrl,
+    removed: value.removed,
+    ...(value.kind === "agent" &&
+      value.ownerPrincipal !== undefined && { ownerPrincipal: value.ownerPrincipal }),
+    ...(isValidEpoch(rawEpoch) && { epoch: rawEpoch }),
+  };
+}
+
+function shouldKeepExisting(
+  existing: CachedProfileRecord,
+  candidate: CachedProfileRecord,
+): boolean {
+  if (existing.epoch === candidate.epoch) return existing.version >= candidate.version;
+  if (existing.epoch && !candidate.epoch) return true;
+  if (!existing.epoch && candidate.epoch) return false;
+  // Different non-empty epochs: only an authoritative snapshot (`forceReplace: true`)
+  // replaces a cached record across a store epoch transition.
+  return true;
+}
 
 async function profileRecordKey(readerPrincipal: string, key: string): Promise<string> {
   return `${await profileReaderCachePrefix(readerPrincipal)}${key}`;
 }
 
-/** Load one cached `ProfileRecord`, or `null` if missing/corrupt/unavailable. */
+/** Load one cached `CachedProfileRecord`, or `null` if missing/corrupt/unavailable. */
 export async function readCachedProfileRecord(
   store: Pick<LocalStore, "run">,
   readerPrincipal: string,
   subjectKey: string,
-): Promise<ProfileRecord | null> {
+): Promise<CachedProfileRecord | null> {
   if (!nonempty(readerPrincipal) || !nonempty(subjectKey)) return null;
   try {
     const key = await profileRecordKey(readerPrincipal, subjectKey);
@@ -45,22 +84,22 @@ export async function readCachedProfileRecord(
       request.onsuccess = () => done(request.result);
       request.onerror = () => done(undefined);
     });
-    return isProfileRecord(raw) && raw.key === subjectKey ? raw : null;
+    return parseCachedProfileRecord(raw, subjectKey);
   } catch {
     return null;
   }
 }
 
 /**
- * Batch-load cached `ProfileRecord`s for `subjectKeys` inside one `readonly`
+ * Batch-load cached `CachedProfileRecord`s for `subjectKeys` inside one `readonly`
  * `LocalStore` transaction. Corrupt or unrecognized entries are skipped.
  */
 export async function readCachedProfileRecords(
   store: Pick<LocalStore, "run">,
   readerPrincipal: string,
   subjectKeys: readonly string[],
-): Promise<Map<string, ProfileRecord>> {
-  const result = new Map<string, ProfileRecord>();
+): Promise<Map<string, CachedProfileRecord>> {
+  const result = new Map<string, CachedProfileRecord>();
   if (!nonempty(readerPrincipal) || subjectKeys.length === 0) return result;
   const uniqueKeys = [...new Set(subjectKeys.filter(nonempty))];
   if (uniqueKeys.length === 0) return result;
@@ -83,9 +122,8 @@ export async function readCachedProfileRecords(
     });
     if (!rawByKey) return result;
     for (const [subjectKey, raw] of rawByKey) {
-      if (isProfileRecord(raw) && raw.key === subjectKey) {
-        result.set(subjectKey, raw);
-      }
+      const parsed = parseCachedProfileRecord(raw, subjectKey);
+      if (parsed) result.set(subjectKey, parsed);
     }
   } catch {
     /* Degrade cleanly when IndexedDB is unavailable. */
@@ -95,33 +133,41 @@ export async function readCachedProfileRecords(
 
 /**
  * Atomically merge `incoming` records into `LocalStore` inside one `readwrite`
- * transaction, keeping whichever record has the higher monotonic `version`.
+ * transaction, keeping whichever record has the higher monotonic `version`
+ * within the same store `epoch` (or replacing unconditionally when
+ * `forceReplace: true`).
  *
- * Returns a Map of the winning `ProfileRecord` per incoming key (even if a
+ * Returns a Map of the winning `CachedProfileRecord` per incoming key (even if a
  * newer version was already persisted by another tab). Respects the sign-out /
  * account-switch write-epoch fence so cleared profiles are never resurrected.
  */
 export async function mergeCachedProfileRecords(
   store: Pick<LocalStore, "run">,
   readerPrincipal: string,
-  incoming: readonly ProfileRecord[],
-  options: { forceReplace?: boolean } = {},
-): Promise<Map<string, ProfileRecord>> {
-  const merged = new Map<string, ProfileRecord>();
+  incoming: readonly CachedProfileRecord[],
+  options: { forceReplace?: boolean; epoch?: string } = {},
+): Promise<Map<string, CachedProfileRecord>> {
+  const merged = new Map<string, CachedProfileRecord>();
   if (!nonempty(readerPrincipal) || incoming.length === 0) return merged;
 
-  // Deduplicate incoming batch by highest version per key.
-  const latestIncoming = new Map<string, ProfileRecord>();
+  const explicitEpoch = isValidEpoch(options.epoch) ? options.epoch : undefined;
+  const forceReplace = options.forceReplace === true;
+
+  // Deduplicate incoming batch by highest version per key (within epoch).
+  const latestIncoming = new Map<string, CachedProfileRecord>();
   for (const record of incoming) {
-    if (!isProfileRecord(record)) continue;
-    const prev = latestIncoming.get(record.key);
-    if (!prev || record.version > prev.version) {
-      latestIncoming.set(record.key, record);
+    const parsed = parseCachedProfileRecord(record);
+    if (!parsed) continue;
+    const candidate: CachedProfileRecord = explicitEpoch
+      ? { ...parsed, epoch: explicitEpoch }
+      : parsed;
+    const prev = latestIncoming.get(candidate.key);
+    if (!prev || forceReplace || !shouldKeepExisting(prev, candidate)) {
+      latestIncoming.set(candidate.key, candidate);
     }
   }
   if (latestIncoming.size === 0) return merged;
 
-  const forceReplace = options.forceReplace === true;
   const writeEpoch = captureProfileCacheWriteEpoch();
   try {
     await awaitPendingProfileCacheClear(readerPrincipal);
@@ -130,49 +176,49 @@ export async function mergeCachedProfileRecords(
     if (!isProfileCacheWriteCurrent(readerPrincipal, writeEpoch)) return merged;
 
     const batch = [...latestIncoming.values()];
-    const winners = await store.run<Map<string, ProfileRecord>>("readwrite", (records, done) => {
-      const out = new Map<string, ProfileRecord>();
-      if (!isProfileCacheWriteCurrent(readerPrincipal, writeEpoch)) {
-        done(out);
-        return;
-      }
-      let remaining = batch.length;
-      const finishOne = () => {
-        if (--remaining === 0) done(out);
-      };
-      for (const candidate of batch) {
-        const storageKey = `${prefix}${candidate.key}`;
-        const getReq = records.get(storageKey);
-        getReq.onsuccess = () => {
-          if (!isProfileCacheWriteCurrent(readerPrincipal, writeEpoch)) {
-            finishOne();
-            return;
-          }
-          const existing =
-            isProfileRecord(getReq.result) && getReq.result.key === candidate.key
-              ? getReq.result
-              : null;
-          if (!forceReplace && existing && existing.version >= candidate.version) {
-            out.set(candidate.key, existing);
-            finishOne();
-            return;
-          }
-          const putReq = records.put(candidate, storageKey);
-          putReq.onsuccess = () => {
+    const winners = await store.run<Map<string, CachedProfileRecord>>(
+      "readwrite",
+      (records, done) => {
+        const out = new Map<string, CachedProfileRecord>();
+        if (!isProfileCacheWriteCurrent(readerPrincipal, writeEpoch)) {
+          done(out);
+          return;
+        }
+        let remaining = batch.length;
+        const finishOne = () => {
+          if (--remaining === 0) done(out);
+        };
+        for (const candidate of batch) {
+          const storageKey = `${prefix}${candidate.key}`;
+          const getReq = records.get(storageKey);
+          getReq.onsuccess = () => {
+            if (!isProfileCacheWriteCurrent(readerPrincipal, writeEpoch)) {
+              finishOne();
+              return;
+            }
+            const existing = parseCachedProfileRecord(getReq.result, candidate.key);
+            if (!forceReplace && existing && shouldKeepExisting(existing, candidate)) {
+              out.set(candidate.key, existing);
+              finishOne();
+              return;
+            }
+            const putReq = records.put(candidate, storageKey);
+            putReq.onsuccess = () => {
+              out.set(candidate.key, candidate);
+              finishOne();
+            };
+            putReq.onerror = () => {
+              out.set(candidate.key, candidate);
+              finishOne();
+            };
+          };
+          getReq.onerror = () => {
             out.set(candidate.key, candidate);
             finishOne();
           };
-          putReq.onerror = () => {
-            out.set(candidate.key, candidate);
-            finishOne();
-          };
-        };
-        getReq.onerror = () => {
-          out.set(candidate.key, candidate);
-          finishOne();
-        };
-      }
-    });
+        }
+      },
+    );
     if (winners) return winners;
   } catch {
     /* Degrade cleanly when IndexedDB is unavailable. */

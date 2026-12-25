@@ -15,23 +15,37 @@ export function profileShardBackoffMs(attempt: number): number {
   return PROFILE_SHARD_BACKOFF_MS[index];
 }
 
+export type ProfileShardFatalReason = "auth" | "protocol";
+
 export type ProfileShardState =
   | Readonly<{ status: "stopped" }>
-  | Readonly<{ status: "fatal" }>
+  | Readonly<{ status: "fatal"; reason: ProfileShardFatalReason }>
   | Readonly<{ status: "connecting"; attempt: number; senderId: string }>
-  | Readonly<{ status: "connected"; senderId: string }>
+  | Readonly<{ status: "connected"; senderId: string; attempt: number }>
   | Readonly<{ status: "reconnecting"; attempt: number; delayMs: number }>;
 
 export type ProfileShardEvent =
   | Readonly<{ type: "start"; senderId: string }>
   | Readonly<{ type: "open" }>
-  | Readonly<{ type: "close"; fatal?: boolean }>
+  | Readonly<{ type: "synced" }>
+  | Readonly<{ type: "close"; fatal?: boolean; fatalReason?: ProfileShardFatalReason }>
   | Readonly<{ type: "online"; senderId: string }>
   | Readonly<{ type: "retry"; senderId: string }>
   | Readonly<{ type: "stop" }>;
 
 export const PROFILE_SHARD_STOPPED: ProfileShardState = Object.freeze({ status: "stopped" });
-export const PROFILE_SHARD_FATAL: ProfileShardState = Object.freeze({ status: "fatal" });
+export const PROFILE_SHARD_FATAL: ProfileShardState = Object.freeze({
+  status: "fatal",
+  reason: "auth",
+});
+export const PROFILE_SHARD_PROTOCOL_FATAL: ProfileShardState = Object.freeze({
+  status: "fatal",
+  reason: "protocol",
+});
+
+function fatalShardState(reason?: ProfileShardFatalReason): ProfileShardState {
+  return reason === "protocol" ? PROFILE_SHARD_PROTOCOL_FATAL : PROFILE_SHARD_FATAL;
+}
 
 export function profileShardStep(
   state: ProfileShardState,
@@ -60,10 +74,11 @@ export function profileShardStep(
         return Object.freeze({
           status: "connected",
           senderId: state.senderId,
+          attempt: state.attempt,
         });
       }
       if (event.type === "close") {
-        if (event.fatal) return PROFILE_SHARD_FATAL;
+        if (event.fatal) return fatalShardState(event.fatalReason);
         const attempt = state.attempt + 1;
         return Object.freeze({
           status: "reconnecting",
@@ -74,9 +89,18 @@ export function profileShardStep(
       return state;
     }
     case "connected": {
+      if (event.type === "synced") {
+        return state.attempt === 0
+          ? state
+          : Object.freeze({
+              status: "connected",
+              senderId: state.senderId,
+              attempt: 0,
+            });
+      }
       if (event.type === "close") {
-        if (event.fatal) return PROFILE_SHARD_FATAL;
-        const attempt = 1;
+        if (event.fatal) return fatalShardState(event.fatalReason);
+        const attempt = state.attempt + 1;
         return Object.freeze({
           status: "reconnecting",
           attempt,
