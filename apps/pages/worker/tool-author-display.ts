@@ -1,5 +1,6 @@
-import { normalizeReadAgentId } from "../model/agent-id.ts";
+import { normalizeReadAgentId, type AgentId } from "../model/agent-id.ts";
 import { isMap } from "../model/view-record.ts";
+import { logFailure } from "./auth.ts";
 import { resolveProfileDisplays, type ProfilesEnv } from "./profile-display.ts";
 
 /** Only call after the Page host has admitted the read. */
@@ -77,16 +78,16 @@ export async function attachToolAuthorProfiles(
 
   if (!authors.length) return result;
   const principals: string[] = [];
-  const agentIds: import("../model/agent-id.ts").AgentId[] = [];
+  const actors: Array<{ principal: string; actorId: AgentId }> = [];
   for (const entry of authors) {
     if (typeof entry.principal !== "string" || !entry.principal) continue;
     principals.push(entry.principal);
     const actorId = isMap(entry.actor) ? normalizeReadAgentId(entry.actor.id) : null;
-    if (actorId) agentIds.push(actorId);
+    if (actorId) actors.push({ principal: entry.principal, actorId });
   }
-  const profiles = await resolveProfileDisplays(env, { principals, agentIds }).catch(() => ({
-    users: {},
-    agents: {},
-  }));
+  const profiles = await resolveProfileDisplays(env, { principals, actors }).catch((error) => {
+    logFailure(error, "tool");
+    return { users: {}, agents: {} };
+  });
   return { ...result, profiles };
 }

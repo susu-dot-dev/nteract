@@ -91,17 +91,24 @@ function parseProfileResponse(
   const { kind, id } = requested;
   if (value.id !== id) throw new AuthsuProtocolError();
   if (kind === "org") {
-    if (value.kind !== "standard" || value.status !== "active") throw new AuthsuProtocolError();
+    if (
+      (value.kind !== "standard" && value.kind !== "sandbox") ||
+      (value.status !== "active" && value.status !== "expired")
+    ) {
+      throw new AuthsuProtocolError();
+    }
   } else if (value.status !== "active" && value.status !== "revoked") {
     throw new AuthsuProtocolError();
   }
   const name = value.name;
-  if (name !== undefined && typeof name !== "string") throw new AuthsuProtocolError();
+  if (name !== undefined && name !== null && typeof name !== "string") {
+    throw new AuthsuProtocolError();
+  }
   const trimmedName = typeof name === "string" ? name.trim() : "";
   const displayName = trimmedName.length > 0 ? trimmedName : null;
 
   let pictureUrl: string | null = null;
-  if (value.picture !== undefined) {
+  if (value.picture !== undefined && value.picture !== null) {
     const checked = issuerProfilePicture(issuer, value.picture);
     if (!checked) throw new AuthsuProtocolError();
     pictureUrl = checked;
@@ -111,7 +118,7 @@ function parseProfileResponse(
     id,
     displayName,
     pictureUrl,
-    removed: value.status === "revoked",
+    removed: kind === "org" ? value.status === "expired" : value.status === "revoked",
   };
   if (kind === "agent") {
     if (typeof value.userId !== "string" || !UUID.test(value.userId)) {

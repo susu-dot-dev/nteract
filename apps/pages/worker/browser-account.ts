@@ -229,9 +229,10 @@ export async function browserAccountMenu(
   if (names.length) menu.organizations = names;
   else {
     const session = await rememberedServerAppSession(env, request);
-    if (!session || session.principal !== identity.principal) return {};
-    const email = await readServerAccountEmail(env as unknown as AppSessionEnvironment, session);
-    if (email) menu.email = email;
+    if (session && session.principal === identity.principal) {
+      const email = await readServerAccountEmail(env as unknown as AppSessionEnvironment, session);
+      if (email) menu.email = email;
+    }
   }
   return Object.keys(menu).length ? { accountMenu: menu } : {};
 }

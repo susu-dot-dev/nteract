@@ -80,12 +80,39 @@ test("profile failure leaves compatibility authors unchanged and returns no prof
     writers: [{ principal: "person", displayName: "Snapshot" }, { recorded: false }],
     comments: [{ messages: [{ author: { principal: "person", displayName: "Snapshot" } }] }],
   };
+  const logs = [];
+  t.mock.method(console, "error", (...args) => logs.push(args));
   const projected = await attachToolAuthorProfiles(original, "read_page_changes", profiles.env);
   assert.equal(projected.writers[0].displayName, "Snapshot");
   assert.deepEqual(projected.writers[1], { recorded: false });
   assert.equal(projected.comments[0].messages[0].author.displayName, "Snapshot");
   assert.deepEqual(projected.profiles, { users: {}, agents: {} });
   assert.equal(original.writers[0].displayName, "Snapshot");
+  assert.ok(logs.length > 0, "profile read failure must be logged");
+});
+
+test("attachToolAuthorProfiles excludes agent profiles whose ownerPrincipal does not match the author principal", async (t) => {
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
+  const agentId = formatAgentId(IDENTITY_PROVIDER.AUTHSU, "owned-bot");
+  await seedVerifiedAgentProfile(profiles, {
+    agentId,
+    ownerPrincipal: "alice",
+    displayName: "Alice Bot",
+  });
+  const body = {
+    comments: [
+      {
+        messages: [
+          {
+            author: { principal: "bob", displayName: "", actor: { id: agentId } },
+          },
+        ],
+      },
+    ],
+  };
+  const projected = await attachToolAuthorProfiles(body, "list_page_comments", profiles.env);
+  assert.deepEqual(projected.profiles.agents, {});
+  assert.deepEqual(projected.profiles.agentPairs, {});
 });
 
 test("presence returns person and agent profiles separately from identity fields", async (t) => {

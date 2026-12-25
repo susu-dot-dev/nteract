@@ -3,13 +3,14 @@
  * with co-located SQLite current-value tables and hibernating WebSocket sync.
  *
  * State ownership (every stored fact has one normative home):
- * - Normative Automerge history (`plain/*` KV keys via `PlainByteStore` +
- *   `SyncHost` `DocStore`): one small `ProfileDoc` per subject (user, verified
- *   agent, or organization), keyed by its deterministic 32-hex-char tree ID.
+ * - Normative Automerge history (`profiles_bytes` SQLite table via
+ *   `ProfilesSqlByteStore` + `SyncHost` `DocStore`): one small `ProfileDoc` per
+ *   subject (user, verified agent, or organization), keyed by its deterministic
+ *   32-hex-char tree ID.
  * - Co-located SQLite projection (`users_current`, `agents_current`,
- *   `organizations_current`, versioned in `profiles_schema`): kept in lockstep
- *   with every Automerge commit for fast batched server-side reads without
- *   loading Automerge WASM handles.
+ *   `organizations_current`, versioned in `profiles_schema`): updated atomically
+ *   inside the same `transactionSync` as each Automerge manifest commit for fast
+ *   batched server-side reads without loading Automerge WASM handles.
  * - Active socket subscription & grant records (`profiles/socket/<senderId>`):
  *   normative in this DO while the WebSocket is open; deleted on close and
  *   orphan-swept on cold wake.
@@ -17,6 +18,7 @@
 import * as A from "@automerge/automerge";
 import type {
   DurableObjectState,
+  DurableObjectStorage,
   ResponseInit as WorkerResponseInit,
   SqlStorageValue,
   WebSocket as WorkerSocket,
@@ -44,7 +46,12 @@ import {
   type VerifiedAgentProfile,
 } from "../model/profile-doc.ts";
 import { cbor } from "../shared/cbor.ts";
-import { concat } from "../sync/doc-store.ts";
+import {
+  concat,
+  type ByteStore,
+  type ByteStoreEntry,
+  type ObjectDescriptor,
+} from "../sync/doc-store.ts";
 import {
   Refusal,
   SyncHost,
@@ -71,7 +78,6 @@ import {
 import { ATTACHMENT_MAX_BYTES, OIDC_REAUTH_MS } from "./hibernation.ts";
 import type { HostEnv } from "./host-env.ts";
 import { migrateObjectSchema, type ObjectSchemaMigration } from "./object-sql-schema.ts";
-import { PlainByteStore } from "./plain-sync.ts";
 import { DEFAULT_PROFILE_SHARD, verifyProfileGrant } from "./profile-grants.ts";
 import {
   PROFILES_GRANTS_PATH,
@@ -90,7 +96,6 @@ import {
 import { socketPair } from "./socket-upgrade.ts";
 import { withPagesSecrets } from "./sts-secrets.ts";
 
-type PagesDurableObjectStorage = import("../types/pages.d.ts").PagesDurableObjectStorage;
 type PagesSessionCheck = import("../types/pages.d.ts").PagesSessionCheck;
 
 export const PROFILES_SCHEMA_TABLE = "profiles_schema";
@@ -126,6 +131,16 @@ export const PROFILES_SCHEMA_MIGRATIONS: readonly ObjectSchemaMigration[] = Obje
       )`,
     ]),
   }),
+  Object.freeze({
+    version: 2,
+    name: "profiles_bytes",
+    statements: Object.freeze([
+      `CREATE TABLE IF NOT EXISTS profiles_bytes (
+        key TEXT PRIMARY KEY NOT NULL,
+        value BLOB NOT NULL
+      )`,
+    ]),
+  }),
 ]);
 
 export const PROFILE_SOCKET_PREFIX = "profiles/socket/";
@@ -135,12 +150,180 @@ const MAX_STORED_LIST = 2_048;
 const MAX_GRANT_TOKENS_PER_REQUEST = 32;
 const DELETE_BATCH_KEYS = 128;
 const DOC_ID_PATTERN = /^(?:[0-9a-f]{32}|[0-9a-f]{64})$/;
+const MANIFEST_KEY_PATTERN = /^sync\/([0-9a-f]{32}|[0-9a-f]{64})\/m2?$/;
 const SENDER_ID_PATTERN = /^[A-Za-z0-9._-]{4,80}$/;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 
 const textEncoder = new TextEncoder();
 
 export const profileSocketKey = (senderId: string): string => `${PROFILE_SOCKET_PREFIX}${senderId}`;
+
+function toSqlBlob(bytes: Uint8Array): ArrayBuffer {
+  if (
+    bytes.buffer instanceof ArrayBuffer &&
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength
+  ) {
+    return bytes.buffer;
+  }
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy.buffer;
+}
+
+function fromSqlBlob(value: unknown): Uint8Array | undefined {
+  if (value instanceof Uint8Array) return new Uint8Array(value);
+  if (value instanceof ArrayBuffer) return new Uint8Array(value.slice(0));
+  return undefined;
+}
+
+function prefixUpperBound(prefix: string): string | null {
+  for (let i = prefix.length - 1; i >= 0; i--) {
+    const code = prefix.charCodeAt(i);
+    if (code < 0xffff) {
+      return prefix.slice(0, i) + String.fromCharCode(code + 1);
+    }
+  }
+  return null;
+}
+
+type StoredManifestRaw = {
+  version?: number;
+  seq: number;
+  snapshot?: ObjectDescriptor | null;
+  chunks?: ObjectDescriptor[];
+};
+
+/**
+ * SQLite-backed `ByteStore` for `Profiles` DO. Storing Automerge document bytes
+ * in `profiles_bytes` allows each manifest commit and its derived `*_current`
+ * row upsert to execute inside one `transactionSync`, eliminating split-brain
+ * between normative Automerge history and SQLite read tables.
+ */
+class ProfilesSqlByteStore implements ByteStore {
+  #storage: DurableObjectStorage;
+  #stagedCommits: Map<string, () => void> = new Map();
+
+  constructor(storage: DurableObjectStorage) {
+    this.#storage = storage;
+  }
+
+  stageCommit(docId: string, onCommit: () => void): void {
+    this.#stagedCommits.set(docId, onCommit);
+  }
+
+  clearStagedCommit(docId: string): void {
+    this.#stagedCommits.delete(docId);
+  }
+
+  #loadSync(key: string): Uint8Array | undefined {
+    const rows = this.#storage.sql
+      .exec<{ value: SqlStorageValue }>("SELECT value FROM profiles_bytes WHERE key = ?", key)
+      .toArray();
+    return fromSqlBlob(rows[0]?.value);
+  }
+
+  #readObjectSync(docId: string, object: ObjectDescriptor): Uint8Array {
+    const parts: Uint8Array[] = [];
+    for (let part = 0; part < object.parts; part++) {
+      const bytes = this.#loadSync(`sync/${docId}/o/${object.seq}/${part}`);
+      if (!bytes) throw new Error(`Missing stored object ${docId}/${object.seq}`);
+      parts.push(bytes);
+    }
+    return concat(parts);
+  }
+
+  /**
+   * Synchronously reconstruct the current `ProfileSnapshot` from committed
+   * `profiles_bytes` rows (safe to call inside an active `transactionSync`).
+   */
+  readProfileSnapshotSync(docId: string): ProfileSnapshot | null {
+    const manifestBytes = this.#loadSync(`sync/${docId}/m2`) ?? this.#loadSync(`sync/${docId}/m`);
+    if (!manifestBytes) return null;
+    const manifest = cbor.decode(manifestBytes) as StoredManifestRaw;
+    const parts: Uint8Array[] = [];
+    if (manifest.snapshot) {
+      parts.push(this.#readObjectSync(docId, manifest.snapshot));
+    }
+    if (manifest.version === 2) {
+      const start = (manifest.snapshot?.seq ?? 0) + 1;
+      for (let seq = start; seq <= manifest.seq; seq++) {
+        const chunkBytes = this.#loadSync(`sync/${docId}/c/${seq}`);
+        if (!chunkBytes) throw new Error(`Missing stored chunk descriptor ${docId}/${seq}`);
+        const chunk = cbor.decode(chunkBytes) as ObjectDescriptor;
+        if (chunk.seq !== seq) throw new Error(`Invalid stored chunk descriptor ${docId}/${seq}`);
+        parts.push(this.#readObjectSync(docId, chunk));
+      }
+    } else if (Array.isArray(manifest.chunks)) {
+      for (const chunk of manifest.chunks) {
+        parts.push(this.#readObjectSync(docId, chunk));
+      }
+    }
+    const loaded = A.load(concat(parts));
+    try {
+      return readProfileDoc(loaded);
+    } finally {
+      safeFree(loaded);
+    }
+  }
+
+  load(key: string): Promise<Uint8Array | undefined> {
+    return Promise.resolve(this.#loadSync(key));
+  }
+
+  saveMany(entries: ReadonlyArray<ByteStoreEntry>): Promise<void> {
+    if (entries.length === 0) return Promise.resolve();
+    this.#storage.transactionSync(() => {
+      for (const [key, value] of entries) {
+        this.#storage.sql.exec(
+          `INSERT INTO profiles_bytes (key, value)
+           VALUES (?, ?)
+           ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+          key,
+          toSqlBlob(value),
+        );
+      }
+      for (const [key] of entries) {
+        const match = MANIFEST_KEY_PATTERN.exec(key);
+        if (!match) continue;
+        const onCommit = this.#stagedCommits.get(match[1]!);
+        if (onCommit) onCommit();
+      }
+    });
+    return Promise.resolve();
+  }
+
+  remove(key: string): Promise<void> {
+    this.#storage.sql.exec("DELETE FROM profiles_bytes WHERE key = ?", key);
+    return Promise.resolve();
+  }
+
+  list(prefix: string): Promise<string[]> {
+    if (prefix.length === 0) {
+      const rows = this.#storage.sql
+        .exec<{ key: string }>("SELECT key FROM profiles_bytes ORDER BY key")
+        .toArray();
+      return Promise.resolve(rows.map((row) => row.key));
+    }
+    const upper = prefixUpperBound(prefix);
+    const rows =
+      upper !== null
+        ? this.#storage.sql
+            .exec<{ key: string }>(
+              "SELECT key FROM profiles_bytes WHERE key >= ? AND key < ? ORDER BY key",
+              prefix,
+              upper,
+            )
+            .toArray()
+        : this.#storage.sql
+            .exec<{ key: string }>(
+              "SELECT key FROM profiles_bytes WHERE key >= ? ORDER BY key",
+              prefix,
+            )
+            .toArray();
+    return Promise.resolve(rows.map((row) => row.key));
+  }
+}
 
 function safeFree(doc: A.Doc<unknown> | null): void {
   if (!doc) return;
@@ -400,6 +583,39 @@ function parseAuthsuSubject(body: unknown): AuthsuSyncSubject {
   return { kind, id };
 }
 
+const MAX_PICTURE_URL_LENGTH = 2048;
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/u;
+const BUILTIN_PICTURE_TOKEN = /^(?:sprite|monogram):[a-zA-Z0-9:_-]{1,256}$/u;
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+
+function validatePictureUrl(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string") {
+    throw new HttpError(400, "pictureUrl must be a string or null", "invalid_arguments");
+  }
+  if (value.length === 0) return null;
+  if (value.length > MAX_PICTURE_URL_LENGTH || CONTROL_CHARS.test(value)) {
+    throw new HttpError(400, "Invalid pictureUrl", "invalid_arguments");
+  }
+  if (BUILTIN_PICTURE_TOKEN.test(value)) return value;
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new HttpError(400, "Invalid pictureUrl", "invalid_arguments");
+  }
+  if (parsed.username || parsed.password) {
+    throw new HttpError(400, "Invalid pictureUrl", "invalid_arguments");
+  }
+  const safeProtocol =
+    parsed.protocol === "https:" ||
+    (parsed.protocol === "http:" && LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase()));
+  if (!safeProtocol) {
+    throw new HttpError(400, "Invalid pictureUrl", "invalid_arguments");
+  }
+  return value;
+}
+
 function normalizeInitDisplayFields(entry: Record<string, unknown>): {
   displayName: string | null;
   pictureUrl: string | null;
@@ -412,20 +628,12 @@ function normalizeInitDisplayFields(entry: Record<string, unknown>): {
   ) {
     throw new HttpError(400, "displayName must be a string or null", "invalid_arguments");
   }
-  if (
-    entry.pictureUrl !== undefined &&
-    entry.pictureUrl !== null &&
-    typeof entry.pictureUrl !== "string"
-  ) {
-    throw new HttpError(400, "pictureUrl must be a string or null", "invalid_arguments");
-  }
   if (entry.removed !== undefined && typeof entry.removed !== "boolean") {
     throw new HttpError(400, "removed must be a boolean", "invalid_arguments");
   }
   const trimmedName = typeof entry.displayName === "string" ? entry.displayName.trim() : "";
   const displayName = trimmedName.length > 0 ? trimmedName : null;
-  const pictureUrl =
-    typeof entry.pictureUrl === "string" && entry.pictureUrl.length > 0 ? entry.pictureUrl : null;
+  const pictureUrl = validatePictureUrl(entry.pictureUrl);
   return {
     displayName,
     pictureUrl,
@@ -546,7 +754,7 @@ export class Profiles {
   readonly host: SyncHost;
   readonly ready: Promise<void>;
 
-  #bytes: PlainByteStore;
+  #bytes: ProfilesSqlByteStore;
   #fetcher: typeof fetch;
   #now: () => number;
   #hostActorPrefix: string | undefined;
@@ -572,7 +780,7 @@ export class Profiles {
         : DEFAULT_PROFILE_SHARD;
     this.#fetcher = options.fetcher ?? ((input, init) => fetch(input, init));
     this.#now = options.now ?? (() => Date.now());
-    this.#bytes = new PlainByteStore(ctx.storage as unknown as PagesDurableObjectStorage);
+    this.#bytes = new ProfilesSqlByteStore(ctx.storage);
 
     this.host = new SyncHost({
       bytes: this.#bytes,
@@ -1081,20 +1289,6 @@ export class Profiles {
     return run;
   }
 
-  async #readStoredAutomergeSnapshot(docId: string): Promise<ProfileSnapshot | null> {
-    const stored = await this.host.store.read(docId);
-    if (!stored) return null;
-    const parts = [stored.snapshot, ...stored.chunks].filter(
-      (part): part is Uint8Array => part !== null,
-    );
-    const loaded = A.load(concat(parts));
-    try {
-      return readProfileDoc(loaded);
-    } finally {
-      safeFree(loaded);
-    }
-  }
-
   async #writeAutomergeDoc(
     docId: string,
     uuid: string,
@@ -1128,20 +1322,14 @@ export class Profiles {
     }
   }
 
-  async #readOrRecoverCurrentRow(
-    key: ProfileSubjectKey,
-    docId: string,
-  ): Promise<ProfileSnapshot | null> {
+  #readOrRecoverCurrentRow(key: ProfileSubjectKey, docId: string): ProfileSnapshot | null {
     const existing = this.#readCurrentRow(key);
     if (existing !== null) return existing;
-    // Self-heal SQLite from normative Automerge history if a prior commit
-    // persisted to DocStore before updating SQLite, without overwriting it.
-    if (await this.host.store.open(docId)) {
-      const storedSnapshot = await this.#readStoredAutomergeSnapshot(docId);
-      if (storedSnapshot) {
-        this.#upsertCurrentRow(key, docId, storedSnapshot);
-        return storedSnapshot;
-      }
+    // Rebuild a missing SQLite projection row from normative `profiles_bytes`.
+    const storedSnapshot = this.#bytes.readProfileSnapshotSync(docId);
+    if (storedSnapshot) {
+      this.#upsertCurrentRow(key, docId, storedSnapshot);
+      return storedSnapshot;
     }
     return null;
   }
@@ -1152,10 +1340,20 @@ export class Profiles {
     key: ProfileSubjectKey,
     resolved: ProfileSnapshot,
   ): Promise<void> {
+    // Project from the exact Automerge bytes committed inside `saveMany`'s
+    // `transactionSync` so `profiles_bytes` and `*_current` succeed or roll
+    // back together (including across `SyncHost` pending retries).
+    this.#bytes.stageCommit(docId, () => {
+      const committed = this.#bytes.readProfileSnapshotSync(docId);
+      if (!committed) {
+        throw new Error(`Committed profile document ${docId} is unreadable`);
+      }
+      this.#upsertCurrentRow(key, docId, committed);
+    });
     try {
       await this.#writeAutomergeDoc(docId, uuid, key.kind, resolved);
-      this.#upsertCurrentRow(key, docId, resolved);
     } finally {
+      this.#bytes.clearStagedCommit(docId);
       await this.host.unload(docId).catch(() => {});
     }
   }
@@ -1175,7 +1373,7 @@ export class Profiles {
     const isAgent = key.kind === "agent";
     const resolved = await this.#enqueueDocCommit(docId, async () => {
       await this.#ensureRehydrated();
-      const existing = await this.#readOrRecoverCurrentRow(key, docId);
+      const existing = this.#readOrRecoverCurrentRow(key, docId);
       const displayName =
         patch.displayName !== undefined
           ? typeof patch.displayName === "string" && patch.displayName.trim().length > 0
@@ -1184,9 +1382,7 @@ export class Profiles {
           : (existing?.displayName ?? null);
       const pictureUrl =
         patch.pictureUrl !== undefined
-          ? typeof patch.pictureUrl === "string" && patch.pictureUrl.length > 0
-            ? patch.pictureUrl
-            : null
+          ? validatePictureUrl(patch.pictureUrl)
           : (existing?.pictureUrl ?? null);
       const incoming: ProfileSnapshot = {
         displayName,
@@ -1251,7 +1447,7 @@ export class Profiles {
       resolvedEntries.map(async ({ key, snapshot, uuid, docId }) => {
         const inserted = await this.#enqueueDocCommit(docId, async () => {
           await this.#ensureRehydrated();
-          if ((await this.#readOrRecoverCurrentRow(key, docId)) !== null) return false;
+          if (this.#readOrRecoverCurrentRow(key, docId) !== null) return false;
           const resolved = resolveProfileUpdate(null, snapshot, key.kind === "agent");
           await this.#commitResolvedProfile(docId, uuid, key, resolved);
           return true;
@@ -1299,7 +1495,7 @@ export class Profiles {
             : null,
       }),
     };
-    const previous = await this.#readOrRecoverCurrentRow(key, docId);
+    const previous = this.#readOrRecoverCurrentRow(key, docId);
     if (!profileDisplayChanged(previous, incoming, isAgent)) return false;
     const resolved = resolveProfileUpdate(previous, incoming, isAgent);
     await this.#commitResolvedProfile(docId, uuid, key, resolved);

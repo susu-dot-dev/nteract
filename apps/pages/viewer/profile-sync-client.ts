@@ -12,14 +12,21 @@
 //   bytes into device-local `LocalStore` via `profile-local-cache.ts`.
 import * as A from "@automerge/automerge";
 import { BehaviorSubject, Subject, Subscription, fromEvent, timer } from "rxjs";
+import { isIdentityProviderId } from "../identity-provider-id.ts";
 import { normalizeReadAgentId, type AgentId } from "../model/agent-id.ts";
 import {
   agentProfileTreeId,
+  orgProfileTreeId,
   readProfileDoc,
   userProfileTreeId,
   type ProfileDoc,
   type ProfileSnapshot,
 } from "../model/profile-doc.ts";
+import {
+  agentPictureKey,
+  agentProfileSlug,
+  normalizeAgentAvatarPath,
+} from "../shared/agent-avatars.ts";
 import { SyncClient, type ClientDoc, type ClientHandle } from "../sync/client.ts";
 import { DocStore, MemoryByteStore } from "../sync/doc-store.ts";
 import {
@@ -40,18 +47,28 @@ import {
   PROFILE_SHARD_STOPPED,
   profileGrantRenewDelayMs,
   profileGrantStep,
+  profileShardBackoffMs,
   profileShardStep,
   type ProfileGrantState,
   type ProfileShardState,
 } from "./profile-sync-machines.ts";
 import { isUnansweredFailure, request, type RequestError } from "./request.ts";
-import { isResponseObject, type SubjectProfile, type SubjectProfiles } from "./response-values.ts";
+import {
+  isResponseObject,
+  type OrganizationProfileRef,
+  type SubjectProfile,
+  type SubjectProfiles,
+} from "./response-values.ts";
 
 export const DEFAULT_PROFILE_SHARD = "default";
 export const PROFILE_GRANT_BATCH = 50;
+export const PROFILE_NOT_ADMITTED_RETRY_MS: readonly number[] = Object.freeze([
+  5_000, 15_000, 30_000,
+]);
 const PROFILE_GRANTS_MAX_TOKENS = 32;
 const FATAL_CLOSE_CODES = new Set([4400, 4401, 4403]);
 const REVOKING_HTTP_STATUSES = new Set([401, 403, 404, 409]);
+const SOCKET_NOT_FOUND_CLOSE_CODE = 4000;
 
 export type ProfileSyncSocket = WireSocket & {
   addEventListener(type: "open", listener: (event: unknown) => void): void;
@@ -65,18 +82,28 @@ export type ProfileTargetActor = {
   actorId: string;
 };
 
+export type ProfileTargetRegisteredAgent = {
+  principal: string;
+  agent: string;
+};
+
 export type ProfileTargets = {
   principals: readonly string[];
   actors: readonly ProfileTargetActor[];
+  agents?: readonly ProfileTargetRegisteredAgent[];
 };
 
 export type ProfileSyncClientOptions = {
   pageId: string;
   readerPrincipal: string;
+  includeSelf?: boolean;
+  organizations?: readonly OrganizationProfileRef[];
   fetch?: typeof globalThis.fetch;
   createSocket?: ProfileSocketFactory;
   store?: Pick<LocalStore, "run"> | null;
   now?: () => number;
+  retryBackoffMs?: (attempt: number) => number;
+  notAdmittedRetryDelaysMs?: readonly number[];
 };
 
 export const EMPTY_SUBJECT_PROFILES: SubjectProfiles = Object.freeze({
@@ -235,11 +262,26 @@ function sameProfileRecord(
   return true;
 }
 
+function sameStringRecord(
+  a: Record<string, string> | undefined,
+  b: Record<string, string> | undefined,
+): boolean {
+  const keysA = a ? Object.keys(a) : [];
+  const keysB = b ? Object.keys(b) : [];
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (a?.[key] !== b?.[key]) return false;
+  }
+  return true;
+}
+
 function sameSubjectProfiles(a: SubjectProfiles, b: SubjectProfiles): boolean {
   return (
     sameProfileRecord(a.users, b.users) &&
     sameProfileRecord(a.agentPairs, b.agentPairs) &&
-    sameProfileRecord(a.agents, b.agents)
+    sameProfileRecord(a.agents, b.agents) &&
+    sameStringRecord(a.agentAvatars, b.agentAvatars) &&
+    sameProfileRecord(a.organizations, b.organizations)
   );
 }
 
@@ -262,6 +304,8 @@ type ShardConnectionOptions = {
   createSocket: ProfileSocketFactory;
   store: Pick<LocalStore, "run"> | null;
   now: () => number;
+  retryBackoffMs: (attempt: number) => number;
+  onFatalAuth: () => void;
 };
 
 /**
@@ -279,6 +323,8 @@ class ShardConnection {
   #createSocket: ProfileSocketFactory;
   #store: Pick<LocalStore, "run"> | null;
   #now: () => number;
+  #retryBackoffMs: (attempt: number) => number;
+  #onFatalAuth: () => void;
 
   #syncClient: SyncClient;
   #state: ProfileShardState = PROFILE_SHARD_STOPPED;
@@ -289,9 +335,13 @@ class ShardConnection {
   #closed = false;
 
   #grants = new Map<string, ActiveGrant>();
+  #autoDocs = new Set<string>();
   #postedTokens = new Set<string>();
+  #authorizedDocsInGeneration = new Set<string>();
   #grantFlushInFlight = false;
   #grantFlushAgain = false;
+  #grantFlushRetryAttempt = 0;
+  #grantFlushRetrySub: Subscription | null = null;
 
   #docRefCounts = new Map<string, number>();
   #docSnapshots = new Map<string, ProfileSnapshot>();
@@ -310,6 +360,8 @@ class ShardConnection {
     this.#createSocket = options.createSocket;
     this.#store = options.store;
     this.#now = options.now;
+    this.#retryBackoffMs = options.retryBackoffMs;
+    this.#onFatalAuth = options.onFatalAuth;
     this.#syncClient = new SyncClient({
       store: new DocStore(new MemoryByteStore()),
       peerId: `profile-sync-${crypto.randomUUID()}`,
@@ -359,6 +411,40 @@ class ShardConnection {
     }
   }
 
+  #hasSubscriptions(): boolean {
+    return this.#grants.size > 0 || this.#autoDocs.size > 0;
+  }
+
+  /**
+   * Subscribe to doc IDs that `Profiles` DO auto-authorizes on WebSocket
+   * connect (the signed-in reader's own profile and their organizations).
+   */
+  setAutoDocs(docIds: readonly string[]): void {
+    if (this.#closed) return;
+    const next = new Set(docIds);
+    for (const docId of this.#autoDocs) {
+      if (!next.has(docId)) this.#releaseDocRef(docId);
+    }
+    for (const docId of next) {
+      if (!this.#autoDocs.has(docId)) this.#addDocRef(docId);
+    }
+    this.#autoDocs = next;
+    if (!this.#hasSubscriptions()) {
+      this.#disconnectSocket();
+      return;
+    }
+    if (this.#state.status === "stopped") {
+      this.#startConnecting();
+      return;
+    }
+    if (this.#state.status === "connected" && this.#transportAttached) {
+      for (const docId of this.#autoDocs) {
+        this.#authorizedDocsInGeneration.add(docId);
+        void this.#openDoc(docId, this.#connectGeneration);
+      }
+    }
+  }
+
   /** Remove one exact grant key and close any doc handles whose refcount hits 0. */
   revokeGrantKey(exactKey: string): void {
     const grant = this.#grants.get(exactKey);
@@ -368,7 +454,7 @@ class ShardConnection {
     for (const docId of grant.docs) {
       this.#releaseDocRef(docId);
     }
-    if (this.#grants.size === 0) {
+    if (!this.#hasSubscriptions()) {
       this.#disconnectSocket();
     }
   }
@@ -382,7 +468,7 @@ class ShardConnection {
 
   /** Trigger immediate reconnect or pending-grant flush when back online. */
   onOnline(): void {
-    if (this.#closed || this.#grants.size === 0) return;
+    if (this.#closed || !this.#hasSubscriptions()) return;
     if (this.#state.status === "reconnecting") {
       this.#reconnectSub?.unsubscribe();
       this.#reconnectSub = null;
@@ -395,7 +481,12 @@ class ShardConnection {
       return;
     }
     if (this.#state.status === "connected" && this.#transportAttached) {
-      void this.#flushGrants(this.#connectGeneration, this.#state.senderId);
+      this.#grantFlushRetrySub?.unsubscribe();
+      this.#grantFlushRetrySub = null;
+      this.#grantFlushRetryAttempt = 0;
+      if (this.#grants.size > 0) {
+        void this.#flushGrants(this.#connectGeneration, this.#state.senderId);
+      }
     }
   }
 
@@ -411,6 +502,7 @@ class ShardConnection {
     this.#docRefCounts.clear();
     this.#docSnapshots.clear();
     this.#grants.clear();
+    this.#autoDocs.clear();
     this.#openInFlight.clear();
     this.#pendingDeletes.clear();
 
@@ -423,7 +515,11 @@ class ShardConnection {
     this.#state = profileShardStep(this.#state, { type: "stop" });
     this.#reconnectSub?.unsubscribe();
     this.#reconnectSub = null;
+    this.#grantFlushRetrySub?.unsubscribe();
+    this.#grantFlushRetrySub = null;
+    this.#grantFlushRetryAttempt = 0;
     this.#postedTokens.clear();
+    this.#authorizedDocsInGeneration.clear();
     this.#syncedInGeneration.clear();
     this.#grantFlushInFlight = false;
     this.#grantFlushAgain = false;
@@ -495,7 +591,7 @@ class ShardConnection {
   }
 
   #startConnecting(): void {
-    if (this.#closed || this.#grants.size === 0) return;
+    if (this.#closed || !this.#hasSubscriptions()) return;
     const senderId = crypto.randomUUID();
     this.#state = profileShardStep(this.#state, { type: "start", senderId });
     if (this.#state.status === "connecting") {
@@ -547,14 +643,26 @@ class ShardConnection {
     this.#transport = transport;
     this.#transportAttached = false;
     this.#postedTokens.clear();
+    this.#authorizedDocsInGeneration.clear();
     this.#syncedInGeneration.clear();
+    this.#grantFlushRetrySub?.unsubscribe();
+    this.#grantFlushRetrySub = null;
+    this.#grantFlushRetryAttempt = 0;
 
     transport.onClose((detail) => this.#handleSocketClose(generation, detail));
+
+    // Auto-authorized docs (self + organizations) need no grant token.
+    for (const docId of this.#autoDocs) {
+      this.#authorizedDocsInGeneration.add(docId);
+    }
 
     // Install active grants on the newly opened socket BEFORE attaching
     // SyncClient so any handles SyncClient immediately kicks are already
     // authorized on the Profiles DO.
-    const flushed = await this.#flushGrants(generation, senderId, { openAfter: false });
+    const flushed =
+      this.#grants.size > 0
+        ? await this.#flushGrants(generation, senderId, { openAfter: false })
+        : true;
     if (
       this.#closed ||
       generation !== this.#connectGeneration ||
@@ -565,9 +673,13 @@ class ShardConnection {
     }
 
     // SyncClient.addConnection immediately kicks sync for every tree with an
-    // active handle. Mark already-held handles as synced for this generation.
+    // active handle. Mark only handles whose grant was actually accepted by the
+    // DO in this generation so any doc whose grant failed to attach is
+    // re-synchronized once the grant-attach retry succeeds.
     for (const docId of this.#handles.keys()) {
-      this.#syncedInGeneration.add(docId);
+      if (this.#authorizedDocsInGeneration.has(docId)) {
+        this.#syncedInGeneration.add(docId);
+      }
     }
     this.#syncClient.addConnection(transport, { hostId: `profiles-${this.shard}` });
     this.#transportAttached = true;
@@ -590,11 +702,18 @@ class ShardConnection {
       }
     });
 
-    // Open every granted doc for grants that were successfully posted, and
-    // flush any grants that arrived while the initial post was in flight.
+    // Open auto-authorized docs and every granted doc for posted grants, and
+    // flush (or schedule retry for) any grants still unposted.
+    for (const docId of this.#autoDocs) {
+      void this.#openDoc(docId, generation);
+    }
     this.#openPostedGrantDocs(generation);
-    if (flushed && this.#hasUnpostedGrants()) {
-      void this.#flushGrants(generation, senderId);
+    if (this.#hasUnpostedGrants()) {
+      if (flushed) {
+        void this.#flushGrants(generation, senderId);
+      } else {
+        this.#scheduleGrantFlushRetry(generation, senderId);
+      }
     }
   }
 
@@ -604,17 +723,29 @@ class ShardConnection {
     this.#transport = null;
     this.#transportAttached = false;
     this.#postedTokens.clear();
+    this.#authorizedDocsInGeneration.clear();
     this.#syncedInGeneration.clear();
     this.#grantFlushInFlight = false;
     this.#grantFlushAgain = false;
+    this.#grantFlushRetrySub?.unsubscribe();
+    this.#grantFlushRetrySub = null;
+    this.#grantFlushRetryAttempt = 0;
 
-    const fatal =
-      this.#grants.size === 0 || (detail?.code !== undefined && FATAL_CLOSE_CODES.has(detail.code));
-    this.#state = profileShardStep(this.#state, { type: "close", fatal });
+    const authFatal = detail?.code !== undefined && FATAL_CLOSE_CODES.has(detail.code);
+    if (authFatal) {
+      this.#state = profileShardStep(this.#state, { type: "close", fatal: true });
+      this.#onFatalAuth();
+      return;
+    }
+    if (!this.#hasSubscriptions()) {
+      this.#state = profileShardStep(this.#state, { type: "stop" });
+      return;
+    }
+    this.#state = profileShardStep(this.#state, { type: "close", fatal: false });
 
     if (this.#state.status === "reconnecting") {
       this.#reconnectSub?.unsubscribe();
-      const delayMs = this.#state.delayMs;
+      const delayMs = this.#retryBackoffMs(this.#state.attempt);
       this.#reconnectSub = timer(delayMs).subscribe(() => {
         this.#reconnectSub = null;
         if (this.#closed || this.#state.status !== "reconnecting") return;
@@ -626,6 +757,34 @@ class ShardConnection {
         }
       });
     }
+  }
+
+  #scheduleGrantFlushRetry(generation: number, senderId: string): void {
+    if (
+      this.#closed ||
+      generation !== this.#connectGeneration ||
+      this.#state.status !== "connected" ||
+      !this.#transportAttached ||
+      !this.#hasUnpostedGrants()
+    ) {
+      return;
+    }
+    this.#grantFlushRetrySub?.unsubscribe();
+    const attempt = ++this.#grantFlushRetryAttempt;
+    const delayMs = this.#retryBackoffMs(attempt);
+    this.#grantFlushRetrySub = timer(delayMs).subscribe(() => {
+      this.#grantFlushRetrySub = null;
+      if (
+        this.#closed ||
+        generation !== this.#connectGeneration ||
+        this.#state.status !== "connected" ||
+        !this.#transportAttached ||
+        !this.#hasUnpostedGrants()
+      ) {
+        return;
+      }
+      void this.#flushGrants(generation, senderId);
+    });
   }
 
   async #flushGrants(
@@ -679,12 +838,14 @@ class ShardConnection {
             const status = errorHttpStatus(error);
             const code = errorCode(error);
             if (status === 404 || code === "socket_not_found") {
-              // Server lost the socket; close so reconnect opens a fresh one.
-              this.#transport?.close(1006, "socket_not_found");
+              // Server lost the socket; close with a valid custom browser code so
+              // the underlying WebSocket actually closes and reconnect opens a fresh one.
+              this.#transport?.close(SOCKET_NOT_FOUND_CLOSE_CODE, "socket_not_found");
               return false;
             }
             if (status === 401 || code === "credential_expired") {
               this.#transport?.close(4401, "credential_expired");
+              this.#onFatalAuth();
               return false;
             }
             if (code === "invalid_profile_grant") {
@@ -692,17 +853,28 @@ class ShardConnection {
               if (this.#closed || generation !== this.#connectGeneration) return false;
               continue;
             }
-            // Transient failure (503/network): leave unposted for retry on online/reconnect.
+            // Transient failure (503/429/network): leave unposted and back off while online.
+            if (openAfter) {
+              this.#scheduleGrantFlushRetry(generation, senderId);
+            }
             return false;
           }
 
           if (this.#closed || generation !== this.#connectGeneration) return false;
-          for (const g of chunk) this.#postedTokens.add(g.token);
+          this.#grantFlushRetryAttempt = 0;
+          this.#grantFlushRetrySub?.unsubscribe();
+          this.#grantFlushRetrySub = null;
+          const chunkDocs = new Set<string>();
+          for (const g of chunk) {
+            this.#postedTokens.add(g.token);
+            for (const docId of g.docs) {
+              this.#authorizedDocsInGeneration.add(docId);
+              chunkDocs.add(docId);
+            }
+          }
           if (openAfter && this.#transportAttached) {
-            for (const g of chunk) {
-              for (const docId of g.docs) {
-                void this.#openDoc(docId, generation);
-              }
+            for (const docId of chunkDocs) {
+              void this.#openDoc(docId, generation);
             }
           }
         }
@@ -730,7 +902,8 @@ class ShardConnection {
       this.#closed ||
       generation !== this.#connectGeneration ||
       !this.#transportAttached ||
-      !this.#docRefCounts.has(docId)
+      !this.#docRefCounts.has(docId) ||
+      !this.#authorizedDocsInGeneration.has(docId)
     ) {
       return;
     }
@@ -854,9 +1027,12 @@ type ParsedGrantResponse = {
   };
   readerPrincipal: string;
   admittedActors: Array<{ principal: string; actorId: AgentId }>;
+  admittedAgents: Array<{ principal: string; agent: string }>;
+  agentAvatars: Record<string, string>;
   notAdmitted: {
     principals: string[];
     actors: Array<{ principal: string; actorId: string }>;
+    agents: Array<{ principal: string; agent: string }>;
   };
 };
 
@@ -882,8 +1058,24 @@ function parseGrantResponse(raw: unknown): ParsedGrantResponse | null {
       if (actorId) admittedActors.push({ principal: entry.principal, actorId });
     }
   }
+  const admittedAgents: Array<{ principal: string; agent: string }> = [];
+  if (Array.isArray(raw.admittedAgents)) {
+    for (const entry of raw.admittedAgents) {
+      if (!isResponseObject(entry) || typeof entry.principal !== "string") continue;
+      const slug = agentProfileSlug(entry.agent);
+      if (slug) admittedAgents.push({ principal: entry.principal, agent: slug });
+    }
+  }
+  const agentAvatars: Record<string, string> = Object.create(null);
+  if (isResponseObject(raw.agentAvatars)) {
+    for (const [key, value] of Object.entries(raw.agentAvatars)) {
+      const normalized = normalizeAgentAvatarPath(value);
+      if (normalized) agentAvatars[key] = normalized;
+    }
+  }
   const notAdmittedPrincipals: string[] = [];
   const notAdmittedActors: Array<{ principal: string; actorId: string }> = [];
+  const notAdmittedAgents: Array<{ principal: string; agent: string }> = [];
   if (isResponseObject(raw.notAdmitted)) {
     if (Array.isArray(raw.notAdmitted.principals)) {
       for (const p of raw.notAdmitted.principals) {
@@ -901,6 +1093,14 @@ function parseGrantResponse(raw: unknown): ParsedGrantResponse | null {
         }
       }
     }
+    if (Array.isArray(raw.notAdmitted.agents)) {
+      for (const a of raw.notAdmitted.agents) {
+        if (isResponseObject(a) && typeof a.principal === "string") {
+          const slug = agentProfileSlug(a.agent);
+          if (slug) notAdmittedAgents.push({ principal: a.principal, agent: slug });
+        }
+      }
+    }
   }
   return {
     shard:
@@ -910,9 +1110,12 @@ function parseGrantResponse(raw: unknown): ParsedGrantResponse | null {
     docs: { users, agents },
     readerPrincipal: raw.readerPrincipal,
     admittedActors,
+    admittedAgents,
+    agentAvatars,
     notAdmitted: {
       principals: notAdmittedPrincipals,
       actors: notAdmittedActors,
+      agents: notAdmittedAgents,
     },
   };
 }
@@ -934,10 +1137,14 @@ export class ProfileSyncClient {
   #createSocket: ProfileSocketFactory;
   #store: Pick<LocalStore, "run"> | null;
   #now: () => number;
+  #retryBackoffMs: (attempt: number) => number;
+  #notAdmittedRetryDelaysMs: readonly number[];
 
   #shards = new Map<string, ShardConnection>();
   #subscriptions = new Subscription();
   #renewSub: Subscription | null = null;
+  #retrySub: Subscription | null = null;
+  #notAdmittedRetrySub: Subscription | null = null;
   #abortController = new AbortController();
 
   #grantState: ProfileGrantState = PROFILE_GRANT_IDLE;
@@ -947,6 +1154,14 @@ export class ProfileSyncClient {
   // Currently requested targets for this Page.
   #requestedPrincipals = new Set<string>();
   #requestedActors = new Map<string, { principal: string; actorId: AgentId }>();
+  #requestedRegisteredAgents = new Map<string, { principal: string; agent: string }>();
+
+  // Auto-authorized self + organization subscriptions (no Page grant required).
+  #includeSelf: boolean;
+  #selfDocId: string | null = null;
+  #organizations: OrganizationProfileRef[] = [];
+  #orgDocIds = new Map<string, string>(); // orgId -> docId
+  #autoPrepGeneration = 0;
 
   // Deterministic docId lookup caches.
   #userDocIds = new Map<string, string>();
@@ -955,8 +1170,11 @@ export class ProfileSyncClient {
   // Admission & grant coverage tracking.
   #admittedPrincipals = new Map<string, string>(); // principal -> docId
   #admittedActors = new Map<string, { principal: string; actorId: AgentId; docId: string }>(); // pairKey -> info
-  #notAdmittedPrincipals = new Set<string>();
-  #notAdmittedActorKeys = new Set<string>();
+  #admittedRegisteredAgentExp = new Map<string, number>(); // agentPictureKey -> exp
+  #registeredAgentAvatars = new Map<string, string>(); // agentPictureKey -> /api/agent-avatars/...
+  #notAdmittedPrincipals = new Map<string, { retryAt: number; attempts: number }>();
+  #notAdmittedActorKeys = new Map<string, { retryAt: number; attempts: number }>();
+  #notAdmittedRegisteredAgentKeys = new Map<string, { retryAt: number; attempts: number }>();
   #principalGrantExp = new Map<string, number>();
   #actorGrantExp = new Map<string, number>();
   #activeGrantExps = new Map<string, number>(); // grantKey -> exp
@@ -972,14 +1190,104 @@ export class ProfileSyncClient {
   constructor(options: ProfileSyncClientOptions) {
     this.pageId = options.pageId;
     this.readerPrincipal = options.readerPrincipal;
+    this.#includeSelf = options.includeSelf === true;
     this.#fetch = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
     this.#createSocket = options.createSocket ?? defaultCreateSocket;
     this.#store = options.store === undefined ? defaultProfileLocalStore() : options.store;
     this.#now = options.now ?? (() => Date.now());
+    this.#retryBackoffMs = options.retryBackoffMs ?? profileShardBackoffMs;
+    this.#notAdmittedRetryDelaysMs =
+      options.notAdmittedRetryDelaysMs ?? PROFILE_NOT_ADMITTED_RETRY_MS;
 
     if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
       this.#subscriptions.add(fromEvent(window, "online").subscribe(() => this.#onOnline()));
     }
+    if (options.organizations) {
+      this.#organizations = options.organizations.filter(
+        (org) =>
+          isIdentityProviderId(org?.provider) && typeof org?.id === "string" && org.id.length > 0,
+      );
+    }
+    if (this.#includeSelf || this.#organizations.length > 0) {
+      void this.#syncAutoDocs(++this.#autoPrepGeneration);
+    }
+  }
+
+  /** Update the signed-in reader's organization subscriptions (auto-authorized on the socket). */
+  setOrganizations(organizations: readonly OrganizationProfileRef[] | undefined): void {
+    if (this.#closed || this.#grantState.status === "revoked") return;
+    const next = (organizations ?? []).filter(
+      (org) =>
+        isIdentityProviderId(org?.provider) && typeof org?.id === "string" && org.id.length > 0,
+    );
+    const same =
+      next.length === this.#organizations.length &&
+      next.every(
+        (org, i) =>
+          org.provider === this.#organizations[i]?.provider &&
+          org.id === this.#organizations[i]?.id,
+      );
+    if (same) return;
+    this.#organizations = next;
+    void this.#syncAutoDocs(++this.#autoPrepGeneration);
+  }
+
+  async #syncAutoDocs(prepGen: number): Promise<void> {
+    if (this.#closed || this.#grantState.status === "revoked") return;
+    const selfDocId = this.#includeSelf
+      ? (this.#selfDocId ?? (await userProfileTreeId(this.readerPrincipal)))
+      : null;
+    const orgPairs = await Promise.all(
+      this.#organizations.map(
+        async (org) => [org.id, await orgProfileTreeId(org.provider, org.id)] as const,
+      ),
+    );
+    if (this.#closed || this.#isRevoked() || prepGen !== this.#autoPrepGeneration) {
+      return;
+    }
+    this.#selfDocId = selfDocId;
+    if (selfDocId) this.#userDocIds.set(this.readerPrincipal, selfDocId);
+    this.#orgDocIds.clear();
+    for (const [id, docId] of orgPairs) this.#orgDocIds.set(id, docId);
+
+    const autoDocIds = [
+      ...(selfDocId ? [selfDocId] : []),
+      ...orgPairs.map(([, docId]) => docId),
+    ];
+
+    if (this.#store && autoDocIds.length > 0) {
+      const toHydrate = autoDocIds.filter(
+        (docId) => !this.#liveDocSnapshots.has(docId) && !this.#hydratedDocIds.has(docId),
+      );
+      for (const docId of toHydrate) this.#hydratedDocIds.add(docId);
+      if (toHydrate.length > 0) {
+        const snapshots = await readCachedProfileSnapshots(
+          this.#store,
+          this.readerPrincipal,
+          toHydrate,
+        );
+        if (this.#closed || this.#isRevoked() || prepGen !== this.#autoPrepGeneration) {
+          return;
+        }
+        for (const [docId, snap] of snapshots) {
+          if (!this.#liveDocSnapshots.has(docId)) {
+            this.#hydratedSnapshots.set(docId, snap);
+          }
+        }
+      }
+    }
+
+    if (autoDocIds.length > 0) {
+      const shard = this.#getOrCreateShard(DEFAULT_PROFILE_SHARD);
+      shard.setAutoDocs(autoDocIds);
+      for (const docId of autoDocIds) {
+        const existing = shard.snapshotOf(docId);
+        if (existing) this.#liveDocSnapshots.set(docId, existing);
+      }
+    } else {
+      this.#shards.get(DEFAULT_PROFILE_SHARD)?.setAutoDocs([]);
+    }
+    this.#publishSnapshot();
   }
 
   get grantState(): ProfileGrantState {
@@ -1021,21 +1329,45 @@ export class ProfileSyncClient {
       });
     }
 
+    const nextRegisteredAgents = new Map<string, { principal: string; agent: string }>();
+    for (const entry of targets.agents ?? []) {
+      if (typeof entry.principal !== "string" || entry.principal.length === 0) continue;
+      const slug = agentProfileSlug(entry.agent);
+      const key = slug ? agentPictureKey(entry.principal, slug) : null;
+      if (slug && key) nextRegisteredAgents.set(key, { principal: entry.principal, agent: slug });
+    }
+
     const unchanged =
       nextPrincipals.size === this.#requestedPrincipals.size &&
       nextActors.size === this.#requestedActors.size &&
+      nextRegisteredAgents.size === this.#requestedRegisteredAgents.size &&
       [...nextPrincipals].every((p) => this.#requestedPrincipals.has(p)) &&
-      [...nextActors.keys()].every((k) => this.#requestedActors.has(k));
+      [...nextActors.keys()].every((k) => this.#requestedActors.has(k)) &&
+      [...nextRegisteredAgents.keys()].every((k) => this.#requestedRegisteredAgents.has(k));
     if (unchanged) return;
+
+    // Drop negative admissions for removed targets and allow re-added targets to
+    // re-admit immediately when fresh evidence appears on the Page.
+    for (const principal of Array.from(this.#notAdmittedPrincipals.keys())) {
+      if (!nextPrincipals.has(principal)) this.#notAdmittedPrincipals.delete(principal);
+    }
+    for (const key of Array.from(this.#notAdmittedActorKeys.keys())) {
+      if (!nextActors.has(key)) this.#notAdmittedActorKeys.delete(key);
+    }
+    for (const key of Array.from(this.#notAdmittedRegisteredAgentKeys.keys())) {
+      if (!nextRegisteredAgents.has(key)) this.#notAdmittedRegisteredAgentKeys.delete(key);
+    }
 
     this.#requestedPrincipals = nextPrincipals;
     this.#requestedActors = nextActors;
+    this.#requestedRegisteredAgents = nextRegisteredAgents;
     const prepGen = ++this.#targetPrepGeneration;
 
     // Immediately rebuild with any already-known live or hydrated snapshots.
     this.#publishSnapshot();
 
-    if (nextPrincipals.size === 0 && nextActors.size === 0) return;
+    if (nextPrincipals.size === 0 && nextActors.size === 0 && nextRegisteredAgents.size === 0)
+      return;
 
     void this.#prepareAndAdmit(prepGen);
   }
@@ -1054,10 +1386,15 @@ export class ProfileSyncClient {
 
   #stopResources(): void {
     this.#targetPrepGeneration++;
+    this.#autoPrepGeneration++;
     this.#retryAfterOnline = false;
     this.#abortController.abort();
     this.#renewSub?.unsubscribe();
     this.#renewSub = null;
+    this.#retrySub?.unsubscribe();
+    this.#retrySub = null;
+    this.#notAdmittedRetrySub?.unsubscribe();
+    this.#notAdmittedRetrySub = null;
     this.#subscriptions.unsubscribe();
 
     for (const shard of this.#shards.values()) {
@@ -1077,6 +1414,8 @@ export class ProfileSyncClient {
         createSocket: this.#createSocket,
         store: this.#store,
         now: this.#now,
+        retryBackoffMs: this.#retryBackoffMs,
+        onFatalAuth: () => this.#revoke(),
       });
       this.#subscriptions.add(
         shard.docUpdates$.subscribe(({ docId, snapshot }) => {
@@ -1157,15 +1496,28 @@ export class ProfileSyncClient {
     }
   }
 
+  #isNegativeAdmissionSuppressed(
+    entry: { retryAt: number; attempts: number } | undefined,
+    now: number,
+  ): boolean {
+    if (!entry) return false;
+    // Exhausted automatic retries wait for `online`, renewal, or target re-addition.
+    if (entry.attempts > this.#notAdmittedRetryDelaysMs.length) return true;
+    return entry.retryAt > now;
+  }
+
   #collectTargetsToMint(renewAll: boolean): {
     principals: string[];
     actors: Array<{ principal: string; actorId: AgentId }>;
+    agents: Array<{ principal: string; agent: string }>;
   } {
     const now = this.#now();
     const principals: string[] = [];
     for (const principal of this.#requestedPrincipals) {
-      if (this.#notAdmittedPrincipals.has(principal)) continue;
       if (!renewAll) {
+        if (this.#isNegativeAdmissionSuppressed(this.#notAdmittedPrincipals.get(principal), now)) {
+          continue;
+        }
         const exp = this.#principalGrantExp.get(principal);
         if (exp !== undefined && exp > now) continue;
       }
@@ -1175,20 +1527,41 @@ export class ProfileSyncClient {
 
     const actors: Array<{ principal: string; actorId: AgentId }> = [];
     for (const [key, actor] of this.#requestedActors) {
-      if (this.#notAdmittedActorKeys.has(key)) continue;
       if (!renewAll) {
+        if (this.#isNegativeAdmissionSuppressed(this.#notAdmittedActorKeys.get(key), now)) {
+          continue;
+        }
         const exp = this.#actorGrantExp.get(key);
         if (exp !== undefined && exp > now) continue;
       }
       actors.push(actor);
     }
     actors.sort(compareActorRefs);
-    return { principals, actors };
+
+    const agents: Array<{ principal: string; agent: string }> = [];
+    for (const [key, entry] of this.#requestedRegisteredAgents) {
+      if (!renewAll) {
+        if (
+          this.#isNegativeAdmissionSuppressed(this.#notAdmittedRegisteredAgentKeys.get(key), now)
+        ) {
+          continue;
+        }
+        const exp = this.#admittedRegisteredAgentExp.get(key);
+        if (exp !== undefined && exp > now) continue;
+      }
+      agents.push(entry);
+    }
+    agents.sort(
+      (a, b) =>
+        (a.principal < b.principal ? -1 : a.principal > b.principal ? 1 : 0) ||
+        (a.agent < b.agent ? -1 : a.agent > b.agent ? 1 : 0),
+    );
+    return { principals, actors, agents };
   }
 
   #hasUncoveredTargets(): boolean {
-    const { principals, actors } = this.#collectTargetsToMint(false);
-    return principals.length > 0 || actors.length > 0;
+    const { principals, actors, agents } = this.#collectTargetsToMint(false);
+    return principals.length > 0 || actors.length > 0 || agents.length > 0;
   }
 
   #requestAdmission({ renewAll }: { renewAll: boolean }): void {
@@ -1215,6 +1588,8 @@ export class ProfileSyncClient {
       }
       if (this.#grantState.status !== "admitting") return;
     }
+    this.#retrySub?.unsubscribe();
+    this.#retrySub = null;
     void this.#runAdmission(renewAll);
   }
 
@@ -1224,8 +1599,8 @@ export class ProfileSyncClient {
 
   async #runAdmission(renewAll: boolean): Promise<void> {
     this.#retryAfterOnline = false;
-    const { principals, actors } = this.#collectTargetsToMint(renewAll);
-    const total = Math.max(principals.length, actors.length);
+    const { principals, actors, agents } = this.#collectTargetsToMint(renewAll);
+    const total = Math.max(principals.length, actors.length, agents.length);
     if (total === 0) {
       const nextExp = this.#earliestActiveGrantExp();
       this.#finishAdmission(nextExp);
@@ -1240,6 +1615,7 @@ export class ProfileSyncClient {
       if (this.#closed || this.#isRevoked()) return;
       const batchPrincipals = principals.slice(offset, offset + PROFILE_GRANT_BATCH);
       const batchActors = actors.slice(offset, offset + PROFILE_GRANT_BATCH);
+      const batchAgents = agents.slice(offset, offset + PROFILE_GRANT_BATCH);
 
       let rawAnswer: unknown;
       try {
@@ -1253,6 +1629,7 @@ export class ProfileSyncClient {
               expectedPrincipal: this.readerPrincipal,
               principals: batchPrincipals,
               actors: batchActors,
+              ...(batchAgents.length > 0 && { agents: batchAgents }),
             }),
             signal: this.#abortController.signal,
           },
@@ -1290,6 +1667,7 @@ export class ProfileSyncClient {
         parsed,
         batchPrincipals,
         batchActors,
+        batchAgents,
         renewalPrefix
           ? `${renewalPrefix}${batchIndex++}`
           : `${this.pageId}:grant:${++this.#grantSeq}`,
@@ -1302,14 +1680,17 @@ export class ProfileSyncClient {
       const retryOnline = this.#retryAfterOnline;
       this.#retryAfterOnline = false;
       this.#grantState = profileGrantStep(this.#grantState, { type: "failed" });
-      if (retryOnline && (renewAll || this.#hasUncoveredTargets())) {
-        this.#requestAdmission({ renewAll });
-        return;
+      if (retryOnline && this.#grantState.status === "retrying") {
+        this.#grantState = profileGrantStep(this.#grantState, { type: "online" });
+        if (this.#grantState.status === "admitting" || this.#grantState.status === "renewing") {
+          void this.#runAdmission(this.#grantState.status === "renewing");
+          return;
+        }
       }
-      const activeExp =
-        this.#grantState.status === "granted"
-          ? this.#grantState.exp
-          : this.#earliestActiveGrantExp();
+      if (this.#grantState.status === "retrying") {
+        this.#armAdmissionRetry(this.#grantState.attempt);
+      }
+      const activeExp = this.#earliestActiveGrantExp();
       if (activeExp !== null) {
         this.#armRenewal(activeExp);
       }
@@ -1322,36 +1703,79 @@ export class ProfileSyncClient {
     }
 
     this.#finishAdmission(this.#earliestActiveGrantExp());
+    this.#armNotAdmittedRetry();
+  }
+
+  #nextNegativeAdmissionEntry(
+    previous: { retryAt: number; attempts: number } | undefined,
+  ): { retryAt: number; attempts: number } {
+    const attempts = (previous?.attempts ?? 0) + 1;
+    const delayMs = this.#notAdmittedRetryDelaysMs[attempts - 1];
+    return {
+      attempts,
+      retryAt: delayMs !== undefined ? this.#now() + delayMs : Number.POSITIVE_INFINITY,
+    };
   }
 
   #markUserNotAdmitted(principal: string): void {
-    this.#notAdmittedPrincipals.add(principal);
+    this.#notAdmittedPrincipals.set(
+      principal,
+      this.#nextNegativeAdmissionEntry(this.#notAdmittedPrincipals.get(principal)),
+    );
     this.#admittedPrincipals.delete(principal);
     this.#principalGrantExp.delete(principal);
   }
 
   #markActorNotAdmitted(key: string): void {
-    this.#notAdmittedActorKeys.add(key);
+    this.#notAdmittedActorKeys.set(
+      key,
+      this.#nextNegativeAdmissionEntry(this.#notAdmittedActorKeys.get(key)),
+    );
     this.#admittedActors.delete(key);
     this.#actorGrantExp.delete(key);
+  }
+
+  #markRegisteredAgentNotAdmitted(key: string): void {
+    this.#notAdmittedRegisteredAgentKeys.set(
+      key,
+      this.#nextNegativeAdmissionEntry(this.#notAdmittedRegisteredAgentKeys.get(key)),
+    );
+    this.#admittedRegisteredAgentExp.delete(key);
+    this.#registeredAgentAvatars.delete(key);
   }
 
   #applyGrantBatch(
     parsed: ParsedGrantResponse,
     batchPrincipals: readonly string[],
     batchActors: readonly { principal: string; actorId: AgentId }[],
+    batchAgents: readonly { principal: string; agent: string }[],
     grantKey: string,
   ): void {
     const grantedDocs = new Set<string>();
     const exp = parsed.exp;
     const hasGrant = Boolean(parsed.grant && exp !== null);
+    const markedUsers = new Set<string>();
+    const markedActors = new Set<string>();
+    const markedRegisteredAgents = new Set<string>();
 
     for (const principal of parsed.notAdmitted.principals) {
+      if (markedUsers.has(principal)) continue;
+      markedUsers.add(principal);
       this.#markUserNotAdmitted(principal);
     }
     for (const actor of parsed.notAdmitted.actors) {
       const normalized = normalizeReadAgentId(actor.actorId);
-      if (normalized) this.#markActorNotAdmitted(actorPairKey(actor.principal, normalized));
+      if (!normalized) continue;
+      const key = actorPairKey(actor.principal, normalized);
+      if (markedActors.has(key)) continue;
+      markedActors.add(key);
+      this.#markActorNotAdmitted(key);
+    }
+    for (const entry of parsed.notAdmitted.agents) {
+      const key = agentPictureKey(entry.principal, entry.agent);
+      if (!key || markedRegisteredAgents.has(key)) continue;
+      markedRegisteredAgents.add(key);
+      this.#markRegisteredAgentNotAdmitted(key);
     }
 
     for (const principal of batchPrincipals) {
@@ -1362,7 +1786,8 @@ export class ProfileSyncClient {
         this.#admittedPrincipals.set(principal, docId);
         if (hasGrant) this.#principalGrantExp.set(principal, exp!);
         grantedDocs.add(docId);
-      } else {
+      } else if (!markedUsers.has(principal)) {
+        markedUsers.add(principal);
         this.#markUserNotAdmitted(principal);
       }
     }
@@ -1383,7 +1808,30 @@ export class ProfileSyncClient {
 
     for (const { principal, actorId } of batchActors) {
       const key = actorPairKey(principal, actorId);
-      if (!admittedPairSet.has(key)) this.#markActorNotAdmitted(key);
+      if (!admittedPairSet.has(key) && !markedActors.has(key)) {
+        markedActors.add(key);
+        this.#markActorNotAdmitted(key);
+      }
+    }
+
+    const admittedRegisteredKeys = new Set<string>();
+    const registeredExp = exp ?? this.#now() + 15 * 60_000;
+    for (const { principal, agent } of parsed.admittedAgents) {
+      const key = agentPictureKey(principal, agent);
+      if (!key) continue;
+      admittedRegisteredKeys.add(key);
+      this.#notAdmittedRegisteredAgentKeys.delete(key);
+      this.#admittedRegisteredAgentExp.set(key, registeredExp);
+      const avatar = parsed.agentAvatars[key];
+      if (avatar) this.#registeredAgentAvatars.set(key, avatar);
+      else this.#registeredAgentAvatars.delete(key);
+    }
+    for (const { principal, agent } of batchAgents) {
+      const key = agentPictureKey(principal, agent);
+      if (key && !admittedRegisteredKeys.has(key) && !markedRegisteredAgents.has(key)) {
+        markedRegisteredAgents.add(key);
+        this.#markRegisteredAgentNotAdmitted(key);
+      }
     }
 
     if (hasGrant && grantedDocs.size > 0) {
@@ -1403,6 +1851,56 @@ export class ProfileSyncClient {
     }
 
     this.#publishSnapshot();
+  }
+
+  #armAdmissionRetry(attempt: number): void {
+    this.#retrySub?.unsubscribe();
+    const delayMs = this.#retryBackoffMs(attempt);
+    this.#retrySub = timer(delayMs).subscribe(() => {
+      this.#retrySub = null;
+      if (this.#closed || this.#grantState.status !== "retrying") return;
+      this.#grantState = profileGrantStep(this.#grantState, { type: "retry" });
+      if (this.#grantState.status === "admitting" || this.#grantState.status === "renewing") {
+        void this.#runAdmission(this.#grantState.status === "renewing");
+      }
+    });
+  }
+
+  #armNotAdmittedRetry(): void {
+    this.#notAdmittedRetrySub?.unsubscribe();
+    this.#notAdmittedRetrySub = null;
+    if (this.#closed || this.#grantState.status === "revoked") return;
+
+    const now = this.#now();
+    let soonestRetryAt = Number.POSITIVE_INFINITY;
+    for (const [principal, entry] of this.#notAdmittedPrincipals) {
+      if (!this.#requestedPrincipals.has(principal)) continue;
+      if (entry.attempts <= this.#notAdmittedRetryDelaysMs.length && entry.retryAt < soonestRetryAt) {
+        soonestRetryAt = entry.retryAt;
+      }
+    }
+    for (const [key, entry] of this.#notAdmittedActorKeys) {
+      if (!this.#requestedActors.has(key)) continue;
+      if (entry.attempts <= this.#notAdmittedRetryDelaysMs.length && entry.retryAt < soonestRetryAt) {
+        soonestRetryAt = entry.retryAt;
+      }
+    }
+    for (const [key, entry] of this.#notAdmittedRegisteredAgentKeys) {
+      if (!this.#requestedRegisteredAgents.has(key)) continue;
+      if (entry.attempts <= this.#notAdmittedRetryDelaysMs.length && entry.retryAt < soonestRetryAt) {
+        soonestRetryAt = entry.retryAt;
+      }
+    }
+    if (!Number.isFinite(soonestRetryAt)) return;
+
+    const delayMs = Math.max(0, soonestRetryAt - now);
+    this.#notAdmittedRetrySub = timer(delayMs).subscribe(() => {
+      this.#notAdmittedRetrySub = null;
+      if (this.#closed || this.#grantState.status === "revoked") return;
+      if (this.#hasUncoveredTargets()) {
+        this.#requestAdmission({ renewAll: false });
+      }
+    });
   }
 
   #pruneSupersededGrants(keepPrefix: string): void {
@@ -1434,6 +1932,8 @@ export class ProfileSyncClient {
   }
 
   #finishAdmission(exp: number | null): void {
+    this.#retrySub?.unsubscribe();
+    this.#retrySub = null;
     this.#grantState = profileGrantStep(this.#grantState, { type: "admitted", exp });
     if (this.#grantState.status === "admitting") {
       // Targets changed while admitting: immediately run the follow-up pass.
@@ -1458,6 +1958,10 @@ export class ProfileSyncClient {
     this.#renewSub = timer(delayMs).subscribe(() => {
       this.#renewSub = null;
       if (this.#closed) return;
+      if (this.#grantState.status === "retrying") {
+        this.#grantState = profileGrantStep(this.#grantState, { type: "renew_due" });
+        return;
+      }
       if (
         this.#grantState.status === "granted" ||
         (this.#grantState.status === "idle" && this.#activeGrantExps.size > 0)
@@ -1468,6 +1972,7 @@ export class ProfileSyncClient {
   }
 
   #revoke(): void {
+    if (this.#grantState.status === "revoked") return;
     this.#grantState = profileGrantStep(this.#grantState, { type: "revoked" });
     this.#stopResources();
     this.#publishSnapshot();
@@ -1476,8 +1981,11 @@ export class ProfileSyncClient {
   #clearPageState(): void {
     this.#admittedPrincipals.clear();
     this.#admittedActors.clear();
+    this.#admittedRegisteredAgentExp.clear();
+    this.#registeredAgentAvatars.clear();
     this.#notAdmittedPrincipals.clear();
     this.#notAdmittedActorKeys.clear();
+    this.#notAdmittedRegisteredAgentKeys.clear();
     this.#principalGrantExp.clear();
     this.#actorGrantExp.clear();
     this.#activeGrantExps.clear();
@@ -1488,11 +1996,28 @@ export class ProfileSyncClient {
 
   #onOnline(): void {
     if (this.#closed || this.#grantState.status === "revoked") return;
+    // Clear cached negative admissions on reconnect so offline-authored
+    // comments/sources can be admitted as soon as they sync to the Page host.
+    this.#notAdmittedPrincipals.clear();
+    this.#notAdmittedActorKeys.clear();
+    this.#notAdmittedRegisteredAgentKeys.clear();
+    this.#notAdmittedRetrySub?.unsubscribe();
+    this.#notAdmittedRetrySub = null;
+
     for (const shard of this.#shards.values()) {
       shard.onOnline();
     }
     if (this.#grantState.status === "admitting" || this.#grantState.status === "renewing") {
       this.#retryAfterOnline = true;
+      return;
+    }
+    if (this.#grantState.status === "retrying") {
+      this.#retrySub?.unsubscribe();
+      this.#retrySub = null;
+      this.#grantState = profileGrantStep(this.#grantState, { type: "online" });
+      if (this.#grantState.status === "admitting" || this.#grantState.status === "renewing") {
+        void this.#runAdmission(this.#grantState.status === "renewing");
+      }
       return;
     }
     if (
@@ -1513,10 +2038,25 @@ export class ProfileSyncClient {
 
     const users: Record<string, SubjectProfile> = Object.create(null);
     const agentPairs: Record<string, SubjectProfile> = Object.create(null);
+    const agentAvatars: Record<string, string> = Object.create(null);
+    const organizations: Record<string, SubjectProfile> = Object.create(null);
     let hasAny = false;
+    let hasAgentAvatars = false;
+    let hasOrganizations = false;
+
+    if (this.#includeSelf && this.#selfDocId) {
+      const snap =
+        this.#liveDocSnapshots.get(this.#selfDocId) ??
+        this.#hydratedSnapshots.get(this.#selfDocId);
+      if (snap) {
+        users[this.readerPrincipal] = toSubjectProfile(snap);
+        hasAny = true;
+      }
+    }
 
     for (const principal of this.#requestedPrincipals) {
       if (this.#notAdmittedPrincipals.has(principal)) continue;
+      if (principal === this.readerPrincipal && users[principal]) continue;
       const docId = this.#admittedPrincipals.get(principal) ?? this.#userDocIds.get(principal);
       if (!docId) continue;
       const snap = this.#admittedPrincipals.has(principal)
@@ -1536,10 +2076,28 @@ export class ProfileSyncClient {
       const snap = admitted
         ? (this.#liveDocSnapshots.get(docId) ?? this.#hydratedSnapshots.get(docId))
         : this.#hydratedSnapshots.get(docId);
-      // Before server admission (offline / cold hydration), never project a
-      // cached agent doc under a principal that does not match its recorded owner.
-      if (snap && (admitted || snap.ownerPrincipal === principal)) {
+      // Always verify ownerPrincipal isolation on both hydrated and live snapshots.
+      if (snap && snap.ownerPrincipal === principal) {
         agentPairs[key] = toSubjectProfile(snap);
+        hasAny = true;
+      }
+    }
+
+    for (const key of this.#requestedRegisteredAgents.keys()) {
+      if (this.#notAdmittedRegisteredAgentKeys.has(key)) continue;
+      const avatar = this.#registeredAgentAvatars.get(key);
+      if (avatar) {
+        agentAvatars[key] = avatar;
+        hasAgentAvatars = true;
+        hasAny = true;
+      }
+    }
+
+    for (const [orgId, docId] of this.#orgDocIds) {
+      const snap = this.#liveDocSnapshots.get(docId) ?? this.#hydratedSnapshots.get(docId);
+      if (snap) {
+        organizations[orgId] = toSubjectProfile(snap);
+        hasOrganizations = true;
         hasAny = true;
       }
     }
@@ -1549,6 +2107,8 @@ export class ProfileSyncClient {
           users,
           agents: Object.create(null) as Record<string, SubjectProfile>,
           agentPairs,
+          ...(hasAgentAvatars && { agentAvatars }),
+          ...(hasOrganizations && { organizations }),
         }
       : EMPTY_SUBJECT_PROFILES;
 

@@ -305,9 +305,17 @@ const inboxMarks = new InboxMarks({
  * another one signed in. The Browse picker closes and drops its walk; nothing
  * here starts a request. With `device`, the library's device cache goes too
  * (every account's); resolves once that removal settles. */
-function forgetAccountData({ device = true } = {}) {
+function forgetAccountData({
+  device = true,
+  previousPrincipal = null,
+}: { device?: boolean; previousPrincipal?: string | null } = {}) {
   const cleared = device
-    ? Promise.all([listingCache.clearDevice(), clearProfileLocalCache()])
+    ? Promise.all([
+        listingCache.clearDevice(),
+        clearProfileLocalCache(
+          previousPrincipal ? { readerPrincipal: previousPrincipal } : undefined,
+        ),
+      ])
     : (listingCache.clear(), Promise.resolve());
   projectList.reset();
   picker.forget();
@@ -1185,7 +1193,7 @@ function App() {
     const maintenance = maintainBrowserSession({
       // The first refresh takes the request theme.js started (early-session.ts).
       request: () => requestSession(request).then(browserSessionResponse),
-      onSession: ({ accountMenu, ...result }, { refusal }) => {
+      onSession: ({ accountMenu, organizationRefs, ...result }, { refusal }) => {
         if (!alive) return;
         // A refusal keeps the sign-out below and says why it happened.
         setSessionNotice(
@@ -1209,7 +1217,14 @@ function App() {
           // Rows and Projects remembered for one account never show another.
           // The tab's first answer isn't a change of account: the device
           // cache stays, keyed by principal, for the account it names.
-          void forgetAccountData({ device: authentication.current !== null });
+          const previousPrincipal = authentication.current?.identity?.principal ?? null;
+          const nextPrincipal = result.identity?.principal ?? null;
+          void forgetAccountData({
+            device: authentication.current !== null,
+            // Account switch clears only the outgoing principal's profile cache so
+            // it cannot race and wipe the incoming principal's namespace.
+            previousPrincipal: nextPrincipal ? previousPrincipal : null,
+          });
           setLocalListing(null);
           setQuota(null);
           setOpening(false);
@@ -1229,7 +1244,13 @@ function App() {
         // screen shows, so the inbox screen and the mark sender can report
         // to it before the library ever mounts.
         inboxCount.bind(result.identity?.principal ?? null);
-        setMenuAccount(result.identity && { ...result.identity, ...accountMenu });
+        setMenuAccount(
+          result.identity && {
+            ...result.identity,
+            ...accountMenu,
+            ...(organizationRefs?.length ? { organizationRefs } : {}),
+          },
+        );
         const live = host.current;
         if (!live) {
           setAccount(result.identity);
@@ -1818,11 +1839,12 @@ function App() {
   }
   /** The host has ended this browser's session: forget the account here. */
   async function leaveSignedOut() {
-    // The device cache's removal lands before the page goes (bounded).
-    const cleared = forgetAccountData();
     let failed;
+    // Close active Page/profile sync before wiping device cache so in-flight
+    // profile updates cannot write back after sign-out.
     await host.close(host.current, { onError: (error) => (failed = error) });
-    await cleared;
+    // The device cache's removal lands before the page goes (bounded).
+    await forgetAccountData();
     if (failed) throw failed;
     location.href = "/pages";
   }
@@ -1901,7 +1923,11 @@ function App() {
     projectPagesShown && projectPages
       ? projectPages.pages.filter((item) => item.project_id === placement.project_id).map(ownTitle)
       : [];
-  const shownAccountName = displayAccountName(menuAccount);
+  const liveMenuAccount =
+    editorModule?.liveAccountMenu && authorProfiles
+      ? editorModule.liveAccountMenu(menuAccount, authorProfiles)
+      : menuAccount;
+  const shownAccountName = displayAccountName(liveMenuAccount);
   const usage = quotaNotice(quota);
   const openComments = threads.filter((thread) => thread.state === "open").length;
   // The page menu: Document actions on desktop, the ⋯ menu on phones.
@@ -2174,9 +2200,10 @@ function App() {
             </div>
           )}
           <AccountMenu
-            account={menuAccount}
+            account={liveMenuAccount}
             signedIn={!!account}
             controls={authentication.current?.accountControls === true}
+            onOpen={() => void auth.current?.refresh().catch(() => {})}
             onSignOut={signout}
             onSignedOut={() => void leaveSignedOut().catch(showError)}
           />
@@ -2540,6 +2567,7 @@ function App() {
           reader={account.principal}
           session={session}
           threads={threads}
+          organizations={menuAccount?.organizationRefs}
           onProfiles={setAuthorProfilesState}
         />
       )}
@@ -2549,7 +2577,7 @@ function App() {
   return (
     <CurrentPage.Provider value={session?.pageId ?? null}>
       <CurrentProject.Provider value={currentProjectId}>
-        <ViewerProfile.Provider value={menuAccount}>
+        <ViewerProfile.Provider value={liveMenuAccount}>
           <SubjectProfileScope.Provider
             value={
               profilePageId && account?.principal

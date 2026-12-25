@@ -427,3 +427,52 @@ test("profile-local-clear.ts has zero Automerge or RxJS imports for Home route b
   assert.equal(/from\s+["']rxjs["']/.test(source), false);
   assert.equal(/profile-local-cache/.test(source), false);
 });
+
+test("clearProfileLocalCache fences concurrent in-flight writes and isolates account switch clears", async (t) => {
+  const store = createStore();
+  t.after(() => store.close());
+
+  const readerA = "authsu:reader-switch-a";
+  const readerB = "authsu:reader-switch-b";
+  const docId = await userProfileDocUuid("authsu:subject-race");
+  const docA = makeUserDoc(docId, { displayName: "Stale A", pictureUrl: null, removed: false });
+  const docB = makeUserDoc(docId, { displayName: "Fresh B", pictureUrl: null, removed: false });
+  t.after(() => {
+    A.free(docA);
+    A.free(docB);
+  });
+
+  // Pause readerA's merge before its readwrite transaction completes, then clear readerA.
+  let releaseWriteA;
+  const pausedStore = {
+    run(mode, op) {
+      if (mode === "readwrite" && !releaseWriteA) {
+        return new Promise((resolve, reject) => {
+          releaseWriteA = () => store.run(mode, op).then(resolve, reject);
+        });
+      }
+      return store.run(mode, op);
+    },
+  };
+
+  const inFlightA = mergeCachedProfileDoc(pausedStore, readerA, docId, docA);
+  // Wait for readerA's merge to reach the paused readwrite transaction.
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(typeof releaseWriteA, "function");
+
+  // Account switch clears only readerA while readerB writes fresh data concurrently.
+  await clearProfileLocalCache({ store, readerPrincipal: readerA });
+  const wroteB = await mergeCachedProfileDoc(store, readerB, docId, docB);
+  assert.equal(wroteB.changed, true);
+
+  // Release readerA's stale in-flight merge: epoch fence must drop it without resurrecting data.
+  releaseWriteA();
+  const resultA = await inFlightA;
+  assert.equal(resultA.changed, false);
+
+  assert.equal(await readCachedProfileDocBytes(store, readerA, docId), null);
+  assert.equal(
+    (await readCachedProfileSnapshots(store, readerB, [docId])).get(docId)?.displayName,
+    "Fresh B",
+  );
+});

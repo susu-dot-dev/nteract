@@ -5,12 +5,16 @@
 // readwrite LocalStore transaction (multi-tab safe without revision numbers or
 // Web Locks); every operation degrades cleanly when storage is unavailable.
 import * as A from "@automerge/automerge";
-import { clearStorePrefix, type LocalStore } from "./local-store.ts";
+import type { LocalStore } from "./local-store.ts";
 import {
   PROFILE_LOCAL_CACHE_DATABASE,
   PROFILE_LOCAL_CACHE_PREFIX,
   PROFILE_LOCAL_CLEAR_DEADLINE_MS,
+  awaitPendingProfileCacheClear,
+  captureProfileCacheWriteEpoch,
   clearProfileLocalCache,
+  isProfileCacheWriteCurrent,
+  profileReaderCachePrefix,
 } from "./profile-local-clear.ts";
 import { readProfileDoc, type ProfileDoc, type ProfileSnapshot } from "../model/profile-doc.ts";
 
@@ -21,41 +25,10 @@ export {
   clearProfileLocalCache,
 };
 
-const READER_HASH_CACHE_MAX = 64;
-const readerHashCache = new Map<string, string>();
-const encoder = new TextEncoder();
-
 const nonempty = (value: unknown): value is string => typeof value === "string" && value.length > 0;
 
-function toHex(bytes: Uint8Array): string {
-  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-
-async function readerPrincipalHash(readerPrincipal: string): Promise<string> {
-  const cached = readerHashCache.get(readerPrincipal);
-  if (cached !== undefined) {
-    readerHashCache.delete(readerPrincipal);
-    readerHashCache.set(readerPrincipal, cached);
-    return cached;
-  }
-  const digest = new Uint8Array(
-    await crypto.subtle.digest("SHA-256", encoder.encode(readerPrincipal)),
-  );
-  const hash = toHex(digest);
-  if (readerHashCache.size >= READER_HASH_CACHE_MAX) {
-    const oldest = readerHashCache.keys().next().value;
-    if (oldest !== undefined) readerHashCache.delete(oldest);
-  }
-  readerHashCache.set(readerPrincipal, hash);
-  return hash;
-}
-
-async function profileReaderPrefix(readerPrincipal: string): Promise<string> {
-  return `${PROFILE_LOCAL_CACHE_PREFIX}${await readerPrincipalHash(readerPrincipal)}/`;
-}
-
 async function profileDocKey(readerPrincipal: string, docId: string): Promise<string> {
-  return `${await profileReaderPrefix(readerPrincipal)}${docId}`;
+  return `${await profileReaderCachePrefix(readerPrincipal)}${docId}`;
 }
 
 /** Load raw Automerge bytes for one cached profile doc, or null if missing/unavailable. */
@@ -103,7 +76,7 @@ export async function readCachedProfileSnapshots(
   if (uniqueIds.length === 0) return snapshots;
 
   try {
-    const prefix = await profileReaderPrefix(readerPrincipal);
+    const prefix = await profileReaderCachePrefix(readerPrincipal);
     const rawById = await store.run<Map<string, Uint8Array>>("readonly", (records, done) => {
       const entries = new Map<string, Uint8Array>();
       let lastRequest: IDBRequest | undefined;
@@ -161,13 +134,25 @@ export async function mergeCachedProfileDoc(
     return { bytes: incomingBytes, changed: false };
   }
 
+  const writeEpoch = captureProfileCacheWriteEpoch();
   try {
+    await awaitPendingProfileCacheClear(readerPrincipal);
+    if (!isProfileCacheWriteCurrent(readerPrincipal, writeEpoch)) {
+      return { bytes: new Uint8Array(0), changed: false };
+    }
     const key = await profileDocKey(readerPrincipal, docId);
+    if (!isProfileCacheWriteCurrent(readerPrincipal, writeEpoch)) {
+      return { bytes: new Uint8Array(0), changed: false };
+    }
     return await store.run<{ bytes: Uint8Array; changed: boolean }>(
       "readwrite",
       (records, done, fail) => {
         const request = records.get(key);
         request.onsuccess = () => {
+          if (!isProfileCacheWriteCurrent(readerPrincipal, writeEpoch)) {
+            done({ bytes: new Uint8Array(0), changed: false });
+            return;
+          }
           let incomingDoc: A.Doc<ProfileDoc> | undefined;
           let existingDoc: A.Doc<ProfileDoc> | undefined;
           try {
@@ -242,8 +227,7 @@ export async function clearReaderProfileCache(
 ): Promise<boolean> {
   if (!nonempty(readerPrincipal)) return false;
   try {
-    const prefix = await profileReaderPrefix(readerPrincipal);
-    return await clearStorePrefix(store, prefix, deadlineMs);
+    return await clearProfileLocalCache({ store, deadlineMs, readerPrincipal });
   } catch {
     return false;
   }

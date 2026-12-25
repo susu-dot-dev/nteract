@@ -1533,13 +1533,13 @@ The rest of this list is what every other deployment, and
   the `Profiles` Durable Object (`PROFILES` binding, `v4` SQLite migration
   `new_sqlite_classes: ["Profiles"]`) is the normative home for user,
   verified-agent, and organization profiles. Each subject is stored as a small
-  per-subject Automerge document (`model/profile-doc.ts`, under `plain/*` via
-  `SyncHost` + `DocStore`) keyed by its deterministic hashed tree ID (raw
-  principal and organization IDs are never stored inside the Automerge payload).
-  Co-located DO SQLite tables (`users_current`, `agents_current`,
-  `organizations_current`, versioned in `profiles_schema`) are updated in
-  lockstep with every commit for batched server-side reads without opening
-  Automerge handles. Three OIDC-authenticated gateway routes serve browsers:
+  per-subject Automerge document (`model/profile-doc.ts`, in `profiles_bytes`
+  SQLite via `SyncHost` + `DocStore`) keyed by its deterministic hashed tree ID
+  (raw principal and organization IDs are never stored inside the Automerge
+  payload). Co-located DO SQLite tables (`users_current`, `agents_current`,
+  `organizations_current`, versioned in `profiles_schema`) are updated
+  atomically in the same `transactionSync` as every Automerge commit for
+  batched server-side reads without opening Automerge handles. Three OIDC-authenticated gateway routes serve browsers:
   - `POST /api/pages/:id/profile-grants`: checks Page-host admission
     (`/internal/subject-profiles`) for the requested principals and
     `(principal, actorId)` pairs, returns their canonical profile document IDs,

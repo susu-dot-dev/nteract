@@ -159,3 +159,65 @@ test("best-effort profile reads short-circuit when unbound or empty and degrade 
   };
   assert.equal(await tryReadUserProfile(failingEnv, "person"), null);
 });
+
+test("resolveProfileDisplays enforces agent ownerPrincipal matching when actors are supplied", async (t) => {
+  const f = createProfilesFixture(t, { installWebSocket: false });
+  const bot = formatAgentId(IDENTITY_PROVIDER.AUTHSU, "bot-owner-check");
+  await seedVerifiedAgentProfile(f, {
+    agentId: bot,
+    ownerPrincipal: "alice",
+    displayName: "Alice Bot",
+    pictureUrl: "https://example.test/bot",
+  });
+
+  const resolved = await resolveProfileDisplays(f.env, {
+    principals: [],
+    actors: [
+      { principal: "alice", actorId: bot },
+      { principal: "bob", actorId: bot },
+    ],
+  });
+  assert.deepEqual(resolved.agents, {
+    [bot]: { displayName: "Alice Bot", pictureUrl: "https://example.test/bot", removed: false },
+  });
+  assert.deepEqual(resolved.agentPairs, {
+    [JSON.stringify(["alice", bot])]: {
+      displayName: "Alice Bot",
+      pictureUrl: "https://example.test/bot",
+      removed: false,
+    },
+  });
+
+  const onlyMismatched = await resolveProfileDisplays(f.env, {
+    principals: [],
+    actors: [{ principal: "bob", actorId: bot }],
+  });
+  assert.deepEqual(onlyMismatched, { users: {}, agents: {}, agentPairs: {} });
+});
+
+test("enrichAccessProfiles returns 503 profile_unavailable when Profiles DO fails", async (t) => {
+  const logs = [];
+  t.mock.method(console, "error", (...args) => logs.push(args));
+  const failingEnv = {
+    PROFILES: {
+      getByName: () => ({
+        fetch: async () => new Response(JSON.stringify({ error: "outage" }), { status: 500 }),
+      }),
+    },
+    PAGES_AUTHSU_URL: "https://auth.example",
+  };
+  const response = await enrichAccessProfiles(
+    failingEnv,
+    Response.json({
+      owner: { principal: "owner", displayName: "Old owner" },
+      members: [{ principal: "member", role: "viewer", displayName: "Old member" }],
+    }),
+  );
+  assert.equal(response.status, 503);
+  assert.deepEqual(await response.json(), {
+    error: "Profile service temporarily unavailable",
+    code: "profile_unavailable",
+    retryable: true,
+  });
+  assert.ok(logs.length > 0, "expected outage to be logged");
+});

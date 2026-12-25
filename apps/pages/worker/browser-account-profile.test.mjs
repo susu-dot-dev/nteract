@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { oidcUserProfileInitializer, initializeOidcUserProfile } from "./browser-account.ts";
+import {
+  browserAccountMenu,
+  oidcUserProfileInitializer,
+  initializeOidcUserProfile,
+} from "./browser-account.ts";
 import { getUserProfile } from "./profiles-client.ts";
 import { createProfilesFixture, seedUserProfile } from "./profiles-fixture.mjs";
 
@@ -181,4 +185,33 @@ test("a profile storage failure propagates to fail authentication", async (t) =>
       ),
     /injected PROFILES outage/,
   );
+});
+
+test("browserAccountMenu preserves configured links and profile picture when no server session cookie is remembered", async (t) => {
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
+  const env = {
+    PROFILES: profiles.namespace,
+    NOTEBOOK_CLOUD_OIDC_ISSUER: "https://id.example",
+    PAGES_ACCOUNT_LINKS: JSON.stringify([{ label: "Billing", href: "https://billing.example" }]),
+  };
+  const result = await browserAccountMenu(
+    new Request("https://pages.example/api/auth/session"),
+    env,
+    {
+      principal: "user:example:person",
+      credentialKind: "oidc",
+      organizations: [],
+    },
+    {
+      displayName: "Ada",
+      pictureUrl: "https://example.test/ada.png",
+      removed: false,
+    },
+  );
+  assert.deepEqual(result, {
+    accountMenu: {
+      links: [{ label: "Billing", href: "https://billing.example/" }],
+      picture: "https://example.test/ada.png",
+    },
+  });
 });

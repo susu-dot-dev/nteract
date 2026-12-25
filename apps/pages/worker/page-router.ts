@@ -19,6 +19,9 @@ import {
 } from "../model/page.ts";
 import { atOperation, refusingOperation, withRefusal } from "../model/edit-refusals.ts";
 import { insertOperation } from "../model/node-registry.ts";
+import { isAgentAuthor } from "../model/comment-actor.ts";
+import { agentPictureKey, agentProfileLabel, agentProfileSlug } from "../shared/agent-avatars.ts";
+import { withRegisteredAgentProfile } from "./agent-profiles-store.ts";
 import { commentThreads } from "../model/comments-doc.ts";
 import { listSources, readSource } from "../model/sources-doc.ts";
 import { commentsDocUuid, commentsDocumentId, derivedDocumentId } from "./comments-store.ts";
@@ -318,12 +321,16 @@ function firstPreviewView(nodes: unknown[]): string | undefined {
   return undefined;
 }
 
-/** Admit only principals and `(principal, actorId)` pairs that actually appear on this Page. */
+/** Admit only principals, verified `(principal, actorId)` pairs, and unverified `(principal, agent)` pairs that actually appear on this Page. */
 async function admitSubjectProfiles(
   host: PageRouterHost,
   request: Request,
-): Promise<{ principals: string[]; actors: Array<{ principal: string; actorId: string }> }> {
-  const { principals, actors } = parseSubjectProfileRequest(await pageArguments(request));
+): Promise<{
+  principals: string[];
+  actors: Array<{ principal: string; actorId: string }>;
+  agents?: Array<{ principal: string; agent: string }>;
+}> {
+  const { principals, actors, agents } = parseSubjectProfileRequest(await pageArguments(request));
   const wanted = new Set<string>(principals);
   const pairs = new Map<string, { principal: string; actorId: AgentId }>();
   for (const pair of actors) {
@@ -331,8 +338,16 @@ async function admitSubjectProfiles(
     if (actorId)
       pairs.set(actorPairKey(pair.principal, actorId), { principal: pair.principal, actorId });
   }
+  const wantedAgents = new Map<string, { principal: string; agent: string }>();
+  for (const pair of agents) {
+    const slug = agentProfileSlug(pair.agent);
+    const key = slug ? agentPictureKey(pair.principal, slug) : null;
+    if (slug && key && !wantedAgents.has(key))
+      wantedAgents.set(key, { principal: pair.principal, agent: slug });
+  }
   const admittedUsers = new Set<string>();
   const admittedActors = new Map<string, { principal: string; actorId: string }>();
+  const admittedAgents = new Map<string, { principal: string; agent: string }>();
   const admit = (value: unknown) => {
     if (!isMap(value) || typeof value.principal !== "string") return;
     if (wanted.has(value.principal)) admittedUsers.add(value.principal);
@@ -341,22 +356,51 @@ async function admitSubjectProfiles(
     if (actorId && key && pairs.has(key)) {
       admittedActors.set(key, { principal: value.principal, actorId });
     }
+    if (!actorId && wantedAgents.size > 0 && isAgentAuthor(value)) {
+      const agentName =
+        typeof value.agent === "string"
+          ? value.agent
+          : isMap(value.agent)
+            ? value.agent.name
+            : undefined;
+      const label = agentProfileLabel({ agentName, driver: value.driver });
+      const agentKey = label ? agentPictureKey(value.principal, label) : null;
+      const target = agentKey ? wantedAgents.get(agentKey) : undefined;
+      if (agentKey && target) admittedAgents.set(agentKey, target);
+    }
   };
-  const complete = () => wanted.size === admittedUsers.size && pairs.size === admittedActors.size;
-  const result = () => ({
-    principals: [...admittedUsers].sort(),
-    actors: [...admittedActors.values()].sort((a, b) =>
+  const complete = () =>
+    wanted.size === admittedUsers.size &&
+    pairs.size === admittedActors.size &&
+    wantedAgents.size === admittedAgents.size;
+  const result = () => {
+    const agentsList = [...admittedAgents.values()].sort((a, b) =>
       a.principal < b.principal
         ? -1
         : a.principal > b.principal
           ? 1
-          : a.actorId < b.actorId
+          : a.agent < b.agent
             ? -1
-            : a.actorId > b.actorId
+            : a.agent > b.agent
               ? 1
               : 0,
-    ),
-  });
+    );
+    return {
+      principals: [...admittedUsers].sort(),
+      actors: [...admittedActors.values()].sort((a, b) =>
+        a.principal < b.principal
+          ? -1
+          : a.principal > b.principal
+            ? 1
+            : a.actorId < b.actorId
+              ? -1
+              : a.actorId > b.actorId
+                ? 1
+                : 0,
+      ),
+      ...(agentsList.length > 0 && { agents: agentsList }),
+    };
+  };
   if (complete()) return result();
 
   let unavailable = false;
@@ -1359,8 +1403,9 @@ export async function run(
           // Browser edits can land while the revision is named. Capture the
           // targets on the revision the agent read; cursors carry them forward.
           const heads = result.heads;
+          const presenceIdentity = await withRegisteredAgentProfile(identity, host.env.DB);
           host.publishAgentPresence(
-            identity,
+            presenceIdentity,
             "read",
             (doc: A.Doc<import("../types/pages.d.ts").PageDoc>) =>
               readTargets(A.view(doc, heads), body.arguments ?? {}, result.body),
@@ -1380,12 +1425,13 @@ export async function run(
       if (body.operation === "report_comment_activity") {
         loadedPageValue(host.policy, "access policy").account(identity, "comment");
         const commentsDoc = host.commentsView();
+        const presenceIdentity = await withRegisteredAgentProfile(identity, host.env.DB);
         return json(
           host
             .activityState()
             .reportCommentActivity(
               commentsDoc ? commentsDocument(commentsDoc) : null,
-              identity,
+              presenceIdentity,
               body.arguments,
             ),
         );
@@ -1416,12 +1462,13 @@ export async function run(
         // The targets' revision resolves before the snapshot it is checked in.
         const heads =
           revision === undefined ? undefined : await headsFor(host.ctx.storage, PAGE_DOC, revision);
+        const presenceIdentity = await withRegisteredAgentProfile(identity, host.env.DB);
         return json(
           host
             .activityState()
             .report(
               pageDocument(loadedPageValue(host.handle, "document handle").doc()),
-              identity,
+              presenceIdentity,
               body.arguments,
               heads,
             ),
@@ -1670,8 +1717,9 @@ export async function run(
         });
       const caret = presence.caret;
       if (caret) {
+        const presenceIdentity = await withRegisteredAgentProfile(identity, host.env.DB);
         host.publishAgentPresence(
-          identity,
+          presenceIdentity,
           "write",
           () =>
             caret.map((target) =>

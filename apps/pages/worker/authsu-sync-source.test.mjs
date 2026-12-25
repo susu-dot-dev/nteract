@@ -125,6 +125,18 @@ test("reads current profiles with the admin credential and preserves upstream fi
       "admin/org",
       { displayName: "Company", pictureUrl: null, removed: false },
     ],
+    [
+      { kind: "org", id: ORG },
+      { id: ORG, kind: "sandbox", name: "Scratch", status: "expired" },
+      "admin/org",
+      { displayName: "Scratch", pictureUrl: null, removed: true },
+    ],
+    [
+      { kind: "user", id: USER },
+      { id: USER, name: null, picture: null, status: "active" },
+      "user",
+      { displayName: null, pictureUrl: null, removed: false },
+    ],
   ];
   for (const [subject, response, path, expected] of cases) {
     const fetcher = async (url, init) => {
@@ -188,7 +200,7 @@ test("rejects malformed or untrusted profiles, redirects, oversized bodies and u
     { ...good, id: AGENT },
     { ...good, status: "unknown" },
     { ...good, name: 42 },
-    { ...good, picture: null },
+    { ...good, picture: 42 },
     { ...good, picture: "https://evil.example/picture/sprite" },
   ])
     await assert.rejects(readAuthsuSyncProfile(env, user, async () => Response.json(value)));

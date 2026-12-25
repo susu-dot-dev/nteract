@@ -8,6 +8,8 @@ import { identityProvider } from "../identity-provider.ts";
 import { normalizeReadAgentId, type AgentId } from "../model/agent-id.ts";
 import { agentProfileTreeId, userProfileTreeId } from "../model/profile-doc.ts";
 import { isMap } from "../model/view-record.ts";
+import { agentPictureKey, agentProfileSlug } from "../shared/agent-avatars.ts";
+import { lookupAgentAvatars } from "./agent-profiles-store.ts";
 import {
   authenticate,
   extractOidcSessionCheck,
@@ -20,12 +22,13 @@ import {
   type PagesEnv,
 } from "./auth.ts";
 import { forwarded } from "./gateway-forward.ts";
-import { actorPairKey, parseSubjectProfileRequest } from "./profile-display.ts";
+import { actorPairKey, parseSubjectProfileRequest, withProfileRead } from "./profile-display.ts";
 import { DEFAULT_PROFILE_SHARD, signProfileGrant, type ProfileGrantEnv } from "./profile-grants.ts";
 import {
   applyProfileGrants,
   openProfilesSync,
   profilesStub,
+  readProfiles,
   type ProfilesEnv,
 } from "./profiles-client.ts";
 import { validPageId } from "./registration.ts";
@@ -36,6 +39,7 @@ export type ProfileRoutesEnv = PagesEnv &
   ProfilesEnv &
   ProfileGrantEnv & {
     PAGES: NamedDurableObjectNamespace;
+    DB?: import("../types/pages.d.ts").PagesD1Database;
   };
 
 const PAGE_PROFILE_GRANTS_ROUTE = /^\/api\/pages\/([^/]+)\/profile-grants$/;
@@ -150,13 +154,18 @@ async function handlePageProfileGrants(
         }
       : body,
   );
+  const internalRequest = {
+    principals: parsed.principals,
+    actors: parsed.actors,
+    ...(parsed.agents.length > 0 && { agents: parsed.agents }),
+  };
 
   if (!profilesStub(env, DEFAULT_PROFILE_SHARD)) return profilesUnavailableResponse();
 
   let admitted: Response;
   try {
     admitted = await env.PAGES.getByName(pageId).fetch(
-      forwarded(request, "/internal/subject-profiles", parsed),
+      forwarded(request, "/internal/subject-profiles", internalRequest),
     );
   } catch (error) {
     logFailure(error, "gateway");
@@ -183,7 +192,13 @@ async function handlePageProfileGrants(
     !result.actors.every(
       (a: unknown): a is { principal: string; actorId: string } =>
         isMap(a) && typeof a.principal === "string" && typeof a.actorId === "string",
-    )
+    ) ||
+    (result.agents !== undefined &&
+      (!Array.isArray(result.agents) ||
+        !result.agents.every(
+          (a: unknown): a is { principal: string; agent: string } =>
+            isMap(a) && typeof a.principal === "string" && typeof a.agent === "string",
+        )))
   ) {
     return profilesUnavailableResponse();
   }
@@ -203,6 +218,35 @@ async function handlePageProfileGrants(
       (a.actorId < b.actorId ? -1 : a.actorId > b.actorId ? 1 : 0),
   );
 
+  const requestedAgents = new Map<string, { principal: string; agent: string }>();
+  for (const a of parsed.agents) {
+    const slug = agentProfileSlug(a.agent);
+    const key = slug ? agentPictureKey(a.principal, slug) : null;
+    if (slug && key) requestedAgents.set(key, { principal: a.principal, agent: slug });
+  }
+  const sortedRequestedAgents = [...requestedAgents.values()].sort(
+    (a, b) =>
+      (a.principal < b.principal ? -1 : a.principal > b.principal ? 1 : 0) ||
+      (a.agent < b.agent ? -1 : a.agent > b.agent ? 1 : 0),
+  );
+  const admittedAgentKeys = new Set<string>();
+  for (const a of result.agents ?? []) {
+    const slug = agentProfileSlug(a.agent);
+    const key = slug ? agentPictureKey(a.principal, slug) : null;
+    if (key) admittedAgentKeys.add(key);
+  }
+  const admittedAgents: Array<{ principal: string; agent: string }> = [];
+  const notAdmittedAgents: Array<{ principal: string; agent: string }> = [];
+  for (const a of sortedRequestedAgents) {
+    const key = agentPictureKey(a.principal, a.agent);
+    if (key && admittedAgentKeys.has(key)) admittedAgents.push(a);
+    else notAdmittedAgents.push(a);
+  }
+  const agentAvatars =
+    admittedAgents.length > 0
+      ? Object.fromEntries(await lookupAgentAvatars(env.DB, admittedAgents))
+      : {};
+
   const admittedUsers = new Set(result.principals);
   const admittedPairs = new Set<string>();
   for (const a of result.actors) {
@@ -211,7 +255,7 @@ async function handlePageProfileGrants(
   }
 
   const users = requestedUsers.filter((p) => admittedUsers.has(p));
-  const admittedActors: Array<{ principal: string; actorId: AgentId }> = [];
+  let admittedActors: Array<{ principal: string; actorId: AgentId }> = [];
   const notAdmittedActors: Array<{ principal: string; actorId: string }> = [];
   for (const a of actors) {
     const actorId = normalizeReadAgentId(a.actorId);
@@ -220,6 +264,34 @@ async function handlePageProfileGrants(
     } else {
       notAdmittedActors.push(a);
     }
+  }
+
+  // Verify agent ownership against Profiles DO before minting read grants so a
+  // mismatched (principal, actorId) pair never receives a grant for another
+  // principal's agent profile doc.
+  if (admittedActors.length > 0 && profilesStub(env)) {
+    let agentProfiles: Awaited<ReturnType<typeof readProfiles>>["agents"];
+    try {
+      const read = await withProfileRead(
+        readProfiles(env, {
+          agentIds: [...new Set(admittedActors.map((a) => a.actorId))],
+        }),
+      );
+      agentProfiles = read.agents;
+    } catch (error) {
+      logFailure(error, "gateway");
+      return profilesUnavailableResponse();
+    }
+    const verifiedActors: Array<{ principal: string; actorId: AgentId }> = [];
+    for (const actor of admittedActors) {
+      const profile = agentProfiles.get(actor.actorId);
+      if (profile && profile.ownerPrincipal !== actor.principal) {
+        notAdmittedActors.push(actor);
+        continue;
+      }
+      verifiedActors.push(actor);
+    }
+    admittedActors = verifiedActors;
   }
 
   const userDocIds = await Promise.all(
@@ -264,9 +336,14 @@ async function handlePageProfileGrants(
     docs,
     readerPrincipal: identity.principal,
     admittedActors,
+    ...(sortedRequestedAgents.length > 0 && {
+      admittedAgents,
+      agentAvatars,
+    }),
     notAdmitted: {
       principals: requestedUsers.filter((p) => !admittedUsers.has(p)),
       actors: notAdmittedActors,
+      ...(sortedRequestedAgents.length > 0 && { agents: notAdmittedAgents }),
     },
   });
 }

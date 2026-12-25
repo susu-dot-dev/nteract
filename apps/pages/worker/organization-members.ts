@@ -217,12 +217,15 @@ export async function searchOrganizationMembers(
     principals: candidates.map(({ principal }) => principal),
   });
   return {
-    members: candidates.map(({ member: { id, accountId }, principal }) => ({
-      id,
-      name: byPrincipal.get(principal)?.displayName?.trim() || "Collaborator",
-      image_url: byPrincipal.get(principal)?.pictureUrl || null,
-      ...(accountId && { account_id: accountId }),
-    })),
+    members: candidates.map(({ member: { id, name, imageUrl, accountId }, principal }) => {
+      const profile = byPrincipal.get(principal);
+      return {
+        id,
+        name: profile?.displayName?.trim() || name.trim() || "Collaborator",
+        image_url: profile ? profile.pictureUrl || null : imageUrl || null,
+        ...(accountId && { account_id: accountId }),
+      };
+    }),
   };
 }
 
@@ -248,19 +251,20 @@ export async function resolveOrganizationMember(
       MEMBER_NOT_FOUND,
     );
   const principal = directory.memberPrincipal(answer.member.id);
-  if (directory.provider === "kilo") {
-    const trimmedName = answer.member.name.trim() || null;
-    if (trimmedName || answer.member.imageUrl) {
-      await initializeProfiles(env, {
-        users: [
-          {
-            principal,
-            ...(trimmedName && { displayName: trimmedName }),
-            ...(answer.member.imageUrl && { pictureUrl: answer.member.imageUrl }),
-          },
-        ],
-      }).catch(() => {});
-    }
+  // Seed missing profiles via write-once initializeProfiles so colleagues who
+  // have never signed into Pages still render with their directory name and
+  // picture after being granted access, without overwriting existing profiles.
+  const trimmedName = answer.member.name.trim() || null;
+  if (trimmedName || answer.member.imageUrl) {
+    await initializeProfiles(env, {
+      users: [
+        {
+          principal,
+          ...(trimmedName && { displayName: trimmedName }),
+          ...(answer.member.imageUrl && { pictureUrl: answer.member.imageUrl }),
+        },
+      ],
+    }).catch(() => {});
   }
   return {
     principal,

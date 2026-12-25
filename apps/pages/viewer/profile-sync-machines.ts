@@ -17,6 +17,7 @@ export function profileShardBackoffMs(attempt: number): number {
 
 export type ProfileShardState =
   | Readonly<{ status: "stopped" }>
+  | Readonly<{ status: "fatal" }>
   | Readonly<{ status: "connecting"; attempt: number; senderId: string }>
   | Readonly<{ status: "connected"; senderId: string }>
   | Readonly<{ status: "reconnecting"; attempt: number; delayMs: number }>;
@@ -30,6 +31,7 @@ export type ProfileShardEvent =
   | Readonly<{ type: "stop" }>;
 
 export const PROFILE_SHARD_STOPPED: ProfileShardState = Object.freeze({ status: "stopped" });
+export const PROFILE_SHARD_FATAL: ProfileShardState = Object.freeze({ status: "fatal" });
 
 export function profileShardStep(
   state: ProfileShardState,
@@ -50,6 +52,9 @@ export function profileShardStep(
       }
       return state;
     }
+    case "fatal": {
+      return state;
+    }
     case "connecting": {
       if (event.type === "open") {
         return Object.freeze({
@@ -58,7 +63,7 @@ export function profileShardStep(
         });
       }
       if (event.type === "close") {
-        if (event.fatal) return PROFILE_SHARD_STOPPED;
+        if (event.fatal) return PROFILE_SHARD_FATAL;
         const attempt = state.attempt + 1;
         return Object.freeze({
           status: "reconnecting",
@@ -70,7 +75,7 @@ export function profileShardStep(
     }
     case "connected": {
       if (event.type === "close") {
-        if (event.fatal) return PROFILE_SHARD_STOPPED;
+        if (event.fatal) return PROFILE_SHARD_FATAL;
         const attempt = 1;
         return Object.freeze({
           status: "reconnecting",
@@ -112,15 +117,24 @@ export function profileGrantRenewDelayMs(exp: number, now: number): number {
 
 export type ProfileGrantState =
   | Readonly<{ status: "idle" }>
-  | Readonly<{ status: "admitting"; dirty: boolean }>
+  | Readonly<{ status: "admitting"; dirty: boolean; attempt: number; exp: number | null }>
   | Readonly<{ status: "granted"; exp: number }>
-  | Readonly<{ status: "renewing"; exp: number; dirty: boolean }>
+  | Readonly<{ status: "renewing"; exp: number; dirty: boolean; attempt: number }>
+  | Readonly<{
+      status: "retrying";
+      attempt: number;
+      delayMs: number;
+      exp: number | null;
+      renewAll: boolean;
+    }>
   | Readonly<{ status: "revoked" }>;
 
 export type ProfileGrantEvent =
   | Readonly<{ type: "targets_changed" }>
   | Readonly<{ type: "admitted"; exp: number | null }>
   | Readonly<{ type: "renew_due" }>
+  | Readonly<{ type: "retry" }>
+  | Readonly<{ type: "online" }>
   | Readonly<{ type: "failed" }>
   | Readonly<{ type: "revoked" }>
   | Readonly<{ type: "reset" }>;
@@ -128,17 +142,12 @@ export type ProfileGrantEvent =
 export const PROFILE_GRANT_IDLE: ProfileGrantState = Object.freeze({ status: "idle" });
 export const PROFILE_GRANT_REVOKED: ProfileGrantState = Object.freeze({ status: "revoked" });
 
-const PROFILE_GRANT_ADMITTING_CLEAN: ProfileGrantState = Object.freeze({
-  status: "admitting",
-  dirty: false,
-});
-const PROFILE_GRANT_ADMITTING_DIRTY: ProfileGrantState = Object.freeze({
-  status: "admitting",
-  dirty: true,
-});
+function admittingState(dirty: boolean, attempt: number, exp: number | null): ProfileGrantState {
+  return Object.freeze({ status: "admitting", dirty, attempt, exp });
+}
 
 function settleAdmitted(dirty: boolean, exp: number | null): ProfileGrantState {
-  if (dirty) return PROFILE_GRANT_ADMITTING_CLEAN;
+  if (dirty) return admittingState(false, 0, exp);
   if (exp !== null) return Object.freeze({ status: "granted", exp });
   return PROFILE_GRANT_IDLE;
 }
@@ -153,17 +162,26 @@ export function profileGrantStep(
 
   switch (state.status) {
     case "idle": {
-      if (event.type === "targets_changed") return PROFILE_GRANT_ADMITTING_CLEAN;
+      if (event.type === "targets_changed") return admittingState(false, 0, null);
+      if (event.type === "revoked") return PROFILE_GRANT_REVOKED;
       return state;
     }
     case "admitting": {
       switch (event.type) {
         case "targets_changed":
-          return state.dirty ? state : PROFILE_GRANT_ADMITTING_DIRTY;
+          return state.dirty ? state : admittingState(true, state.attempt, state.exp);
         case "admitted":
           return settleAdmitted(state.dirty, event.exp);
-        case "failed":
-          return PROFILE_GRANT_IDLE;
+        case "failed": {
+          const attempt = state.attempt + 1;
+          return Object.freeze({
+            status: "retrying",
+            attempt,
+            delayMs: profileShardBackoffMs(attempt),
+            exp: state.exp,
+            renewAll: false,
+          });
+        }
         case "revoked":
           return PROFILE_GRANT_REVOKED;
         default:
@@ -173,12 +191,13 @@ export function profileGrantStep(
     case "granted": {
       switch (event.type) {
         case "targets_changed":
-          return PROFILE_GRANT_ADMITTING_CLEAN;
+          return admittingState(false, 0, state.exp);
         case "renew_due":
           return Object.freeze({
             status: "renewing",
             exp: state.exp,
             dirty: false,
+            attempt: 0,
           });
         case "revoked":
           return PROFILE_GRANT_REVOKED;
@@ -195,11 +214,55 @@ export function profileGrantStep(
                 status: "renewing",
                 exp: state.exp,
                 dirty: true,
+                attempt: state.attempt,
               });
         case "admitted":
           return settleAdmitted(state.dirty, event.exp);
-        case "failed":
-          return Object.freeze({ status: "granted", exp: state.exp });
+        case "failed": {
+          const attempt = state.attempt + 1;
+          return Object.freeze({
+            status: "retrying",
+            attempt,
+            delayMs: profileShardBackoffMs(attempt),
+            exp: state.exp,
+            renewAll: true,
+          });
+        }
+        case "revoked":
+          return PROFILE_GRANT_REVOKED;
+        default:
+          return state;
+      }
+    }
+    case "retrying": {
+      switch (event.type) {
+        case "retry":
+          return state.renewAll && state.exp !== null
+            ? Object.freeze({
+                status: "renewing",
+                exp: state.exp,
+                dirty: false,
+                attempt: state.attempt,
+              })
+            : admittingState(false, state.attempt, state.exp);
+        case "online":
+          return state.renewAll && state.exp !== null
+            ? Object.freeze({
+                status: "renewing",
+                exp: state.exp,
+                dirty: false,
+                attempt: 0,
+              })
+            : admittingState(false, 0, state.exp);
+        case "targets_changed":
+          return admittingState(false, 0, state.exp);
+        case "renew_due":
+          return state.renewAll
+            ? state
+            : Object.freeze({
+                ...state,
+                renewAll: true,
+              });
         case "revoked":
           return PROFILE_GRANT_REVOKED;
         default:

@@ -3,9 +3,32 @@
 // /inbox loads from the shell, stays free of it.
 import { useContext, useEffect, useState } from "react";
 import { AgentMark, modelMarkFor } from "./AgentMark.tsx";
+import {
+  agentPictureKey,
+  agentProfileLabel,
+  normalizeAgentAvatarPath,
+} from "../shared/agent-avatars.ts";
 import { ProfilePicture, SubjectProfilesContext } from "./ProfilePicture.tsx";
-import { subjectAgentProfile } from "./response-values.ts";
+import { subjectAgentProfile, type SubjectProfiles } from "./response-values.ts";
 import { attribution, modelNote } from "./comment-thread-display.ts";
+
+export function subjectUnverifiedAgentAvatar(
+  profiles: SubjectProfiles | null | undefined,
+  author:
+    | {
+        principal?: string;
+        driver?: string;
+        actor?: { id?: unknown } | null;
+        agent?: { name?: unknown } | null;
+      }
+    | null
+    | undefined,
+): string | null {
+  if (!profiles?.agentAvatars || !author?.principal || author.actor?.id) return null;
+  const label = agentProfileLabel({ agentName: author.agent?.name, driver: author.driver });
+  const key = label ? agentPictureKey(author.principal, label) : null;
+  return key ? normalizeAgentAvatarPath(profiles.agentAvatars[key]) : null;
+}
 import { actorIdOf } from "./agent-identity.ts";
 
 export type CommentAuthor = {
@@ -83,7 +106,11 @@ export function Avatar({ author, size = 24 }: { author?: CommentAuthor | null; s
   const [failedAgentAvatar, setFailedAgentAvatar] = useState<string | null>(null);
   const who: CommentAttribution = attribution(author, profiles);
   const actor = actorIdOf(author);
-  const rawAgentAvatar = subjectAgentProfile(profiles, author?.principal, actor)?.pictureUrl;
+  const rawAgentAvatar = actor
+    ? subjectAgentProfile(profiles, author?.principal, actor)?.pictureUrl
+    : who.agent
+      ? subjectUnverifiedAgentAvatar(profiles, author)
+      : null;
   const agentAvatar =
     rawAgentAvatar && rawAgentAvatar !== failedAgentAvatar ? rawAgentAvatar : null;
   const title = [who.label, modelNote(who)].filter(Boolean).join("\n");

@@ -19,6 +19,7 @@ import {
   PageSubjectProfiles,
   actorPairKey,
   agentSubjectDisplayName,
+  liveAccountMenu,
   readProfiles,
   sessionSubjectTargets,
   subjectDisplayName,
@@ -526,4 +527,55 @@ test("PageSubjectProfiles mounts cleanly without watchSubjectProfiles on session
     await ui.teardown();
   }
   assert.equal(reports[reports.length - 1], null);
+});
+
+test("subjectTargets extracts unverified registered agent targets without affecting verified actors", () => {
+  const result = JSON.parse(
+    subjectTargets([
+      { principal: "p", driver: "Kilo", agent: { name: "Voice Scribe" } },
+      { principal: "p", driver: "Kilo", agent: { name: "voice-scribe" } },
+      { principal: "p", driver: "Agent", actor: { id: "abc" }, agent: { name: "Ignored" } },
+      { principal: "q", driver: "Browser" },
+    ]),
+  );
+  assert.deepEqual(result, {
+    principals: ["p", "q"],
+    actors: [{ principal: "p", actorId: "agent:authsu:abc" }],
+    agents: [{ principal: "p", agent: "voice-scribe" }],
+  });
+});
+
+test("liveAccountMenu overlays live user name, cleared avatar, and updated organization names", () => {
+  const base = {
+    principal: "user:authsu:me",
+    displayName: "Stale Name",
+    picture: "https://cdn.example/old.png",
+    organizations: ["Old Org", "Keep Fallback"],
+    organizationRefs: [
+      { provider: "authsu", id: "org-1" },
+      { provider: "authsu", id: "org-2" },
+    ],
+  };
+  const updated = liveAccountMenu(base, {
+    users: {
+      "user:authsu:me": { displayName: "Live Name", pictureUrl: null, removed: false },
+    },
+    agents: {},
+    organizations: {
+      "org-1": { displayName: "Renamed Org", pictureUrl: null, removed: false },
+    },
+  });
+  assert.equal(updated.displayName, "Live Name");
+  assert.equal(updated.picture, undefined);
+  assert.deepEqual(updated.organizations, ["Renamed Org", "Keep Fallback"]);
+
+  const orgRemoved = liveAccountMenu(base, {
+    users: {},
+    agents: {},
+    organizations: {
+      "org-1": { displayName: "Old Org", pictureUrl: null, removed: true },
+      "org-2": { displayName: "Second Live", pictureUrl: null, removed: false },
+    },
+  });
+  assert.deepEqual(orgRemoved.organizations, ["Second Live"]);
 });

@@ -1138,3 +1138,229 @@ test("initialize self-heals missing SQLite row from normative DocStore without o
   });
   assert.deepEqual((await fixture.profiles.host.store.open(aliceDocId)).heads, headsBefore);
 });
+
+test("atomic commit rolls back both profiles_bytes and users_current on seed failure", async (t) => {
+  const fixture = createProfilesFixture(t, { env: baseAuthsuEnv() });
+  const { env, storage } = fixture;
+  await fixture.profiles.ready;
+
+  const bobDocId = await userProfileTreeId(BOB);
+  storage.sql.exec(`
+    CREATE TRIGGER fail_bob_insert
+    BEFORE INSERT ON users_current
+    BEGIN
+      SELECT RAISE(ABORT, 'injected seed projection failure');
+    END
+  `);
+
+  await assert.rejects(
+    () =>
+      initializeProfiles(env, {
+        users: [{ principal: BOB, displayName: "Bob" }],
+      }),
+    /500|failed|error/i,
+  );
+
+  // Neither SQLite projection nor normative Automerge bytes survived the aborted commit.
+  assert.equal(await getUserProfile(env, BOB), null);
+  assert.equal(await fixture.profiles.host.store.open(bobDocId), null);
+  assert.equal(
+    storage.rows("SELECT key FROM profiles_bytes WHERE key LIKE ?", `sync/${bobDocId}/%`).length,
+    0,
+  );
+
+  storage.sql.exec("DROP TRIGGER fail_bob_insert");
+  const retry = await initializeProfiles(env, {
+    users: [{ principal: BOB, displayName: "Bob" }],
+  });
+  assert.deepEqual(retry, { users: 1, agents: 0, organizations: 0 });
+  assert.equal((await getUserProfile(env, BOB))?.displayName, "Bob");
+  assert.ok(await fixture.profiles.host.store.open(bobDocId));
+});
+
+test("atomic commit rolls back both profiles_bytes and users_current on update failure without splitting live clients", async (t) => {
+  let upstreamName = "Alice V2";
+  const nowMs = Date.UTC(2026, 11, 24, 20, 0, 0);
+  const fixture = createProfilesFixture(t, {
+    env: baseAuthsuEnv(),
+    now: () => nowMs,
+    fetcher: async () =>
+      new Response(JSON.stringify({ id: ALICE_ID, status: "active", name: upstreamName }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+  });
+  const { env, storage } = fixture;
+
+  await initializeProfiles(env, {
+    users: [{ principal: ALICE, displayName: "Alice" }],
+  });
+  const aliceDocId = await userProfileTreeId(ALICE);
+  const headsBefore = (await fixture.profiles.host.store.open(aliceDocId)).heads;
+
+  const readStoredDisplayName = async () => {
+    const stored = await fixture.profiles.host.store.read(aliceDocId);
+    assert.ok(stored);
+    const loaded = A.load(concat([stored.snapshot, ...stored.chunks].filter(Boolean)));
+    try {
+      return readProfileDoc(loaded)?.displayName ?? null;
+    } finally {
+      A.free(loaded);
+    }
+  };
+
+  const subscriber = await openSyncSocket(fixture, {
+    principal: ALICE,
+    senderId: "p-atomic-sub-1",
+    expiresAt: nowMs + 3_600_000,
+  });
+  await subscriber.client.syncDoc(aliceDocId);
+  assert.equal(subscriber.client.profileOf(aliceDocId)?.displayName, "Alice");
+
+  storage.sql.exec(`
+    CREATE TRIGGER fail_alice_update
+    BEFORE UPDATE ON users_current
+    BEGIN
+      SELECT RAISE(ABORT, 'injected update projection failure');
+    END
+  `);
+
+  await assert.rejects(
+    () => refreshAuthsuSubject(env, { kind: "user", id: ALICE_ID }),
+    /500|failed|error/i,
+  );
+  await subscriber.client.drain();
+
+  // Both representations and the live subscriber remain cleanly at "Alice".
+  assert.equal((await getUserProfile(env, ALICE))?.displayName, "Alice");
+  assert.equal(await readStoredDisplayName(), "Alice");
+  assert.deepEqual((await fixture.profiles.host.store.open(aliceDocId)).heads, headsBefore);
+  assert.equal(subscriber.client.profileOf(aliceDocId)?.displayName, "Alice");
+
+  // Cold wake after the failed update still sees both stores in agreement.
+  await fixture.restart();
+  assert.equal((await getUserProfile(env, ALICE))?.displayName, "Alice");
+  assert.equal(await readStoredDisplayName(), "Alice");
+
+  storage.sql.exec("DROP TRIGGER fail_alice_update");
+
+  // A refresh back to "Alice" stays a no-op with both stores aligned; then "Alice V2" commits both.
+  upstreamName = "Alice";
+  const same = await refreshAuthsuSubject(env, { kind: "user", id: ALICE_ID });
+  assert.equal(same.changed, false);
+  assert.equal((await getUserProfile(env, ALICE))?.displayName, "Alice");
+  assert.equal(await readStoredDisplayName(), "Alice");
+
+  upstreamName = "Alice V2";
+  const updated = await refreshAuthsuSubject(env, { kind: "user", id: ALICE_ID });
+  assert.equal(updated.changed, true);
+  assert.equal((await getUserProfile(env, ALICE))?.displayName, "Alice V2");
+  assert.equal(await readStoredDisplayName(), "Alice V2");
+});
+
+test("atomic commit stays aligned across SyncHost pending retry when the follow-up mutation fails", async (t) => {
+  const fixture = createProfilesFixture(t, { env: baseAuthsuEnv() });
+  const { env, storage } = fixture;
+
+  await initializeProfiles(env, {
+    users: [{ principal: ALICE, displayName: "Alice" }],
+  });
+  const aliceDocId = await userProfileTreeId(ALICE);
+
+  const readStoredDisplayName = async () => {
+    const stored = await fixture.profiles.host.store.read(aliceDocId);
+    assert.ok(stored);
+    const loaded = A.load(concat([stored.snapshot, ...stored.chunks].filter(Boolean)));
+    try {
+      return readProfileDoc(loaded)?.displayName ?? null;
+    } finally {
+      A.free(loaded);
+    }
+  };
+
+  // Fail V2 so SyncHost retains V2 in pending durability without restarting the DO.
+  storage.sql.exec(`
+    CREATE TRIGGER fail_v2_update
+    BEFORE UPDATE ON users_current
+    WHEN NEW.display_name = 'Alice V2'
+    BEGIN
+      SELECT RAISE(ABORT, 'injected v2 failure');
+    END
+  `);
+  await assert.rejects(() =>
+    fixture.profiles.upsertProfile({ kind: "user", principal: ALICE }, { displayName: "Alice V2" }),
+  );
+  assert.equal((await getUserProfile(env, ALICE))?.displayName, "Alice");
+  assert.equal(await readStoredDisplayName(), "Alice");
+
+  // Allow pending V2 retry to commit, but fail the new V3 mutation.
+  storage.sql.exec("DROP TRIGGER fail_v2_update");
+  storage.sql.exec(`
+    CREATE TRIGGER fail_v3_update
+    BEFORE UPDATE ON users_current
+    WHEN NEW.display_name = 'Alice V3'
+    BEGIN
+      SELECT RAISE(ABORT, 'injected v3 failure');
+    END
+  `);
+  await assert.rejects(() =>
+    fixture.profiles.upsertProfile({ kind: "user", principal: ALICE }, { displayName: "Alice V3" }),
+  );
+
+  // V2 committed atomically across both stores while V3 rolled back cleanly.
+  assert.equal((await getUserProfile(env, ALICE))?.displayName, "Alice V2");
+  assert.equal(await readStoredDisplayName(), "Alice V2");
+
+  // Drop the trigger and confirm V3 now commits both stores together.
+  storage.sql.exec("DROP TRIGGER fail_v3_update");
+  await fixture.profiles.upsertProfile(
+    { kind: "user", principal: ALICE },
+    { displayName: "Alice V3" },
+  );
+  assert.equal((await getUserProfile(env, ALICE))?.displayName, "Alice V3");
+  assert.equal(await readStoredDisplayName(), "Alice V3");
+});
+
+test("Profiles DO validates pictureUrl schemes, credentials, and length at the write boundary", async (t) => {
+  const fixture = createProfilesFixture(t, { env: baseAuthsuEnv() });
+  const { env } = fixture;
+
+  for (const invalidUrl of [
+    "javascript:alert(1)",
+    "data:image/png;base64,AAAA",
+    "http://evil.example/avatar.png",
+    "https://user:pass@cdn.example/avatar.png",
+    "file:///etc/passwd",
+    `https://cdn.example/${"a".repeat(2048)}`,
+    "https://cdn.example/bad\nline",
+  ]) {
+    await assert.rejects(
+      () =>
+        initializeProfiles(env, {
+          users: [{ principal: ALICE, displayName: "Alice", pictureUrl: invalidUrl }],
+        }),
+      /Invalid pictureUrl/i,
+      `expected initializeProfiles to reject ${invalidUrl.slice(0, 40)}`,
+    );
+    await assert.rejects(
+      () =>
+        fixture.profiles.upsertProfile(
+          { kind: "user", principal: ALICE },
+          { pictureUrl: invalidUrl },
+        ),
+      /Invalid pictureUrl/i,
+      `expected upsertProfile to reject ${invalidUrl.slice(0, 40)}`,
+    );
+  }
+
+  // Safe https, loopback http, and built-in sprite/monogram tokens are accepted.
+  for (const [principal, pictureUrl] of [
+    [ALICE, "https://cdn.example/alice.png"],
+    [BOB, "http://127.0.0.1:8787/picture/bob.png"],
+    ["user:authsu:carol", "sprite:robot"],
+    ["user:authsu:dave", "monogram:blue:DL"],
+  ]) {
+    await initializeProfiles(env, { users: [{ principal, displayName: "Valid", pictureUrl }] });
+    assert.equal((await getUserProfile(env, principal))?.pictureUrl, pictureUrl);
+  }
+});

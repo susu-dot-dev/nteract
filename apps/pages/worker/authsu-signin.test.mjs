@@ -1989,8 +1989,39 @@ test("profile grants gateway fences the reader and returns only requested admitt
   assert.equal(firstClaims.pageId, page);
   assert.deepEqual(firstClaims.docs, expectedDocIds);
   assert.equal(first.data.exp, firstClaims.exp);
-  assert.equal(profileReads, 0, "grant signing does not read Profiles DO");
+  assert.equal(
+    profileReads,
+    1,
+    "grant signing reads Profiles DO only once to verify admitted agent ownership",
+  );
   assert.equal(upstreamCalls, 0);
+
+  // User-only grant requests do not touch Profiles DO at all.
+  const readsBeforeUsersOnly = profileReads;
+  const usersOnly = await ask(owner, { principals: [principal], actors: [] });
+  assert.equal(usersOnly.status, 200);
+  assert.equal(profileReads, readsBeforeUsersOnly);
+
+  // An agent whose recorded ownerPrincipal disagrees with the requested pair is refused.
+  await seedVerifiedAgentProfile(f.profiles, {
+    agentId: actorId,
+    ownerPrincipal: otherPrincipal,
+    displayName: "Other Owner Bot",
+  });
+  const mismatched = await ask(owner, {
+    principals: [principal],
+    actors: [{ principal, actorId }],
+  });
+  assert.equal(mismatched.status, 200);
+  assert.deepEqual(mismatched.data.admittedActors, []);
+  assert.deepEqual(mismatched.data.docs.agents, {});
+  assert.deepEqual(mismatched.data.notAdmitted.actors, [{ principal, actorId }]);
+  // Restore ownership for the remaining assertions below.
+  await seedVerifiedAgentProfile(f.profiles, {
+    agentId: actorId,
+    ownerPrincipal: principal,
+    displayName: "Owner Bot",
+  });
 
   const reordered = await ask(owner, {
     principals: [...request.principals].reverse(),
@@ -2023,6 +2054,7 @@ test("profile grants gateway fences the reader and returns only requested admitt
   );
 
   const callsBefore = hostCalls;
+  const profileReadsBefore = profileReads;
   const mismatch = await ask(other, { ...request, expectedPrincipal: principal });
   assert.equal(mismatch.status, 409);
   assert.equal(mismatch.data.code, "reader_changed");
@@ -2030,7 +2062,7 @@ test("profile grants gateway fences the reader and returns only requested admitt
     assert.equal((await ask(owner, { ...request, expectedPrincipal })).status, 400);
   }
   assert.equal(hostCalls, callsBefore);
-  assert.equal(profileReads, 0);
+  assert.equal(profileReads, profileReadsBefore);
 });
 
 test("profile grants gateway distinguishes missing PROFILES binding and empty admission", async (t) => {

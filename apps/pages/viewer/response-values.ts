@@ -1,5 +1,6 @@
 // Values received over HTTP retain their additional fields for consumers that
 // interpret them. Check the fields used by each route before exposing its type.
+import type { IdentityProviderId } from "../identity-provider-id.ts";
 import type { BrowserSessionValue } from "./browser-session.ts";
 import type { SharingAccessValue } from "./sharing-access.ts";
 
@@ -31,11 +32,27 @@ export function publicIdentity(
   );
 }
 export const browserSessionResponse = checked(isBrowserSession);
+export type OrganizationProfileRef = {
+  provider: IdentityProviderId;
+  id: string;
+};
+
+const AGENT_AVATAR_PATH = /^\/api\/agent-avatars\/av_[A-Za-z0-9_-]{22}$/;
+
 function isBrowserSession(value: unknown): value is BrowserSessionValue {
   if (
     !isResponseObject(value) ||
     !(value.identity === null || publicIdentity(value.identity)) ||
-    !optionalFlag(value.canWrite)
+    !optionalFlag(value.canWrite) ||
+    !optionalArray(
+      value.organizationRefs,
+      (o) =>
+        isResponseObject(o) &&
+        typeof o.provider === "string" &&
+        o.provider.length > 0 &&
+        typeof o.id === "string" &&
+        o.id.length > 0,
+    )
   )
     return false;
   const menu = value.accountMenu;
@@ -71,6 +88,10 @@ export type SubjectProfiles = {
   agents: Record<string, SubjectProfile>;
   /** Page lookups carry exact host-admitted pairs; inbox responses do not. */
   agentPairs?: Record<string, SubjectProfile>;
+  /** Registered custom avatar paths (`/api/agent-avatars/av_…`) for unverified agents, keyed by `agentPictureKey`. */
+  agentAvatars?: Record<string, string>;
+  /** Live synced organization profiles for the signed-in reader, keyed by organization id. */
+  organizations?: Record<string, SubjectProfile>;
 };
 
 export function subjectAgentProfile(
@@ -88,11 +109,8 @@ export function readProfiles(value: unknown): SubjectProfiles {
   const users: Record<string, SubjectProfile> = Object.create(null);
   const agents: Record<string, SubjectProfile> = Object.create(null);
   if (!isResponseObject(value)) return { users, agents };
-  for (const [source, target] of [
-    [value.users, users],
-    [value.agents, agents],
-  ] as const) {
-    if (!isResponseObject(source)) continue;
+  const readRecord = (source: unknown, target: Record<string, SubjectProfile>) => {
+    if (!isResponseObject(source)) return;
     for (const [key, profile] of Object.entries(source)) {
       if (!isResponseObject(profile) || typeof profile.removed !== "boolean") continue;
       if (!(profile.displayName === null || typeof profile.displayName === "string")) continue;
@@ -106,6 +124,26 @@ export function readProfiles(value: unknown): SubjectProfiles {
           : {}),
       };
     }
+  };
+  readRecord(value.users, users);
+  readRecord(value.agents, agents);
+  const result: SubjectProfiles = { users, agents };
+  if (isResponseObject(value.agentPairs)) {
+    const agentPairs: Record<string, SubjectProfile> = Object.create(null);
+    readRecord(value.agentPairs, agentPairs);
+    result.agentPairs = agentPairs;
   }
-  return { users, agents };
+  if (isResponseObject(value.agentAvatars)) {
+    const agentAvatars: Record<string, string> = Object.create(null);
+    for (const [key, url] of Object.entries(value.agentAvatars)) {
+      if (typeof url === "string" && AGENT_AVATAR_PATH.test(url)) agentAvatars[key] = url;
+    }
+    if (Object.keys(agentAvatars).length > 0) result.agentAvatars = agentAvatars;
+  }
+  if (isResponseObject(value.organizations)) {
+    const organizations: Record<string, SubjectProfile> = Object.create(null);
+    readRecord(value.organizations, organizations);
+    if (Object.keys(organizations).length > 0) result.organizations = organizations;
+  }
+  return result;
 }

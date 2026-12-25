@@ -36,8 +36,8 @@ state, find out which kind it is.
 | Projection, in a Catalog object's SQLite | `comment_inbox_threads` | Each account's comment inbox rows, one per thread, built from each Page's comments document. Written while the inbox is on, the default | Rebuild: a Page host pushes its rows again on its next comment change. Arrival order follows the rebuild |
 | Normative, in a Durable Object | `comment_inbox_pages`, `comment_inbox_reads` and `comment_inbox_state` in a Catalog object's SQLite; `host/comment-inbox-push` in a Page host | The revisions and tombstones each inbox fences on, the read marks, the arrival counter, and each Page host's push revision and record of whose inbox holds its threads. Written while the inbox is on, the default | Backup only. Read marks have no other copy, and an inbox refuses a lower revision |
 | Normative, in a Durable Object | `host/render-link/<jti>` in a Page host | The render links spent on the Page that have not expired, so each opens once. Written only while `PAGES_RENDER_LINKS` is `true` | Backup only. Losing a record lets its link open again until it expires, ten minutes at most |
-| Normative, in a Durable Object | `Profiles` object (`PROFILES` binding, `v4` migration `new_sqlite_classes: ["Profiles"]`): `plain/*` Automerge history via `SyncHost` + `DocStore`; active socket records under `profiles/socket/<senderId>` | One per-subject Automerge profile document ([profile-doc.ts](model/profile-doc.ts)) per user, verified agent, or organization; active profile-sync socket subscriptions and grants | Backup only for profile history; socket records are ephemeral per open WebSocket |
-| Projection, in a `Profiles` object's SQLite | `users_current`, `agents_current`, `organizations_current` (versioned in `profiles_schema`) | Current display name, picture URL, removal state, and verified-agent owner for each subject, updated in lockstep with every Automerge commit for batched server-side reads | Rebuild from the co-located `plain/*` Automerge profile documents |
+| Normative, in a Durable Object | `Profiles` object (`PROFILES` binding, `v4` migration `new_sqlite_classes: ["Profiles"]`): `profiles_bytes` SQLite table for Automerge history via `SyncHost` + `DocStore`; active socket records under `profiles/socket/<senderId>` | One per-subject Automerge profile document ([profile-doc.ts](model/profile-doc.ts)) per user, verified agent, or organization; active profile-sync socket subscriptions and grants | Backup only for profile history; socket records are ephemeral per open WebSocket |
+| Projection, in a `Profiles` object's SQLite | `users_current`, `agents_current`, `organizations_current` (versioned in `profiles_schema`) | Current display name, picture URL, removal state, and verified-agent owner for each subject, updated atomically inside the same `transactionSync` as each Automerge commit for batched server-side reads | Rebuild from the co-located `profiles_bytes` Automerge profile documents |
 | Normative, in D1 only | `pages_quota_rules`, `pages_organization_memberships`, `pages_project_invitations`, and the session and `pages_oauth_*` tables | Quota overrides, organization evidence, invitations, sign-in sessions and OAuth grants | Backup. Sessions, grants and memberships also renew when the person signs in again; deleting session or grant rows signs people out or revokes agents |
 | Normative, in D1 only | `authsu_user_grants` | Each authsu person's one grant: the sealed refresh and access tokens, a generation counter, the refresh lease and the cached authsu API token. Only on authsu deployments | Backup. Nothing can rebuild a row. Deleting one ends that person's sessions at their next renewal and member search until they sign in again |
 
@@ -165,9 +165,10 @@ The `Profiles` Durable Object (`PROFILES` binding, `v4` migration
 verified-agent, and organization profiles
 ([Subject profiles](REFERENCE.md#authentication-and-sharing)). Each subject is
 stored as its own Automerge document ([profile-doc.ts](model/profile-doc.ts))
-under `plain/*` via `SyncHost` + `DocStore`, alongside co-located SQLite read
-tables (`users_current`, `agents_current`, `organizations_current`, versioned in
-`profiles_schema`) updated in lockstep with every commit. On Cloudflare,
+in the `profiles_bytes` SQLite table via `SyncHost` + `DocStore`, alongside
+co-located SQLite read tables (`users_current`, `agents_current`,
+`organizations_current`, versioned in `profiles_schema`) updated atomically
+inside the same `transactionSync` as each Automerge commit. On Cloudflare,
 removing a Durable Object class takes a `deleted_classes` migration that erases
 its storage, so rollbacks must keep exporting `Profiles` and its `v4`
 migration.

@@ -517,3 +517,39 @@ test("presence avatar renders a D1 agent profile picture over initials", async (
   assert.equal(img.getAttribute("src"), avatarPath);
   assert.equal(avatar.querySelector(".agent-icon-mic"), null);
 });
+
+test("presence avatar renders a registered avatar for an unverified agent from presence or SubjectProfiles", async (t) => {
+  const avatarPath = `/api/agent-avatars/av_${"B".repeat(22)}`;
+  const fromPresence = await fixture(t, {
+    phone: false,
+    agents: 1,
+    actor: null,
+    avatar: avatarPath,
+  });
+  const img1 = fromPresence.container.querySelector(".presence-avatar.is-agent-avatar img.presence-avatar-img");
+  assert.ok(img1, "renders registered avatar delivered on live presence");
+  assert.equal(img1.getAttribute("src"), avatarPath);
+
+  const fromProfiles = await fixture(t, {
+    phone: false,
+    agents: 1,
+    actor: null,
+    avatar: null,
+    profiles: {
+      users: {},
+      agents: {},
+      agentAvatars: { "account-a\0agent-0": avatarPath },
+    },
+  });
+  const img2 = fromProfiles.container.querySelector(".presence-avatar.is-agent-avatar img.presence-avatar-img");
+  assert.ok(img2, "falls back to registered avatar from SubjectProfiles.agentAvatars");
+  assert.equal(img2.getAttribute("src"), avatarPath);
+
+  const unsafe = await fixture(t, {
+    phone: false,
+    agents: 1,
+    actor: null,
+    avatar: "https://evil.example/a.png",
+  });
+  assert.equal(unsafe.container.querySelector("img.presence-avatar-img"), null);
+});

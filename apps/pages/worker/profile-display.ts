@@ -2,7 +2,8 @@ import { identityProvider } from "../identity-provider.ts";
 import { ACTOR_ID_LIMIT, type AgentId } from "../model/agent-id.ts";
 import type { ProfileValues, UserProfile } from "../model/profile-doc.ts";
 import { isMap } from "../model/view-record.ts";
-import { HttpError } from "./auth.ts";
+import { agentProfileSlug } from "../shared/agent-avatars.ts";
+import { HttpError, json, logFailure } from "./auth.ts";
 import {
   emptyProfileReadResult,
   profilesStub,
@@ -15,6 +16,7 @@ import {
 type PagesEnv = import("../types/pages.d.ts").PagesEnv;
 export type { ProfilesEnv } from "./profiles-client.ts";
 export type SubjectActorRef = { principal: string; actorId: string };
+export type SubjectRegisteredAgentRef = { principal: string; agent: string };
 export const PROFILE_READ_TIMEOUT_MS = 2_500;
 export const SUBJECT_PROFILE_LIMIT = 50;
 const SUBJECT_PRINCIPAL_LIMIT = 512;
@@ -27,6 +29,7 @@ export const actorPairKey = (principal: string, actorId: AgentId): string =>
 export function parseSubjectProfileRequest(body: unknown): {
   principals: string[];
   actors: SubjectActorRef[];
+  agents: SubjectRegisteredAgentRef[];
 } {
   if (
     !isMap(body) ||
@@ -46,7 +49,20 @@ export function parseSubjectProfileRequest(body: unknown): {
         typeof a.actorId === "string" &&
         a.actorId.length > 0 &&
         a.actorId.length <= ACTOR_ID_LIMIT,
-    )
+    ) ||
+    (body.agents !== undefined &&
+      (!Array.isArray(body.agents) ||
+        body.agents.length > SUBJECT_PROFILE_LIMIT ||
+        !body.agents.every(
+          (a: unknown) =>
+            isMap(a) &&
+            typeof a.principal === "string" &&
+            a.principal.length > 0 &&
+            a.principal.length <= SUBJECT_PRINCIPAL_LIMIT &&
+            typeof a.agent === "string" &&
+            a.agent.length > 0 &&
+            a.agent.length <= ACTOR_ID_LIMIT,
+        )))
   ) {
     throw new HttpError(
       400,
@@ -54,9 +70,17 @@ export function parseSubjectProfileRequest(body: unknown): {
       "invalid_arguments",
     );
   }
+  const agents: SubjectRegisteredAgentRef[] = [];
+  if (Array.isArray(body.agents)) {
+    for (const entry of body.agents as SubjectRegisteredAgentRef[]) {
+      const slug = agentProfileSlug(entry.agent);
+      if (slug) agents.push({ principal: entry.principal, agent: slug });
+    }
+  }
   return {
     principals: body.principals as string[],
     actors: body.actors as SubjectActorRef[],
+    agents,
   };
 }
 
@@ -107,21 +131,55 @@ export async function tryReadUserProfile(
 /** Call only with identities already admitted by the owning host. */
 export async function resolveProfileDisplays(
   env: ProfilesEnv | null | undefined,
-  input: { principals: readonly string[]; agentIds: readonly AgentId[] },
-): Promise<{ users: Record<string, ProfileValues>; agents: Record<string, ProfileValues> }> {
-  if (!profilesStub(env) || (!input.principals.length && !input.agentIds.length))
-    return { users: {}, agents: {} };
+  input: {
+    principals: readonly string[];
+    agentIds?: readonly AgentId[];
+    actors?: readonly { principal: string; actorId: AgentId }[];
+  },
+): Promise<{
+  users: Record<string, ProfileValues>;
+  agents: Record<string, ProfileValues>;
+  agentPairs?: Record<string, ProfileValues>;
+}> {
+  const directAgentIds = input.agentIds ?? [];
+  const actorRefs = input.actors ?? [];
+  const requestedAgentIds = [
+    ...new Set([...directAgentIds, ...actorRefs.map((entry) => entry.actorId)]),
+  ];
+  if (!profilesStub(env) || (!input.principals.length && !requestedAgentIds.length)) {
+    return actorRefs.length ? { users: {}, agents: {}, agentPairs: {} } : { users: {}, agents: {} };
+  }
   const { users, agents } = await withProfileRead(
-    readProfiles(env, { principals: input.principals, agentIds: input.agentIds }),
+    readProfiles(env, { principals: input.principals, agentIds: requestedAgentIds }),
   );
   const display = ({ displayName, pictureUrl, removed }: ProfileValues): ProfileValues => ({
     displayName,
     pictureUrl,
     removed,
   });
+  const verifiedAgents: Record<string, ProfileValues> = {};
+  for (const agentId of directAgentIds) {
+    const profile = agents.get(agentId);
+    if (profile) verifiedAgents[agentId] = display(profile);
+  }
+  if (!actorRefs.length) {
+    return {
+      users: Object.fromEntries(Array.from(users, ([principal, p]) => [principal, display(p)])),
+      agents: verifiedAgents,
+    };
+  }
+  const agentPairs: Record<string, ProfileValues> = {};
+  for (const { principal, actorId } of actorRefs) {
+    const profile = agents.get(actorId);
+    if (!profile || profile.ownerPrincipal !== principal) continue;
+    const shown = display(profile);
+    agentPairs[actorPairKey(principal, actorId)] = shown;
+    verifiedAgents[actorId] = shown;
+  }
   return {
     users: Object.fromEntries(Array.from(users, ([principal, p]) => [principal, display(p)])),
-    agents: Object.fromEntries(Array.from(agents, ([agentId, p]) => [agentId, display(p)])),
+    agents: verifiedAgents,
+    agentPairs,
   };
 }
 
@@ -165,12 +223,35 @@ export async function enrichAccessProfiles(
     ),
     ...(typeof organization?.id === "string" ? [organization.id] : []),
   ];
-  const { users: userProfiles, organizations: orgProfiles } = env
-    ? await tryReadProfiles(env, {
+  let userProfiles: ProfileReadResult["users"];
+  let orgProfiles: ProfileReadResult["organizations"];
+  const query: ProfileReadQuery = env
+    ? {
         principals,
         organizations: { provider: identityProvider(env).id, ids },
-      })
-    : emptyProfileReadResult();
+      }
+    : {};
+  if (env && profilesStub(env) && hasProfileReadTargets(query)) {
+    try {
+      const result = await withProfileRead(readProfiles(env, query));
+      userProfiles = result.users;
+      orgProfiles = result.organizations;
+    } catch (error) {
+      logFailure(error, "gateway");
+      return json(
+        {
+          error: "Profile service temporarily unavailable",
+          code: "profile_unavailable",
+          retryable: true,
+        },
+        503,
+      );
+    }
+  } else {
+    const empty = emptyProfileReadResult();
+    userProfiles = empty.users;
+    orgProfiles = empty.organizations;
+  }
   const person = (value: Record<string, unknown>, principal: string) => {
     const { displayName: _name, imageUrl: _image, pictureUrl: _picture, ...rest } = value;
     const profile = userProfiles.get(principal);

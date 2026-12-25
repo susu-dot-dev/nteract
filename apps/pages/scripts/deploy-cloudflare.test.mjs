@@ -135,6 +135,9 @@ test("the Pages Worker's file keeps its deployment's own settings and no route",
     config.r2_buckets.map((r) => r.binding),
     expectedBindings().r2,
   );
+  assert.deepEqual(config.queues, {
+    consumers: [{ queue: "authsu-sync" }],
+  });
   // Paths are inside the staged package, never a checkout or dist path.
   assert.equal(config.main, "worker/index.js");
   assert.equal(config.assets.directory, "public");

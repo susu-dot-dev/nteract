@@ -127,6 +127,12 @@ export class FixtureWebSocket extends EventTarget {
   sent = [];
   other = null;
   hibernationHost = null;
+  enforceBrowserCloseCodes = false;
+
+  constructor({ enforceBrowserCloseCodes = false } = {}) {
+    super();
+    this.enforceBrowserCloseCodes = enforceBrowserCloseCodes;
+  }
 
   accept() {}
 
@@ -165,6 +171,16 @@ export class FixtureWebSocket extends EventTarget {
   }
 
   close(code = 1000, reason = "") {
+    if (
+      this.enforceBrowserCloseCodes &&
+      code !== 1000 &&
+      !(typeof code === "number" && code >= 3000 && code <= 4999)
+    ) {
+      throw new DOMException(
+        `Invalid WebSocket close code ${code}: browser sockets only accept 1000 or 3000-4999`,
+        "InvalidAccessError",
+      );
+    }
     if (this.closed) return;
     this.closed = { code, reason };
     this.readyState = 3;
@@ -197,7 +213,7 @@ export function installProfilesWebSocketPair(t) {
   const PreviousResponse = globalThis.Response;
   globalThis.WebSocketPair = class WebSocketPair {
     constructor() {
-      const client = new FixtureWebSocket();
+      const client = new FixtureWebSocket({ enforceBrowserCloseCodes: true });
       const server = new FixtureWebSocket();
       client.other = server;
       server.other = client;

@@ -535,7 +535,7 @@ test("a signed-in person finds colleagues by directory name and sees Pages profi
         name: "Jesse Current",
         image_url: "https://profiles.example/jesse-current.png",
       },
-      { id: "jessica-person", name: "Collaborator", image_url: null },
+      { id: "jessica-person", name: "Jessica Roe", image_url: null },
     ],
   });
   assert.deepEqual(reads, [["user:kilo:jesse-person", "user:kilo:jessica-person"]]);
@@ -586,7 +586,7 @@ test("refused searches never read candidate profiles", async (t) => {
   assert.equal(reads, 0);
 });
 
-test("a failed profile read does not expose directory snapshots", async (t) => {
+test("a failed profile read falls back to live directory member info", async (t) => {
   const { profiles, search } = await signedIn(t);
   const originalFetch = profiles.profiles.fetch.bind(profiles.profiles);
   t.mock.method(profiles.profiles, "fetch", (request) => {
@@ -597,8 +597,8 @@ test("a failed profile read does not expose directory snapshots", async (t) => {
   assert.equal(found.status, 200);
   assert.deepEqual(found.body, {
     members: [
-      { id: "jesse-person", name: "Collaborator", image_url: null },
-      { id: "jessica-person", name: "Collaborator", image_url: null },
+      { id: "jesse-person", name: "Jesse Doe", image_url: "https://avatars.example/jesse.png" },
+      { id: "jessica-person", name: "Jessica Roe", image_url: null },
     ],
   });
 });

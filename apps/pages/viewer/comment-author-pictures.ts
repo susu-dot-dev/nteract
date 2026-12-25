@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 import { BehaviorSubject } from "rxjs";
 import { normalizeReadAgentId } from "../model/agent-id.ts";
+import { isAgentAuthor } from "../model/comment-actor.ts";
+import { agentPictureKey, agentProfileLabel, agentProfileSlug } from "../shared/agent-avatars.ts";
 import {
   EMPTY_SUBJECT_PROFILES,
   PROFILE_GRANT_BATCH,
@@ -13,6 +15,7 @@ import {
 import {
   readProfiles,
   subjectAgentProfile,
+  type OrganizationProfileRef,
   type SubjectProfile,
   type SubjectProfiles,
 } from "./response-values.ts";
@@ -28,10 +31,18 @@ export {
 };
 export type SubjectUserProfile = SubjectProfile;
 export type SubjectAgentProfile = SubjectProfile;
-export type SubjectAuthor = { principal?: string; actor?: { id?: unknown } | null };
+export type SubjectAuthor = {
+  principal?: string;
+  driver?: string;
+  actor?: { id?: unknown } | null;
+  agent?: { name?: unknown } | null;
+};
 
 export type UseSubjectProfilesOptions = Partial<
-  Pick<ProfileSyncClientOptions, "fetch" | "createSocket" | "store" | "now">
+  Pick<
+    ProfileSyncClientOptions,
+    "fetch" | "createSocket" | "store" | "now" | "includeSelf" | "organizations"
+  >
 >;
 
 type ProfileSession = Pick<
@@ -60,7 +71,12 @@ export function sessionSubjectTargets(session: ProfileSession | null): string {
     ...session.agentProgress.values(),
     ...session.threadActivity.values(),
   ])
-    authors.push({ principal: item.principal, actor: { id: item.actor } });
+    authors.push({
+      principal: item.principal,
+      driver: item.driver,
+      actor: { id: item.actor },
+      ...(item.agent ? { agent: { name: item.agent } } : {}),
+    });
   for (const item of session.commentTypingPeers.values())
     authors.push({ principal: item.profile.principal });
   for (const actor of new Set(session.attestedChanges.values())) {
@@ -84,13 +100,19 @@ export function useSessionSubjectAuthors(session: ProfileSession | null): Subjec
   const snapshot = useCallback(() => sessionSubjectTargets(session), [session]);
   const targets = useSyncExternalStore(subscribe, snapshot, snapshot);
   return useMemo(() => {
-    const { principals, actors } = JSON.parse(targets) as {
+    const { principals, actors, agents = [] } = JSON.parse(targets) as {
       principals: string[];
       actors: Array<{ principal: string; actorId: string }>;
+      agents?: Array<{ principal: string; agent: string }>;
     };
     return [
       ...principals.map((principal) => ({ principal })),
       ...actors.map(({ principal, actorId }) => ({ principal, actor: { id: actorId } })),
+      ...agents.map(({ principal, agent }) => ({
+        principal,
+        driver: "Agent",
+        agent: { name: agent },
+      })),
     ];
   }, [targets]);
 }
@@ -140,19 +162,37 @@ export function agentSubjectDisplayName(
 export function subjectTargets(authors: readonly (SubjectAuthor | null | undefined)[]) {
   const principals = new Set<string>();
   const actors = new Map<string, { principal: string; actorId: string }>();
+  const agents = new Map<string, { principal: string; agent: string }>();
   for (const author of authors) {
     if (!author?.principal) continue;
     principals.add(author.principal);
     const actorId = normalizeReadAgentId(author.actor?.id);
-    if (actorId)
+    if (actorId) {
       actors.set(actorPairKey(author.principal, actorId), {
         principal: author.principal,
         actorId,
       });
+    } else if (!author.actor?.id && isAgentAuthor(author)) {
+      const label = agentProfileLabel({
+        agentName: author.agent?.name,
+        driver: author.driver,
+      });
+      const slug = agentProfileSlug(label);
+      const key = slug ? agentPictureKey(author.principal, slug) : null;
+      if (slug && key && !agents.has(key)) {
+        agents.set(key, { principal: author.principal, agent: slug });
+      }
+    }
   }
+  const sortedAgents = [...agents.values()].sort(
+    (a, b) =>
+      (a.principal < b.principal ? -1 : a.principal > b.principal ? 1 : 0) ||
+      (a.agent < b.agent ? -1 : a.agent > b.agent ? 1 : 0),
+  );
   return JSON.stringify({
     principals: [...principals].sort(),
     actors: [...actors.values()].sort(compareActorRefs),
+    ...(sortedAgents.length > 0 && { agents: sortedAgents }),
   });
 }
 
@@ -171,11 +211,13 @@ class PageProfilesBridge {
   #unsubscribeClient: (() => void) | null = null;
   #targets: ProfileTargets = EMPTY_TARGETS_LIST;
   #targetsKey = "";
+  #organizations: readonly OrganizationProfileRef[] | undefined;
 
   constructor(pageId: string, reader: string, options?: UseSubjectProfilesOptions) {
     this.#pageId = pageId;
     this.#reader = reader;
     this.#options = options;
+    this.#organizations = options?.organizations;
   }
 
   snapshot = (): SubjectProfiles | null => this.#value.value;
@@ -190,13 +232,18 @@ class PageProfilesBridge {
       pageId: this.#pageId,
       readerPrincipal: this.#reader,
       ...this.#options,
+      ...(this.#organizations && { organizations: this.#organizations }),
     });
     this.#client = client;
     this.#unsubscribeClient = client.subscribe((profiles) => {
       if (this.#client !== client) return;
       this.#value.next(profiles);
     });
-    if (this.#targets.principals.length > 0 || this.#targets.actors.length > 0) {
+    if (
+      this.#targets.principals.length > 0 ||
+      this.#targets.actors.length > 0 ||
+      (this.#targets.agents?.length ?? 0) > 0
+    ) {
       client.setTargets(this.#targets);
     }
     return () => {
@@ -214,6 +261,11 @@ class PageProfilesBridge {
     this.#targets = JSON.parse(targetsJson) as ProfileTargets;
     this.#client?.setTargets(this.#targets);
   }
+
+  setOrganizations(organizations: readonly OrganizationProfileRef[] | undefined): void {
+    this.#organizations = organizations;
+    this.#client?.setOrganizations(organizations);
+  }
 }
 
 /** The open Page and authenticated reader own every grant and synced profile. */
@@ -228,6 +280,8 @@ export function useSubjectProfiles(
   const createSocketOpt = options?.createSocket;
   const storeOpt = options?.store;
   const nowOpt = options?.now;
+  const includeSelfOpt = options?.includeSelf;
+  const organizationsOpt = options?.organizations;
   const bridge = useMemo(
     () =>
       pageId && reader
@@ -236,12 +290,14 @@ export function useSubjectProfiles(
             ...(createSocketOpt && { createSocket: createSocketOpt }),
             ...(storeOpt !== undefined && { store: storeOpt }),
             ...(nowOpt && { now: nowOpt }),
+            ...(includeSelfOpt && { includeSelf: includeSelfOpt }),
           })
         : null,
-    [pageId, reader, fetchOpt, createSocketOpt, storeOpt, nowOpt],
+    [pageId, reader, fetchOpt, createSocketOpt, storeOpt, nowOpt, includeSelfOpt],
   );
   useEffect(() => bridge?.start(), [bridge]);
   useEffect(() => bridge?.setTargets(targets), [bridge, targets]);
+  useEffect(() => bridge?.setOrganizations(organizationsOpt), [bridge, organizationsOpt]);
   const subscribe = useCallback(
     (listener: () => void) => bridge?.subscribe(listener) ?? (() => {}),
     [bridge],
@@ -250,12 +306,42 @@ export function useSubjectProfiles(
   return useSyncExternalStore(subscribe, snapshot, snapshot);
 }
 
+/** Overlay live synced user and organization profiles onto the session's account menu snapshot. */
+export function liveAccountMenu(
+  account: import("./AccountMenu.tsx").MenuAccount | null,
+  profiles: SubjectProfiles | null,
+): import("./AccountMenu.tsx").MenuAccount | null {
+  if (!account || !profiles) return account;
+  let next = account;
+  const self = profiles.users[account.principal];
+  if (self) {
+    const displayName = self.displayName?.trim() || "Collaborator";
+    const picture = self.pictureUrl ?? undefined;
+    if (displayName !== next.displayName || picture !== next.picture)
+      next = { ...next, displayName, picture };
+  }
+  const orgs = profiles.organizations;
+  if (orgs && account.organizationRefs?.length) {
+    let synced = false;
+    const names = account.organizationRefs.flatMap((ref, i) => {
+      const live = orgs[ref.id];
+      if (!live) return account.organizations?.[i] ? [account.organizations[i]] : [];
+      synced = true;
+      const name = live.displayName?.trim();
+      return !live.removed && name ? [name] : [];
+    });
+    if (synced) next = { ...next, organizations: names.length ? names : undefined };
+  }
+  return next;
+}
+
 /** Lazy-loaded bridge mounted from page-editor.ts so the home route never bundles profile loading. */
 export function PageSubjectProfiles({
   pageId,
   reader,
   session,
   threads,
+  organizations,
   onProfiles,
 }: {
   pageId: string;
@@ -264,6 +350,7 @@ export function PageSubjectProfiles({
   threads: readonly {
     messages: readonly { deletedAt?: unknown; author?: SubjectAuthor | null }[];
   }[];
+  organizations?: readonly OrganizationProfileRef[];
   onProfiles: (
     value: {
       pageId: string;
@@ -283,7 +370,10 @@ export function PageSubjectProfiles({
     ],
     [threads, sessionAuthors],
   );
-  const profiles = useSubjectProfiles(pageId, reader, authors);
+  const profiles = useSubjectProfiles(pageId, reader, authors, {
+    includeSelf: true,
+    organizations,
+  });
   useEffect(() => {
     onProfiles(profiles ? { pageId, reader, session, profiles } : null);
   }, [pageId, reader, session, profiles, onProfiles]);

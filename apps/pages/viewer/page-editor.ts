@@ -45,7 +45,7 @@ export { SaveStatus } from "./SaveStatus.tsx";
 export { PageControls } from "./PageControls.tsx";
 export { PageNotices } from "./PageNotices.tsx";
 export { PageLinkCard } from "./PageLinkCard.tsx";
-export { PageSubjectProfiles } from "./comment-author-pictures.ts";
+export { PageSubjectProfiles, liveAccountMenu } from "./comment-author-pictures.ts";
 export { PageTitleInput } from "./PageTitleInput.tsx";
 export { PageWorkspace } from "./PageWorkspace.tsx";
 export { captureCards } from "./card-capture.ts";

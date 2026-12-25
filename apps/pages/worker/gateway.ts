@@ -1,4 +1,5 @@
 import { requireActor } from "../model/author.ts";
+import { identityProvider } from "../identity-provider.ts";
 import { readAsset } from "./asset-reads.ts";
 import { DOWNLOAD_AUTHORIZE_PATH, downloadRefusal } from "./asset-downloads.ts";
 import { configuredStarters } from "../shared/starter-pages.ts";
@@ -1453,7 +1454,8 @@ export default {
     await runScheduled(controller, secured);
   },
   async queue(batch: AuthsuQueueBatch, env: GatewayEnv) {
-    await handleAuthsuSyncQueue(batch, env);
+    const secured = await withPagesSecrets(env);
+    await handleAuthsuSyncQueue(batch, secured);
   },
 };
 
@@ -1594,6 +1596,12 @@ const gateway = {
           if (!isMap(error) || error.status !== 401) throw error;
         }
         const profile = identity ? await tryReadUserProfile(env, identity.principal) : null;
+        const organizationRefs =
+          identity?.credentialKind === "oidc" && identity.organizations?.length
+            ? identity.organizations
+                .filter((org) => typeof org?.id === "string" && org.id.length > 0)
+                .map((org) => ({ provider: identityProvider(env).id, id: org.id }))
+            : [];
         const response = json(
           identity
             ? {
@@ -1602,6 +1610,7 @@ const gateway = {
                   displayName: profile?.displayName || "Collaborator",
                 },
                 ...(await browserAccountMenu(request, env, identity, profile)),
+                ...(organizationRefs.length > 0 && { organizationRefs }),
                 canWrite: identity.canWrite,
                 expiresAt: identity.expiresAt,
                 // This host serves account-auth.ts, which only a browser

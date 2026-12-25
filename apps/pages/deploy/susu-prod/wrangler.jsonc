@@ -66,6 +66,9 @@
     },
   ],
   "r2_buckets": [{ "binding": "PAGES_ASSETS", "bucket_name": "pages-prod-assets" }],
+  "queues": {
+    "consumers": [{ "queue": "authsu-sync" }],
+  },
   "vars": {
     // Structural vars.
     "NOTEBOOK_CLOUD_OIDC_FLOW": "server",

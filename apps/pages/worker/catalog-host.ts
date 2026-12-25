@@ -102,6 +102,9 @@ import { locationScanMemo } from "./catalog-scan-memo.ts";
 import { projectReads } from "./project-read-memo.ts";
 import { boundedMap } from "./bounded-map.ts";
 import { normalizeReadAgentId, type AgentId } from "../model/agent-id.ts";
+import { isAgentAuthor } from "../model/comment-actor.ts";
+import { agentProfileLabel, agentProfileSlug } from "../shared/agent-avatars.ts";
+import { lookupAgentAvatars } from "./agent-profiles-store.ts";
 import { resolveProfileDisplays } from "./profile-display.ts";
 import { lifecycleRoutes } from "./gateway.ts";
 import {
@@ -1340,19 +1343,41 @@ export class Catalog {
       });
       // Only rows that passed Page admission may disclose their authors.
       const principals = new Set<string>();
-      const agentIds = new Set<AgentId>();
+      const actors: Array<{ principal: string; actorId: AgentId }> = [];
+      const registeredAgents: Array<{ principal: string; agent: string }> = [];
       for (const row of inbox.threads) {
         for (const author of [...row.actors, row.last.author]) {
           if (!author.principal) continue;
           principals.add(author.principal);
           const actorId = normalizeReadAgentId(author.actor?.id);
-          if (actorId) agentIds.add(actorId);
+          if (actorId) {
+            actors.push({ principal: author.principal, actorId });
+          } else if (isAgentAuthor(author)) {
+            const label = agentProfileLabel({
+              agentName: author.agent?.name,
+              driver: author.driver,
+            });
+            const slug = agentProfileSlug(label);
+            if (slug) registeredAgents.push({ principal: author.principal, agent: slug });
+          }
         }
       }
-      const profiles = await resolveProfileDisplays(this.env, {
-        principals: [...principals],
-        agentIds: [...agentIds],
-      }).catch(() => ({ users: {}, agents: {} }));
+      const [baseProfiles, avatarMap] = await Promise.all([
+        resolveProfileDisplays(this.env, {
+          principals: [...principals],
+          actors,
+        }).catch((error) => {
+          logFailure(error, "catalog");
+          return { users: {}, agents: {} };
+        }),
+        registeredAgents.length > 0
+          ? lookupAgentAvatars(this.env.DB, registeredAgents)
+          : Promise.resolve(new Map<string, string>()),
+      ]);
+      const profiles =
+        avatarMap.size > 0
+          ? { ...baseProfiles, agentAvatars: Object.fromEntries(avatarMap) }
+          : baseProfiles;
       return json({ ...inbox, principal, profiles });
     } catch (error) {
       const refused = inboxRefusal(error);
