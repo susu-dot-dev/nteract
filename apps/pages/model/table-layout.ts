@@ -7,6 +7,7 @@
 // metrics.
 import type { Leaf, Node } from "wordgard/doc";
 import { LineBreak } from "wordgard/types";
+import { TABLE_PROSE_WIDTH_PX } from "../shared/table-prose-width.ts";
 import { FootnoteRef } from "./footnote-ref.ts";
 import { InlineIcon } from "./icon-nodes.ts";
 import { InlineMath } from "./math-nodes.ts";
@@ -54,8 +55,7 @@ export type TableLayoutOptions = {
 
 /** Default table body font size in CSS px (integer px avoids Firefox Canvas rounding). */
 export const TABLE_FONT_SIZE_PX = 15;
-/** Default prose column measure in CSS px (1056px document - 96px insets). */
-export const TABLE_PROSE_WIDTH_PX = 960;
+export { TABLE_PROSE_WIDTH_PX };
 /** Maximum pixel width for a pinned first column when a table scrolls horizontally. */
 export const STICKY_FIRST_COL_MAX_PX = 160;
 /** Maximum fraction of the visible scroll viewport a pinned first column may occupy. */

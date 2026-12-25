@@ -12,7 +12,8 @@ import {
   type PageOutlineItem,
 } from "../model/page-outline.ts";
 import { anchorFragment, writeRoute } from "../shared/routes.ts";
-import { AgentIcon, AgentMark, agentIconFor, agentMarkFor, markHasTile } from "./AgentMark.tsx";
+import { AgentIcon, agentIconFor } from "./AgentIcon.tsx";
+import { AgentMark, agentMarkFor, markHasTile } from "./AgentMark.tsx";
 import { ProfilePicture } from "./ProfilePicture.tsx";
 import type { SubjectProfiles } from "./comment-author-pictures.ts";
 import { anchorFromHash, headingElement } from "./heading-links.ts";

@@ -42,10 +42,10 @@ import {
   plainText,
   relativeTime,
   replyAuthors,
-  threadLocation,
   threadPreview,
   threadTitle,
 } from "./comment-thread-display.ts";
+import { threadLocation } from "./comment-thread-location.ts";
 import {
   LIST,
   afterResolve,
@@ -68,7 +68,7 @@ export type CommentDraftBody = import("./comment-composer.ts").CommentDraftBody;
 export type RichCommentDraft = import("./comment-composer.ts").RichCommentDraft;
 export type CommentSpan = import("../model/comment-text.ts").CommentSpan;
 export type CommentAuthor = import("./CommentAvatar.tsx").CommentAuthor;
-export type ThreadLocation = import("./comment-thread-display.ts").ThreadLocation;
+export type ThreadLocation = import("./comment-thread-location.ts").ThreadLocation;
 export type ThreadMessage = import("./CommentThreadParts.tsx").ThreadMessage;
 export type CustomStyle = import("react").CSSProperties & Record<string, string | undefined>;
 export type PanelMessage = {

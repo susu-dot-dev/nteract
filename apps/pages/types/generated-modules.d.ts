@@ -16,6 +16,10 @@ declare module "pages-sift-assets" {
   export const SIFT_CSS: string;
 }
 
+declare module "pages-sift-wasm-url" {
+  export const SIFT_WASM_URL: string;
+}
+
 declare module "pages-sift-csv-assets" {
   export const SIFT_CSV_WASM_URL: string;
 }

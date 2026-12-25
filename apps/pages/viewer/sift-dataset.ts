@@ -1,4 +1,4 @@
-import { TABLE_PROSE_WIDTH_PX } from "../model/table-layout.ts";
+import { TABLE_PROSE_WIDTH_PX } from "../shared/table-prose-width.ts";
 import { DATASET_MAX_BYTES, PARQUET_MEDIA_TYPE, parseAssetPath } from "../shared/dataset-assets.ts";
 import { updateWideDefault } from "./wide-blocks.ts";
 

@@ -8,10 +8,11 @@ import { viewerCsp } from "../shared/viewer-csp.ts";
 // Every file the viewer loads by a build-specific name carries a content hash,
 // so it is served immutable and a return visit revalidates only index.html.
 import { createHash } from "node:crypto";
-import { readdirSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { browserLazyStylesPlugin } from "./browser-lazy-styles.mjs";
+import { browserLucidePlugin } from "./browser-lucide.mjs";
 import { browserMermaidPlugin } from "./browser-mermaid.mjs";
 import { SIFT_CSV_WASM_URL, SIFT_WASM_URL, browserSiftPlugin } from "./browser-sift.mjs";
 import { browserTailwindPlugin } from "./browser-tailwind.mjs";
@@ -93,6 +94,37 @@ export const publicUrl = (file) => {
   return "/" + file.slice("public/".length);
 };
 
+/**
+ * @param {string} app
+ * @returns {Record<string, string>}
+ */
+function tailwindMergeAlias(app) {
+  const rootPkg = path.join(app, "../../package.json");
+  if (!existsSync(rootPkg)) return {};
+  try {
+    const entry = createRequire(rootPkg).resolve("tailwind-merge");
+    const esm = path.join(path.dirname(entry), "bundle-mjs.mjs");
+    return { "tailwind-merge": existsSync(esm) ? esm : entry };
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Resolve rxjs to its ES2015 entry rather than its default ES5 entry.
+ * @param {string} app
+ * @returns {Record<string, string>}
+ */
+function rxjsEsmAlias(app) {
+  try {
+    const pkg = createRequire(path.join(app, "package.json")).resolve("rxjs/package.json");
+    const esm = path.join(path.dirname(pkg), "dist/esm/index.js");
+    return existsSync(esm) ? { rxjs: esm } : {};
+  } catch {
+    return {};
+  }
+}
+
 /** esbuild options for the viewer: app.js renders the shell, and the editor
  * with the WASM runtimes loads from public/chunks through a dynamic import.
  * `urls` maps the WASM, Mermaid and Sift source names to the URLs to load.
@@ -112,13 +144,15 @@ export function viewerBuildOptions(app, dist, define = {}, urls = {}) {
       // which reports a violation under the viewer's script-src policy.
       "cbor-x": require.resolve("cbor-x/index-no-eval"),
       // Resolve shared UI imports from this workspace so the shell and
-      // components use a single React instance.
+      // components use a single React / Lucide / tailwind-merge instance.
       ...Object.fromEntries(
         ["react", "react-dom", "lucide-react"].map((name) => [
           name,
           path.dirname(require.resolve(`${name}/package.json`)),
         ]),
       ),
+      ...tailwindMergeAlias(app),
+      ...rxjsEsmAlias(app),
     },
     bundle: true,
     format: "esm",
@@ -135,6 +169,7 @@ export function viewerBuildOptions(app, dist, define = {}, urls = {}) {
     define: { "process.env.NODE_ENV": '"production"', ...wasmUrlDefine(wasm), ...define },
     plugins: [
       browserLazyStylesPlugin(app),
+      browserLucidePlugin(app),
       browserTailwindPlugin(app),
       browserMermaidPlugin(app, urls["mermaid.js"]),
       browserSiftPlugin(

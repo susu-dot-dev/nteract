@@ -8,7 +8,6 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import * as A from "@automerge/automerge";
-import { setWasmUrl } from "@nteract/sift";
 import { JSDOM } from "jsdom";
 import {
   DateDay,
@@ -46,12 +45,12 @@ import { parquetColumns } from "./parquet-columns.ts";
 import { PageSourceStore } from "./page-source-store.ts";
 import { mount as mountChart } from "./vega-chart.ts";
 import { mountVegaChart } from "./vega-frame.ts";
-import { decodeArrow } from "./view-arrow.ts";
+import { decodeArrow, setParquetWasmUrl } from "./view-arrow.ts";
 import { DATAFRAME_LIMITS } from "./sift-dataset.ts";
 import { VIEW_MEDIA_TYPE, projectView } from "./view-store.ts";
 
 const require = createRequire(import.meta.url);
-setWasmUrl(
+setParquetWasmUrl(
   `data:application/wasm;base64,${readFileSync(require.resolve("@nteract/sift/sift.wasm")).toString("base64")}`,
 );
 

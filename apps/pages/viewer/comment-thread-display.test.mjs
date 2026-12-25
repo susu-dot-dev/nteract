@@ -7,16 +7,15 @@ import { comment, newCommentsDoc } from "../model/comments-test-support.mjs";
 import {
   attribution,
   bylineText,
-  byDocumentOrder,
   initials,
   messageRuns,
   modelLabel,
   modelNote,
   plainText,
   relativeTime,
-  threadLocation,
   threadTitle,
 } from "./comment-thread-display.ts";
+import { byDocumentOrder, threadLocation } from "./comment-thread-location.ts";
 
 test("a bold lead-in becomes the title; otherwise the first sentence does", () => {
   assert.deepEqual(threadTitle("**CI handoff:** #4821 is pushed at `458706f86`."), {

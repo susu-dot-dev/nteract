@@ -18,7 +18,7 @@ import { browser as syncBrowser, host as syncHost, until } from "../sync/test-he
 import { framePipe } from "../sync/wire.ts";
 import { createWordgardBinding } from "./wordgard-binding.ts";
 import { createWordgardCollaboration } from "./wordgard-collaboration.ts";
-import { threadLocation } from "./comment-thread-display.ts";
+import { threadLocation } from "./comment-thread-location.ts";
 
 // What one remote change costs the browser, in work rather than time: a
 // Page shaped like a long working document receives edits from another
