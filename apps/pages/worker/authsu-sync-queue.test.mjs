@@ -6,7 +6,12 @@ import { formatAgentId } from "../model/agent-id.ts";
 import { profileDisplayChanged, userProfileKey } from "../model/profile-subject.ts";
 import { AuthsuConfigError, authsuPrincipal } from "./authsu-config.ts";
 import { AuthsuProtocolError, AuthsuUnavailable } from "./authsu-http.ts";
-import { authsuRetryDelaySeconds, handleAuthsuSyncQueue } from "./authsu-sync-queue.ts";
+import {
+  authsuRetryDelaySeconds,
+  handleAuthsuSyncQueue,
+  handleLocalAuthsuSync,
+  LOCAL_AUTHSU_SYNC_PATH,
+} from "./authsu-sync-queue.ts";
 import {
   getOrganizationProfiles,
   getUserProfile,
@@ -666,4 +671,128 @@ test("failed notifications back off by their own delivery count, up to an hour",
     ["new", { delaySeconds: 30 }],
     ["old", { delaySeconds: 480 }],
   ]);
+});
+
+test("handleLocalAuthsuSync is loopback-only and gated by NOTEBOOK_CLOUD_LOCAL_OIDC", async (t) => {
+  const { env } = createProfilesFixture(t, { installWebSocket: false });
+  const localEnv = { ...env, NOTEBOOK_CLOUD_LOCAL_OIDC: "true" };
+  const url = `http://localhost:9894${LOCAL_AUTHSU_SYNC_PATH}`;
+  const req = (target, init = {}) =>
+    new Request(target, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...init.headers },
+      body: JSON.stringify({ messages: [] }),
+      ...init,
+    });
+
+  assert.equal(await handleLocalAuthsuSync(req(url), env), null);
+  assert.equal(
+    await handleLocalAuthsuSync(req(`https://app.susu.dev${LOCAL_AUTHSU_SYNC_PATH}`), localEnv),
+    null,
+  );
+  assert.equal(await handleLocalAuthsuSync(req("http://localhost:9894/health"), localEnv), null);
+
+  const methodNotAllowed = await handleLocalAuthsuSync(
+    new Request(url, { method: "GET" }),
+    localEnv,
+  );
+  assert.equal(methodNotAllowed.status, 405);
+  assert.equal(methodNotAllowed.headers.get("allow"), "POST");
+
+  const crossOrigin = await handleLocalAuthsuSync(
+    req(url, { headers: { "content-type": "application/json", Origin: "https://evil.example" } }),
+    localEnv,
+  );
+  assert.equal(crossOrigin.status, 403);
+});
+
+test("handleLocalAuthsuSync validates payloads and returns per-message ack/retry decisions", async (t) => {
+  const issuer = "https://local-sync.auth.example";
+  const userId = "11111111-1111-4111-8111-111111111111";
+  const failId = "22222222-2222-4222-8222-222222222222";
+  const origin = "http://localhost:9894";
+  const profiles = createProfilesFixture(t, {
+    env: {
+      NOTEBOOK_CLOUD_LOCAL_OIDC: "true",
+      PAGES_AUTHSU_URL: issuer,
+      PAGES_AUTHSU_ADMIN_API_KEY: "admin-key-for-test",
+      NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
+    },
+    installWebSocket: false,
+  });
+  const encode = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const localJwk = { ...publicKey.export({ format: "jwk" }), kid: "local", alg: "RS256" };
+  const signLocal = (kind, id) => {
+    const header = encode({ alg: "RS256", kid: "local" });
+    const payload = encode({ typ: "authsu.change", v: 2, iss: issuer, aud: origin, kind, id });
+    const input = `${header}.${payload}`;
+    return `${input}.${createSign("RSA-SHA256").update(input).sign(privateKey).toString("base64url")}`;
+  };
+
+  t.mock.method(console, "error", () => {});
+  t.mock.method(globalThis, "fetch", async (target) => {
+    if (target === `${issuer}/.well-known/openid-configuration`)
+      return Response.json({ issuer, jwks_uri: `${issuer}/keys` });
+    if (target === `${issuer}/keys`) return Response.json({ keys: [localJwk] });
+    if (target === `${issuer}/api/user/${failId}`)
+      return new Response("unavailable", { status: 503 });
+    assert.equal(target, `${issuer}/api/user/${userId}`);
+    return Response.json({ id: userId, name: "Grace", status: "active" });
+  });
+
+  const url = `${origin}${LOCAL_AUTHSU_SYNC_PATH}`;
+  const badJson = await handleLocalAuthsuSync(
+    new Request(url, { method: "POST", body: "{not-json" }),
+    profiles.env,
+  );
+  assert.equal(badJson.status, 400);
+
+  const badShape = await handleLocalAuthsuSync(
+    new Request(url, {
+      method: "POST",
+      body: JSON.stringify({ messages: [{ id: "m1" }] }),
+    }),
+    profiles.env,
+  );
+  assert.equal(badShape.status, 400);
+
+  const empty = await handleLocalAuthsuSync(
+    new Request(url, {
+      method: "POST",
+      body: JSON.stringify({ messages: [] }),
+    }),
+    profiles.env,
+  );
+  assert.equal(empty.status, 200);
+  assert.deepEqual(await empty.json(), { results: [] });
+
+  const response = await handleLocalAuthsuSync(
+    new Request(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        messages: [
+          { id: "m1", body: signLocal("user", userId), attempts: 1 },
+          { id: "m2", body: "not-a-jws", attempts: 2 },
+          { id: "m3", body: signLocal("user", failId), attempts: 3 },
+        ],
+      }),
+    }),
+    profiles.env,
+  );
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), {
+    results: [
+      { action: "ack" },
+      { action: "retry", delaySeconds: 60 },
+      { action: "retry", delaySeconds: 120 },
+    ],
+  });
+  assert.deepEqual(await getUserProfile(profiles.env, authsuPrincipal("user:authsu", userId)), {
+    principal: authsuPrincipal("user:authsu", userId),
+    displayName: "Grace",
+    pictureUrl: null,
+    removed: false,
+  });
 });

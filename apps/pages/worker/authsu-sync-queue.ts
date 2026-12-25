@@ -1,7 +1,14 @@
 import { AuthsuConfigError } from "./authsu-config.ts";
 import { AuthsuProtocolError, AuthsuUnavailable } from "./authsu-http.ts";
 import { verifyAuthsuSyncMessage, type AuthsuSyncSubject } from "./authsu-sync-source.ts";
+import { BodyTooLargeError, isLoopbackHost, readBoundedText } from "./http-safety.ts";
 import { refreshAuthsuSubject } from "./profiles-client.ts";
+
+export const LOCAL_AUTHSU_SYNC_PATH = "/dev/authsu-sync";
+const MAX_LOCAL_SYNC_BODY_BYTES = 1024 * 1024;
+const MAX_LOCAL_SYNC_BATCH = 100;
+
+type LocalSyncResult = { action: "ack" } | { action: "retry"; delaySeconds?: number };
 
 type PagesEnv = import("../types/pages.d.ts").PagesEnv;
 
@@ -124,4 +131,103 @@ export async function handleAuthsuSyncQueue(
       for (const message of messages) retryLater(message);
     }
   }
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * Loopback-only local development receiver for `authsu`'s `scripts/sync-relay`
+ * Worker (`POST /dev/authsu-sync`). Never mounts unless
+ * `NOTEBOOK_CLOUD_LOCAL_OIDC === "true"` and the request targets a loopback host,
+ * matching `/dev/oidc` and `/dev/authsu-backfill`.
+ */
+export async function handleLocalAuthsuSync(
+  request: Request,
+  env: PagesEnv,
+  refresh?: (env: PagesEnv, body: unknown) => Promise<void>,
+): Promise<Response | null> {
+  const url = URL.parse(request.url);
+  if (!url || url.pathname !== LOCAL_AUTHSU_SYNC_PATH) return null;
+  if (env.NOTEBOOK_CLOUD_LOCAL_OIDC !== "true" || !isLoopbackHost(url.hostname)) return null;
+  const headers = { "cache-control": "no-store" };
+  if (request.method !== "POST") {
+    return Response.json(
+      { error: "method_not_allowed" },
+      { status: 405, headers: { ...headers, allow: "POST" } },
+    );
+  }
+  const origin = request.headers.get("origin");
+  if (origin) {
+    const parsed = URL.parse(origin);
+    if (!parsed || !isLoopbackHost(parsed.hostname)) {
+      return Response.json({ error: "cross_origin_refused" }, { status: 403, headers });
+    }
+  }
+  let raw: string;
+  try {
+    raw = await readBoundedText(request.body, MAX_LOCAL_SYNC_BODY_BYTES, { fatal: true });
+  } catch (error) {
+    if (error instanceof BodyTooLargeError) {
+      return Response.json({ error: "payload_too_large" }, { status: 413, headers });
+    }
+    return Response.json({ error: "invalid_body" }, { status: 400, headers });
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return Response.json({ error: "invalid_json" }, { status: 400, headers });
+  }
+  if (
+    !isPlainRecord(parsed) ||
+    !Array.isArray(parsed.messages) ||
+    parsed.messages.length > MAX_LOCAL_SYNC_BATCH
+  ) {
+    return Response.json({ error: "invalid_messages" }, { status: 400, headers });
+  }
+  const results: Array<LocalSyncResult | null> = Array.from(
+    { length: parsed.messages.length },
+    () => null,
+  );
+  const messages: AuthsuQueueMessage[] = [];
+  for (let i = 0; i < parsed.messages.length; i++) {
+    const item = parsed.messages[i];
+    if (!isPlainRecord(item) || !Object.hasOwn(item, "body")) {
+      return Response.json({ error: "invalid_messages" }, { status: 400, headers });
+    }
+    const attempts =
+      typeof item.attempts === "number" && Number.isFinite(item.attempts) && item.attempts >= 1
+        ? item.attempts
+        : item.attempts === undefined
+          ? 1
+          : null;
+    if (attempts === null) {
+      return Response.json({ error: "invalid_messages" }, { status: 400, headers });
+    }
+    const index = i;
+    messages.push({
+      body: item.body,
+      attempts,
+      ack() {
+        if (results[index] === null) results[index] = { action: "ack" };
+      },
+      retry(options) {
+        if (results[index] !== null) return;
+        const delaySeconds = options?.delaySeconds;
+        results[index] =
+          typeof delaySeconds === "number" && Number.isFinite(delaySeconds) && delaySeconds > 0
+            ? { action: "retry", delaySeconds }
+            : { action: "retry" };
+      },
+    });
+  }
+  if (messages.length > 0) {
+    await handleAuthsuSyncQueue({ messages }, env, refresh);
+  }
+  return Response.json(
+    { results: results.map((entry) => entry ?? { action: "ack" }) },
+    { status: 200, headers },
+  );
 }

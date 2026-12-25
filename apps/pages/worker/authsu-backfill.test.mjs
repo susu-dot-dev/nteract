@@ -3,7 +3,12 @@ import { test } from "node:test";
 import { IDENTITY_PROVIDER } from "../identity-provider.ts";
 import { formatAgentId } from "../model/agent-id.ts";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
-import { authsuBackfillStep, runAuthsuBackfill } from "./authsu-backfill.ts";
+import {
+  authsuBackfillStep,
+  handleLocalAuthsuBackfill,
+  LOCAL_AUTHSU_BACKFILL_PATH,
+  runAuthsuBackfill,
+} from "./authsu-backfill.ts";
 import { AuthsuProtocolError, AuthsuUnavailable } from "./authsu-http.ts";
 import {
   getOrganizationProfiles,
@@ -350,4 +355,103 @@ test("inventory reconciliation resumes across more than one bounded page", async
     assert.equal(profile.removed, true);
     assert.equal(profile.displayName, id);
   }
+});
+
+test("handleLocalAuthsuBackfill is loopback-only and gated by NOTEBOOK_CLOUD_LOCAL_OIDC", async (t) => {
+  const { env } = fixture(t);
+  const localEnv = { ...env, NOTEBOOK_CLOUD_LOCAL_OIDC: "true" };
+  const url = `http://localhost:9894${LOCAL_AUTHSU_BACKFILL_PATH}`;
+
+  assert.equal(await handleLocalAuthsuBackfill(new Request(url, { method: "POST" }), env), null);
+  assert.equal(
+    await handleLocalAuthsuBackfill(
+      new Request(`https://app.susu.dev${LOCAL_AUTHSU_BACKFILL_PATH}`, { method: "POST" }),
+      localEnv,
+    ),
+    null,
+  );
+  assert.equal(
+    await handleLocalAuthsuBackfill(
+      new Request("http://localhost:9894/health", { method: "POST" }),
+      localEnv,
+    ),
+    null,
+  );
+
+  const methodNotAllowed = await handleLocalAuthsuBackfill(
+    new Request(url, { method: "GET" }),
+    localEnv,
+  );
+  assert.equal(methodNotAllowed.status, 405);
+  assert.equal(methodNotAllowed.headers.get("allow"), "POST");
+
+  const crossOrigin = await handleLocalAuthsuBackfill(
+    new Request(url, { method: "POST", headers: { Origin: "https://evil.example" } }),
+    localEnv,
+  );
+  assert.equal(crossOrigin.status, 403);
+});
+
+test("handleLocalAuthsuBackfill reports missing authsu URL or admin key cleanly", async (t) => {
+  const { env } = fixture(t);
+  const url = `http://localhost:9894${LOCAL_AUTHSU_BACKFILL_PATH}`;
+
+  const unconfigured = await handleLocalAuthsuBackfill(new Request(url, { method: "POST" }), {
+    ...env,
+    NOTEBOOK_CLOUD_LOCAL_OIDC: "true",
+    PAGES_AUTHSU_URL: undefined,
+  });
+  assert.equal(unconfigured.status, 400);
+  assert.equal((await unconfigured.json()).error, "authsu_not_configured");
+
+  const missingKey = await handleLocalAuthsuBackfill(new Request(url, { method: "POST" }), {
+    ...env,
+    NOTEBOOK_CLOUD_LOCAL_OIDC: "true",
+    PAGES_AUTHSU_ADMIN_API_KEY: undefined,
+  });
+  assert.equal(missingKey.status, 400);
+  assert.equal((await missingKey.json()).error, "authsu_misconfigured");
+});
+
+test("handleLocalAuthsuBackfill runs bounded passes to completion", async (t) => {
+  const { env } = fixture(t, async (input) => {
+    const id = new URL(input).pathname.split("/").at(-1);
+    return Response.json({ id, name: `Name ${id}`, status: "active" });
+  });
+  lists(t, (url) => {
+    if (url.pathname === "/api/user") {
+      return url.searchParams.get("cursor")
+        ? Response.json({ users: [{ id: USER_2 }] })
+        : Response.json({ users: [{ id: USER }], next: USER });
+    }
+    if (url.pathname === "/api/admin/agent") return Response.json({ agents: [] });
+    return Response.json({ orgs: [] });
+  });
+  const response = await handleLocalAuthsuBackfill(
+    new Request(`http://127.0.0.1:9894${LOCAL_AUTHSU_BACKFILL_PATH}`, { method: "POST" }),
+    { ...env, NOTEBOOK_CLOUD_LOCAL_OIDC: "true" },
+  );
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.deepEqual(body, {
+    ok: true,
+    status: "complete",
+    passes: 7,
+    refreshed: 4,
+    phase: "inventory",
+  });
+  assert.equal((await getUserProfile(env, `user:authsu:${USER}`)).displayName, `Name ${USER}`);
+  assert.equal((await getUserProfile(env, `user:authsu:${USER_2}`)).displayName, `Name ${USER_2}`);
+
+  const again = await handleLocalAuthsuBackfill(
+    new Request(`http://localhost:9894${LOCAL_AUTHSU_BACKFILL_PATH}`, { method: "POST" }),
+    { ...env, NOTEBOOK_CLOUD_LOCAL_OIDC: "true" },
+  );
+  assert.equal(again.status, 200);
+  assert.deepEqual(await again.json(), {
+    ok: true,
+    status: "complete",
+    passes: 1,
+    refreshed: 0,
+  });
 });

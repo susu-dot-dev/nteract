@@ -1,4 +1,4 @@
-import { authsuIssuer, authsuPrincipalNamespace } from "./authsu-config.ts";
+import { AuthsuConfigError, authsuIssuer, authsuPrincipalNamespace } from "./authsu-config.ts";
 import {
   authsuFetch,
   AuthsuProtocolError,
@@ -7,7 +7,17 @@ import {
   readLimited,
 } from "./authsu-http.ts";
 import { adminApiKeyFor, type AuthsuSyncSubject } from "./authsu-sync-source.ts";
+import { isLoopbackHost } from "./http-safety.ts";
 import { listAuthsuProfileSubjects, refreshAuthsuSubject } from "./profiles-client.ts";
+
+export const LOCAL_AUTHSU_BACKFILL_PATH = "/dev/authsu-backfill";
+const MAX_LOCAL_BACKFILL_PASSES = 100;
+
+export type AuthsuBackfillResult =
+  | { status: "skipped" }
+  | { status: "conflict" }
+  | { status: "complete"; phase?: Phase; refreshed?: number }
+  | { status: "progress"; phase: Phase; refreshed: number };
 
 type PagesEnv = import("../types/pages.d.ts").PagesEnv;
 type PagesD1Database = import("../types/pages.d.ts").PagesD1Database;
@@ -122,9 +132,9 @@ async function listSourcePage(
 }
 
 /** One bounded pass. Completion and the pending page survive Worker restarts. */
-export async function runAuthsuBackfill(env: PagesEnv): Promise<void> {
+export async function runAuthsuBackfill(env: PagesEnv): Promise<AuthsuBackfillResult> {
   const issuer = authsuIssuer(env);
-  if (!issuer) return;
+  if (!issuer) return { status: "skipped" };
   const db = env.DB as PagesD1Database | undefined;
   if (!db?.prepare || !env.PROFILES) throw new Error("Authsu backfill storage is unavailable");
   const namespace = authsuPrincipalNamespace(env);
@@ -180,7 +190,7 @@ export async function runAuthsuBackfill(env: PagesEnv): Promise<void> {
   if (!record(state) || !["listing", "refreshing", "complete"].includes(state.name)) {
     throw new Error("Invalid authsu backfill state");
   }
-  if (state.name === "complete") return;
+  if (state.name === "complete") return { status: "complete" };
   if (!PHASES.includes(state.phase)) throw new Error("Invalid authsu backfill state");
 
   let generation = row.generation;
@@ -216,7 +226,7 @@ export async function runAuthsuBackfill(env: PagesEnv): Promise<void> {
       throw new Error("Invalid authsu backfill transition");
     const next = authsuBackfillStep(persisting, { type: "persisted" });
     if (next.name !== "refreshing") throw new Error("Invalid authsu backfill transition");
-    if (!(await save(next))) return;
+    if (!(await save(next))) return { status: "conflict" };
     state = next;
   }
   if (
@@ -236,13 +246,105 @@ export async function runAuthsuBackfill(env: PagesEnv): Promise<void> {
   if (next.name !== "listing" && next.name !== "complete")
     throw new Error("Invalid authsu backfill transition");
   if (await save(next)) {
+    const result = {
+      status: next.name === "complete" ? ("complete" as const) : ("progress" as const),
+      phase: state.phase,
+      refreshed: state.page.subjects.length,
+    };
     console.log(
       JSON.stringify({
         event: "pages.authsu_backfill",
-        phase: state.phase,
-        refreshed: state.page.subjects.length,
-        outcome: next.name === "complete" ? "complete" : "progress",
+        phase: result.phase,
+        refreshed: result.refreshed,
+        outcome: result.status,
       }),
     );
+    return result;
   }
+  return { status: "conflict" };
+}
+
+/**
+ * Loopback-only local development trigger for `POST /dev/authsu-backfill`.
+ * Never mounts unless `NOTEBOOK_CLOUD_LOCAL_OIDC === "true"` and the request
+ * targets a loopback host, matching `/dev/oidc`.
+ */
+export async function handleLocalAuthsuBackfill(
+  request: Request,
+  env: PagesEnv,
+): Promise<Response | null> {
+  const url = URL.parse(request.url);
+  if (!url || url.pathname !== LOCAL_AUTHSU_BACKFILL_PATH) return null;
+  if (env.NOTEBOOK_CLOUD_LOCAL_OIDC !== "true" || !isLoopbackHost(url.hostname)) return null;
+  const headers = { "cache-control": "no-store" };
+  if (request.method !== "POST") {
+    return Response.json(
+      { error: "method_not_allowed" },
+      { status: 405, headers: { ...headers, allow: "POST" } },
+    );
+  }
+  const origin = request.headers.get("origin");
+  if (origin) {
+    const parsed = URL.parse(origin);
+    if (!parsed || !isLoopbackHost(parsed.hostname)) {
+      return Response.json({ error: "cross_origin_refused" }, { status: 403, headers });
+    }
+  }
+  let passes = 0;
+  let refreshed = 0;
+  let lastPhase: Phase | undefined;
+  let last: AuthsuBackfillResult = { status: "skipped" };
+  try {
+    for (; passes < MAX_LOCAL_BACKFILL_PASSES; ) {
+      last = await runAuthsuBackfill(env);
+      passes++;
+      if (last.status === "progress" || last.status === "complete") {
+        if (last.phase) lastPhase = last.phase;
+        if (last.refreshed) refreshed += last.refreshed;
+      }
+      if (last.status !== "progress") break;
+    }
+  } catch (error) {
+    if (error instanceof AuthsuConfigError) {
+      return Response.json(
+        { error: "authsu_misconfigured", message: error.message },
+        { status: 400, headers },
+      );
+    }
+    if (error instanceof AuthsuUnavailable) {
+      return Response.json(
+        { error: "upstream_unavailable", status: error.status },
+        { status: 503, headers },
+      );
+    }
+    if (error instanceof AuthsuProtocolError) {
+      return Response.json(
+        { error: "upstream_protocol_error", message: error.message },
+        { status: 502, headers },
+      );
+    }
+    throw error;
+  }
+  if (last.status === "skipped") {
+    return Response.json(
+      { error: "authsu_not_configured", message: "PAGES_AUTHSU_URL is not configured." },
+      { status: 400, headers },
+    );
+  }
+  if (last.status === "conflict") {
+    return Response.json(
+      { ok: false, status: "conflict", passes, refreshed },
+      { status: 409, headers },
+    );
+  }
+  return Response.json(
+    {
+      ok: true,
+      status: last.status,
+      passes,
+      refreshed,
+      ...(lastPhase ? { phase: lastPhase } : {}),
+    },
+    { status: 200, headers },
+  );
 }

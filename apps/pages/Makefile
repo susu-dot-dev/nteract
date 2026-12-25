@@ -104,6 +104,14 @@ dev: check-authsu-secret check-services build-if-stale ## Run Pages on :9894, si
 	@$(read_authsu_secret); \
 	PAGES_AUTHSU_URL=$(AUTHSU_URL) exec pnpm run dev
 
+.PHONY: authsu_backfill
+authsu_backfill: ## Trigger the authsu profile backfill against the local Pages server on :9894
+	@url="http://localhost:$(PAGES_PORT)/dev/authsu-backfill"; \
+	body="$$(mktemp)"; trap 'rm -f "$$body"' EXIT; \
+	code="$$(curl -sS -o "$$body" -w '%{http_code}' -X POST "$$url")" || exit $$?; \
+	cat "$$body"; echo; \
+	[ "$$code" -ge 200 ] && [ "$$code" -lt 300 ]
+
 .PHONY: setup-local
 setup-local: setup-authsu-local ## Prepare the full local stack: authsu secrets + D1 schema, then a Pages build
 	@$(MAKE) build-if-stale
@@ -127,8 +135,8 @@ authsu-reset: ## Delete authsu's local database and re-apply migrations (drops e
 	$(MAKE) -C $(AUTHSU_DIR) db-reset migrate-local
 
 .PHONY: authsu-dev
-authsu-dev: ## Run authsu on :8787 (blocks; own terminal)
-	$(MAKE) -C $(AUTHSU_DIR) dev
+authsu-dev: ## Run authsu on :8787 with the local authsu-sync relay pointed at Pages (blocks; own terminal)
+	SYNC_WEBHOOK_URL="$${SYNC_WEBHOOK_URL-http://localhost:$(PAGES_PORT)/dev/authsu-sync}" $(MAKE) -C $(AUTHSU_DIR) dev
 
 .PHONY: frontend-dev
 frontend-dev: ## Run the susu_landing frontend on :3000 (blocks; own terminal)

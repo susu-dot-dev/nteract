@@ -44,7 +44,8 @@ import {
 import { sessionKeysFailure } from "./session-keys.ts";
 import { PagesSecretsError, withPagesSecrets } from "./sts-secrets.ts";
 import type { BundleBinding } from "./sts-secrets.ts";
-import { handleAuthsuSyncQueue } from "./authsu-sync-queue.ts";
+import { handleLocalAuthsuBackfill } from "./authsu-backfill.ts";
+import { handleAuthsuSyncQueue, handleLocalAuthsuSync } from "./authsu-sync-queue.ts";
 import type { AuthsuQueueBatch } from "./authsu-sync-queue.ts";
 import {
   authsuConfigFailure,
@@ -1481,6 +1482,10 @@ const gateway = {
       if (env.NOTEBOOK_CLOUD_LOCAL_OIDC === "true" && isLoopbackHost(url.hostname)) {
         const local = await handleLocalOidcRequest(request, env, { store: localOidcStore(env.DB) });
         if (local) return local;
+        const backfill = await handleLocalAuthsuBackfill(request, env);
+        if (backfill) return backfill;
+        const sync = await handleLocalAuthsuSync(request, env);
+        if (sync) return sync;
       }
       if (url.pathname === "/api/starters" && request.method === "GET")
         return Response.json(
