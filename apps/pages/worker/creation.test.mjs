@@ -287,15 +287,16 @@ test("delegated creation pins the actual verified creator rather than the owner"
   assert.deepEqual((await storage.get("host/creation")).creatorReference, intent.creatorReference);
 });
 
-test("creationReference canonicalizes legacy bare agent ids and drops un-canonicalizable actor ids", async () => {
+test("creationReference canonicalizes legacy bare agent ids and rejects un-canonicalizable actor ids", async () => {
   const { creationReference } = await import("./page-host-types.ts");
   assert.deepEqual(creationReference({ principal: "creator", actor: { id: "agent/1" } }), {
     principal: "creator",
     agentId: formatAgentId(IDENTITY_PROVIDER.AUTHSU, "agent/1"),
   });
-  assert.deepEqual(creationReference({ principal: "creator", actor: { id: "agent:unknown:1" } }), {
-    principal: "creator",
-  });
+  assert.throws(
+    () => creationReference({ principal: "creator", actor: { id: "agent:unknown:1" } }),
+    (error) => error?.status === 401 && error?.code === "actor_invalid",
+  );
 });
 
 test("Page deletion retries private reference purge after a restart", async () => {

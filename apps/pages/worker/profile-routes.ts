@@ -2,6 +2,7 @@
  * Gateway routes for browser profile capability minting and WebSocket sync:
  *
  * - `POST /api/pages/:id/profile-grants`: Page-host subject admission + 15-minute HMAC read capability
+ * - `POST /api/inbox/profile-grants`: Catalog inbox subject admission + 15-minute HMAC read capability
  * - `GET  /api/profiles/sync`: OIDC WebSocket upgrade to the `Profiles` Durable Object
  *   (subscriptions and signed read grants are sent in-band as JSON `subscribe` frames)
  *
@@ -25,6 +26,7 @@ import {
   type AuthenticatedPagesIdentity,
   type PagesEnv,
 } from "./auth.ts";
+import { INBOX_SUBJECT_PROFILES_PATH } from "./catalog-lanes.ts";
 import { forwarded } from "./gateway-forward.ts";
 import { actorPairKey, parseSubjectProfileRequest, withProfileRead } from "./profile-display.ts";
 import { DEFAULT_PROFILE_SHARD, signProfileGrant, type ProfileGrantEnv } from "./profile-grants.ts";
@@ -42,17 +44,20 @@ export type ProfileRoutesEnv = PagesEnv &
   ProfilesEnv &
   ProfileGrantEnv & {
     PAGES: NamedDurableObjectNamespace;
+    CATALOGS?: NamedDurableObjectNamespace;
     DB?: import("../types/pages.d.ts").PagesD1Database;
   };
 
 const PAGE_PROFILE_GRANTS_ROUTE = /^\/api\/pages\/([^/]+)\/profile-grants$/;
+export const INBOX_PROFILE_GRANTS_PATH = "/api/inbox/profile-grants";
+export const INBOX_PROFILE_GRANT_SCOPE = "inbox";
 const EXPECTED_PRINCIPAL_MAX_LENGTH = 512;
 
 function profilesUnavailableResponse(): Response {
   return json(
     {
       error: "Profile service is temporarily unavailable",
-      code: "profiles_unavailable",
+      code: "profile_unavailable",
       retryable: true,
     },
     503,
@@ -79,21 +84,35 @@ function parseProfileShard(value: unknown): string {
 }
 
 /**
- * `POST /api/pages/:id/profile-grants`
+ * Shared capability-minting flow for Page-scoped (`POST /api/pages/:id/profile-grants`)
+ * and Inbox-scoped (`POST /api/inbox/profile-grants`) profile grants.
  *
- * Verifies the reader's Page access and subject presence via the owning `Page`
- * DO (`/internal/subject-profiles`), verifies agent ownership against `Profiles`
- * DO, resolves unverified registered `agentAvatars`, derives opaque subject
- * keys, and signs a 15-minute read capability grant bound to
- * `(reader, pageId, shard, docs, exp)`.
+ * Verifies subject admission via the owning DO (`admit`), strictly verifies
+ * agent ownership against `Profiles` DO (`!profile || profile.ownerPrincipal !== actor.principal`),
+ * resolves unverified registered `agentAvatars`, derives opaque subject keys,
+ * and signs a 15-minute `ppg1` read capability grant.
  */
-async function handlePageProfileGrants(
-  request: Request,
-  env: ProfileRoutesEnv,
-  pageId: string,
-): Promise<Response> {
+async function mintSubjectProfileGrants({
+  request,
+  env,
+  grantScopeId,
+  allowUsersAlias = false,
+  admit,
+}: {
+  request: Request;
+  env: ProfileRoutesEnv;
+  grantScopeId: string;
+  allowUsersAlias?: boolean;
+  admit: (
+    identity: AuthenticatedPagesIdentity,
+    internalRequest: {
+      principals: string[];
+      actors: Array<{ principal: string; actorId: string }>;
+      agents?: Array<{ principal: string; agent: string }>;
+    },
+  ) => Promise<Response | null>;
+}): Promise<Response> {
   if (request.method !== "POST") throw new HttpError(405, "Use POST");
-  if (!validPageId(pageId)) throw new HttpError(400, "Invalid page id", "invalid_page_id");
   const identity = await requireOidcSession(request, env);
 
   const body = await readJson(request);
@@ -116,10 +135,19 @@ async function handlePageProfileGrants(
       409,
     );
   }
+  const shard = parseProfileShard(isMap(body) ? body.shard : undefined);
+  if (allowUsersAlias && isMap(body) && body.principals !== undefined && body.users !== undefined) {
+    throw new HttpError(400, "Provide either principals or users, not both", "invalid_arguments");
+  }
+  const rawPrincipals = isMap(body)
+    ? allowUsersAlias
+      ? (body.principals ?? body.users ?? [])
+      : (body.principals ?? [])
+    : undefined;
   const parsed = parseSubjectProfileRequest(
     isMap(body)
       ? {
-          principals: body.principals ?? [],
+          principals: rawPrincipals,
           actors: body.actors ?? [],
           ...(body.agents !== undefined && { agents: body.agents }),
         }
@@ -131,17 +159,16 @@ async function handlePageProfileGrants(
     ...(parsed.agents.length > 0 && { agents: parsed.agents }),
   };
 
-  if (!profilesStub(env, DEFAULT_PROFILE_SHARD)) return profilesUnavailableResponse();
+  if (!profilesStub(env, shard)) return profilesUnavailableResponse();
 
-  let admitted: Response;
+  let admitted: Response | null;
   try {
-    admitted = await env.PAGES.getByName(pageId).fetch(
-      forwarded(request, "/internal/subject-profiles", internalRequest),
-    );
+    admitted = await admit(identity, internalRequest);
   } catch (error) {
     logFailure(error, "gateway");
     return profilesUnavailableResponse();
   }
+  if (!admitted) return profilesUnavailableResponse();
   if (!admitted.ok) {
     if (admitted.status === 401 || admitted.status === 403 || admitted.status === 404) {
       return admitted;
@@ -238,7 +265,7 @@ async function handlePageProfileGrants(
   }
 
   // Verify agent ownership against Profiles DO before minting read grants.
-  if (admittedActors.length > 0 && profilesStub(env)) {
+  if (admittedActors.length > 0 && profilesStub(env, shard)) {
     let agentProfiles: Awaited<ReturnType<typeof readProfiles>>["agents"];
     try {
       const read = await withProfileRead(
@@ -254,7 +281,7 @@ async function handlePageProfileGrants(
     const verifiedActors: Array<{ principal: string; actorId: AgentId }> = [];
     for (const actor of admittedActors) {
       const profile = agentProfiles.get(actor.actorId);
-      if (profile && profile.ownerPrincipal !== actor.principal) {
+      if (!profile || profile.ownerPrincipal !== actor.principal) {
         notAdmittedActors.push(actor);
         continue;
       }
@@ -287,8 +314,8 @@ async function handlePageProfileGrants(
     try {
       const signed = await signProfileGrant(env, {
         reader: identity.principal,
-        pageId,
-        shard: DEFAULT_PROFILE_SHARD,
+        pageId: grantScopeId,
+        shard,
         docs: grantKeys,
       });
       grant = signed.token;
@@ -300,7 +327,7 @@ async function handlePageProfileGrants(
   }
 
   return json({
-    shard: DEFAULT_PROFILE_SHARD,
+    shard,
     grant,
     exp,
     keys,
@@ -314,6 +341,48 @@ async function handlePageProfileGrants(
       principals: requestedUsers.filter((p) => !admittedUsers.has(p)),
       actors: notAdmittedActors,
       ...(sortedRequestedAgents.length > 0 && { agents: notAdmittedAgents }),
+    },
+  });
+}
+
+/**
+ * `POST /api/pages/:id/profile-grants`
+ */
+async function handlePageProfileGrants(
+  request: Request,
+  env: ProfileRoutesEnv,
+  pageId: string,
+): Promise<Response> {
+  if (request.method !== "POST") throw new HttpError(405, "Use POST");
+  if (!validPageId(pageId)) throw new HttpError(400, "Invalid page id", "invalid_page_id");
+  return mintSubjectProfileGrants({
+    request,
+    env,
+    grantScopeId: pageId,
+    admit: (_identity, internalRequest) =>
+      env.PAGES.getByName(pageId).fetch(
+        forwarded(request, "/internal/subject-profiles", internalRequest),
+      ),
+  });
+}
+
+/**
+ * `POST /api/inbox/profile-grants`
+ */
+async function handleInboxProfileGrants(
+  request: Request,
+  env: ProfileRoutesEnv,
+): Promise<Response> {
+  return mintSubjectProfileGrants({
+    request,
+    env,
+    grantScopeId: INBOX_PROFILE_GRANT_SCOPE,
+    allowUsersAlias: true,
+    admit: async (identity, internalRequest) => {
+      if (!env.CATALOGS) return null;
+      return env.CATALOGS.getByName(identity.principal).fetch(
+        forwarded(request, INBOX_SUBJECT_PROFILES_PATH, internalRequest),
+      );
     },
   });
 }
@@ -382,7 +451,7 @@ async function handleProfilesSync(
   }
 }
 
-/** Dispatch `/api/pages/:id/profile-grants` and `/api/profiles/sync`. */
+/** Dispatch `/api/pages/:id/profile-grants`, `/api/inbox/profile-grants`, and `/api/profiles/sync`. */
 export async function handleProfileRoutes(
   request: Request,
   env: ProfileRoutesEnv,
@@ -393,6 +462,7 @@ export async function handleProfileRoutes(
     const pageId = decodeURIComponent(pageMatch[1]!);
     return handlePageProfileGrants(request, env, pageId);
   }
+  if (url.pathname === INBOX_PROFILE_GRANTS_PATH) return handleInboxProfileGrants(request, env);
   if (url.pathname === "/api/profiles/sync") return handleProfilesSync(request, env, url);
   return null;
 }

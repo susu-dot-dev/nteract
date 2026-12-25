@@ -950,3 +950,48 @@ test("Mark all read refused for another account shows nothing new and asks who i
   assert.deepEqual(threads(), ["t1"]);
   assert.equal(calls.length, 2, "nothing is listed again");
 });
+
+test("pagination append merges agentPairs, agentAvatars, and organizations alongside users and agents", async () => {
+  const { listing, calls } = harness();
+  const avatarA = "/api/agent-avatars/av_AAAAAAAAAAAAAAAAAAAAAA";
+  const avatarB = "/api/agent-avatars/av_BBBBBBBBBBBBBBBBBBBBBB";
+  const pairA = JSON.stringify(["user:a", "agent:authsu:a1"]);
+  const pairB = JSON.stringify(["user:b", "agent:authsu:b1"]);
+  listing.load("open");
+  calls[0].resolve(
+    answer([row(pageA, "t1")], {
+      next_before: 10,
+      profiles: {
+        users: { "user:a": { displayName: "Alice", pictureUrl: null, removed: false } },
+        agents: { "agent:authsu:a1": { displayName: "Bot A", pictureUrl: null, removed: false } },
+        agentPairs: { [pairA]: { displayName: "Bot A", pictureUrl: null, removed: false } },
+        agentAvatars: { "user:a\0scribe": avatarA },
+        organizations: { "org-1": { displayName: "Org One", pictureUrl: null, removed: false } },
+      },
+    }),
+  );
+  await settle();
+  listing.more();
+  calls[1].resolve(
+    answer([row(pageB, "t2")], {
+      next_before: null,
+      profiles: {
+        users: { "user:b": { displayName: "Bob", pictureUrl: null, removed: false } },
+        agents: { "agent:authsu:b1": { displayName: "Bot B", pictureUrl: null, removed: false } },
+        agentPairs: { [pairB]: { displayName: "Bot B", pictureUrl: null, removed: false } },
+        agentAvatars: { "user:b\0reviewer": avatarB },
+        organizations: { "org-2": { displayName: "Org Two", pictureUrl: null, removed: false } },
+      },
+    }),
+  );
+  await settle();
+  const { profiles } = listing.snapshot();
+  assert.deepEqual(Object.keys(profiles.users).sort(), ["user:a", "user:b"]);
+  assert.deepEqual(Object.keys(profiles.agents).sort(), ["agent:authsu:a1", "agent:authsu:b1"]);
+  assert.deepEqual(Object.keys(profiles.agentPairs).sort(), [pairA, pairB].sort());
+  assert.deepEqual(
+    { ...profiles.agentAvatars },
+    { "user:a\0scribe": avatarA, "user:b\0reviewer": avatarB },
+  );
+  assert.deepEqual(Object.keys(profiles.organizations).sort(), ["org-1", "org-2"]);
+});

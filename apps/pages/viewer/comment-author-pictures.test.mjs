@@ -33,6 +33,7 @@ import {
 import { LocalStore } from "./local-store.ts";
 import { SubjectProfilesContext } from "./ProfilePicture.tsx";
 import { sourceProfileAuthors } from "./source-profile-targets.ts";
+import { resolveProfileBridgeScope } from "./subject-profile-display.ts";
 import { attribution } from "./comment-thread-display.ts";
 import { subjectAgentProfile } from "./response-values.ts";
 
@@ -595,4 +596,69 @@ test("liveAccountMenu overlays live user name, cleared avatar, and updated organ
     },
   });
   assert.deepEqual(orgRemoved.organizations, ["Second Live"]);
+
+  // An empty or null self displayName clears displayName to undefined rather than "Collaborator".
+  for (const blank of [null, "", "   "]) {
+    const nameless = liveAccountMenu(base, {
+      users: {
+        "user:authsu:me": { displayName: blank, pictureUrl: null, removed: false },
+      },
+      agents: {},
+    });
+    assert.equal(nameless.displayName, undefined, String(blank));
+  }
+});
+
+test("resolveProfileBridgeScope never mixes an open Page account with a switched cookie account", () => {
+  const orgsA = [{ provider: "authsu", id: "org-a" }];
+  const orgsB = [{ provider: "authsu", id: "org-b" }];
+
+  // Normal: same principal on an active open Page.
+  assert.deepEqual(
+    resolveProfileBridgeScope({
+      accountPrincipal: "user:authsu:a",
+      menuAccount: { principal: "user:authsu:a", organizationRefs: orgsA },
+      sessionPageId: "page-1",
+      sessionPrincipal: "user:authsu:a",
+      sessionSharingAvailable: true,
+    }),
+    { reader: "user:authsu:a", pageId: "page-1", organizations: orgsA },
+  );
+
+  // Account switch while A's Page stays open paused (menuAccount = B, account/session = A):
+  // reader and organizations both belong to B, and A's pageId is cleared.
+  assert.deepEqual(
+    resolveProfileBridgeScope({
+      accountPrincipal: "user:authsu:a",
+      menuAccount: { principal: "user:authsu:b", organizationRefs: orgsB },
+      sessionPageId: "page-1",
+      sessionPrincipal: "user:authsu:a",
+      sessionSharingAvailable: false,
+    }),
+    { reader: "user:authsu:b", pageId: undefined, organizations: orgsB },
+  );
+
+  // Even before sharingAvailable flips false, mismatched principals never grant Page access.
+  assert.deepEqual(
+    resolveProfileBridgeScope({
+      accountPrincipal: "user:authsu:a",
+      menuAccount: { principal: "user:authsu:b", organizationRefs: orgsB },
+      sessionPageId: "page-1",
+      sessionPrincipal: "user:authsu:a",
+      sessionSharingAvailable: true,
+    }),
+    { reader: "user:authsu:b", pageId: undefined, organizations: orgsB },
+  );
+
+  // Sign-out while A's Page stays open paused (menuAccount = null): unmounts bridge cleanly.
+  assert.deepEqual(
+    resolveProfileBridgeScope({
+      accountPrincipal: "user:authsu:a",
+      menuAccount: null,
+      sessionPageId: "page-1",
+      sessionPrincipal: "user:authsu:a",
+      sessionSharingAvailable: false,
+    }),
+    { reader: null, pageId: undefined, organizations: undefined },
+  );
 });

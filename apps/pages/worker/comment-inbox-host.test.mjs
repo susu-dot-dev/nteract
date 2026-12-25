@@ -253,6 +253,7 @@ test("presence-only progress is admitted while live but never persists a referen
     h.tokens.commenter,
   );
   assert.equal(cleared.status, 200, JSON.stringify(cleared.body));
+  await h.setRole(null, "reference-presence-revoke");
   assert.deepEqual(await admitted(h.page, [COMMENTER]), { principals: [], actors: [] });
   assert.deepEqual(await h.page.pageReferences().intersect({ people: [COMMENTER] }), {
     people: [],
@@ -264,7 +265,6 @@ test("presence-only progress is admitted while live but never persists a referen
 test("a live peer profile is admitted without becoming a historical reference", async (t) => {
   const h = await host(t, { gate: false });
   await h.create();
-  await h.setRole("viewer", "reference-peer-share");
   const before = await h.storage.list({ prefix: "plain/page-references/" });
   let connected = true;
   t.mock.method(h.page.plain, "profiles", () =>

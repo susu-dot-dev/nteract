@@ -1,5 +1,6 @@
 import {
   httpsProfilePicture,
+  issuerProfilePicture,
   readServerAccountEmail,
   serverOidcSessionStatus,
 } from "@nteract/session";
@@ -12,6 +13,7 @@ import {
 import type { ProfileValues } from "../model/profile-subject.ts";
 import { authsuIssuer } from "./authsu-config.ts";
 import { recordOidcEvent } from "./auth-events.ts";
+import { isLoopbackHost } from "./http-safety.ts";
 import {
   initializeProfiles,
   profilesStub,
@@ -65,12 +67,21 @@ type ObservedPatch = {
   pictureUrl?: string;
 };
 
-function observedProfilePatch(entry: {
-  displayName?: string | null;
-  pictureUrl?: unknown;
-}): ObservedPatch | null {
+function observedProfilePicture(value: unknown, localOrigin: string | null): string | null {
+  return (
+    httpsProfilePicture(value) ?? (localOrigin ? issuerProfilePicture(localOrigin, value) : null)
+  );
+}
+
+function observedProfilePatch(
+  entry: {
+    displayName?: string | null;
+    pictureUrl?: unknown;
+  },
+  localOrigin: string | null,
+): ObservedPatch | null {
   const displayName = nonEmptyName(entry.displayName);
-  const pictureUrl = httpsProfilePicture(entry.pictureUrl);
+  const pictureUrl = observedProfilePicture(entry.pictureUrl, localOrigin);
   if (!displayName && !pictureUrl) return null;
   return {
     ...(displayName && { displayName }),
@@ -78,23 +89,26 @@ function observedProfilePatch(entry: {
   };
 }
 
-function buildSignInBatch(observation: {
-  user?: ObservedUserProfile;
-  organizations?: readonly ObservedOrganizationProfile[];
-}): {
+function buildSignInBatch(
+  observation: {
+    user?: ObservedUserProfile;
+    organizations?: readonly ObservedOrganizationProfile[];
+  },
+  localOrigin: string | null,
+): {
   users?: UserProfileWriteInput[];
   organizations?: OrganizationProfileWriteInput[];
 } | null {
   let user: UserProfileWriteInput | undefined;
   if (observation.user?.principal) {
-    const patch = observedProfilePatch(observation.user);
+    const patch = observedProfilePatch(observation.user, localOrigin);
     if (patch) user = { principal: observation.user.principal, ...patch };
   }
 
   const organizations: OrganizationProfileWriteInput[] = [];
   for (const entry of observation.organizations ?? []) {
     if (!entry.provider || !entry.organizationId) continue;
-    const patch = observedProfilePatch(entry);
+    const patch = observedProfilePatch(entry, localOrigin);
     if (!patch) continue;
     organizations.push({
       provider: entry.provider,
@@ -123,7 +137,7 @@ export async function initializeSignInProfiles(
   _ctx?: WaitUntilContext | null,
 ): Promise<number> {
   if (!profilesStub(env)) return 0;
-  const batch = buildSignInBatch(observation);
+  const batch = buildSignInBatch(observation, localPictureOrigin(env));
   if (!batch) return 0;
   const result = await initializeProfiles(env, batch);
   return result.users + result.organizations;
@@ -143,7 +157,7 @@ export async function upsertSignInProfiles(
   _ctx?: WaitUntilContext | null,
 ): Promise<number> {
   if (!profilesStub(env)) return 0;
-  const batch = buildSignInBatch(observation);
+  const batch = buildSignInBatch(observation, localPictureOrigin(env));
   if (!batch) return 0;
   const result = await upsertProfiles(env, batch);
   return result.users + result.organizations;
@@ -213,7 +227,7 @@ export function browserSessionOptions(env: PagesEnv): {
   return {
     onAuthEvent: recordOidcEvent,
     retainAccountEmail: true,
-    pictureOrigin: authsuIssuer(env) as string | null,
+    pictureOrigin: (authsuIssuer(env) ?? localPictureOrigin(env)) as string | null,
     allowHttpsPicture: identityProvider(env).id !== IDENTITY_PROVIDER.AUTHSU,
   };
 }
@@ -230,7 +244,10 @@ export function localPictureOrigin(env: PagesEnv): string | null {
   const oidcIssuer = env.NOTEBOOK_CLOUD_OIDC_ISSUER;
   if (typeof oidcIssuer === "string" && oidcIssuer.startsWith("http://")) {
     try {
-      return new URL(oidcIssuer).origin;
+      const parsed = new URL(oidcIssuer);
+      return isLoopbackHost(parsed.hostname) && !parsed.username && !parsed.password
+        ? parsed.origin
+        : null;
     } catch {
       return null;
     }

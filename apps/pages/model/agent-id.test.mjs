@@ -86,7 +86,19 @@ test("new stored authors use only verified actor identity and leave authenticati
     driver: "Browser",
     agent: { name: "label" },
   });
-  for (const id of ["agent:unknown:x", "\uD800", "x".repeat(ACTOR_ID_LIMIT)]) {
+  for (const id of [
+    "agent:unknown:x",
+    "agent:chalkie",
+    "agent:authsu:a:b",
+    "agent:authsu:%ZZ",
+    "agent:authsu:",
+  ]) {
+    assert.throws(() => authorOf({ principal: "u", actor: { id } }), {
+      status: 401,
+      code: "actor_invalid",
+    });
+  }
+  for (const id of ["\uD800", "x".repeat(ACTOR_ID_LIMIT)]) {
     assert.deepEqual(authorOf({ principal: "u", actor: { id } }).actor, { id });
   }
 });

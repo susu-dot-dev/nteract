@@ -81,9 +81,19 @@ export type ProfileSyncError = {
   recoverable: boolean;
 };
 
+export type ProfileGrantScope = { kind: "page"; pageId: string } | { kind: "inbox" };
+
+function sameGrantScope(a: ProfileGrantScope | null, b: ProfileGrantScope | null): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.kind !== b.kind) return false;
+  return a.kind === "inbox" || (b.kind === "page" && a.pageId === b.pageId);
+}
+
 export type ProfileSyncClientOptions = {
-  /** Optional open Page ID. Omit on Home/Inbox/Shell routes for self + org live push only. */
+  /** Optional open Page ID. Omit on Home/Projects/Shell routes for self + org live push only. */
   pageId?: string;
+  /** Optional explicit grant scope (`page` or `inbox`). Takes precedence over `pageId` when given. */
+  grantScope?: ProfileGrantScope | null;
   readerPrincipal: string;
   /** Subscribe to the signed-in reader's own user profile via `auto: true`. */
   includeSelf?: boolean;
@@ -627,7 +637,7 @@ class ShardConnection {
 export class ProfileSyncClient {
   readonly readerPrincipal: string;
 
-  #pageId: string | undefined;
+  #grantScope: ProfileGrantScope | null;
   #includeSelf: boolean;
   #organizations: OrganizationProfileRef[];
   #fetch: typeof fetch;
@@ -679,7 +689,12 @@ export class ProfileSyncClient {
   #profiles$ = new BehaviorSubject<SubjectProfiles>(EMPTY_SUBJECT_PROFILES);
 
   constructor(options: ProfileSyncClientOptions) {
-    this.#pageId = options.pageId;
+    this.#grantScope =
+      options.grantScope !== undefined
+        ? options.grantScope
+        : options.pageId
+          ? { kind: "page", pageId: options.pageId }
+          : null;
     this.readerPrincipal = options.readerPrincipal;
     this.#includeSelf = options.includeSelf === true;
     this.#organizations = options.organizations ? [...options.organizations] : [];
@@ -704,7 +719,11 @@ export class ProfileSyncClient {
   }
 
   get pageId(): string | undefined {
-    return this.#pageId;
+    return this.#grantScope?.kind === "page" ? this.#grantScope.pageId : undefined;
+  }
+
+  get grantScope(): ProfileGrantScope | null {
+    return this.#grantScope;
   }
 
   get profiles$() {
@@ -769,7 +788,7 @@ export class ProfileSyncClient {
         onSnapshot: (msg) => this.#applySnapshotMessage(msg),
         onUpdate: (records, epoch) => this.#applyIncomingRecords(records, epoch),
         onRejectedGrants: () => {
-          if (this.pageId && !this.#stopped && this.#grantState.status !== "revoked") {
+          if (this.#grantScope && !this.#stopped && this.#grantState.status !== "revoked") {
             this.#scheduleRenewNow();
           }
         },
@@ -865,7 +884,15 @@ export class ProfileSyncClient {
    * across Home ↔ Page ↔ Page navigation.
    */
   setPage(nextPageId: string | undefined): void {
-    if (this.#stopped || nextPageId === this.#pageId) return;
+    this.setScope(nextPageId ? { kind: "page", pageId: nextPageId } : null);
+  }
+
+  /**
+   * Switch the active grant scope (`page`, `inbox`, or `null` for self + org
+   * only) without tearing down the reader's shard WebSocket or IndexedDB store.
+   */
+  setScope(nextScope: ProfileGrantScope | null): void {
+    if (this.#stopped || sameGrantScope(nextScope, this.#grantScope)) return;
     this.#cancelInFlightAdmission();
     this.#cancelGrantTimers();
     this.#cancelNegativeRetry();
@@ -876,7 +903,7 @@ export class ProfileSyncClient {
     this.#notAdmittedPrincipals.clear();
     this.#notAdmittedActors.clear();
     this.#notAdmittedAgents.clear();
-    this.#pageId = nextPageId;
+    this.#grantScope = nextScope;
 
     const anyAuthFatal = [...this.#shards.values()].some(
       (s) => s.state.status === "fatal" && s.state.reason === "auth",
@@ -901,7 +928,7 @@ export class ProfileSyncClient {
 
   #scheduleNegativeRetry(): void {
     this.#cancelNegativeRetry();
-    if (this.#stopped || !this.pageId || this.#grantState.status === "revoked") return;
+    if (this.#stopped || !this.#grantScope || this.#grantState.status === "revoked") return;
     const now = this.#now();
     let earliest = Infinity;
     for (const p of this.#wantedPrincipals) {
@@ -920,7 +947,7 @@ export class ProfileSyncClient {
     const delay = Math.max(50, earliest - now + 1);
     this.#negativeRetrySub = timer(delay).subscribe(() => {
       this.#negativeRetrySub = null;
-      if (this.#stopped || !this.pageId) return;
+      if (this.#stopped || !this.#grantScope) return;
       if (
         (this.#grantState.status === "idle" ||
           this.#grantState.status === "granted" ||
@@ -956,7 +983,7 @@ export class ProfileSyncClient {
   }
 
   #scheduleRenewNow(): void {
-    if (!this.pageId || this.#stopped) return;
+    if (!this.#grantScope || this.#stopped) return;
     if (this.#grantState.status === "granted") {
       this.#dispatchGrant({ type: "renew_due" });
     } else if (this.#grantState.status === "idle") {
@@ -968,7 +995,7 @@ export class ProfileSyncClient {
     if (this.#onlineSub) return;
     if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
     this.#onlineSub = fromEvent(window, "online").subscribe(() => {
-      if (this.#stopped || !this.pageId) return;
+      if (this.#stopped || !this.#grantScope) return;
       // Coming online clears negative admission cache so offline-authored comments can resolve.
       this.#notAdmittedPrincipals.clear();
       this.#notAdmittedActors.clear();
@@ -986,7 +1013,7 @@ export class ProfileSyncClient {
     this.#started = true;
     this.#ensureOnlineListener();
     void this.#syncAutoSubjects();
-    if (this.pageId && this.#hasAnyTargets()) {
+    if (this.#grantScope && this.#hasAnyTargets()) {
       void this.#hydrateWantedFromCache();
       this.#dispatchGrant({ type: "targets_changed" });
     }
@@ -1112,9 +1139,9 @@ export class ProfileSyncClient {
     this.#cancelNegativeRetry();
 
     if (!this.#started) return;
-    void this.#hydrateWantedFromCache();
+    if (this.#grantScope) void this.#hydrateWantedFromCache();
     this.#emitSnapshot();
-    if (this.pageId && this.#hasUnadmittedTargets()) {
+    if (this.#grantScope && this.#hasUnadmittedTargets()) {
       this.#dispatchGrant({ type: "targets_changed" });
     }
   }
@@ -1337,7 +1364,7 @@ export class ProfileSyncClient {
   }
 
   #dispatchGrant(event: ProfileGrantEvent): void {
-    if (this.#stopped || !this.pageId) return;
+    if (this.#stopped || !this.#grantScope) return;
     const prev = this.#grantState;
     const next = profileGrantStep(prev, event);
     this.#grantState = next;
@@ -1383,7 +1410,8 @@ export class ProfileSyncClient {
   }
 
   async #runAdmission(renewAll: boolean): Promise<void> {
-    if (!this.pageId || this.#stopped) return;
+    const scope = this.#grantScope;
+    if (!scope || this.#stopped) return;
     this.#cancelInFlightAdmission();
     const generation = this.#admitGeneration;
     const startNow = this.#now();
@@ -1458,10 +1486,11 @@ export class ProfileSyncClient {
       const batchActors = actors.slice(i * PROFILE_GRANT_BATCH, (i + 1) * PROFILE_GRANT_BATCH);
       const batchAgents = agents.slice(i * PROFILE_GRANT_BATCH, (i + 1) * PROFILE_GRANT_BATCH);
 
-      const url = new URL(
-        `/api/pages/${encodeURIComponent(this.pageId)}/profile-grants`,
-        this.#origin,
-      ).toString();
+      const grantPath =
+        scope.kind === "inbox"
+          ? "/api/inbox/profile-grants"
+          : `/api/pages/${encodeURIComponent(scope.pageId)}/profile-grants`;
+      const url = new URL(grantPath, this.#origin).toString();
       const controller = new AbortController();
       this.#admitController = controller;
       const timeout = setTimeout(() => controller.abort(), PROFILE_ADMISSION_TIMEOUT_MS);

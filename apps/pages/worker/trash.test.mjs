@@ -1131,3 +1131,31 @@ test("an expired slot for a restore whose barrier failed never lets the quota pa
   assert.equal(retry.body.restored, true);
   assert.equal((await owned.list({ prefix: "page/" })).size, 100);
 });
+
+test("purge_page preview carries organization_access.id so the gateway can resolve its live name", async (t) => {
+  const f = await fixture(t);
+  f.page.metadata = {
+    ...f.page.metadata,
+    acl: {
+      ...f.page.metadata.acl,
+      organizationAccess: {
+        id: "org-acme",
+        name: "Stale Acme",
+        namespace: "user:anaconda-fixture",
+        role: "editor",
+      },
+    },
+  };
+  await f.storage.put("host/document", f.page.metadata);
+  await f.catalogCall("owner", "delete_page", trashArgs(f));
+  const preview = await f.catalogCall("owner", "purge_page", {
+    page_id: pageId,
+    action: "preview",
+  });
+  assert.equal(preview.status, 200);
+  assert.deepEqual(preview.body.organization_access, {
+    id: "org-acme",
+    name: "Stale Acme",
+    role: "editor",
+  });
+});

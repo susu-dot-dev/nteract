@@ -1179,14 +1179,18 @@ function ReviewWorkspace({
                 <Check size={15} aria-hidden="true" /> Resolve and next <kbd>E</kbd>
               </button>
               {upNext ? (
-                <span className="review-up-next">
-                  <span className="review-up-next-label">Up next</span>
-                  <Avatar author={upNext.messages[0]?.author} size={16} />
-                  <span className="review-up-next-title">
-                    {threadTitle(upNext.messages.find((m) => !m.deletedAt)?.body).title ||
-                      "Comment"}
-                  </span>
-                </span>
+                (() => {
+                  const first = upNext.messages.find((m) => !m.deletedAt);
+                  return (
+                    <span className="review-up-next">
+                      <span className="review-up-next-label">Up next</span>
+                      <Avatar author={first?.author} size={16} />
+                      <span className="review-up-next-title">
+                        {threadTitle(first?.body).title || "Comment"}
+                      </span>
+                    </span>
+                  );
+                })()
               ) : (
                 <span className="review-up-next review-up-next-label">Last open thread</span>
               )}

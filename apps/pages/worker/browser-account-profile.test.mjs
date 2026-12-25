@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   browserAccountMenu,
+  browserSessionOptions,
+  localPictureOrigin,
   oidcUserProfileInitializer,
   initializeOidcUserProfile,
+  upsertSignInProfiles,
 } from "./browser-account.ts";
 import { getUserProfile } from "./profiles-client.ts";
 import { createProfilesFixture, seedUserProfile } from "./profiles-fixture.mjs";
@@ -226,4 +229,126 @@ test("browserAccountMenu preserves configured links and profile picture when no 
       picture: "https://example.test/ada.png",
     },
   });
+});
+
+test("local OIDC mode admits matching loopback http:// pictures in session options and profile writes", async (t) => {
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
+  for (const [index, origin] of [
+    "http://127.0.0.1:8788",
+    "http://localhost:8788",
+    "http://[::1]:8788",
+  ].entries()) {
+    const env = {
+      PROFILES: profiles.namespace,
+      NOTEBOOK_CLOUD_LOCAL_OIDC: "true",
+      NOTEBOOK_CLOUD_OIDC_ISSUER: `${origin}/oidc`,
+    };
+    assert.equal(localPictureOrigin(env), origin);
+    assert.equal(browserSessionOptions(env).pictureOrigin, origin);
+    assert.equal(browserSessionOptions(env).allowHttpsPicture, true);
+
+    const principal = `user:local:${index}`;
+    const picture = `${origin}/avatars/${index}.png`;
+    assert.equal(
+      await initializeOidcUserProfile(env, {
+        ...identity({ displayName: `Local ${index}`, avatarUrl: picture }),
+        principal,
+      }),
+      true,
+    );
+    assert.deepEqual(await getUserProfile(env, principal), {
+      principal,
+      displayName: `Local ${index}`,
+      pictureUrl: picture,
+      removed: false,
+    });
+  }
+
+  // Public HTTPS pictures remain accepted alongside local OIDC mode.
+  const localEnv = {
+    PROFILES: profiles.namespace,
+    NOTEBOOK_CLOUD_LOCAL_OIDC: "true",
+    NOTEBOOK_CLOUD_OIDC_ISSUER: "http://127.0.0.1:8788/oidc",
+  };
+  assert.equal(
+    await upsertSignInProfiles(localEnv, {
+      user: {
+        principal: "user:local:https",
+        displayName: "HTTPS Avatar",
+        pictureUrl: "https://cdn.example/avatar.png",
+      },
+    }),
+    1,
+  );
+  assert.equal(
+    (await getUserProfile(localEnv, "user:local:https")).pictureUrl,
+    "https://cdn.example/avatar.png",
+  );
+});
+
+test("loopback and non-HTTPS pictures are rejected outside local OIDC mode or from mismatched origins", async (t) => {
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
+
+  // Outside local OIDC mode, loopback http:// issuer and pictures are refused.
+  const prodEnv = {
+    PROFILES: profiles.namespace,
+    NOTEBOOK_CLOUD_OIDC_ISSUER: "http://127.0.0.1:8788/oidc",
+  };
+  assert.equal(localPictureOrigin(prodEnv), null);
+  assert.equal(browserSessionOptions(prodEnv).pictureOrigin, null);
+  assert.equal(
+    await initializeOidcUserProfile(prodEnv, {
+      ...identity({ avatarUrl: "http://127.0.0.1:8788/avatar.png" }),
+      principal: "user:prod:loopback",
+    }),
+    false,
+  );
+  assert.equal(await getUserProfile(prodEnv, "user:prod:loopback"), null);
+
+  // Even in local OIDC mode, mismatched loopback origins, credentials, private HTTPS,
+  // and non-loopback HTTP URLs are rejected.
+  const localEnv = {
+    PROFILES: profiles.namespace,
+    NOTEBOOK_CLOUD_LOCAL_OIDC: "true",
+    NOTEBOOK_CLOUD_OIDC_ISSUER: "http://127.0.0.1:8788/oidc",
+  };
+  for (const [index, rejectedUrl] of [
+    "http://127.0.0.1:9999/avatar.png",
+    "http://localhost:8788/avatar.png",
+    "http://[::1]:8788/avatar.png",
+    "http://user:pass@127.0.0.1:8788/avatar.png",
+    "http://example.test/avatar.png",
+    "https://127.0.0.1:8788/avatar.png",
+    "https://10.0.0.1/avatar.png",
+    "https://localhost/avatar.png",
+  ].entries()) {
+    const principal = `user:local:rejected-${index}`;
+    assert.equal(
+      await upsertSignInProfiles(localEnv, {
+        user: { principal, pictureUrl: rejectedUrl },
+      }),
+      0,
+      `expected ${rejectedUrl} to be rejected`,
+    );
+    assert.equal(await getUserProfile(localEnv, principal), null);
+  }
+
+  // A non-loopback http:// NOTEBOOK_CLOUD_OIDC_ISSUER never admits http:// pictures.
+  const nonLoopbackEnv = {
+    PROFILES: profiles.namespace,
+    NOTEBOOK_CLOUD_LOCAL_OIDC: "true",
+    NOTEBOOK_CLOUD_OIDC_ISSUER: "http://issuer.example/oidc",
+  };
+  assert.equal(localPictureOrigin(nonLoopbackEnv), null);
+  assert.equal(browserSessionOptions(nonLoopbackEnv).pictureOrigin, null);
+  assert.equal(
+    await upsertSignInProfiles(nonLoopbackEnv, {
+      user: {
+        principal: "user:non-loopback",
+        pictureUrl: "http://issuer.example/avatar.png",
+      },
+    }),
+    0,
+  );
+  assert.equal(await getUserProfile(nonLoopbackEnv, "user:non-loopback"), null);
 });

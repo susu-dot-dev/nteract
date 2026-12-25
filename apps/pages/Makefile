@@ -31,14 +31,18 @@ AUTHSU_URL    := http://localhost:$(AUTHSU_PORT)
 # An exported PAGES_AUTHSU_CLIENT_SECRET wins. The value is read by the recipe's
 # shell, so it is never echoed by make. `make dev` fails early,
 # with instructions, when neither source has it. scripts/dev.mjs copies
-# PAGES_AUTHSU_CLIENT_SECRET from the environment into dist/.dev.vars.
+# PAGES_AUTHSU_CLIENT_SECRET (and optional PAGES_AUTHSU_ADMIN_API_KEY for local
+# authsu profile sync/backfill) from the environment into dist/.dev.vars.
 #
 # authsu writes `APP_CLIENT_SECRET=<base64url>` unquoted; the sed also accepts a
 # hand-edited line with one pair of matching quotes or CRLF line endings.
 AUTHSU_DEV_VARS := $(AUTHSU_DIR)/.dev.vars
 read_authsu_secret = if [ -z "$$PAGES_AUTHSU_CLIENT_SECRET" ] && [ -f "$(AUTHSU_DEV_VARS)" ]; then \
 	  PAGES_AUTHSU_CLIENT_SECRET="$$(sed -n -e '/^APP_CLIENT_SECRET=/{' -e 's/\r$$//' -e 's/^APP_CLIENT_SECRET=//' -e 's/^"\(.*\)"$$/\1/' -e "s/^'\(.*\)'$$/\1/" -e 'p;q' -e '}' "$(AUTHSU_DEV_VARS)" 2>/dev/null)" || true; \
-	  export PAGES_AUTHSU_CLIENT_SECRET; fi
+	  export PAGES_AUTHSU_CLIENT_SECRET; fi; \
+	if [ -z "$$PAGES_AUTHSU_ADMIN_API_KEY" ] && [ -f "$(AUTHSU_DEV_VARS)" ]; then \
+	  PAGES_AUTHSU_ADMIN_API_KEY="$$(sed -n -e '/^PAGES_AUTHSU_ADMIN_API_KEY=/{' -e 's/\r$$//' -e 's/^PAGES_AUTHSU_ADMIN_API_KEY=//' -e 's/^"\(.*\)"$$/\1/' -e "s/^'\(.*\)'$$/\1/" -e 'p;q' -e '}' "$(AUTHSU_DEV_VARS)" 2>/dev/null)" || true; \
+	  [ -n "$$PAGES_AUTHSU_ADMIN_API_KEY" ] && export PAGES_AUTHSU_ADMIN_API_KEY || true; fi
 
 .PHONY: check-authsu-secret
 check-authsu-secret:

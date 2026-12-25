@@ -31,9 +31,10 @@ function markCleared(readerPrincipal: string | null): void {
 
 function getClearChannel(): BroadcastChannel | null {
   if (clearChannel) return clearChannel;
-  if (typeof window === "undefined" || typeof BroadcastChannel !== "function") return null;
+  const Channel = typeof window !== "undefined" ? window.BroadcastChannel : undefined;
+  if (typeof Channel !== "function") return null;
   try {
-    clearChannel = new BroadcastChannel(CLEAR_BROADCAST_CHANNEL);
+    clearChannel = new Channel(CLEAR_BROADCAST_CHANNEL);
     // In Node/JSDOM test realms, BroadcastChannel keeps the event loop ref'd unless unref'd.
     (clearChannel as unknown as { unref?: () => void }).unref?.();
     clearChannel.onmessage = (event: MessageEvent) => {

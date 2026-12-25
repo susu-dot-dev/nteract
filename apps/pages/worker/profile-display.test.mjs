@@ -264,3 +264,79 @@ test("enrichAccessProfiles replaces collaborator display_name snapshots without 
     members: [{ principal: "bare", role: "editor", displayName: null }],
   });
 });
+
+test("enrichAccessProfiles enriches snake_case organization_access from Profiles DO and fails closed on outage", async (t) => {
+  const f = createProfilesFixture(t, { installWebSocket: false });
+  await seedOrganizationProfile(f, {
+    provider: IDENTITY_PROVIDER.AUTHSU,
+    organizationId: "org-1",
+    displayName: "Renamed Org",
+  });
+  await seedOrganizationProfile(f, {
+    provider: IDENTITY_PROVIDER.KILO,
+    organizationId: "org-1",
+    displayName: "Wrong Provider Org",
+  });
+  await seedOrganizationProfile(f, {
+    provider: IDENTITY_PROVIDER.AUTHSU,
+    organizationId: "org-blank",
+    displayName: "   ",
+  });
+
+  const env = { PROFILES: f.namespace, PAGES_AUTHSU_URL: "https://auth.example" };
+  const live = await enrichAccessProfiles(
+    env,
+    Response.json({
+      organization_access: { id: "org-1", name: "Stale Org", role: "editor" },
+    }),
+  );
+  assert.equal(live.status, 200);
+  assert.deepEqual(await live.json(), {
+    organization_access: { id: "org-1", name: "Renamed Org", role: "editor" },
+  });
+
+  for (const input of [
+    { id: "org-blank", name: "Stale Blank", role: "viewer" },
+    { id: "org-missing", name: "Stale Missing", role: "commenter" },
+    { name: "Stale Legacy Without Id", role: "viewer" },
+  ]) {
+    const fallback = await enrichAccessProfiles(env, Response.json({ organization_access: input }));
+    assert.equal(fallback.status, 200);
+    assert.equal((await fallback.json()).organization_access.name, "Organization");
+  }
+
+  const unbound = await enrichAccessProfiles(
+    {},
+    Response.json({
+      organization_access: { id: "org-1", name: "Stale Unbound", role: "editor" },
+    }),
+  );
+  assert.equal(unbound.status, 200);
+  assert.deepEqual(await unbound.json(), {
+    organization_access: { id: "org-1", name: "Organization", role: "editor" },
+  });
+
+  const logs = [];
+  t.mock.method(console, "error", (...args) => logs.push(args));
+  const failingEnv = {
+    PROFILES: {
+      getByName: () => ({
+        fetch: async () => new Response(JSON.stringify({ error: "outage" }), { status: 500 }),
+      }),
+    },
+    PAGES_AUTHSU_URL: "https://auth.example",
+  };
+  const outage = await enrichAccessProfiles(
+    failingEnv,
+    Response.json({
+      organization_access: { id: "org-1", name: "Stale Org", role: "editor" },
+    }),
+  );
+  assert.equal(outage.status, 503);
+  assert.deepEqual(await outage.json(), {
+    error: "Profile service temporarily unavailable",
+    code: "profile_unavailable",
+    retryable: true,
+  });
+  assert.ok(logs.length > 0, "expected outage to be logged");
+});

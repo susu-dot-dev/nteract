@@ -28,3 +28,13 @@ test("an actor is the account's person, or one named agent on one driver", () =>
   );
   assert.notEqual(actorKey({ principal, driver: "Claude Code" }), claude);
 });
+
+test("actorKey maps legacy bare actor IDs and canonical agent IDs to the same actor", () => {
+  const legacy = { principal, driver: "Agent", actor: { id: "019e2a999999" } };
+  const canonical = { principal, driver: "Agent", actor: { id: "agent:authsu:019e2a999999" } };
+  const other = { principal, driver: "Agent", actor: { id: "agent:authsu:019e2b000000" } };
+  assert.equal(isAgentAuthor(legacy), true);
+  assert.equal(isAgentAuthor(canonical), true);
+  assert.equal(actorKey(legacy), actorKey(canonical));
+  assert.notEqual(actorKey(legacy), actorKey(other));
+});

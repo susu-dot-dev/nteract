@@ -67,7 +67,7 @@
   ],
   "r2_buckets": [{ "binding": "PAGES_ASSETS", "bucket_name": "pages-prod-assets" }],
   "queues": {
-    "consumers": [{ "queue": "authsu-sync" }],
+    "consumers": [{ "queue": "authsu-sync", "dead_letter_queue": "authsu-sync-dlq" }],
   },
   "vars": {
     // Structural vars.

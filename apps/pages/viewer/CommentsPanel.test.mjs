@@ -694,6 +694,36 @@ test("review is a workspace: navigator, passage, conversation; J/K move, E resol
   assert.ok(f.view(), "exit lands on the thread in the panel");
 });
 
+test("review Up next uses the first non-deleted message author", async (t) => {
+  const nextThread = {
+    id: "next",
+    state: "open",
+    target: { kind: "block", blockId: "block" },
+    selectionContext: { text: "Passage next", status: "attached" },
+    messages: [
+      {
+        id: "next-0",
+        body: "Deleted opener",
+        deletedAt: "2026-12-01T10:00:00.000Z",
+        author: { principal: "user:deleted", displayName: "Deleted Person", driver: "Browser" },
+      },
+      {
+        id: "next-1",
+        body: "Surviving reply",
+        author: { principal: "user:live", displayName: "Live Agent", driver: "Claude" },
+      },
+    ],
+  };
+  const f = await fixture(t, { threads: [thread("first", "open", 0), nextThread] });
+  await f.click(f.container.querySelector(".comments-review-start"));
+  const upNext = f.container.querySelector(".review-up-next");
+  assert.match(upNext.textContent, /Up next.*Surviving reply/);
+  assert.ok(
+    upNext.querySelector(".comment-avatar-agent"),
+    "Up next avatar reflects the surviving agent message, not the deleted human opener",
+  );
+});
+
 test("long messages scroll in both the panel and review", async (t) => {
   const long = (id) => {
     const value = thread(id, "open", 1);

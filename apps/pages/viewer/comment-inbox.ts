@@ -46,7 +46,7 @@ import {
 import { Store } from "./store.ts";
 import { pageLinkPath, pageTitleSlug } from "../shared/routes.ts";
 import { plainText, threadPreview, threadTitle } from "./comment-thread-display.ts";
-import { readProfiles, type SubjectProfiles } from "./response-values.ts";
+import { readProfiles, type SubjectProfile, type SubjectProfiles } from "./response-values.ts";
 
 export type InboxState = import("./comment-inbox-machine.ts").InboxState;
 export type InboxEvent = import("./comment-inbox-machine.ts").InboxEvent;
@@ -96,6 +96,85 @@ export const NO_ACCOUNT_MESSAGE = "Sign in to mark the inbox read.";
 
 const NO_ROWS = Object.freeze([] as InboxRow[]);
 const NO_ANSWER = Object.freeze({ rows: NO_ROWS, waiting: null, profiles: readProfiles(null) });
+
+function mergeRecord<T>(
+  current: Readonly<Record<string, T>> | undefined,
+  next: Readonly<Record<string, T>> | undefined,
+): Record<string, T> | undefined {
+  if (!current && !next) return undefined;
+  return Object.assign(Object.create(null) as Record<string, T>, current, next);
+}
+
+function mergeProfiles(current: SubjectProfiles, next: SubjectProfiles): SubjectProfiles {
+  const agentPairs = mergeRecord(current.agentPairs, next.agentPairs);
+  const agentAvatars = mergeRecord(current.agentAvatars, next.agentAvatars);
+  const organizations = mergeRecord(current.organizations, next.organizations);
+  return {
+    users: Object.assign(
+      Object.create(null) as Record<string, SubjectProfile>,
+      current.users,
+      next.users,
+    ),
+    agents: Object.assign(
+      Object.create(null) as Record<string, SubjectProfile>,
+      current.agents,
+      next.agents,
+    ),
+    ...(agentPairs !== undefined && { agentPairs }),
+    ...(agentAvatars !== undefined && { agentAvatars }),
+    ...(organizations !== undefined && { organizations }),
+  };
+}
+
+/**
+ * Collect every author appearing on visible inbox rows (`actors` and
+ * `last.author`) so `/inbox` can subscribe to live profile sync.
+ */
+export function inboxProfileAuthors(rows: readonly InboxRow[]): InboxAuthor[] {
+  const authors: InboxAuthor[] = [];
+  for (const row of rows) {
+    if (Array.isArray(row.actors)) {
+      for (const author of row.actors) {
+        if (author?.principal) authors.push(author);
+      }
+    }
+    if (row.last?.author?.principal) authors.push(row.last.author);
+  }
+  return authors;
+}
+
+/**
+ * Overlay live synced profiles on top of `list_comment_inbox`'s static
+ * snapshot while preserving `agentAvatars` (unverified D1 agent avatars) and
+ * `agentPairs` (without letting an empty live `agentPairs` map shadow static
+ * `agents`).
+ */
+export function mergeInboxProfiles(
+  base: SubjectProfiles,
+  live: SubjectProfiles | null | undefined,
+): SubjectProfiles {
+  if (!live) return base;
+  const liveAgentPairs =
+    live.agentPairs && Object.keys(live.agentPairs).length > 0 ? live.agentPairs : undefined;
+  const agentPairs = mergeRecord(base.agentPairs, liveAgentPairs);
+  const agentAvatars = mergeRecord(base.agentAvatars, live.agentAvatars);
+  const organizations = mergeRecord(base.organizations, live.organizations);
+  return {
+    users: Object.assign(
+      Object.create(null) as Record<string, SubjectProfile>,
+      base.users,
+      live.users,
+    ),
+    agents: Object.assign(
+      Object.create(null) as Record<string, SubjectProfile>,
+      base.agents,
+      live.agents,
+    ),
+    ...(agentPairs !== undefined && { agentPairs }),
+    ...(agentAvatars !== undefined && { agentAvatars }),
+    ...(organizations !== undefined && { organizations }),
+  };
+}
 
 /** Appended rows keep the first occurrence of each thread. A row that moved
  * up during a read is on no later page, so a repeat is rare. */
@@ -286,12 +365,7 @@ export class InboxListing {
         this.store.update((current: InboxSnapshot) => ({
           ...current,
           rows: effect.append ? appendRows(current.rows, rows) : rows,
-          profiles: effect.append
-            ? {
-                users: { ...current.profiles.users, ...profiles.users },
-                agents: { ...current.profiles.agents, ...profiles.agents },
-              }
-            : profiles,
+          profiles: effect.append ? mergeProfiles(current.profiles, profiles) : profiles,
         }));
         if (waiting !== null) this.#onUnread(waiting);
         return;

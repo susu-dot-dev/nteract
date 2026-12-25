@@ -103,7 +103,8 @@ import { resolveWriters } from "./host-writers.ts";
 import { ACTIVITY_LIMITS, type PageActivity } from "./page-activity.ts";
 import type { PageReferenceStore } from "./page-reference-store.ts";
 import { attachToolAuthorProfiles } from "./tool-author-display.ts";
-import { actorPairKey, parseSubjectProfileRequest } from "./profile-display.ts";
+import { actorPairKey, parseSubjectProfileRequest, tryReadUserProfile } from "./profile-display.ts";
+import type { UserProfile } from "../model/profile-subject.ts";
 import { discussionOf, publicTrash } from "./trash.ts";
 import {
   type LifecycleResponse,
@@ -140,6 +141,16 @@ import {
 } from "./page-host-types.ts";
 
 type CompactIdentity = import("../types/pages.d.ts").PagesCompactIdentity;
+
+function withLiveDisplayName<T extends { displayName?: string }>(
+  identity: T,
+  profile: UserProfile | null,
+): T {
+  if (!profile) return identity;
+  const liveName = profile.displayName?.trim();
+  const displayName = liveName ? liveName.slice(0, 256) : "Collaborator";
+  return displayName === identity.displayName ? identity : { ...identity, displayName };
+}
 
 async function pageToolCall(request: Request): Promise<PageToolCall> {
   const input = await pageArguments(request);
@@ -1242,12 +1253,14 @@ export async function run(
       host.cacheTitle(identity);
       const doc = pageDocument(loadedPageValue(host.handle, "document handle").doc());
       const viewIds = host.viewDocumentIds();
-      const pictures =
+      const [pictures, profile] = await Promise.all([
         state === "active" &&
         !host.recoveryBlocked &&
         loadedPageValue(host.policy, "access policy").account(identity).canRead
-          ? await currentSnapshots(host, Object.keys(viewIds)).catch(() => undefined)
-          : undefined;
+          ? currentSnapshots(host, Object.keys(viewIds)).catch(() => undefined)
+          : undefined,
+        tryReadUserProfile(host.env, identity.principal),
+      ]);
       const commentsId = host.commentsHandle
         ? commentsDocumentId(loadedPageValue(host.commentsUuid, "comments UUID"))
         : undefined;
@@ -1273,7 +1286,7 @@ export async function run(
         view_snapshots: pictures,
         recordStorage: "automerge",
         serverSenderId: host.serverSenderId,
-        identity: publicIdentity(identity),
+        identity: publicIdentity(withLiveDisplayName(identity, profile)),
         canWrite:
           !host.recoveryBlocked &&
           loadedPageValue(host.policy, "access policy").account(identity).canWrite,
@@ -1482,7 +1495,11 @@ export async function run(
       if (body.operation === "report_comment_activity") {
         loadedPageValue(host.policy, "access policy").account(identity, "comment");
         const commentsDoc = host.commentsView();
-        const presenceIdentity = await withRegisteredAgentProfile(identity, host.env.DB);
+        const [registered, profile] = await Promise.all([
+          withRegisteredAgentProfile(identity, host.env.DB),
+          tryReadUserProfile(host.env, identity.principal),
+        ]);
+        const presenceIdentity = withLiveDisplayName(registered, profile);
         return json(
           host
             .activityState()
@@ -1519,7 +1536,11 @@ export async function run(
         // The targets' revision resolves before the snapshot it is checked in.
         const heads =
           revision === undefined ? undefined : await headsFor(host.ctx.storage, PAGE_DOC, revision);
-        const presenceIdentity = await withRegisteredAgentProfile(identity, host.env.DB);
+        const [registered, profile] = await Promise.all([
+          withRegisteredAgentProfile(identity, host.env.DB),
+          tryReadUserProfile(host.env, identity.principal),
+        ]);
+        const presenceIdentity = withLiveDisplayName(registered, profile);
         return json(
           host
             .activityState()

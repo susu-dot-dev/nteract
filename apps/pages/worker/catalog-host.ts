@@ -61,7 +61,7 @@ import { ALL_KEYS, countedStorage } from "./catalog-counts.ts";
 import { forwardedPageLimit, quotaError } from "./page-quota.ts";
 import { AfterQueue, serialQueue } from "./serial-queue.ts";
 import { holdUntilSettled } from "./request-hold.ts";
-import { INBOX_OPERATIONS, catalogLane } from "./catalog-lanes.ts";
+import { INBOX_OPERATIONS, INBOX_SUBJECT_PROFILES_PATH, catalogLane } from "./catalog-lanes.ts";
 import {
   adoptSearchEpoch,
   migrateSearchIndex,
@@ -69,6 +69,7 @@ import {
   rememberSearchOwner,
 } from "./user-search-index.ts";
 import {
+  admitInboxSubjects,
   commentInboxUnavailable,
   inboxOtherAccount,
   inboxRefusal,
@@ -105,7 +106,7 @@ import { normalizeReadAgentId, type AgentId } from "../model/agent-id.ts";
 import { isAgentAuthor } from "../model/comment-actor.ts";
 import { agentProfileLabel, agentProfileSlug } from "../shared/agent-avatars.ts";
 import { lookupAgentAvatars } from "./agent-profiles-store.ts";
-import { resolveProfileDisplays } from "./profile-display.ts";
+import { parseSubjectProfileRequest, resolveProfileDisplays } from "./profile-display.ts";
 import { lifecycleRoutes } from "./gateway.ts";
 import {
   PROJECT_CHANGES,
@@ -728,6 +729,11 @@ export class Catalog {
       const identity = await authenticate(request, this.env);
       if (this.ctx.id.name && this.ctx.id.name !== identity.principal)
         throw new HttpError(403, "Account access denied");
+      if (pathname === INBOX_SUBJECT_PROFILES_PATH) {
+        if (request.method !== "POST" || identity.credentialKind !== "oidc")
+          throw new HttpError(403, "A signed-in browser session is required");
+        return await this.admitInboxSubjectProfiles(request);
+      }
       const body = catalogFields(await readJson(request));
       // Only page_cards, search_pages and the comment inbox's operations
       // write no Catalog key, so only they may run outside the queue, each
@@ -1379,6 +1385,32 @@ export class Catalog {
           ? { ...baseProfiles, agentAvatars: Object.fromEntries(avatarMap) }
           : baseProfiles;
       return json({ ...inbox, principal, profiles });
+    } catch (error) {
+      const refused = inboxRefusal(error);
+      if (refused) return refused;
+      throw error;
+    }
+  }
+
+  /** `/internal/inbox-subject-profiles` (comment-inbox-read.ts `admitInboxSubjects`),
+   * in the `inbox` lane: checks which requested subjects appear in the caller's
+   * currently readable inbox threads without disclosing denied shared Pages. */
+  async admitInboxSubjectProfiles(request: Request) {
+    try {
+      const storage = this.commentInboxStorage();
+      if (!storage) throw commentInboxUnavailable();
+      const parsed = parseSubjectProfileRequest(await readJson(request));
+      return json(
+        await admitInboxSubjects({
+          storage,
+          principals: parsed.principals,
+          actors: parsed.actors,
+          agents: parsed.agents,
+          confirm: (pageId) => this.confirmInboxPage(request, pageId),
+          map: boundedMap,
+          concurrency: sharedCheckBounds.concurrency,
+        }),
+      );
     } catch (error) {
       const refused = inboxRefusal(error);
       if (refused) return refused;

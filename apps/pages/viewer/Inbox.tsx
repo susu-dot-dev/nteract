@@ -29,7 +29,14 @@ import { SubjectProfilesContext } from "./ProfilePicture.tsx";
 import { ArrowLeft, Check, CheckCheck, FileText, MessageSquare } from "lucide-react";
 import { inboxPath, normalizeInboxView } from "../shared/routes.ts";
 import { INBOX_SCREEN_VIEWS, inboxView } from "./comment-inbox-machine.ts";
-import { InboxListing, inboxGroups, inboxRow } from "./comment-inbox.ts";
+import {
+  InboxListing,
+  inboxGroups,
+  inboxProfileAuthors,
+  inboxRow,
+  mergeInboxProfiles,
+} from "./comment-inbox.ts";
+import type { SubjectProfiles } from "./response-values.ts";
 import { attribution, bylineParts, relativeTime } from "./comment-thread-display.ts";
 import { Avatar, useNow } from "./CommentAvatar.tsx";
 import { follow, useConnected } from "./IndexViews.tsx";
@@ -37,6 +44,7 @@ import { useStore } from "./store.ts";
 import "./comments.css";
 
 export type InboxView = import("./comment-inbox-machine.ts").InboxView;
+export type InboxAuthor = import("./comment-inbox.ts").InboxAuthor;
 export type InboxRow = import("./comment-inbox.ts").InboxRow;
 export type ToolCall = import("./comment-inbox.ts").ToolCall;
 export type InboxCount = import("./comment-inbox-count.ts").InboxCount;
@@ -54,6 +62,8 @@ export type InboxProps = {
   view?: unknown;
   count?: InboxCount | null;
   marks?: InboxMarks | null;
+  liveProfiles?: SubjectProfiles | null;
+  onProfileAuthors?: (authors: readonly InboxAuthor[]) => void;
   onNavigate: (kind: IndexKind) => void;
   onViewChange: (view: InboxView) => void;
   onOpen: (pageId: string, options: { slug: string | null; thread?: string }) => void;
@@ -63,6 +73,7 @@ export type InboxProps = {
 };
 
 const NO_GROUPS: readonly InboxGroup[] = Object.freeze([]);
+const NO_AUTHORS: readonly InboxAuthor[] = Object.freeze([]);
 /**
  * The filters, list_comment_inbox's `view`.
  */
@@ -124,6 +135,8 @@ export function Inbox({
   view: shown,
   count = null,
   marks = null,
+  liveProfiles = null,
+  onProfileAuthors,
   onNavigate,
   onViewChange,
   onOpen,
@@ -131,8 +144,8 @@ export function Inbox({
   onRetry = (retry) => retry(),
   onOtherAccount,
 }: InboxProps) {
-  const latest = useRef({ onError, onOtherAccount, principal });
-  latest.current = { onError, onOtherAccount, principal };
+  const latest = useRef({ onError, onOtherAccount, onProfileAuthors, principal });
+  latest.current = { onError, onOtherAccount, onProfileAuthors, principal };
   const listing = useConnected(
     () =>
       new InboxListing({
@@ -150,6 +163,24 @@ export function Inbox({
   const view = inboxView(snapshot.state);
   const chosen = view.view ?? start;
   const groups = useMemo(() => inboxGroups(snapshot.rows), [snapshot.rows]);
+  const profileAuthors = useMemo(
+    () =>
+      principal && snapshot.principal === principal && view.rows
+        ? inboxProfileAuthors(snapshot.rows)
+        : NO_AUTHORS,
+    [principal, snapshot.principal, view.rows, snapshot.rows],
+  );
+  useEffect(() => {
+    onProfileAuthors?.(profileAuthors);
+  }, [onProfileAuthors, profileAuthors]);
+  useEffect(() => () => latest.current.onProfileAuthors?.(NO_AUTHORS), []);
+  const shownProfiles = useMemo(
+    () =>
+      principal && snapshot.principal === principal
+        ? mergeInboxProfiles(snapshot.profiles, liveProfiles)
+        : null,
+    [principal, snapshot.principal, snapshot.profiles, liveProfiles],
+  );
   const now = useNow();
   const prefix = useId();
   const failedMessage = snapshot.state.name === "failed" ? snapshot.state.message : "";
@@ -176,9 +207,7 @@ export function Inbox({
     };
 
   return (
-    <SubjectProfilesContext.Provider
-      value={principal && snapshot.principal === principal ? snapshot.profiles : null}
-    >
+    <SubjectProfilesContext.Provider value={shownProfiles}>
       <main className="page-library index-view inbox-view">
         {onNavigate && (
           <a href="/" className="index-back-link" onClick={follow(() => onNavigate("pages"))}>

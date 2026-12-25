@@ -59,6 +59,49 @@ export function subjectTargets(authors: readonly (SubjectAuthor | null | undefin
   });
 }
 
+export type ProfileBridgeScope = {
+  /** Signed-in cookie principal to sync profiles under, or null when signed out. */
+  reader: string | null;
+  /** Open Page ID eligible for Page-scoped profile grants under `reader`, or undefined. */
+  pageId: string | undefined;
+  /** Organization refs belonging strictly to `reader`, never to a mismatched account. */
+  organizations: readonly import("./response-values.ts").OrganizationProfileRef[] | undefined;
+};
+
+/**
+ * Derive consistent `SubjectProfilesBridge` inputs when `menuAccount` (the live
+ * browser cookie identity) and `account` / `session` (an open Page paused after
+ * an account switch or sign-out) diverge.
+ */
+export function resolveProfileBridgeScope({
+  accountPrincipal,
+  menuAccount,
+  sessionPageId,
+  sessionPrincipal,
+  sessionSharingAvailable,
+}: {
+  accountPrincipal: string | null | undefined;
+  menuAccount: import("./AccountMenu.tsx").MenuAccount | null;
+  sessionPageId: string | null | undefined;
+  sessionPrincipal: string | null | undefined;
+  sessionSharingAvailable: boolean;
+}): ProfileBridgeScope {
+  const reader = menuAccount?.principal ?? null;
+  if (!reader) return { reader: null, pageId: undefined, organizations: undefined };
+  const pageId =
+    sessionPageId &&
+    sessionSharingAvailable &&
+    sessionPrincipal === reader &&
+    accountPrincipal === reader
+      ? sessionPageId
+      : undefined;
+  return {
+    reader,
+    pageId,
+    organizations: menuAccount?.organizationRefs,
+  };
+}
+
 /** Overlay live synced user and organization profiles onto the session's account menu snapshot. */
 export function liveAccountMenu(
   account: import("./AccountMenu.tsx").MenuAccount | null,
@@ -68,7 +111,7 @@ export function liveAccountMenu(
   let next = account;
   const self = ownProfileEntry(profiles.users, account.principal);
   if (self) {
-    const displayName = self.displayName?.trim() || "Collaborator";
+    const displayName = self.displayName?.trim() || undefined;
     const picture = self.pictureUrl ?? undefined;
     if (displayName !== next.displayName || picture !== next.picture)
       next = { ...next, displayName, picture };

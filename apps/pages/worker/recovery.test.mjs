@@ -355,8 +355,8 @@ test("a new purge key completes failed deletion barriers before clearing its cat
   assert.equal(await catalogStorage.get(`trash/${pageId}`), undefined);
   assert.equal(await catalogStorage.get(`host/deleted/${pageId}`), true);
   assert.equal(deletions, 1);
-  // The reference store also syncs after draining and after deleting its data.
-  assert.equal(storage.syncs - syncs, 6);
+  // The reference store also syncs after deleting its data.
+  assert.equal(storage.syncs - syncs, 5);
   assert.equal((await purge("original-purge", { extra: true })).status, 409);
   assert.equal(
     (

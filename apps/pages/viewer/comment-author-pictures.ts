@@ -4,6 +4,7 @@ import {
   EMPTY_SUBJECT_PROFILES,
   PROFILE_GRANT_BATCH,
   ProfileSyncClient,
+  type ProfileGrantScope,
   type ProfileSyncClientOptions,
   type ProfileTargets,
 } from "./profile-sync-client.ts";
@@ -37,6 +38,7 @@ export {
   subjectPictureUrl,
   subjectProfile,
   subjectTargets,
+  type ProfileGrantScope,
   type ProfileSyncClientOptions,
   type SubjectAuthor,
   type SubjectProfile,
@@ -135,9 +137,15 @@ const EMPTY_TARGETS_LIST: ProfileTargets = Object.freeze({
   actors: Object.freeze([]),
 });
 
+function sameScope(a: ProfileGrantScope | null, b: ProfileGrantScope | null): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.kind !== b.kind) return false;
+  return a.kind === "inbox" || (b.kind === "page" && a.pageId === b.pageId);
+}
+
 /** StrictMode-safe React bridge over one `ProfileSyncClient` instance. */
 class PageProfilesBridge {
-  #pageId: string | undefined;
+  #scope: ProfileGrantScope | null;
   readonly #reader: string;
   readonly #options: UseSubjectProfilesOptions | undefined;
   readonly #value = new BehaviorSubject<SubjectProfiles | null>(null);
@@ -148,7 +156,7 @@ class PageProfilesBridge {
   #organizations: readonly OrganizationProfileRef[] | undefined;
 
   constructor(pageId: string | undefined, reader: string, options?: UseSubjectProfilesOptions) {
-    this.#pageId = pageId;
+    this.#scope = pageId ? { kind: "page", pageId } : null;
     this.#reader = reader;
     this.#options = options;
     this.#organizations = options?.organizations;
@@ -163,7 +171,7 @@ class PageProfilesBridge {
 
   start(): () => void {
     const client = new ProfileSyncClient({
-      ...(this.#pageId && { pageId: this.#pageId }),
+      grantScope: this.#scope,
       readerPrincipal: this.#reader,
       ...this.#options,
       ...(this.#organizations && { organizations: this.#organizations }),
@@ -191,11 +199,15 @@ class PageProfilesBridge {
   }
 
   setPage(pageId: string | undefined): void {
-    if (this.#pageId === pageId) return;
-    this.#pageId = pageId;
+    this.setScope(pageId ? { kind: "page", pageId } : null);
+  }
+
+  setScope(scope: ProfileGrantScope | null): void {
+    if (sameScope(this.#scope, scope)) return;
+    this.#scope = scope;
     this.#targetsKey = "";
     this.#targets = EMPTY_TARGETS_LIST;
-    this.#client?.setPage(pageId);
+    this.#client?.setScope(scope);
   }
 
   setTargets(targetsJson: string): void {
@@ -283,37 +295,49 @@ export function useSubjectProfiles(
 }
 
 /**
- * Unified zero-WASM profile bridge for both Page routes and Home/Inbox/Shell
- * routes. Keeps one reader-scoped `ProfileSyncClient` (and its shard WebSocket
- * + IndexedDB store) alive across Home ↔ Page ↔ Page navigations while
- * resetting Page-scoped grants cleanly on every `pageId` change.
+ * Unified zero-WASM profile bridge for Page, Inbox, and Home/Shell routes.
+ * Keeps one reader-scoped `ProfileSyncClient` (and its shard WebSocket +
+ * IndexedDB store) alive across Home ↔ Inbox ↔ Page navigation while
+ * resetting Page/Inbox grants cleanly on every scope change.
  */
 export function SubjectProfilesBridge({
   pageId,
+  inbox = false,
   reader,
   session,
   threads,
   extraAuthors,
+  inboxAuthors,
   organizations,
+  options,
   onProfiles,
 }: {
   pageId?: string;
+  inbox?: boolean;
   reader: string;
   session: ProfileSession | null;
   threads: readonly {
     messages: readonly { deletedAt?: unknown; author?: SubjectAuthor | null }[];
   }[];
   extraAuthors?: readonly (SubjectAuthor | null | undefined)[];
+  inboxAuthors?: readonly (SubjectAuthor | null | undefined)[];
   organizations?: readonly OrganizationProfileRef[];
+  options?: UseSubjectProfilesOptions;
   onProfiles: (
     value: {
       pageId: string | undefined;
+      scope: ProfileGrantScope | null;
       reader: string;
       session: ProfileSession | null;
       profiles: SubjectProfiles;
     } | null,
   ) => void;
 }): null {
+  const scope = useMemo<ProfileGrantScope | null>(
+    () => (pageId ? { kind: "page", pageId } : inbox ? { kind: "inbox" } : null),
+    [pageId, inbox],
+  );
+  const scopeKey = scope ? (scope.kind === "page" ? `page:${scope.pageId}` : "inbox") : "";
   const sessionAuthors = useSessionSubjectAuthors(pageId ? session : null);
   const targets = useMemo(
     () =>
@@ -328,24 +352,42 @@ export function SubjectProfilesBridge({
               ...sessionAuthors,
               ...(extraAuthors ?? []),
             ]
-          : [],
+          : inbox
+            ? (inboxAuthors ?? [])
+            : [],
       ),
-    [pageId, threads, sessionAuthors, extraAuthors],
+    [pageId, inbox, threads, sessionAuthors, extraAuthors, inboxAuthors],
   );
+  const fetchOpt = options?.fetch;
+  const createSocketOpt = options?.createSocket;
+  const storeOpt = options?.store;
+  const nowOpt = options?.now;
   const bridge = useMemo(
-    () => new PageProfilesBridge(undefined, reader, { includeSelf: true }),
-    [reader],
+    () =>
+      new PageProfilesBridge(undefined, reader, {
+        includeSelf: true,
+        ...(fetchOpt && { fetch: fetchOpt }),
+        ...(createSocketOpt && { createSocket: createSocketOpt }),
+        ...(storeOpt !== undefined && { store: storeOpt }),
+        ...(nowOpt && { now: nowOpt }),
+      }),
+    [reader, fetchOpt, createSocketOpt, storeOpt, nowOpt],
   );
-  useEffect(() => bridge.setPage(pageId), [bridge, pageId]);
-  useEffect(() => bridge.setTargets(targets), [bridge, pageId, targets]);
+  useEffect(() => bridge.setScope(scope), [bridge, scope]);
+  useEffect(() => bridge.setTargets(targets), [bridge, scopeKey, targets]);
   useEffect(() => bridge.setOrganizations(organizations), [bridge, organizations]);
   useEffect(() => bridge.start(), [bridge]);
   const subscribe = useCallback((listener: () => void) => bridge.subscribe(listener), [bridge]);
   const snapshot = useCallback(() => bridge.snapshot(), [bridge]);
   const profiles = useSyncExternalStore(subscribe, snapshot, snapshot);
   useEffect(() => {
-    onProfiles(profiles ? { pageId, reader, session: pageId ? session : null, profiles } : null);
-  }, [pageId, reader, session, profiles, onProfiles]);
+    const current = bridge.snapshot();
+    onProfiles(
+      current
+        ? { pageId, scope, reader, session: pageId ? session : null, profiles: current }
+        : null,
+    );
+  }, [bridge, pageId, scope, reader, session, profiles, onProfiles]);
   useEffect(() => () => onProfiles(null), [onProfiles]);
   return null;
 }

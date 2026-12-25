@@ -62,7 +62,18 @@ test("actorOf and requireActor reject malformed actor values with 401 actor_inva
 
   assert.equal(requireActor({ principal: "u" }), undefined);
   assert.deepEqual(requireActor({ principal: "u", actor: { id: "agent-1" } }), { id: "agent-1" });
-  for (const bad of [null, "", {}, { id: "" }, { id: "a", extra: 1 }, ["a"]]) {
+  for (const bad of [
+    null,
+    "",
+    {},
+    { id: "" },
+    { id: "a", extra: 1 },
+    ["a"],
+    { id: "agent:unknown:x" },
+    { id: "agent:chalkie" },
+    { id: "agent:authsu:a:b" },
+    { id: "agent:authsu:%ZZ" },
+  ]) {
     assert.throws(() => requireActor({ principal: "u", actor: bad }), {
       status: 401,
       code: "actor_invalid",
@@ -234,13 +245,49 @@ test("PageActivity separates verified actors by actor.id and rejects malformed a
     ]),
     true,
   );
+  assert.equal(
+    activity.agentEvent({ ...base, actor: { id: "agent:authsu:019e2a111" } }, "write", [
+      { kind: "block", block_id: "b1" },
+    ]),
+    true,
+  );
   const snapshot = activity.snapshotOf();
-  assert.equal(snapshot.agents.length, 2);
-  assert.deepEqual(snapshot.agents.map((a) => a.actor?.id).sort(), ["019e2a111", "019e2a222"]);
+  assert.equal(snapshot.agents.length, 2, "bare and canonical agent IDs share one activity entry");
+  assert.deepEqual(snapshot.agents.map((a) => a.actor?.id).sort(), [
+    "agent:authsu:019e2a111",
+    "agent:authsu:019e2a222",
+  ]);
   const parsed = activitySnapshot(snapshot, 1_000);
   assert.equal(parsed.agents.size, 2);
   const keys = [...parsed.agents.values()].map(agentKey);
   assert.notEqual(keys[0], keys[1]);
+
+  // Progress reports normalize actor IDs and reject malformed colon-containing actor IDs.
+  const doc = A.change(A.init(), (draft) => {
+    draft.blocks = { b1: { kind: "paragraph", richText: "Hello" } };
+  });
+  const reported = activity.report(
+    doc,
+    { ...base, actor: { id: "019e2a111" } },
+    {
+      page_id: "p1",
+      message: "Working",
+    },
+  );
+  assert.deepEqual(reported.actor, { id: "agent:authsu:019e2a111" });
+  assert.deepEqual(activity.snapshotOf().progress[0].actor, { id: "agent:authsu:019e2a111" });
+  assert.throws(
+    () =>
+      activity.report(
+        doc,
+        { ...base, actor: { id: "agent:unknown:x" } },
+        {
+          page_id: "p1",
+          message: "Bad",
+        },
+      ),
+    { status: 401, code: "actor_invalid" },
+  );
 });
 
 test("viewer attribution uses profile names and never promotes client agent labels", () => {

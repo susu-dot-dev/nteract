@@ -5,7 +5,8 @@ import { oauthDriverName } from "./oauth-clients.ts";
 import { domainAccessForIdentity } from "./domain-access.ts";
 import { withAdmissionReason } from "./admission-reasons.ts";
 import { verifyApiKey } from "./api-key-verifier.ts";
-import { identityProvider } from "../identity-provider.ts";
+import { IDENTITY_PROVIDER, identityProvider } from "../identity-provider.ts";
+import { formatAgentId } from "../model/agent-id.ts";
 import { firstApiKeyUse, logAuthEvent } from "./auth-events.ts";
 import { clientProvenance } from "./client-provenance.ts";
 import { REVISION_PATTERN } from "./revisions.ts";
@@ -396,6 +397,22 @@ async function authenticateAuthsuToken(
       "credential_unverified",
     );
   }
+  let actor: { id: string } | undefined;
+  if (answer.actorId) {
+    try {
+      actor = { id: formatAgentId(IDENTITY_PROVIDER.AUTHSU, answer.actorId) };
+    } catch {
+      void logAuthEvent({
+        action: "oauth.token_refused",
+        credential: "oauth",
+        reason: "actor_invalid",
+      });
+      throw withAdmissionReason(
+        new HttpError(401, "Reconnect your Pages client", "oauth_invalid_token"),
+        "credential_invalid",
+      );
+    }
+  }
   return accountAccess(
     request,
     {
@@ -406,8 +423,8 @@ async function authenticateAuthsuToken(
       // Host-assigned label: an agent holds this grant when authsu names an
       // actor, and the person themselves otherwise. Client-supplied headers do
       // not override verified authsu actor attribution.
-      driver: answer.actorId ? "Agent" : "API",
-      ...(answer.actorId && { actor: { id: answer.actorId } }),
+      driver: actor ? "Agent" : "API",
+      ...(actor && { actor }),
       ...(await mcpSession(request, identity.principal)),
       canWrite,
       canShare,

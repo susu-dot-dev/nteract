@@ -1782,6 +1782,14 @@ test("list_page_comments without a Page reads the agents queue, with links and n
           },
         },
         agents: {},
+        agentPairs: {
+          [JSON.stringify(["person", "agent:authsu:a1"])]: {
+            displayName: "Reviewer",
+            pictureUrl: null,
+            removed: false,
+            privateField: "hidden",
+          },
+        },
       },
     });
   };
@@ -1821,6 +1829,13 @@ test("list_page_comments without a Page reads the agents queue, with links and n
     profiles: {
       users: { person: { displayName: "Current", pictureUrl: null, removed: false } },
       agents: {},
+      agentPairs: {
+        [JSON.stringify(["person", "agent:authsu:a1"])]: {
+          displayName: "Reviewer",
+          pictureUrl: null,
+          removed: false,
+        },
+      },
     },
   });
   // No arguments is the cold read a new session makes.

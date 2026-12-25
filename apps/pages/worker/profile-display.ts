@@ -224,12 +224,18 @@ export async function enrichAccessProfiles(
   ];
   const options = Array.isArray(body.organizationOptions) ? body.organizationOptions : [];
   const organization = isMap(body.organizationAccess) ? body.organizationAccess : null;
+  const organizationAccess = isMap(body.organization_access) ? body.organization_access : null;
   const ids = [
     ...new Set([
       ...options.flatMap((option) =>
-        isMap(option) && typeof option.id === "string" ? [option.id] : [],
+        isMap(option) && typeof option.id === "string" && option.id.length > 0 ? [option.id] : [],
       ),
-      ...(typeof organization?.id === "string" ? [organization.id] : []),
+      ...(typeof organization?.id === "string" && organization.id.length > 0
+        ? [organization.id]
+        : []),
+      ...(typeof organizationAccess?.id === "string" && organizationAccess.id.length > 0
+        ? [organizationAccess.id]
+        : []),
     ]),
   ];
   let userProfiles: ProfileReadResult["users"];
@@ -304,6 +310,7 @@ export async function enrichAccessProfiles(
   if (Array.isArray(body.organizationOptions))
     body.organizationOptions = options.map((option) => (isMap(option) ? org(option) : option));
   if (organization) body.organizationAccess = org(organization);
+  if (organizationAccess) body.organization_access = org(organizationAccess);
   const headers = new Headers(response.headers);
   headers.delete("content-length");
   return new Response(JSON.stringify(body), {

@@ -693,11 +693,17 @@ accounts and hosts are never merged. celld 0.6.3 supports
 No host-side provisioning is required.
 
 A second cron, `35 * * * *`, runs the auth sweep in
-[auth-maintenance.ts](worker/auth-maintenance.ts): it deletes expired sign-in
+[auth-maintenance.ts](worker/auth-maintenance.ts) (deleting expired sign-in
 transactions, sessions, OAuth rows and invitation index rows, and grants revoked
-more than an hour ago with their tokens and codes. The sweep also runs on the
-daily trigger, so the 00:xx hour sweeps twice. Usage maintenance runs on the
-daily trigger only.
+more than an hour ago with their tokens and codes), plus two hourly-only
+backfills: `runAuthsuBackfill` ([authsu-backfill.ts](worker/authsu-backfill.ts),
+scanning authsu subjects into the `Profiles` Durable Object when
+`PAGES_AUTHSU_URL` is configured, checkpointed in `pages_authsu_backfill`) and
+`runBlockStatsBackfill` ([block-stats.ts](worker/block-stats.ts), filling
+`pages_catalog_page_blocks` rows for Pages that lack a current block census).
+The auth sweep also runs on the daily trigger, so the 00:xx hour sweeps twice;
+usage maintenance runs on the daily trigger only, and both backfills run on the
+hourly trigger only.
 
 The existing `pages.usage.v1` emission path also queues an allowlisted projection:
 UTC day and timestamp, principal id, driver, surface, action, Page id, outcome.
@@ -1436,7 +1442,7 @@ sign out everywhere, and an open sync socket, which re-authenticates every
 keys and Kilo tokens are not remembered this way.
 
 An hourly cron (`35 * * * *` UTC, [shared/schedule.ts](shared/schedule.ts))
-sweeps the auth database (worker/auth-maintenance.ts). It deletes expired
+sweeps the auth database ([worker/auth-maintenance.ts](worker/auth-maintenance.ts)). It deletes expired
 sign-in transactions and server sessions, expired OAuth consents, codes, tokens
 and grants (keeping a consumed code while its grant lives), grants revoked more
 than an hour ago with their tokens and codes, and expired Project invitation
@@ -1444,7 +1450,12 @@ index rows. Each run deletes at most 5,000 rows in batches of 500 within 15
 seconds; phases take turns and a persisted cursor resumes the next run where
 this one stopped. It logs counts and phase names only. Request paths keep their
 opportunistic cleanup. Deleted rows remain in celld's storage history and
-bucket versions until those expire.
+bucket versions until those expire. The same hourly trigger also runs
+`runAuthsuBackfill` ([worker/authsu-backfill.ts](worker/authsu-backfill.ts),
+one bounded pass of up to 10 subjects into the `Profiles` Durable Object when
+`PAGES_AUTHSU_URL` is configured, persisted in D1 `pages_authsu_backfill`) and
+`runBlockStatsBackfill` ([worker/block-stats.ts](worker/block-stats.ts),
+backfilling `pages_catalog_page_blocks` census rows for up to 24 Pages per run).
 
 `/connect` and the public `/llms.txt` are the maintained client setup guides.
 They lead with API keys, the method for coding agents, scripts, and anything
@@ -1819,9 +1830,11 @@ Membership, invitation and connection counts are bounded. See
 [access.ts](worker/access.ts) and the Worker tests for membership admission
 and the associated resource limits. Sharing
 receipts retain the latest 256 results; older retries must still pass the revision
-guard, and receipt capacity never prevents revocation. Comment `displayName` and
-`driver` labels are editable data, not an audit log; `author.principal` is
-checked against the sending account (see [Comments document](#comments-document)).
+guard, and receipt capacity never prevents revocation. Comment `driver` labels
+are editable data, not an audit log; `author.principal` is checked against the
+sending account, new records write `displayName: ""` (and peer admission rejects
+non-empty `author.displayName`), and presentation resolves display names from
+the `Profiles` Durable Object (see [Comments document](#comments-document)).
 
 ## Comments document
 
@@ -1836,8 +1849,13 @@ Trash, restore, permanent deletion and the purge preview cover both documents.
 
 Shape ([model/comments-doc.ts](model/comments-doc.ts)):
 `{ threads: { [id]: { target, author, createdAt, status, messages } } }`.
-A message's `author` is `{ principal, displayName, driver, agent? }`; `agent` is `{ name?, model? }`
-in the `_meta.agent` bounds, set when the message is created and admitted on any message.
+A message's `author` is `{ principal, displayName, driver, actor?, agent? }`
+([model/author.ts](model/author.ts)): new records write `displayName: ""` and
+resolve display names from the `Profiles` Durable Object; when the identity
+provider supplies a verified `actor` (`{ id }`), it is stored and
+client-asserted `agent` labels are omitted; otherwise `agent` is
+`{ name?, model? }` in the `_meta.agent` bounds, set when the message is created
+and admitted on any message.
 `target` is a cursor anchor into the Page document, `{ kind: "block", blockId }`
 or `{ kind: "selection", anchor, head, quote? }`, resolved against the Page on read.
 New passage comments carry the `comment-quote` schema feature. The sidebar
@@ -1980,8 +1998,10 @@ mints, `"1"` and then one more per accepted write; `media_type` comes from the
 stored asset's record; `producer.kind` is `upload`. `producer.at` is the
 host's ISO 8601 time for the write, read once per batch, and `producer.by`
 the writer in a comment author's shape ([model/author.ts](model/author.ts)):
-the account `principal`, `displayName`, `driver`, and `agent` `{ name?,
-model? }` when the client asserted one. The asserted agent is part of the
+the account `principal`, `displayName` (`""` on new writes, with display names
+resolved from the `Profiles` Durable Object), `driver`, optional verified
+`actor` (`{ id }`), or `agent` `{ name?, model? }` when no verified actor is
+present and the client asserted one. The asserted agent is part of the
 write's retry fingerprint, so a retry that changes it is `409
 nonce_conflict`. `current` and `producer` are each replaced as one map. A
 Page holds up to 64 sources. Placed dataframes bind to sources directly; views
@@ -3517,9 +3537,13 @@ A journaled mutation a caller asked for (`edit_page`, including a title or
 source write, and comment writes) records its writer
 ([worker/host-writers.ts](worker/host-writers.ts)). The writer is the
 `authorOf` shape comments and sources store: `{ principal, displayName,
-driver, agent? }`, its display name cut to `WRITER_LIMITS` as a source's is
-([model/author.ts](model/author.ts)). `agent` is the request's resolved
-`{ name?, model? }`. A comment or source write fingerprints it, as before; an
+driver, actor?, agent? }` ([model/author.ts](model/author.ts)), writing
+`displayName: ""` on new records (display names are resolved from the
+`Profiles` Durable Object, while legacy display names stay bounded by
+`WRITER_LIMITS`, and `sync/host.ts` likewise writes `displayName: ""` on new
+actor claims). When the credential carries a verified `actor` (`{ id }`), it is
+stored and client-asserted `agent` labels are omitted; otherwise `agent` is the
+request's resolved `{ name?, model? }`. A comment or source write fingerprints it, as before; an
 `edit_page` request's fingerprint leaves it out, so a retry under the same
 nonce with other labels replays the first attempt and keeps its writer, and a
 build without writers computes the same fingerprint for the same request.

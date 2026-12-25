@@ -532,7 +532,7 @@ test("opening a Page through its organization reports that reader's row under th
 test("permanent deletion names the organization audience beside the company one", () => {
   const impact = purgeImpact(page(grant("editor")), null, null, "Plan");
   assert.equal(impact.domain_view, null);
-  assert.deepEqual(impact.organization_access, { name: acme.name, role: "editor" });
+  assert.deepEqual(impact.organization_access, { id: acme.id, name: acme.name, role: "editor" });
   assert.equal(purgeImpact(page(), null, null, "Plan").organization_access, null);
 });
 

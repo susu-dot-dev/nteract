@@ -154,6 +154,10 @@ export function purgeImpact(
       : null,
     organization_access: metadata.acl?.organizationAccess
       ? {
+          ...(typeof metadata.acl.organizationAccess.id === "string" &&
+            metadata.acl.organizationAccess.id.length > 0 && {
+              id: metadata.acl.organizationAccess.id,
+            }),
           name: metadata.acl.organizationAccess.name,
           role: metadata.acl.organizationAccess.role,
         }

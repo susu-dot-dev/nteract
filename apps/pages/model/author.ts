@@ -41,7 +41,7 @@ export function actorOf(actor: unknown): PagesActor | undefined {
 export function requireActor(identity: AuthorIdentity): PagesActor | undefined {
   if (!identity || identity.actor === undefined) return undefined;
   const actor = actorOf(identity.actor);
-  if (!actor)
+  if (!actor || (actor.id.includes(":") && !normalizeReadAgentId(actor.id)))
     throw Object.assign(new Error("The credential does not name a usable agent"), {
       status: 401,
       code: "actor_invalid",

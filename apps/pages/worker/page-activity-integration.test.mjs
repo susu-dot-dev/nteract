@@ -10,6 +10,7 @@ import worker, { Page } from "./index.ts";
 import { authenticate } from "./auth.ts";
 import { DocumentPolicy } from "./policy.ts";
 import { plainStub } from "./plain-stub.mjs";
+import { createProfilesFixture, seedUserProfile } from "./profiles-fixture.mjs";
 
 const pageId = "33333333-3333-4333-8333-333333333333";
 function request(token, path, body) {
@@ -288,4 +289,136 @@ test("report_comment_activity works over /api/tools for commenters, broadcasts, 
     state: "thinking",
   });
   assert.equal(denied.status, 403);
+});
+
+test("/api/connect resolves live displayName from Profiles DO with graceful fallback", async (t) => {
+  const f = await fixture(t);
+  f.page.cacheTitle = () => {};
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
+  f.page.env.PROFILES = profiles.namespace;
+
+  // No row in Profiles DO yet: falls back gracefully to the credential's displayName.
+  const noRow = await f.page.run(request(f.token, "/api/connect"));
+  assert.equal(noRow.status, 200);
+  assert.equal((await noRow.json()).identity.displayName, f.identity.displayName);
+
+  // Seeded live profile overrides stale cookie/session snapshot.
+  await seedUserProfile(profiles, {
+    principal: f.identity.principal,
+    displayName: "Renamed Ada",
+  });
+  const live = await f.page.run(request(f.token, "/api/connect"));
+  assert.equal(live.status, 200);
+  assert.equal((await live.json()).identity.displayName, "Renamed Ada");
+
+  // Explicitly cleared profile in Profiles DO does not echo stale snapshot.
+  await seedUserProfile(profiles, {
+    principal: f.identity.principal,
+    displayName: null,
+  });
+  const cleared = await f.page.run(request(f.token, "/api/connect"));
+  assert.equal(cleared.status, 200);
+  assert.equal((await cleared.json()).identity.displayName, "Collaborator");
+
+  // Transient Profiles DO outage degrades gracefully instead of blocking Page opens.
+  f.page.env.PROFILES = {
+    getByName: () => ({
+      fetch: async () => new Response(JSON.stringify({ error: "outage" }), { status: 500 }),
+    }),
+  };
+  const degraded = await f.page.run(request(f.token, "/api/connect"));
+  assert.equal(degraded.status, 200);
+  assert.equal((await degraded.json()).identity.displayName, f.identity.displayName);
+});
+
+test("report_page_progress and report_comment_activity resolve live displayName from Profiles DO", async (t) => {
+  const f = await fixture(t);
+  const threadId = "thread-live-name";
+  f.page.commentsHandle = {
+    doc: () => ({ threads: { [threadId]: { messages: {} } } }),
+    broadcast: () => {},
+  };
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
+  f.page.env.PROFILES = profiles.namespace;
+
+  // Simulate an authsu access-token caller whose authenticated identity carries
+  // raw principal as displayName rather than a human-readable name.
+  const rawPrincipalIdentity = { ...f.identity, displayName: f.identity.principal };
+  f.page.identify = async () => rawPrincipalIdentity;
+
+  await seedUserProfile(profiles, {
+    principal: f.identity.principal,
+    displayName: "Ada Lovelace",
+  });
+
+  const progress = await f.call("report_page_progress", { message: "Drafting section 2" });
+  assert.equal(progress.status, 200, await progress.clone().text());
+  const progressBody = await progress.json();
+  assert.equal(progressBody.displayName, "Ada Lovelace");
+  assert.equal(f.broadcasts.at(-1).progress[0].displayName, "Ada Lovelace");
+
+  const commentActivity = await f.call("report_comment_activity", {
+    thread_id: threadId,
+    state: "thinking",
+    message: "Checking citations",
+  });
+  assert.equal(commentActivity.status, 200, await commentActivity.clone().text());
+  const commentBody = await commentActivity.json();
+  assert.equal(commentBody.displayName, "Ada Lovelace");
+  assert.equal(f.broadcasts.at(-1).thread_activity[0].displayName, "Ada Lovelace");
+
+  // Rename in Profiles DO updates subsequent progress renewals and comment activity.
+  await seedUserProfile(profiles, {
+    principal: f.identity.principal,
+    displayName: "Augusta Ada",
+  });
+  const renewed = await f.call("report_page_progress", {
+    progress_id: progressBody.progress_id,
+    lease_token: progressBody.lease_token,
+    message: "Polishing section 2",
+  });
+  assert.equal(renewed.status, 200);
+  assert.equal((await renewed.json()).displayName, "Augusta Ada");
+  assert.equal(f.broadcasts.at(-1).progress[0].displayName, "Augusta Ada");
+
+  const updatedComment = await f.call("report_comment_activity", {
+    thread_id: threadId,
+    state: "typing",
+  });
+  assert.equal(updatedComment.status, 200);
+  assert.equal((await updatedComment.json()).displayName, "Augusta Ada");
+  assert.equal(f.broadcasts.at(-1).thread_activity[0].displayName, "Augusta Ada");
+
+  // Cleared displayName in Profiles DO falls back to "Collaborator" (non-empty and not stale).
+  await seedUserProfile(profiles, {
+    principal: f.identity.principal,
+    displayName: null,
+  });
+  const clearedComment = await f.call("report_comment_activity", {
+    thread_id: threadId,
+    state: "searching",
+  });
+  assert.equal(clearedComment.status, 200);
+  assert.equal((await clearedComment.json()).displayName, "Collaborator");
+
+  // Transient Profiles DO outage does not block reporting progress or comment activity.
+  f.page.env.PROFILES = {
+    getByName: () => ({
+      fetch: async () => new Response(JSON.stringify({ error: "outage" }), { status: 500 }),
+    }),
+  };
+  const degradedProgress = await f.call("report_page_progress", {
+    progress_id: progressBody.progress_id,
+    lease_token: progressBody.lease_token,
+    message: "Still working",
+  });
+  assert.equal(degradedProgress.status, 200);
+  assert.equal((await degradedProgress.json()).displayName, rawPrincipalIdentity.displayName);
+
+  const degradedComment = await f.call("report_comment_activity", {
+    thread_id: threadId,
+    state: "computing",
+  });
+  assert.equal(degradedComment.status, 200);
+  assert.equal((await degradedComment.json()).displayName, rawPrincipalIdentity.displayName);
 });

@@ -613,7 +613,8 @@ and a Durable Object that stores one value showed:
   rename, delete, transfer, and non-SQLite migration semantics need an explicit
   persisted-state contract before deployment.`` The old build then started again
   with its value intact.
-- A new `Project` class beside `Space` (`new_sqlite_classes` in `v4`) starts
+- A new `Project` class beside `Space` (adding `new_sqlite_classes` in a next
+  migration tag, tested as `v4` before `v4` was assigned to `Profiles`) starts
   empty. celld keys Durable Object storage by `Class:ID`.
 - Renaming only the binding (`SPACES` to `PROJECTS`, `class_name: "Space"`)
   reads the existing value back.
@@ -1094,11 +1095,13 @@ semantics. Profile IDs are not scoped by issuer: a deployment with backfill
 state for one issuer refuses to start a scan for another. Changing issuers
 requires a separate profile migration, not clearing the backfill state.
 
-The operator must attach the authsu queue to the Pages Worker and configure a
-dead-letter queue. The live queue must work during and after the backfill to
-keep profiles current. Set the secret before attaching the consumer: failed
+The operator must create the `authsu-sync` queue (and a dead-letter queue such
+as `authsu-sync-dlq` when configuring `dead_letter_queue` on the consumer) and
+attach the `authsu-sync` consumer in the deployment's Wrangler file. The live
+queue must work during and after the backfill to keep profiles current. Set
+`PAGES_AUTHSU_ADMIN_API_KEY` before live traffic arrives on the queue: failed
 messages are retried and, without a dead-letter queue, Cloudflare discards them
-after the retry limit. The Worker does not create the key or attach the queue.
+after the retry limit. The Worker does not create the key or the queues.
 
 #### authsu directory token exchange
 
@@ -2116,8 +2119,10 @@ removes both for the output deploy only.
 
 One-off setup, once per deployment and outside the deploy:
 
-1. **Resources.** Create the two D1 databases and the R2 bucket the file names
-   (`wrangler d1 create`, `wrangler r2 bucket create`).
+1. **Resources.** Create the two D1 databases, the R2 bucket, and the
+   `authsu-sync` and `authsu-sync-dlq` queues that the file names
+   (`wrangler d1 create`, `wrangler r2 bucket create`, `wrangler queues create
+   authsu-sync`, `wrangler queues create authsu-sync-dlq`).
 2. **First deploy.** Let the build run. The Pages Worker answers `500
    server_misconfigured` until the keyring is set.
 3. **Domains.** Attach each Worker's domain as a custom domain in the
@@ -2135,7 +2140,13 @@ One-off setup, once per deployment and outside the deploy:
    ([authsu directory token exchange](#authsu-directory-token-exchange)). Pages
    introspects every MCP and REST bearer token as that client; without the
    secret each one is answered `503 sign_in_unavailable`.
-6. **Check.** `node scripts/deploy-cloudflare.mjs deploy/susu-prod --verify`
+6. **authsu admin API key.** `wrangler secret put PAGES_AUTHSU_ADMIN_API_KEY
+   --name pages` with an unsandboxed platform administrator key holding
+   `user:read`, `agent:read`, and `org:read` scopes
+   ([authsu profile sync](#authsu-profile-sync)). Pages uses it to read current
+   subjects from authsu for the `authsu-sync` queue consumer and the hourly
+   backfill; set it before authsu publishes to `authsu-sync`.
+7. **Check.** `node scripts/deploy-cloudflare.mjs deploy/susu-prod --verify`
    checks the live frame shell (`/health` build id and bootstrap hash) and the
    app (`/health`, and a home page that names the frame URL).
 

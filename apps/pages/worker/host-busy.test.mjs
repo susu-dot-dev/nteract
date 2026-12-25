@@ -91,12 +91,13 @@ test("legibleEnv wraps the object namespaces the gateway forwards to and nothing
     PAGES: { getByName: () => stub },
     CATALOGS: { getByName: () => stub },
     PROJECTS: { getByName: () => stub },
+    PROFILES: { getByName: () => stub },
     PAGE_RECORDS: { getByName: () => stub },
     DB: { prepare() {} },
     PAGES_CATALOG_INDEX: "1",
   };
   const legible = legibleEnv(env);
-  for (const name of ["PAGES", "CATALOGS", "PROJECTS"]) {
+  for (const name of ["PAGES", "CATALOGS", "PROJECTS", "PROFILES"]) {
     const response = await legible[name].getByName("x").fetch(new Request("https://p.internal"));
     assert.equal((await response.json()).code, "page_busy", name);
   }
@@ -215,10 +216,11 @@ test("legibleEnv maps thrown errors for every namespace it wraps and leaves PAGE
     PAGES: { getByName: () => stub },
     CATALOGS: { getByName: () => stub },
     PROJECTS: { getByName: () => stub },
+    PROFILES: { getByName: () => stub },
     PAGE_RECORDS: { getByName: () => stub },
   };
   const legible = legibleEnv(env);
-  for (const name of ["PAGES", "CATALOGS", "PROJECTS"]) {
+  for (const name of ["PAGES", "CATALOGS", "PROJECTS", "PROFILES"]) {
     const response = await legible[name].getByName("x").fetch(new Request("https://p.internal"));
     assert.equal((await response.json()).code, "page_busy", name);
   }
@@ -261,6 +263,7 @@ test("refusals name the object the gateway called", async (t) => {
     PAGES: /^This Page /,
     CATALOGS: /^Your account's Catalog /,
     PROJECTS: /^This Project /,
+    PROFILES: /^The Profile service /,
     OTHER: /^This Pages object /,
   };
   for (const [binding, subject] of Object.entries(subjects)) {

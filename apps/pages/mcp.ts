@@ -950,7 +950,15 @@ function agentQueue(body: unknown, origin: string): Record<string, unknown> {
     next_before: listed ? (answer["next_before"] ?? null) : null,
     partial,
     ...(profiles && {
-      profiles: { users: profileMap(profiles.users), agents: profileMap(profiles.agents) },
+      profiles: {
+        users: profileMap(profiles.users),
+        agents: profileMap(profiles.agents),
+        ...(profiles.agentPairs &&
+        typeof profiles.agentPairs === "object" &&
+        !Array.isArray(profiles.agentPairs)
+          ? { agentPairs: profileMap(profiles.agentPairs) }
+          : {}),
+      },
     }),
   };
 }

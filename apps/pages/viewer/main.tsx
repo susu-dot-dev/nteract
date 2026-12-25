@@ -27,9 +27,10 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { SubjectProfilesBridge } from "./comment-author-pictures.ts";
+import { SubjectProfilesBridge, type ProfileGrantScope } from "./comment-author-pictures.ts";
 import {
   liveAccountMenu,
+  resolveProfileBridgeScope,
   selfOnlyProfiles,
   subjectTargets,
   type SubjectAuthor,
@@ -1467,10 +1468,17 @@ function App() {
       });
     }
   }
-  const profilePageId =
-    session && sharingAvailable(session) && session.identity?.principal === account?.principal
-      ? session.pageId
-      : undefined;
+  const {
+    reader: profileReader,
+    pageId: profilePageId,
+    organizations: profileOrganizations,
+  } = resolveProfileBridgeScope({
+    accountPrincipal: account?.principal,
+    menuAccount,
+    sessionPageId: session?.pageId,
+    sessionPrincipal: session?.identity?.principal,
+    sessionSharingAvailable: !!session && sharingAvailable(session),
+  });
   const [extraProfileAuthors, setExtraProfileAuthors] = useState<{
     pageId: string | undefined;
     authors: readonly (SubjectAuthor | null | undefined)[];
@@ -1486,14 +1494,42 @@ function App() {
     },
     [],
   );
+  const [inboxProfileAuthors, setInboxProfileAuthors] = useState<{
+    principal: string | null;
+    authors: readonly (SubjectAuthor | null | undefined)[];
+  }>({ principal: null, authors: [] });
+  const updateInboxProfileAuthors = useCallback(
+    (principal: string | null, next: readonly (SubjectAuthor | null | undefined)[]) => {
+      setInboxProfileAuthors((prev) => {
+        if (next.length === 0 && prev.principal !== principal) return prev;
+        if (prev.principal === principal && subjectTargets(prev.authors) === subjectTargets(next))
+          return prev;
+        return { principal, authors: next };
+      });
+    },
+    [],
+  );
+  const inboxPrincipal = index?.kind === "inbox" ? index.principal : null;
+  const handleInboxProfileAuthors = useCallback(
+    (next: readonly (SubjectAuthor | null | undefined)[]) => {
+      updateInboxProfileAuthors(inboxPrincipal, next);
+    },
+    [inboxPrincipal, updateInboxProfileAuthors],
+  );
+  const inboxActive =
+    !profilePageId &&
+    index?.kind === "inbox" &&
+    Boolean(profileReader) &&
+    index.principal === profileReader;
   const [authorProfilesState, setAuthorProfilesState] = useState<{
     pageId: string | undefined;
+    scope?: ProfileGrantScope | null;
     reader: string;
     session: object | null;
     profiles: SubjectProfiles;
   } | null>(null);
   const accountProfiles =
-    account?.principal && authorProfilesState?.reader === account.principal
+    profileReader && authorProfilesState?.reader === profileReader
       ? authorProfilesState.profiles
       : null;
   const authorProfiles =
@@ -1504,31 +1540,40 @@ function App() {
       ? accountProfiles
       : null;
   const selfProfiles = useMemo(
-    () => selfOnlyProfiles(accountProfiles, account?.principal),
-    [accountProfiles, account?.principal],
+    () => selfOnlyProfiles(accountProfiles, profileReader),
+    [accountProfiles, profileReader],
   );
+  const inboxProfiles =
+    inboxActive && profileReader
+      ? authorProfilesState?.scope?.kind === "inbox" && accountProfiles
+        ? accountProfiles
+        : selfProfiles
+      : null;
   const sessionProfiles =
-    session && account?.principal && session.identity?.principal === account.principal
+    session &&
+    account?.principal &&
+    profileReader === account.principal &&
+    session.identity?.principal === account.principal
       ? (authorProfiles ?? selfProfiles)
       : null;
   useLayoutEffect(() => {
     selfProfilesRef.current = {
-      reader: account?.principal ?? null,
+      reader: profileReader,
       selfProfiles,
     };
     session?.setSubjectProfiles?.(sessionProfiles);
-  }, [account?.principal, selfProfiles, session, sessionProfiles]);
+  }, [profileReader, selfProfiles, session, sessionProfiles]);
   const subjectProfileScope = useMemo(
     () =>
-      profilePageId && account?.principal
+      profilePageId && profileReader
         ? {
             pageId: profilePageId,
-            reader: account.principal,
+            reader: profileReader,
             setExtraAuthors: (next: readonly (SubjectAuthor | null | undefined)[]) =>
               updateExtraProfileAuthors(profilePageId, next),
           }
         : null,
-    [profilePageId, account?.principal, updateExtraProfileAuthors],
+    [profilePageId, profileReader, updateExtraProfileAuthors],
   );
   // The Project whose content is open. A link to it there is no Project link
   // (current-page.ts); in an ordinary Page of the Project it still is.
@@ -2517,6 +2562,8 @@ function App() {
                 view={index.inbox}
                 count={inboxCount}
                 marks={inboxMarks}
+                liveProfiles={inboxProfiles}
+                onProfileAuthors={handleInboxProfileAuthors}
                 onNavigate={navigateIndex}
                 onViewChange={followInbox(index.visit)}
                 onOpen={(id, link) =>
@@ -2630,18 +2677,24 @@ function App() {
           onOpenRoute={openRoute}
         />
       )}
-      {account?.principal && (
+      {profileReader && (
         <SubjectProfilesBridge
           pageId={profilePageId}
-          reader={account.principal}
-          session={session}
+          inbox={inboxActive}
+          reader={profileReader}
+          session={profilePageId ? session : null}
           threads={threads}
           extraAuthors={
             profilePageId && extraProfileAuthors.pageId === profilePageId
               ? extraProfileAuthors.authors
               : undefined
           }
-          organizations={menuAccount?.organizationRefs}
+          inboxAuthors={
+            inboxActive && inboxProfileAuthors.principal === profileReader
+              ? inboxProfileAuthors.authors
+              : undefined
+          }
+          organizations={profileOrganizations}
           onProfiles={setAuthorProfilesState}
         />
       )}

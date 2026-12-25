@@ -922,3 +922,30 @@ export function inboxUnread(
     ),
   };
 }
+
+/**
+ * Every author held in this account's inbox, grouped with its Page and source.
+ * Callers must confirm read access for `shared` Pages before disclosing or
+ * admitting subjects from their rows.
+ */
+export function listInboxAuthors(storage: InboxStorage): Array<{
+  page_id: string;
+  source: InboxSource;
+  authors: InboxAuthor[];
+}> {
+  const rows = storage.sql
+    .exec<{ page_id: string; source: InboxSource; actors: string; last_author: string }>(
+      `SELECT t.page_id, p.source, t.actors, t.last_author
+      FROM comment_inbox_threads t JOIN comment_inbox_pages p ON p.page_id = t.page_id
+      WHERE p.removed = 0`,
+    )
+    .toArray();
+  return rows.map((row) => ({
+    page_id: row.page_id,
+    source: row.source,
+    authors: [
+      ...(JSON.parse(row.actors) as unknown[]).map(validAuthor),
+      validAuthor(JSON.parse(row.last_author)),
+    ],
+  }));
+}

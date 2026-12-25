@@ -1835,8 +1835,9 @@ test("authsu comments use verified authors and Page-scoped profiles", async (t) 
     displayName: "Profile agent",
     pictureUrl: `${f.authsu.origin}/api/pictures/agent`,
   });
+  const stranger = "user:authsu:0190a0b0-0000-7000-8000-00000000dead";
   const scoped = await profileGrants(reader, {
-    principals: asked,
+    principals: [...asked, stranger],
     actors: [
       { principal: who, actorId: agentId },
       { principal: principalFor(second), actorId: agentId },
@@ -1844,10 +1845,12 @@ test("authsu comments use verified authors and Page-scoped profiles", async (t) 
   });
   assert.equal(scoped.status, 200);
   const ownerKey = await userProfileKey(who);
+  const readerKey = await userProfileKey(principalFor(second));
   const agentKey = await agentProfileKey(agentId);
   assert.equal(scoped.data.shard, DEFAULT_PROFILE_SHARD);
   assert.equal(scoped.data.keys.users[who], ownerKey);
-  assert.equal(scoped.data.keys.users[principalFor(second)], undefined);
+  assert.equal(scoped.data.keys.users[principalFor(second)], readerKey);
+  assert.equal(scoped.data.keys.users[stranger], undefined);
   assert.equal(scoped.data.keys.agentPairs[JSON.stringify([who, agentId])], agentKey);
   assert.equal(scoped.data.readerPrincipal, principalFor(second));
   assert.deepEqual(scoped.data.admittedActors, [{ principal: who, actorId: agentId }]);
@@ -1861,7 +1864,7 @@ test("authsu comments use verified authors and Page-scoped profiles", async (t) 
     DEFAULT_PROFILE_SHARD,
   );
   assert.ok(verified);
-  assert.deepEqual(verified.docs, [ownerKey, agentKey].sort());
+  assert.deepEqual(verified.docs, [ownerKey, readerKey, agentKey].sort());
   const forged = await profileGrants(reader, {
     principals: [],
     actors: [{ principal: principalFor(second), actorId: agentId }],
@@ -1901,6 +1904,11 @@ test("profile grants gateway fences the reader and returns only requested admitt
   const actorId = formatAgentId(IDENTITY_PROVIDER.AUTHSU, "agent-7");
   const missingActorId = formatAgentId(IDENTITY_PROVIDER.AUTHSU, "missing-agent");
   const deniedActorId = formatAgentId(IDENTITY_PROVIDER.AUTHSU, "denied-agent");
+  await seedVerifiedAgentProfile(f.profiles, {
+    agentId: actorId,
+    ownerPrincipal: principal,
+    displayName: "Owner Bot",
+  });
   let hostCalls = 0;
   let profileReads = 0;
   let forwardedBody;
@@ -1951,7 +1959,6 @@ test("profile grants gateway fences the reader and returns only requested admitt
   };
   const expectedAgentDocs = {
     [JSON.stringify([principal, actorId])]: await agentProfileKey(actorId),
-    [JSON.stringify([principal, missingActorId])]: await agentProfileKey(missingActorId),
   };
   const expectedDocIds = [
     ...new Set([...Object.values(expectedUserDocs), ...Object.values(expectedAgentDocs)]),
@@ -1962,10 +1969,7 @@ test("profile grants gateway fences the reader and returns only requested admitt
   assert.deepEqual(forwardedBody, request);
   assert.equal(first.data.shard, DEFAULT_PROFILE_SHARD);
   assert.equal(first.data.readerPrincipal, principal);
-  assert.deepEqual(first.data.admittedActors, [
-    { principal, actorId },
-    { principal, actorId: missingActorId },
-  ]);
+  assert.deepEqual(first.data.admittedActors, [{ principal, actorId }]);
   assert.deepEqual(first.data.keys, { users: expectedUserDocs, agentPairs: expectedAgentDocs });
   assert.equal(first.data.keys.users.unrequested, undefined);
   assert.equal(first.data.keys.users["not-admitted"], undefined);
@@ -1976,6 +1980,7 @@ test("profile grants gateway fences the reader and returns only requested admitt
       { principal: otherPrincipal, actorId: deniedActorId },
       { principal: otherPrincipal, actorId: missingActorId },
       { principal: otherPrincipal, actorId: "agent:invalid" },
+      { principal, actorId: missingActorId },
     ],
   });
   const firstClaims = await verifyProfileGrant(
@@ -1995,6 +2000,18 @@ test("profile grants gateway fences the reader and returns only requested admitt
     "grant signing reads Profiles DO only once to verify admitted agent ownership",
   );
   assert.equal(upstreamCalls, 0);
+
+  // An agent absent from Profiles DO is never minted a read grant.
+  const absentOnly = await ask(owner, {
+    principals: [],
+    actors: [{ principal, actorId: missingActorId }],
+  });
+  assert.equal(absentOnly.status, 200);
+  assert.equal(absentOnly.data.grant, null);
+  assert.equal(absentOnly.data.exp, null);
+  assert.deepEqual(absentOnly.data.admittedActors, []);
+  assert.deepEqual(absentOnly.data.keys, { users: {}, agentPairs: {} });
+  assert.deepEqual(absentOnly.data.notAdmitted.actors, [{ principal, actorId: missingActorId }]);
 
   // User-only grant requests do not touch Profiles DO at all.
   const readsBeforeUsersOnly = profileReads;
@@ -2131,21 +2148,21 @@ test("profile grants gateway distinguishes missing PROFILES binding and empty ad
   const missing = await ask();
   env.PROFILES = profilesNs;
   assert.equal(missing.status, 503);
-  assert.equal(missing.data.code, "profiles_unavailable");
+  assert.equal(missing.data.code, "profile_unavailable");
   assert.equal(missing.data.retryable, true);
 
   env.PROFILES = undefined;
   const missingActor = await ask({ principals: [], actors: [{ principal, actorId }] });
   env.PROFILES = profilesNs;
   assert.equal(missingActor.status, 503);
-  assert.equal(missingActor.data.code, "profiles_unavailable");
+  assert.equal(missingActor.data.code, "profile_unavailable");
   assert.equal(missingActor.data.retryable, true);
 
   env.PROFILES = {};
   const badBinding = await ask();
   env.PROFILES = profilesNs;
   assert.equal(badBinding.status, 503);
-  assert.equal(badBinding.data.code, "profiles_unavailable");
+  assert.equal(badBinding.data.code, "profile_unavailable");
   assert.equal(badBinding.data.retryable, true);
   assert.equal(
     hostCalls,
@@ -2181,7 +2198,7 @@ test("profile grants gateway returns unavailable on host failure and preserves r
   for (mode of ["reject", "500", "503", "malformed", "invalid-json"]) {
     const response = await ask();
     assert.equal(response.status, 503, mode);
-    assert.equal(response.data.code, "profiles_unavailable", mode);
+    assert.equal(response.data.code, "profile_unavailable", mode);
     assert.equal(response.data.retryable, true, mode);
   }
   mode = "forbidden";
