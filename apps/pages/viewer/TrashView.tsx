@@ -1,15 +1,14 @@
 import { EmptyStateArt } from "./EmptyStateArt.tsx";
 import { exceptionMessage } from "./error-message.ts";
 import { useEffect, useRef, useState } from "react";
-import { FileText, Plus, RotateCcw, Trash2 } from "lucide-react";
+import { FileText, RotateCcw, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { pageLinkPath, pageTitleSlug, isPlainNavigation } from "../shared/routes.ts";
 import { ContainerDialog, useContainerDialog } from "./ContainerDialog.tsx";
 import * as emptyTrashMachine from "./empty-trash-machine.ts";
 import type { EmptyTrashPage } from "./empty-trash-machine.ts";
 import { ListSkeleton } from "./ListSkeleton.tsx";
-import { LIBRARY_TABS } from "./Library.tsx";
-import { ProjectFilterBar } from "./ProjectFilterBar.tsx";
+import { ListHeader } from "./IndexViews.tsx";
 import {
   confirmPurge,
   listTrash,
@@ -33,8 +32,6 @@ export type TrashViewProps = {
   tool: import("./trash.ts").ToolCaller;
   principal: string;
   identity: Parameters<typeof purgeGrant>[0];
-  projects?: readonly { project_id: string; title?: string; description?: string }[];
-  creating?: boolean;
   onOpen: (pageId: string, options?: { slug?: string | null }) => unknown;
   onRestored: (pageId: string) => Promise<void> | void;
   onPurged: (pageId: string) => Promise<void> | void;
@@ -42,34 +39,25 @@ export type TrashViewProps = {
     deletedIds: readonly string[];
     partial?: boolean;
   }) => Promise<void> | void;
-  onBack: () => void;
-  onSelectTab?: (access: import("../shared/routes.ts").LibraryAccess) => void;
-  onSelectProject?: (projectId: string) => void;
-  onOpenProject?: (projectId: string) => void;
-  onCreate?: () => void;
-  onCreateProject?: () => void;
+  /** Go to Home (/). */
+  onHome?: () => void;
 };
 
 /**
- * Owner-only Trash. Opening a trashed Page shows a read-only preview.
- * `identity` is the signed-in account whose local copies a purge archives.
+ * Owner-only Trash, at /trash: the account's trashed Pages, each with Restore
+ * and Delete permanently, under the head the other list screens have. Opening
+ * a trashed Page shows a read-only preview. `identity` is the signed-in
+ * account whose local copies a purge archives.
  */
 export function TrashView({
   tool,
   principal,
   identity,
-  projects,
-  creating = false,
   onOpen,
   onRestored,
   onPurged,
   onEmptied,
-  onBack,
-  onSelectTab,
-  onSelectProject,
-  onOpenProject,
-  onCreate,
-  onCreateProject,
+  onHome,
 }: TrashViewProps) {
   const [pages, setPages] = useState(null as TrashedPage[] | null);
   const [error, setError] = useState("");
@@ -216,71 +204,14 @@ export function TrashView({
     ) : null;
   return (
     <main className="page-library index-view library-view trash-view">
-      {onSelectTab ? (
-        <>
-          <h1 ref={headingRef} tabIndex={-1} className="sr-only">
-            Trash
-          </h1>
-          <div className="library-workspace-bar">
-            <ProjectFilterBar
-              projects={projects}
-              selectedProjectId={null}
-              onSelect={(projectId: string | null) => {
-                if (projectId) onSelectProject?.(projectId);
-                else onSelectTab(null);
-              }}
-              onOpenProject={onOpenProject}
-              onCreateProject={onCreateProject}
-            />
-            {onCreate && (
-              <div className="library-actions">
-                <Button
-                  type="button"
-                  className="library-create-button"
-                  onClick={onCreate}
-                  disabled={creating}
-                >
-                  <Plus size={18} aria-hidden="true" />
-                  <span className="library-create-label">New Page</span>
-                </Button>
-              </div>
-            )}
-          </div>
-          <div className="library-controls">
-            <div className="library-tabs">
-              <div className="library-tabs-primary" role="group" aria-label="Show">
-                {LIBRARY_TABS.map(({ access, label }) => (
-                  <button
-                    key={label}
-                    type="button"
-                    className="library-tab"
-                    onClick={() => onSelectTab(access)}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-              <span className="library-tabs-sep" aria-hidden="true" />
-              <span className="library-tab library-tab-trash" aria-current="page">
-                <Trash2 size={15} aria-hidden="true" /> Trash
-              </span>
-            </div>
-            {emptyTrashButton && <div className="library-options">{emptyTrashButton}</div>}
-          </div>
-        </>
-      ) : (
-        <div className="library-heading">
-          <h1 ref={headingRef} tabIndex={-1}>
-            Trash
-          </h1>
-          <div className="library-actions">
-            {emptyTrashButton}
-            <Button type="button" variant="outline" size="sm" onClick={onBack}>
-              Back to pages
-            </Button>
-          </div>
-        </div>
-      )}
+      <ListHeader
+        title="Trash"
+        note={pages?.length ? `${pages.length} ${pages.length === 1 ? "Page" : "Pages"}` : null}
+        onHome={onHome}
+        headingRef={headingRef}
+      >
+        {emptyTrashButton}
+      </ListHeader>
       {error && (
         <p role="alert" className="error">
           {error}
@@ -293,11 +224,11 @@ export function TrashView({
           Trash is empty.
         </p>
       )}
-      <ul className="page-list page-cards" aria-label="Pages in Trash">
+      <ul className="index-list trash-list" aria-label="Pages in Trash">
         {(pages ?? []).map((page) => (
-          <li className="page-row trash-row" key={page.page_id}>
+          <li className="index-row trash-row" key={page.page_id}>
             <a
-              className="page-card"
+              className="trash-row-link"
               href={pageLinkPath(page)}
               onClick={(event) => {
                 if (isPlainNavigation(event)) {
@@ -306,29 +237,42 @@ export function TrashView({
                 }
               }}
             >
-              <FileText size={19} aria-hidden="true" />
-              <span className="page-card-title">{page.title || "Untitled"}</span>
-              <span className="page-card-meta">Trashed {trashedDate(page.trashed_at ?? "")}</span>
+              <FileText size={17} aria-hidden="true" />
+              <span className="trash-row-text">
+                <span id={`trash-page-${page.page_id}`} className="trash-row-title">
+                  {page.title || "Untitled"}
+                </span>
+                <span className="trash-row-meta">Trashed {trashedDate(page.trashed_at ?? "")}</span>
+              </span>
             </a>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              disabled={busy === page.page_id || emptyPages !== null}
-              onClick={() => restore(page)}
-            >
-              <RotateCcw size={16} aria-hidden="true" /> Restore
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="text-destructive hover:bg-destructive/10 hover:text-destructive"
-              disabled={busy === page.page_id || emptyPages !== null}
-              onClick={(event) => review(page, event.currentTarget)}
-            >
-              <Trash2 size={16} aria-hidden="true" /> Delete permanently
-            </Button>
+            <div className="trash-row-actions">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="trash-restore"
+                aria-describedby={`trash-page-${page.page_id}`}
+                disabled={busy === page.page_id || emptyPages !== null}
+                onClick={() => restore(page)}
+              >
+                <RotateCcw size={15} aria-hidden="true" /> Restore
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="trash-delete text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                title="Delete permanently"
+                aria-describedby={`trash-page-${page.page_id}`}
+                disabled={busy === page.page_id || emptyPages !== null}
+                onClick={(event) => review(page, event.currentTarget)}
+              >
+                <Trash2 size={15} aria-hidden="true" />{" "}
+                <span className="trash-delete-label">
+                  Delete<span className="sr-only"> permanently</span>
+                </span>
+              </Button>
+            </div>
           </li>
         ))}
       </ul>

@@ -1,6 +1,13 @@
 import type { CatalogHostEnv } from "./host-env.ts";
-import { configuredStarters, isStarter } from "../shared/starter-pages.ts";
-import { starterMarkdown, storeDashboardDataset } from "./starter-pages.ts";
+import {
+  configuredStarterMarkdown,
+  configuredStarters,
+  starterId,
+} from "../shared/starter-pages.ts";
+import { starterContent, starterParts } from "../shared/starter-content.ts";
+import { partsAssets } from "../shared/starter-parts.ts";
+import { storeStarterAssets } from "./starter-assets.ts";
+import { creationParts, starterLead, starterStaged } from "./starter-pages.ts";
 import type {
   LeafEvent,
   LifecycleOperation as CatalogLifecycleOperation,
@@ -8,7 +15,7 @@ import type {
 import type { AuthenticatedPagesIdentity } from "./auth.ts";
 import { prepareQueuedPagesSecrets, withPagesSecrets } from "./sts-secrets.ts";
 import type { DurableObjectState, DurableObjectStorage } from "@cloudflare/workers-types";
-import type { LocationEntry } from "../model/location.ts";
+import { subtreeOf, type LocationEntry } from "../model/location.ts";
 import { forwarded } from "./gateway-forward.ts";
 import { validateCreateInput } from "./page-request.ts";
 import * as A from "@automerge/automerge";
@@ -22,6 +29,7 @@ import {
   json,
   readJson,
 } from "./auth.ts";
+import { beforeAnyChange } from "./isolate-setup.ts";
 import { inspectOperation, reserveOperation } from "./operation-journal.ts";
 import { readResponseJson } from "./tool-deadline.ts";
 import { operationKey, fingerprint } from "./mutations.ts";
@@ -44,10 +52,12 @@ import {
   timingFor,
 } from "./server-timing.ts";
 import {
+  catalogIndexEpoch,
   catalogIndexTimeouts,
   indexOwnedEntries,
   markPagesForIndex,
   settlePageMark,
+  spaceIndexNeedsReconcile,
   withTimeout,
 } from "./catalog-index.ts";
 import { readRegistration, requireRegistrationAccount, validPageId } from "./registration.ts";
@@ -61,7 +71,19 @@ import { ALL_KEYS, countedStorage } from "./catalog-counts.ts";
 import { forwardedPageLimit, quotaError } from "./page-quota.ts";
 import { AfterQueue, serialQueue } from "./serial-queue.ts";
 import { holdUntilSettled } from "./request-hold.ts";
-import { INBOX_OPERATIONS, INBOX_SUBJECT_PROFILES_PATH, catalogLane } from "./catalog-lanes.ts";
+import {
+  EVENT_OPERATIONS,
+  INBOX_OPERATIONS,
+  INBOX_SUBJECT_PROFILES_PATH,
+  OPEN_CATALOG_PATH,
+  catalogLane,
+} from "./catalog-lanes.ts";
+import {
+  catalogPlaced,
+  placeCatalog,
+  placementBounds,
+  prepareCatalog,
+} from "./catalog-recipients.ts";
 import {
   adoptSearchEpoch,
   migrateSearchIndex,
@@ -83,6 +105,19 @@ import {
   commentInboxExists,
   migrateCommentInbox,
 } from "./user-comment-inbox.ts";
+import { CatalogAlarm, type AlarmStorage } from "./catalog-alarm.ts";
+import { InboxArrivals, inboxWaitMs } from "./inbox-wait.ts";
+import {
+  COMMENT_CREATED,
+  EventsRefusal,
+  refusalResponse,
+  type EventName,
+} from "./mcp-event-types.ts";
+import { EventsHost } from "./mcp-events.ts";
+import { mcpEventsEnabled } from "./mcp-events-gate.ts";
+import { oauthGrantActive } from "./oauth-store.ts";
+import { pagesPublicOrigin } from "../shared/public-origin.ts";
+import { sendWebhook } from "./webhook-transport.ts";
 import {
   activePageIds,
   applySearchPush,
@@ -180,15 +215,18 @@ import type { CountedPrefix } from "./catalog-counts.ts";
 import type { SearchHit } from "./user-search-index.ts";
 
 type Inspection = Awaited<ReturnType<typeof inspectOperation>>;
-// A Catalog serializes creations. Until the dataset is confirmed, every Dashboard
-// attempt reuses this unassigned Page ID. An uncertain R2 write therefore
-// consumes neither a Page slot nor a second asset key after a reload.
-const DASHBOARD_STAGE = "host/starter-dashboard-stage";
+// A Catalog serializes creations. Until a starter's assets are confirmed,
+// every attempt at a starter that stores assets reuses this unassigned Page
+// ID. An uncertain R2 write therefore consumes neither a Page slot nor a
+// second asset key after a reload.
+const STARTER_STAGE = "host/starter-dashboard-stage";
 /** Small, private per-account index. Document ownership stays in each Page DO. */
 export class Catalog {
   declare counted?: ReturnType<typeof countedStorage<DurableObjectStorage>>;
   declare lifecycleReads?: Map<string, Promise<LifecycleSnapshot>>;
   declare backfill?: SearchBackfill;
+  /** When a failed placement may be tried again (`place`), in ms. */
+  declare placeAfter?: number;
 
   declare ctx: DurableObjectState;
   declare env: CatalogHostEnv;
@@ -199,6 +237,10 @@ export class Catalog {
   declare searchEpoch?: string;
   declare searchPrincipal?: string;
   declare commentInboxMigrated?: boolean;
+  declare alarms?: CatalogAlarm;
+  /** Queue reads waiting for the next comment (inbox-wait.ts). */
+  arrivals = new InboxArrivals();
+  declare eventsHost?: EventsHost;
 
   constructor(ctx: DurableObjectState, env: CatalogHostEnv) {
     this.ctx = ctx;
@@ -222,6 +264,10 @@ export class Catalog {
       ctx: this.ctx,
       onWrite: (keys) => {
         const settled = this.scans.writing(keys);
+        if (keys !== ALL_KEYS)
+          for (const key of keys)
+            if (key.startsWith("host/deleted/"))
+              this.events()?.pageGone(key.slice("host/deleted/".length), { deleted: true });
         const entries =
           keys === ALL_KEYS ||
           keys.some((key) => key.startsWith("page/") || key.startsWith("shared/"));
@@ -526,12 +572,39 @@ export class Catalog {
   async locationShape() {
     return migrateLocationShape(this.storage);
   }
+  /**
+   * placeCatalog for the account's own request, whichever lane it came in: an
+   * agent may only ever search. Placement writes `shared/` entries, so for
+   * another lane it runs in the queue. That request waits briefly, never for a
+   * busy queue; placement then finishes behind it. No host awaits a request
+   * that gets here, so the wait can't close a loop.
+   */
+  async place(principal: string, lane: string) {
+    const waiting = () => Date.now() < (this.placeAfter ?? 0);
+    if (waiting() || (await catalogPlaced(this.env, this.storage))) return;
+    const work = async () => {
+      // One queued before the last attempt failed waits like any other.
+      if (waiting()) return;
+      if (!(await placeCatalog(this.env, this.storage, principal, this.ctx)))
+        this.placeAfter = Date.now() + placementBounds.retryMs;
+    };
+    if (lane === "queued") return work();
+    try {
+      await withTimeout(this.queue(work), catalogIndexTimeouts.write);
+    } catch (error) {
+      logFailure(error, "catalog-placement");
+    }
+  }
   /** One Catalog request. `lane` is `cards`, `search` or `inbox` for a
    * request that runs outside the serial queue (catalog-lanes.ts); a
    * `cards` request may only name `page_cards`, a `search` one only
    * `search_pages` or a search route, and an `inbox` one is always an inbox
    * route. */
-  async run(request: Request, { lane = "queued" } = {}, secrets?: () => Promise<CatalogHostEnv>) {
+  async run(
+    request: Request,
+    { lane = "queued" } = {},
+    secrets?: () => Promise<CatalogHostEnv>,
+  ): Promise<Response | AfterQueue<Response>> {
     this.env = await (secrets?.() ?? withPagesSecrets(this.env));
     try {
       const pathname = new URL(request.url).pathname;
@@ -552,6 +625,27 @@ export class Catalog {
         else void push;
         return json({ ok: true, notified: pageIds.length });
       }
+      if (pathname === "/internal/page/access-changed") {
+        if (request.headers.has("authorization") || request.headers.has("cookie"))
+          throw new HttpError(403, "Host only");
+        const value = catalogFields(await readJson(request));
+        const pageId = requirePageIdArgument(value.page_id);
+        const { entries } = (await this.scans.read(this.storage)).scan;
+        const pageIds = subtreeOf(entries, pageId)
+          .filter(
+            ({ page_id }) =>
+              page_id !== pageId &&
+              entries.get(page_id)?.state !== "pending" &&
+              entries.get(page_id)?.state !== "trashed",
+          )
+          .map(({ page_id }) => page_id);
+        if (pageIds.length > 0) {
+          const push = notifyPagesAccessChanged(this.env, pageIds);
+          if (typeof this.ctx.waitUntil === "function") this.ctx.waitUntil(push);
+          else void push;
+        }
+        return json({ ok: true, notified: pageIds.length });
+      }
       if (pathname === "/internal/search-push" || pathname === "/internal/search-remove")
         return await this.searchWrite(request, pathname);
       if (
@@ -559,6 +653,13 @@ export class Catalog {
         pathname === "/internal/comment-inbox-remove"
       )
         return await this.commentInboxWrite(request, pathname);
+      if (pathname === OPEN_CATALOG_PATH) {
+        if (request.headers.has("authorization") || request.headers.has("cookie"))
+          throw new HttpError(403, "Host only");
+        const principal = this.ctx.id.name;
+        if (principal) await prepareCatalog(this.env, this.ctx, this.storage, principal);
+        return json({ ok: true });
+      }
       if (pathname === "/internal/project-discovery") {
         if (request.headers.has("authorization") || request.headers.has("cookie"))
           throw new HttpError(403, "Host only");
@@ -720,12 +821,24 @@ export class Catalog {
             // An older title observation still carries a newer content time.
             await this.storage.put(key, { ...previous, content_updated_at: content });
         }
+        // Only a Page this account owns. A Project's content document is not
+        // a Page.
+        if (contentMoved && !value.remove && !value.shared) {
+          const entry = await this.storage.get<CatalogEntry>(key);
+          if (entry && !entry.pending && typeof entry.project_content !== "string")
+            await this.events()?.pageUpdated({
+              pageId: value.page_id,
+              title: entry.title ?? "",
+              updatedAt: content,
+            });
+        }
         return json({ ok: true });
       }
       // A Project member's create_page, forwarded by the member's Catalog.
       // It runs as the member, so it comes before the own-account check.
       if (pathname === PROJECT_CREATE_PATH) return await this.projectCreate(request);
-      const identity = await authenticate(request, this.env);
+      // The own-account routes, create_page included, write nothing before this.
+      const identity = await beforeAnyChange(authenticate(request, this.env));
       if (this.ctx.id.name && this.ctx.id.name !== identity.principal)
         throw new HttpError(403, "Account access denied");
       if (pathname === INBOX_SUBJECT_PROFILES_PATH) {
@@ -733,6 +846,9 @@ export class Catalog {
           throw new HttpError(403, "A signed-in browser session is required");
         return await this.admitInboxSubjectProfiles(request);
       }
+      // A Catalog that no sign-in has opened takes what was held for it now,
+      // before it answers.
+      await this.place(identity.principal, lane);
       const body = catalogFields(await readJson(request));
       // Only page_cards, search_pages and the comment inbox's operations
       // write no Catalog key, so only they may run outside the queue, each
@@ -743,9 +859,15 @@ export class Catalog {
         throw new HttpError(400, "Only search_pages runs in the search lane");
       if (
         lane === "inbox" &&
-        !(typeof body.operation === "string" && INBOX_OPERATIONS.includes(body.operation))
+        !(
+          typeof body.operation === "string" &&
+          [...INBOX_OPERATIONS, ...EVENT_OPERATIONS].includes(body.operation)
+        )
       )
-        throw new HttpError(400, "Only the comment inbox's operations run in the inbox lane");
+        throw new HttpError(
+          400,
+          "Only the comment inbox's and MCP Events' operations run in the inbox lane",
+        );
       if (new URL(request.url).pathname === "/internal/title") {
         if (
           !validPageId(body.page_id) ||
@@ -775,7 +897,22 @@ export class Catalog {
       if (body.operation === "search_pages") return await this.searchPages(request, identity, args);
       if (INBOX_OPERATIONS.includes(body.operation))
         return await this.commentInboxCall(request, identity, body.operation, args);
-      if (body.operation === "list_spaces") return await this.listSpaces(request, identity, args);
+      if (EVENT_OPERATIONS.includes(body.operation))
+        return await this.eventsCall(request, identity, body.operation, args);
+      if (body.operation === "list_spaces") {
+        const epoch = catalogIndexEpoch(this.env);
+        if (epoch && (await spaceIndexNeedsReconcile(this.storage, epoch).catch(() => true)))
+          return await this.listSpaces(request, identity, args);
+        // With nothing to repair it only reads, so it leaves the queue: Home
+        // asks for its Pages at the same time.
+        return new AfterQueue(async () => {
+          try {
+            return await this.listSpaces(request, identity, args, { repair: false });
+          } catch (error) {
+            return errorResponse(error, "catalog");
+          }
+        });
+      }
       if (body.operation === "get_project_access") {
         const spaceId = requireSpaceIdArgument(args.space_id);
         return this.env.PROJECTS.getByName(spaceId).fetch(
@@ -845,7 +982,7 @@ export class Catalog {
         validateCreateInput(args);
         if (
           args.starter !== undefined &&
-          (!isStarter(args.starter) ||
+          (!starterId(args.starter) ||
             args.project_id ||
             args.space_id ||
             args.parent_id ||
@@ -900,7 +1037,7 @@ export class Catalog {
             digest,
             inspected,
             limit,
-            principal: identity.principal,
+            identity,
           },
         );
       // A placement in a Project another account owns goes to that owner's
@@ -918,11 +1055,19 @@ export class Catalog {
         replay.headers.set(REPLAYED_RECEIPT_HEADER, "1");
         return replay;
       }
+      // An id this starter set replaced names its successor.
+      const starter = registering ? null : starterId(args.starter);
       if (!intent) {
+        // A deployment's own Markdown stands in for the starter's text.
+        const override = starter
+          ? configuredStarterMarkdown(this.env as Record<string, unknown>, starter)
+          : undefined;
+        const parts = starter ? starterParts(starter, override) : null;
         if (
-          isStarter(args.starter) &&
-          (!configuredStarters(this.env.PAGES_STARTERS).includes(args.starter) ||
-            (args.starter === "dashboard" && !this.env.PAGES_ASSETS))
+          starter &&
+          parts &&
+          (!configuredStarters(this.env.PAGES_STARTERS).includes(starter) ||
+            (partsAssets(starterContent[starter], parts).length > 0 && !this.env.PAGES_ASSETS))
         )
           throw new HttpError(400, "This starter is unavailable");
         await this.requirePageRoom(limit);
@@ -937,37 +1082,44 @@ export class Catalog {
             "creation_conflict",
           );
         let templateBody: string | undefined;
-        if (isStarter(args.starter)) {
-          const configured = this.env[`PAGES_STARTER_${args.starter.toUpperCase()}_MARKDOWN`];
-          templateBody =
-            typeof configured === "string" ? configured : starterMarkdown[args.starter];
+        if (parts) {
+          templateBody = starterLead(parts);
           validateCreateInput({ markdown: templateBody });
         }
         let pageId = registering ? requirePageIdArgument(args.page_id) : crypto.randomUUID();
-        let dataset: string | undefined;
-        if (args.starter === "dashboard" && this.env.PAGES_ASSETS) {
-          const staged = await this.storage.get<string>(DASHBOARD_STAGE);
-          if (staged) pageId = staged;
-          else await this.storage.put(DASHBOARD_STAGE, pageId);
-          dataset = await storeDashboardDataset(this.env.PAGES_ASSETS, pageId);
+        // A staged starter is written in several edits after its Page exists.
+        const staged = !!parts && starterStaged(parts);
+        let starterAssets: Record<string, string> | undefined;
+        const assetNames = starter && parts ? partsAssets(starterContent[starter], parts) : [];
+        if (assetNames.length && this.env.PAGES_ASSETS) {
+          const reserved = await this.storage.get<string>(STARTER_STAGE);
+          if (reserved) pageId = reserved;
+          else await this.storage.put(STARTER_STAGE, pageId);
+          starterAssets = await storeStarterAssets(this.env.PAGES_ASSETS, pageId, assetNames);
         }
         intent = {
           fingerprint: digest,
           pending: true,
-          ...(dataset && { dataset }),
+          ...(starterAssets && { starterAssets }),
           ...(templateBody !== undefined && { templateBody }),
+          ...(override !== undefined && { starterOverride: true }),
           pageId,
           createdAt: new Date().toISOString(),
         };
-        const placement = dataset
+        const placement = staged
           ? undefined
           : await this.resolveLocation(request, registering ? {} : args);
         intent = await reserveOperation(this.storage, { key, entry: intent });
         if (!placement) {
-          // Dashboard has no parent or Project. Its journal holds the ID, dataset
-          // and body until every document is ready. Only a published Dashboard
-          // gets a page/ key, which is what consumes the account's Page quota.
-          await this.storage.put({ [key]: intent, [DASHBOARD_STAGE]: null });
+          // A staged starter has no parent or Project. Its journal holds the ID,
+          // assets and body until every document is ready. Only a published
+          // copy gets a page/ key, which is what consumes the account's Page
+          // quota.
+          // Only a copy that stores assets took the reserved Page ID.
+          await this.storage.put({
+            [key]: intent,
+            ...(starterAssets && { [STARTER_STAGE]: null }),
+          });
         } else {
           const { location, rekeyed } = placement;
           await this.storage.put({
@@ -985,9 +1137,9 @@ export class Catalog {
         }
       }
       if (!hasCreationId(intent)) throw new Error("Missing creation page ID");
-      if (inspected.entry && args.starter === "dashboard") {
-        // Earlier starter builds reserved a counted row before the rich edits.
-        // Its journal already has everything needed to resume without the row.
+      if (inspected.entry && starter && starterStaged(creationParts(starter, intent))) {
+        // A staged starter resumes from its journal alone. A counted row left
+        // under its Page ID is not its reservation.
         const pageKey = `page/${intent.pageId}`;
         const previous = await this.storage.get<CatalogEntry>(pageKey);
         if (previous?.pending) await this.storage.delete(pageKey);
@@ -1054,7 +1206,7 @@ export class Catalog {
       digest: string;
       inspected: Inspection;
       limit: number;
-      principal: string;
+      identity: AuthenticatedPagesIdentity;
     },
   ) {
     return runLifecycle(this, request, operation, args, options);
@@ -1114,8 +1266,13 @@ export class Catalog {
     return getSpace(this, request, args);
   }
 
-  async listSpaces(request: Request, identity: AuthenticatedPagesIdentity, args: CatalogObject) {
-    return listSpaces(this, request, identity, args);
+  async listSpaces(
+    request: Request,
+    identity: AuthenticatedPagesIdentity,
+    args: CatalogObject,
+    options?: { repair?: boolean },
+  ) {
+    return listSpaces(this, request, identity, args, options);
   }
 
   /** Write owned entries' D1 rows (catalog-index.ts `indexOwnedEntries`)
@@ -1127,7 +1284,7 @@ export class Catalog {
     if (!marks.length) return;
     const work = (async () => {
       try {
-        if (!(await indexOwnedEntries(this.env, this.ctx, principal, items))) return;
+        if (!(await indexOwnedEntries(this.env, this.ctx, this.storage, principal, items))) return;
       } catch (error) {
         logFailure(error, "catalog-index-write");
         return;
@@ -1305,11 +1462,17 @@ export class Catalog {
     }
     const storage = this.ctx.storage;
     try {
-      return json(
-        pathname === "/internal/comment-inbox-push"
-          ? applyInboxPush(storage, body?.push, { source: body?.source })
-          : applyInboxRemoval(storage, body),
-      );
+      const result = removing
+        ? applyInboxRemoval(storage, body)
+        : applyInboxPush(storage, body?.push, { source: body?.source });
+      if (result.applied) {
+        this.arrivals.arrived();
+        const events = this.events();
+        if (removing && typeof body.page_id === "string")
+          events?.pageGone(body.page_id, { deleted: false });
+        else await events?.publish(COMMENT_CREATED);
+      }
+      return json(result);
     } catch (error) {
       if (error instanceof CommentInboxError)
         return Response.json({ error: error.message, code: error.code }, { status: 400 });
@@ -1338,14 +1501,20 @@ export class Catalog {
         if (mark.page_id !== undefined) requirePageIdArgument(mark.page_id);
         return json(markInbox({ storage, principal, args: mark }));
       }
-      const inbox = await readInbox({
-        storage,
-        principal,
-        args,
-        confirm: (pageId) => this.confirmInboxPage(request, pageId),
-        map: boundedMap,
-        concurrency: sharedCheckBounds.concurrency,
-      });
+      const { wait_seconds: wait, ...listing } = args;
+      const read = () =>
+        readInbox({
+          storage,
+          principal,
+          args: listing,
+          confirm: (pageId) => this.confirmInboxPage(request, pageId),
+          map: boundedMap,
+          concurrency: sharedCheckBounds.concurrency,
+        });
+      const waitMs = inboxWaitMs(wait);
+      const inbox = await (waitMs
+        ? this.arrivals.until(read, ({ threads, partial }) => threads.length > 0 || partial, waitMs)
+        : read());
       // Only rows that passed Page admission may disclose their authors.
       const principals = new Set<string>();
       const actors: Array<{ principal: string; actorId: AgentId }> = [];
@@ -1589,7 +1758,7 @@ export class Catalog {
           },
         });
       },
-      arm: (at) => this.ctx.storage.setAlarm(at),
+      arm: (at) => this.alarmClock.want("search", at),
       onError: (error) => logFailure(error, "search-backfill"),
     }));
   }
@@ -1619,11 +1788,86 @@ export class Catalog {
     );
   }
 
-  /** The Durable Object alarm. Only the search backfill arms it
-   * (search-backfill.ts); with the search gate off it does nothing. */
+  /** This object's one alarm, shared by the search backfill and MCP Events
+   * (catalog-alarm.ts). */
+  get alarmClock() {
+    return (this.alarms ??= new CatalogAlarm(this.ctx.storage as unknown as AlarmStorage));
+  }
+
+  /** The Durable Object alarm. A job whose gate is off does nothing. */
   async alarm() {
-    if (!searchIndexEnabled(this.env)) return;
-    await this.searchBackfill.alarm();
+    if (!searchIndexEnabled(this.env) && !this.events()) return;
+    // A cold wake has no request that loaded the deployment's secrets. Without
+    // them the grant check fails and events wait; the backfill needs none.
+    try {
+      this.env = await withPagesSecrets(this.env);
+    } catch (error) {
+      logFailure(error, "catalog-alarm");
+    }
+    await this.alarmClock.ring(
+      async (job) => {
+        if (job === "events") await this.events()?.deliver();
+        else if (searchIndexEnabled(this.env)) await this.searchBackfill.alarm();
+      },
+      (error, job) => logFailure(error, `catalog-alarm-${job}`),
+    );
+  }
+
+  /** MCP Events for this account (mcp-events.ts), or null while it is off or
+   * this object has no SQLite storage. It creates no table until the account
+   * polls or subscribes. */
+  events(): EventsHost | null {
+    if (!mcpEventsEnabled(this.env) || !this.ctx.storage.sql) return null;
+    return (this.eventsHost ??= new EventsHost({
+      storage: this.ctx.storage,
+      env: this.env,
+      origin: () => pagesPublicOrigin(this.env as { NOTEBOOK_CLOUD_PUBLIC_ORIGIN: string }),
+      arm: (at) => this.alarmClock.want("events", at),
+      grantActive: (grantId) => oauthGrantActive(this.env, grantId),
+      send: sendWebhook,
+      onError: (error) => logFailure(error, "mcp-events"),
+    }));
+  }
+
+  /** `events/poll`, `events/subscribe` and `events/unsubscribe`, as mcp.ts
+   * sends them: `{ dialect, params }`. */
+  async eventsCall(
+    request: Request,
+    identity: AuthenticatedPagesIdentity,
+    operation: string,
+    args: CatalogObject,
+  ) {
+    const events = this.events();
+    if (!events) throw new HttpError(404, "Not found");
+    const caller = {
+      principal: identity.principal,
+      grantId: identity.grantId ?? null,
+      beta: args.dialect === "beta",
+      owns: async (pageId: string, name: EventName) => {
+        const entry = await this.storage.get<CatalogEntry>(`page/${pageId}`);
+        if (!entry || entry.pending || entry.reservation) return false;
+        // A Project's content document takes comments but is not a Page.
+        return name === COMMENT_CREATED || typeof entry.project_content !== "string";
+      },
+      confirm: (pageId: string) => this.confirmInboxPage(request, pageId),
+    };
+    try {
+      if (operation === "poll_events") return json(await events.poll(caller, args.params));
+      if (operation === "subscribe_events")
+        return json(await events.subscribe(caller, args.params));
+      return json(await events.unsubscribe(caller, args.params));
+    } catch (error) {
+      if (error instanceof EventsRefusal) return refusalResponse(error);
+      throw error;
+    }
+  }
+
+  /** Queue `work` for when the running request has answered. It holds the
+   * object open, so a context that can't be held, as unit tests build, runs
+   * nothing. */
+  afterAnswer(work: () => Promise<void>) {
+    if (typeof this.ctx.waitUntil !== "function") return;
+    this.queue(work).catch((error) => logFailure(error, "catalog-queue"));
   }
 
   async listPages(

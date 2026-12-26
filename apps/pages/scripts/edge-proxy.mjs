@@ -1,5 +1,5 @@
-// A loopback proxy in front of a local celld that compresses like the
-// Cloudflare edge (brotli for text and WASM), since celld dev serves static
+// A loopback proxy in front of a local host that compresses like the
+// Cloudflare edge (brotli for text and WASM), since workerd serves static
 // assets uncompressed and a throttled benchmark would otherwise measure bytes
 // no user downloads. Rewrites Origin, Referer and redirects so the Worker's
 // origin checks pass, and passes WebSocket upgrades through.
@@ -38,7 +38,7 @@ const TYPES = {
 // The viewer's hashed files (scripts/viewer-chunks.mjs) and the paths the
 // shell answers with index.html.
 const HASHED_FILE = /^\/(?:chunks\/[A-Z2-7]{8}\.js|[a-z]+-[A-Z2-7]{8}\.(?:js|css|wasm))$/;
-const SHELL_PATH = /^\/(?:$|pages\/?$|projects\/?$|inbox\/?$|p\/|project\/)/;
+const SHELL_PATH = /^\/(?:$|pages\/?$|projects\/?$|trash\/?$|inbox\/?$|p\/|project\/)/;
 
 function selfSignedCertificate() {
   const directory = mkdtempSync(path.join(tmpdir(), "pages-edge-proxy-"));

@@ -19,6 +19,7 @@ import {
   take,
   timer,
 } from "rxjs";
+import { isExecutableView } from "../shared/output-view.ts";
 import { viewDependencies } from "../shared/view-dependencies.ts";
 import { MAX_SNAPSHOT_BYTES, viewFingerprint, type ViewSnapshot } from "../shared/view-snapshot.ts";
 import type { WordgardReplica } from "./WordgardEditor.tsx";
@@ -27,6 +28,7 @@ import type { ReadyViewProjection, ViewProjection } from "./view-store.ts";
 import { themeStore } from "./theme.ts";
 import { uploadPageImage } from "./image-upload.ts";
 import { frameSnapshotRasterizer } from "./frame-runtime.ts";
+import { clearSavedFigure, figureBlocked, showSavedFigure } from "./saved-figure.ts";
 import { mount } from "./view-output.ts";
 
 function element(root: HTMLElement, selector: string) {
@@ -159,8 +161,16 @@ function capture(
           );
           if (!response.ok) return;
           const saved = (await response.json()) as ViewSnapshot;
-          if (allowed() && saved.fingerprint === fingerprint)
-            pictures[id] = { ...pictures[id], [theme]: saved };
+          if (allowed() && saved.fingerprint === fingerprint) {
+            const executable = isExecutableView(projection.view.media_type);
+            pictures[id] = {
+              ...pictures[id],
+              [theme]: saved,
+              executable: executable ? true : undefined,
+            };
+            if (executable) dom.dataset.previewAsset = saved.asset_id;
+            showSavedFigure(session, dom, id, projection.view.revision, executable);
+          }
         } finally {
           timeout.unsubscribe();
         }
@@ -222,13 +232,26 @@ export function watchFigure(
 ) {
   const live = element(dom, '[data-output-state="ready"],[data-chart-status="rendered"]');
   const done = live.subscribe(() => {
-    dom.querySelector(".preview-view")?.remove();
     delete dom.dataset.opening;
   });
   // A local replica can draw before discovery. Wait for a writer's
   // connection and cancel work on disconnect, theme or document change.
-  const writer = (session.sync$?.state$ ?? of(null)).pipe(
-    map((sync) => (sync?.link === "connected" && session.canWrite ? session.connection : null)),
+  // A pause can retire previews independently of both the view lookup
+  // and sync status. The link can still report connected after a refusal.
+  const access = combineLatest([
+    session.sync$?.state$ ?? of(null),
+    session.phase$?.state$ ?? of(null),
+  ]).pipe(
+    map(([sync]) =>
+      figureBlocked(session)
+        ? ("blocked" as const)
+        : sync?.link === "connected"
+          ? session.connection
+          : undefined,
+    ),
+  );
+  const writer = access.pipe(
+    map((connection) => (connection !== "blocked" && session.canWrite ? connection : null)),
     distinctUntilChanged(),
   );
   const theme = new Observable<"light" | "dark">((subscriber) => {
@@ -236,13 +259,41 @@ export function watchFigure(
     read();
     return themeStore.subscribe(read);
   }).pipe(distinctUntilChanged());
+  // Readers can receive an updated picture too. Only the writer stream
+  // above can authorize a capture.
+  const display = combineLatest([
+    view$.pipe(startWith(null)),
+    access.pipe(distinctUntilChanged()),
+    theme,
+  ]).subscribe(([projection, connection]) => {
+    if (connection === "blocked" || projection?.status === "unavailable") {
+      clearSavedFigure(dom);
+      return;
+    }
+    if (projection?.status === "ready")
+      showSavedFigure(
+        session,
+        dom,
+        projection.view.view_id,
+        projection.view.revision,
+        isExecutableView(projection.view.media_type),
+      );
+  });
   const inputs = view$.pipe(switchMap((projection) => inputVersions(projection, sources)));
   const subscription = combineLatest([inputs, writer, theme])
     .pipe(
       switchMap(([version, connection, mode]) => {
         const plan = capturePlan(version, session, mode);
-        if (!version || plan === "reuse") return EMPTY;
-        dom.querySelector(".preview-view")?.remove();
+        // The cover picker must never offer an old browser hint. Expose only
+        // a host snapshot matching the projection, sources and current theme.
+        delete dom.dataset.previewAsset;
+        if (!version) return EMPTY;
+        if (plan === "reuse") {
+          const view = version.projection.view;
+          const saved = connection?.view_snapshots?.[view.view_id]?.[mode];
+          if (saved && isExecutableView(view.media_type)) dom.dataset.previewAsset = saved.asset_id;
+          return EMPTY;
+        }
         if (!connection || plan !== "capture") return EMPTY;
         return settledFigure(live).pipe(
           switchMap(() => capture(session, dom, version.projection, sources, version.fingerprint)),
@@ -253,6 +304,8 @@ export function watchFigure(
   signal.addEventListener(
     "abort",
     () => {
+      delete dom.dataset.previewAsset;
+      display.unsubscribe();
       done.unsubscribe();
       subscription.unsubscribe();
     },

@@ -4,7 +4,8 @@
  *
  * - `queued`: the Catalog's serial queue (serial-queue.ts). Every request
  *   that can write this Catalog's storage, or store an operation intent,
- *   runs here, one at a time.
+ *   runs here, one at a time. `list_spaces` leaves it once it knows that
+ *   this Catalog's Project rows in D1 need no repair (`AfterQueue`).
  * - `location`: `/internal/location`, a host-only read (catalog-location.ts).
  *   A Catalog listing a shared parent asks the owner's Catalog from inside
  *   its own queue; two Catalogs doing that to each other must not wait on
@@ -16,8 +17,10 @@
  *   this lane never waits for the serial queue or awaits another host.
  * - `discovery`: `/internal/project-discovery` (writes only its own hints and
  *   never awaits another host; project-opened.ts) and
- *   `/internal/space/access-changed` (read-only scan via `scans.read` that
- *   fans out best-effort Project access change notices to child Pages).
+ *   `/internal/space/access-changed` and `/internal/page/access-changed`
+ *   (read-only scans via `scans.read` that fan out best-effort access change
+ *   notices to a Project's Pages or a Page's sub-pages). A revocation must
+ *   not wait behind this Catalog's queued work.
  * - `cards`: the access step of `page_cards` (page-cards.ts), marked by the
  *   gateway with CATALOG_LANE_HEADER `cards`. It reads `page/<id>` and
  *   `shared/<id>` and asks Page hosts; it writes nothing here. The Catalog
@@ -49,8 +52,18 @@
  *   waiting for it. A listing awaits Page hosts (the shared-Page check),
  *   and a Page host may push into this lane while it waits, so nothing here
  *   may wait for the serial queue or for another request in this lane. A
- *   mark awaits nothing. The Catalog checks that a `/internal/catalog` request in this
- *   lane names one of INBOX_OPERATIONS and refuses anything else.
+ *   mark awaits nothing. A listing with `wait_seconds` also awaits the next
+ *   push, for a bounded time, and no push waits for a listing
+ *   (inbox-wait.ts). MCP Events (mcp-events.ts) runs here too: its
+ *   source is this inbox, it writes only its own tables, it reads `page/`
+ *   keys without writing them, and a subscribe awaits the callback it checks.
+ *   The Catalog checks that a `/internal/catalog` request in this lane names
+ *   one of INBOX_OPERATIONS or EVENT_OPERATIONS and refuses anything else.
+ *
+ * An account's own first request also records that its Catalog exists
+ * (`Catalog.place`). That writes Catalog keys, so from the `cards`, `search`
+ * and `inbox` lanes it goes through the queue, and the request waits for it
+ * only briefly.
  *
  * The gateway builds every Catalog forward with `forwarded()`, which copies
  * only an allowlist of the caller's headers, so a client can't send
@@ -64,8 +77,26 @@ export const CARDS_LANE = "cards";
 export const SEARCH_LANE = "search";
 export const INBOX_LANE = "inbox";
 
+/** The host-only route that creates an account's Catalog
+ * (catalog-recipients.ts). It writes `shared/` entries, so it is `queued`. */
+export const OPEN_CATALOG_PATH = "/internal/open";
+
 /** The `/internal/catalog` operations of the `inbox` lane. */
 export const INBOX_OPERATIONS = Object.freeze(["list_comment_inbox", "mark_comment_inbox_read"]);
+/** MCP Events' operations (mcp-events.ts), also in the `inbox` lane. Only
+ * /mcp's `events/*` methods reach them. */
+export const EVENT_OPERATIONS = Object.freeze([
+  "poll_events",
+  "subscribe_events",
+  "unsubscribe_events",
+]);
+
+/** Host-only routes of the `discovery` lane. */
+const DISCOVERY_PATHS = new Set([
+  "/internal/project-discovery",
+  "/internal/space/access-changed",
+  "/internal/page/access-changed",
+]);
 
 /** Host-only routes of the `search` lane. */
 const SEARCH_PATHS = new Set(["/internal/search-push", "/internal/search-remove"]);
@@ -93,8 +124,7 @@ export function catalogLane(request: Request): CatalogLane {
   const { pathname } = new URL(request.url);
   if (pathname === "/internal/location") return "location";
   if (pathname === "/internal/member-listing") return "delegation";
-  if (pathname === "/internal/project-discovery" || pathname === "/internal/space/access-changed")
-    return "discovery";
+  if (DISCOVERY_PATHS.has(pathname)) return "discovery";
   if (SEARCH_PATHS.has(pathname)) return "search";
   if (INBOX_PATHS.has(pathname) || pathname === INBOX_SUBJECT_PROFILES_PATH) return "inbox";
   if (pathname === "/internal/catalog") {

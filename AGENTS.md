@@ -37,7 +37,6 @@ in both products. Name the product and its state owner when describing a change.
   organize Pages. Its source is in `apps/pages` (in the root pnpm workspace); start with
   the [Pages guide](apps/pages/README.md) and
   [scoped instructions](apps/pages/AGENTS.md).
-  Pages work starts at [DIRECTION.md](apps/pages/DIRECTION.md).
 - **Sift** is the data explorer and table UI used by notebooks and Pages, also
   available as a standalone library. Start with [its guide](packages/sift/README.md).
 - **Runtime and client libraries** support notebook execution and programmatic
@@ -107,7 +106,7 @@ source changes. If `nteract-dev` is unavailable, use `cargo xtask`; do not
 substitute an installed notebook server. Full server details are in the scoped
 MCP rules.
 
-Pages is in the root pnpm workspace and runs on a local celld server. Follow its
+Pages is in the root pnpm workspace and runs on a local workerd server. Follow its
 scoped guide for setup and validation; `cargo xtask dev` starts the notebook app.
 
 For desktop source work, use `cargo xtask dev` for the worktree-local daemon

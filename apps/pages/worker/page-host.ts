@@ -63,6 +63,7 @@ import {
   errorResponse,
   logFailure,
   json,
+  requireWrite,
   withDomainAccess,
 } from "./auth.ts";
 import { SOCKET_JOINED_PREFIX } from "./hibernation.ts";
@@ -72,9 +73,21 @@ import {
   COMMENTS_MODULE,
   PAGE_MODULE,
   SOURCES_MODULE,
+  STATE_MODULE,
   VIEW_MODULE,
   keyedDoc,
 } from "./document-modules.ts";
+import { StateRateLimiter } from "./state-rate-limiter.ts";
+import {
+  applyPreparedStateMutation,
+  channelTypeRules,
+  prepareStateMutation,
+  readViewLiveState,
+  viewStateMetaFromRecord,
+  type StatePatchRequest,
+  type ViewStateDoc,
+} from "../model/view-state-doc.ts";
+import { readView } from "../model/view-record.ts";
 import { HOST_SENDER_ID, PlainSync, clearPrefixes } from "./plain-sync.ts";
 import { PageReferenceStore } from "./page-reference-store.ts";
 import { logSyncRefused, logSyncRounds } from "./plain-sync-log.ts";
@@ -122,16 +135,23 @@ import {
   retirePageIndex,
   withTimeout,
 } from "./catalog-index.ts";
+import { isPlaced, placedAccounts } from "./catalog-recipients.ts";
 import { validPageId } from "./registration.ts";
 import { deleteUploadedAssets } from "./image-assets.ts";
 import {
+  claimableParentIds,
   hasClaimableProjectInvitation,
   LISTING_HEADER,
+  listingAncestors,
   listingProject,
   listingSnapshot,
+  PARENT_ACCESS_EMPTY,
+  parentAccessStep,
   PROJECT_ACCESS_EMPTY,
+  PROJECT_ACCESS_LEASE_MS,
   projectAccessStep,
-  resolveProjectAccess,
+  resolveInheritedAccess,
+  type ParentAccessState,
 } from "./project-access.ts";
 import { type AfterQueue, serialQueueBounds } from "./serial-queue.ts";
 import { holdUntilSettled } from "./request-hold.ts";
@@ -148,6 +168,7 @@ import {
   recordFallback,
   startupOf,
   storedTitleProjection,
+  type StoredTitleProjection,
 } from "./page-startup.ts";
 import { titleProjection } from "./title-projection.ts";
 import { noop } from "./gateway.ts";
@@ -192,6 +213,7 @@ import {
   finishPageRequest,
   loadedPageValue,
 } from "./page-host-types.ts";
+import { attachTiming, createTiming, serverTimingEnabled, timingFor } from "./server-timing.ts";
 import * as pageHibernation from "./page-hibernation.ts";
 import * as pageRender from "./page-render.ts";
 import * as pageRouter from "./page-router.ts";
@@ -221,6 +243,9 @@ export class Page {
   declare serverSenderId?: typeof HOST_SENDER_ID;
   declare commentsUuid?: string;
   declare sourcesUuid?: string;
+  declare stateUuid?: string;
+  declare stateHandle?: HostHandle;
+  declare stateRate?: StateRateLimiter;
   declare projectAccessResolutions?: WeakMap<object, ProjectAccessResolution>;
   declare projectLease?: ProjectLease;
   declare contentActivity?: ContentActivity;
@@ -274,6 +299,7 @@ export class Page {
   declare bootError?: unknown;
   declare booting: Promise<void> | undefined;
   declare projectAccessState: ReturnType<typeof projectAccessStep>;
+  declare parentAccessState: ParentAccessState;
   declare extendingLeases: boolean | undefined;
   declare alarmFailures: number | undefined;
   declare handle?: HostHandle;
@@ -577,7 +603,9 @@ export class Page {
       identity.principal === metadata?.owner
         ? null
         : await this.projectAccessFor(identity, metadata);
-    const effective = { ...metadata, projectAccess };
+    const parentAccess =
+      identity.principal === metadata?.owner ? [] : this.parentAccessForCaller(identity);
+    const effective = { ...metadata, projectAccess, parentAccess };
     const hidden = this.hiddenRefusal(identity, false, metadata);
     if (hidden) throw hidden;
     const deleted = this.deletedRefusal(identity, false, metadata);
@@ -585,6 +613,7 @@ export class Page {
     if (pageState(metadata) === "trashed") return null;
     if (await claimInvitation(metadata, identity, this.env)) return null;
     if (await hasClaimableProjectInvitation(projectAccess, identity, this.env)) return null;
+    if ((await claimableParentIds(parentAccess, identity, this.env)).length > 0) return null;
     new DocumentPolicy({
       metadata: () => effective,
       projectUnavailable: (who) => this.projectUnavailable(who),
@@ -600,6 +629,7 @@ export class Page {
         observed: { at: stored.observed_at, keep: stored.keep !== false },
         contentUpdatedAt: acceptedTime(activity?.content_updated_at),
         formats: formatsReported(this.env),
+        rolePartial: this.inheritedPartial(identity),
       }),
     );
     if (offered && fence) response.headers.set(LISTING_FENCE, fence);
@@ -609,6 +639,46 @@ export class Page {
   /** linkPreview's answer, or the one refusal for every reason it has. */
   linkPreviewResponse(request: Request) {
     return pageRender.linkPreviewResponse(this, request);
+  }
+
+  /** Zero-boot policy snapshot for descendant Pages and move scope checks.
+   * Reads only host metadata (and live/projected title), never booting Automerge. */
+  async pagePolicyResponse(request: Request): Promise<Response> {
+    const body = (await request.json().catch(() => null)) as {
+      owner?: unknown;
+      page_id?: unknown;
+    } | null;
+    const owner = typeof body?.owner === "string" ? body.owner : "";
+    if (!owner) return json({ error: "Owner required" }, 400);
+    const loaded = this.startup.name === "ready";
+    const storage = this.ctx.storage;
+    const [metadata, creation, projection, projectionPending] = await Promise.all([
+      loaded
+        ? (this.policyMetadata ?? this.metadata)
+        : storage.get<PageHostRecord>("host/document"),
+      storage.get<PageCreationIntent>("host/creation"),
+      loaded && this.handle ? null : storage.get<StoredTitleProjection>(TITLE_PROJECTION_KEY),
+      loaded && this.handle ? null : storage.get<boolean>(PROJECTION_PENDING),
+    ]);
+    if (
+      !metadata ||
+      creation ||
+      metadata.owner !== owner ||
+      pageState(metadata) !== "active" ||
+      (typeof body?.page_id === "string" && body.page_id !== metadata.pageId)
+    )
+      return json({ error: "Page not found" }, 404);
+    const projected = projectionPending === true ? null : storedTitleProjection(projection);
+    const title =
+      loaded && this.handle
+        ? this.handle.doc().title
+        : (projected?.title ?? this.titleProjection?.record?.title);
+    return json({
+      page_id: metadata.pageId,
+      owner: metadata.owner,
+      ...(typeof title === "string" && { title }),
+      acl: metadata.acl ?? { revision: 0, members: {}, invites: {} },
+    });
   }
 
   /** The caller of a link preview's check: its own session or API key,
@@ -688,19 +758,29 @@ export class Page {
         !this.pendingAccess &&
         !this.pendingLifecycle &&
         !this.hasOpenSyncSockets()
-          ? listingSnapshot(listing, metadata, identity.principal, this.projectAccessState?.fence)
+          ? listingSnapshot(
+              listing,
+              metadata,
+              identity.principal,
+              this.projectAccessState?.fence,
+              this.parentAccessState?.fence,
+            )
           : undefined;
       if (snapshot !== undefined) {
-        // The listing knows only this caller's Project grant. Never install
-        // it as the Page's lease or let it affect another request or socket.
+        // The listing knows only this caller's inherited grants. Never install
+        // them as the Page's lease or let them affect another request or socket.
         (this.projectAccessResolutions ??= new WeakMap()).set(identity, {
           owner: metadata.owner,
           pageId: metadata.pageId,
           listing: true,
-          snapshot,
+          snapshot: snapshot.project,
+          parents: snapshot.parents,
           unavailable: false,
         });
-      } else await this.refreshProjectAccessFor(identity, metadata);
+      } else
+        await timingFor(request).measure("access", () =>
+          this.refreshProjectAccessFor(identity, metadata),
+        );
     }
     if (
       this.supportsHibernation() &&
@@ -717,10 +797,24 @@ export class Page {
    * In particular a failed refresh must never export a previous lease. */
   parentListing(request: Request, identity: PageIdentity) {
     if (request.headers.get(LISTING_HEADER) !== "parent") return;
+    const metadata = this.policyMetadata ?? this.metadata;
+    if (!metadata?.owner || !metadata.pageId) return;
     const resolved = this.projectAccessResolutions?.get(identity);
-    if (resolved?.snapshot && resolved.snapshot === this.projectAccessForCaller(identity))
-      return listingProject(resolved.snapshot, identity.principal);
-    return undefined;
+    if (!resolved || resolved.unavailable || resolved.parentsUnavailable) return;
+    if (resolved.snapshot !== this.projectAccessForCaller(identity)) return;
+    const parents = listingAncestors(metadata, resolved.parents, identity.principal);
+    if (!parents) return;
+    const scan = resolved.snapshot?.scan ?? resolved.parents[0]?.scan ?? resolved.scan;
+    const validUntil =
+      resolved.snapshot?.valid_until ??
+      resolved.parents[0]?.valid_until ??
+      Date.now() + PROJECT_ACCESS_LEASE_MS;
+    return listingProject(resolved.snapshot, identity.principal, {
+      scan,
+      owner: metadata.owner,
+      parents,
+      validUntil,
+    });
   }
 
   ensureProjectLease() {
@@ -751,7 +845,10 @@ export class Page {
     return pageHibernation.persistSocketAttachment(this, entry);
   }
 
-  recordSocketJoined(conn: PlainConnection, doc: import("../sync/host.ts").HostDocument) {
+  recordSocketJoined(
+    conn: PlainConnection,
+    doc: Pick<import("../sync/host.ts").HostDocument, "id">,
+  ) {
     return pageHibernation.recordSocketJoined(this, conn, doc);
   }
 
@@ -795,16 +892,25 @@ export class Page {
     return pageHibernation.alarmPass(this);
   }
 
-  resolveProjectAccessFor(identity: object, metadata: Parameters<typeof resolveProjectAccess>[1]) {
+  resolveProjectAccessFor(
+    identity: object,
+    metadata: Parameters<typeof resolveInheritedAccess>[1],
+  ) {
     return pageHibernation.resolveProjectAccessFor(this, identity, metadata);
   }
 
   async refreshProjectAccessFor(
     identity: object,
-    metadata: Parameters<typeof resolveProjectAccess>[1],
+    metadata: Parameters<typeof resolveInheritedAccess>[1],
   ) {
     const observed = this.projectAccessState ?? PROJECT_ACCESS_EMPTY;
-    const { snapshot, unavailable } = await this.resolveProjectAccessFor(identity, metadata);
+    const observedParents = this.parentAccessState ?? PARENT_ACCESS_EMPTY;
+    const {
+      snapshot,
+      parents = [],
+      unavailable,
+      parentsUnavailable,
+    } = await this.resolveProjectAccessFor(identity, metadata);
     // An unfinished read is this caller's alone. Only a settled answer
     // replaces the snapshot every caller is decided against.
     if (
@@ -818,6 +924,12 @@ export class Page {
         owner: metadata.owner,
         snapshot,
       });
+      if (!parentsUnavailable)
+        this.parentAccessState = parentAccessStep(this.parentAccessState ?? PARENT_ACCESS_EMPTY, {
+          observed: observedParents,
+          owner: metadata.owner,
+          parents,
+        });
       this.applyProjectAccessUpdate();
     }
   }
@@ -828,6 +940,18 @@ export class Page {
 
   get projectAccess() {
     return this.projectAccessState?.snapshot ?? null;
+  }
+
+  get parentAccess() {
+    return this.parentAccessState?.name === "available" ? this.parentAccessState.parents : [];
+  }
+
+  /** Whether `deadline` is when this host's Project or ancestor lease ends.
+   * The two are installed separately, so they can end at different times. */
+  isInheritedLeaseEnd(deadline: number) {
+    return (
+      this.projectAccess?.valid_until === deadline || this.parentAccess[0]?.valid_until === deadline
+    );
   }
 
   enforcedMetadata(identity?: Partial<CompactIdentity> | null) {
@@ -842,7 +966,15 @@ export class Page {
     return pageHibernation.projectAccessResolutionUnavailable(this, identity);
   }
 
-  projectAccessFor(identity: object, metadata: Parameters<typeof resolveProjectAccess>[1]) {
+  parentAccessForCaller(identity?: object | null) {
+    return pageHibernation.parentAccessForCaller(this, identity);
+  }
+
+  inheritedPartial(identity?: object | null) {
+    return pageHibernation.inheritedPartial(this, identity);
+  }
+
+  projectAccessFor(identity: object, metadata: Parameters<typeof resolveInheritedAccess>[1]) {
     return pageHibernation.projectAccessFor(this, identity, metadata);
   }
 
@@ -889,6 +1021,7 @@ export class Page {
     }
     await this.loadComments();
     await this.sourcesEvent({ type: "boot", recorded: recordNamesSources(this.metadata) });
+    await this.loadStateIfStored();
     for (const [viewId, format] of await this.storedViews()) {
       // A view in a format this build doesn't write is never opened: not
       // served, replayed, rewritten or released. It still counts toward the
@@ -1038,6 +1171,7 @@ export class Page {
         if (!this.handle || pageState(this.metadata) !== "active") return null;
         return pageCard(pageDocument(this.handle.doc()), {
           contentUpdatedAt: this.contentActivity?.value ?? null,
+          viewTitle: (viewId) => this.viewDoc(viewId)?.title,
         });
       },
       // card.json, shared with card image uploads (card-images.ts).
@@ -1116,17 +1250,13 @@ export class Page {
         this.commentInboxTitle = catalogTitle(this.handle.doc().title);
         return {
           title: this.commentInboxTitle,
-          threads: inboxThreads(comments),
+          threads: inboxThreads(comments, this.handle.doc() as unknown as PageDoc),
           heads: A.getHeads(comments),
         };
       },
       metadata: () => this.metadata ?? null,
       heads: () => (this.commentsHandle ? A.getHeads(this.commentsHandle.doc()) : null),
-      send: (principal, path, body) =>
-        this.catalogSend(principal, path, body, {
-          timeoutMs: commentInboxBounds.timeoutMs,
-          label: "Comment inbox push",
-        }),
+      send: (principal, path, body) => this.inboxSend(principal, path, body),
       hold: (work) => holdUntilSettled(this.ctx, work),
       onError: (error) => logFailure(error, "comment-inbox-push"),
     });
@@ -1139,11 +1269,32 @@ export class Page {
   }
 
   /** The search push writer's `send` (search-push-writer.ts): catalogSend
-   * under searchPushBounds.timeoutMs. */
-  searchSend(principal: string, path: string, body: unknown) {
+   * under searchPushBounds.timeoutMs. An account with no Catalog yet has no
+   * index to bring up to date. Once it has one, its search backfill asks this
+   * host for the Page (search-backfill.ts). */
+  async searchSend(principal: string, path: string, body: unknown) {
+    if (!(await this.reaches(principal))) return { applied: true };
     return this.catalogSend(principal, path, body, {
       timeoutMs: searchPushBounds.timeoutMs,
       label: "Search push",
+    });
+  }
+
+  /** Whether this host may call `principal`'s Catalog. The owner's exists:
+   * it made this Page. */
+  async reaches(principal: string) {
+    return principal === this.metadata?.owner || (await isPlaced(this.env, principal));
+  }
+
+  /** The comment inbox writer's `send`. An account with no Catalog yet holds
+   * no thread to remove. A push to it is not applied, so the writer keeps the
+   * threads and tries again on a later request. */
+  async inboxSend(principal: string, path: string, body: unknown) {
+    if (!(await this.reaches(principal)))
+      return { applied: path === "/internal/comment-inbox-remove" };
+    return this.catalogSend(principal, path, body, {
+      timeoutMs: commentInboxBounds.timeoutMs,
+      label: "Comment inbox push",
     });
   }
 
@@ -1415,7 +1566,11 @@ export class Page {
    * once the document is stored, so this also creates it. Returns its
    * handle; the caller replays its journal. */
   async importDerived(
-    module: typeof COMMENTS_MODULE | typeof SOURCES_MODULE | typeof VIEW_MODULE,
+    module:
+      | typeof COMMENTS_MODULE
+      | typeof SOURCES_MODULE
+      | typeof STATE_MODULE
+      | typeof VIEW_MODULE,
     uuid: string,
   ) {
     const documentId = derivedDocumentId(uuid);
@@ -1519,6 +1674,158 @@ export class Page {
   /** The Page's sources document, or undefined while it doesn't exist. */
   sourcesView() {
     return this.sourcesState?.name === "ready" ? this.sourcesHandle?.doc() : undefined;
+  }
+
+  /** Derived Automerge document ID for this Page's shared view state. */
+  async stateDocumentId() {
+    this.stateUuid ??= await derivedDocUuid(
+      STATE_MODULE.derived.label,
+      loadedPageValue(this.metadata, "metadata").pageId,
+    );
+    return derivedDocumentId(this.stateUuid);
+  }
+
+  /** The Page's shared view state document, or undefined while it doesn't exist. */
+  stateDoc(): ViewStateDoc | undefined {
+    return this.stateHandle?.doc() as ViewStateDoc | undefined;
+  }
+
+  /** Load `pages.state` on boot if its marker key is stored, recovering any
+   * pending journaled `set_view_state` mutations. An unsupported format is
+   * skipped on boot so the Page itself still opens; `ensureStateDocument()`
+   * refuses to overwrite it. */
+  async loadStateIfStored() {
+    const marker = await this.ctx.storage.get<{ format?: number }>("host/state");
+    if (!marker || marker.format !== WRITTEN_FORMATS[STATE_MODULE.type]) return;
+    await this.stateDocumentId();
+    this.stateHandle = await this.importDerived(
+      STATE_MODULE,
+      loadedPageValue(this.stateUuid, "state ID"),
+    );
+    this.assertNotAbandoned();
+    if (this.pageEditable()) {
+      await recoverDocumentMutations(
+        this.ctx.storage,
+        this.stateHandle,
+        () => this.flush(),
+        STATE_MODULE.kind,
+      );
+      this.assertNotAbandoned();
+    }
+  }
+
+  /** Create and persist `pages.state` on demand (e.g. first persisted view or write).
+   * `stateHandle` is set only once the marker is durable: a boot loads the
+   * document from the marker alone, so state served without one would be lost.
+   * A failed attempt starts over on the next call. */
+  async ensureStateDocument() {
+    if (this.stateHandle) return this.stateHandle;
+    const existing = await this.ctx.storage.get<{ format?: number }>("host/state");
+    if (existing && existing.format !== WRITTEN_FORMATS[STATE_MODULE.type]) {
+      throw new HttpError(
+        409,
+        `Unsupported pages.state format ${existing.format}`,
+        "unsupported_state_format",
+      );
+    }
+    const docId = await this.stateDocumentId();
+    const handle = await this.importDerived(
+      STATE_MODULE,
+      loadedPageValue(this.stateUuid, "state ID"),
+    );
+    this.assertNotAbandoned();
+    await loadedPageValue(this.plain, "sync host").flush([docId]);
+    await this.ctx.storage.put("host/state", { format: WRITTEN_FORMATS[STATE_MODULE.type] });
+    await this.ctx.storage.sync();
+    this.stateHandle = handle;
+    return handle;
+  }
+
+  /** Forget the shared state document when the Page is purged or dropped. */
+  dropState() {
+    this.stateHandle = undefined;
+  }
+
+  /** The types this Page's views declare for channel `name`. A view whose
+   * record can't be read draws nothing, so it constrains nothing. */
+  channelTypeRules(name: string) {
+    return channelTypeRules(
+      this.servedViews().flatMap(([viewId]) => {
+        try {
+          const view = readView(this.viewDoc(viewId), viewId);
+          return view ? [viewStateMetaFromRecord(view)] : [];
+        } catch {
+          return [];
+        }
+      }),
+      name,
+    );
+  }
+
+  /**
+   * Browser state mutation path (`POST /api/pages/<id>/view-state`).
+   * Enforces edit authority, rate limits, persistence rules, per-key expected
+   * fences, and byte caps before mutating Automerge via `admitTrusted`.
+   */
+  async mutateViewState(identity: PageIdentity, request: StatePatchRequest) {
+    requireWrite(identity);
+    loadedPageValue(this.policy, "access policy").account(identity, true);
+    if (pageState(this.metadata) !== "active" || this.recoveryBlocked)
+      throw new HttpError(403, "Cannot update view state on this Page");
+    this.chargeStateRate(identity.principal, request.view_id ?? request.channel ?? "page");
+    const viewRecord =
+      request.view_id !== undefined
+        ? readView(this.viewDoc(request.view_id), request.view_id)
+        : undefined;
+    // A mount keeps writing until it is torn down, which can be after a newer
+    // revision of its view landed with new types or generations.
+    if (
+      request.view_revision !== undefined &&
+      viewRecord &&
+      request.view_revision !== viewRecord.revision
+    )
+      throw new HttpError(409, "View changed before this state update.", "state_stale_view");
+    const viewMeta = viewRecord ? viewStateMetaFromRecord(viewRecord) : undefined;
+    const channelRules = (name: string) => this.channelTypeRules(name);
+    let prepared;
+    try {
+      prepared = prepareStateMutation(this.stateDoc(), request, viewMeta, channelRules);
+    } catch (error) {
+      const e = error as { status?: number; code?: string; message?: string };
+      throw new HttpError(
+        e.status ?? 400,
+        e.message ?? "Invalid view state update",
+        e.code ?? "invalid_state",
+      );
+    }
+    if (prepared.changed) {
+      const handle = await this.ensureStateDocument();
+      await handle.update((doc) =>
+        A.change(doc, (draft) =>
+          applyPreparedStateMutation(draft as unknown as ViewStateDoc, prepared),
+        ),
+      );
+      await this.flush();
+    }
+    const live_state = viewMeta ? readViewLiveState(this.stateDoc(), viewMeta) : undefined;
+    return {
+      ok: true,
+      changed: prepared.changed,
+      state_seq: this.stateDoc()?.seq ?? 0,
+      ...(live_state ? { live_state } : {}),
+    };
+  }
+
+  /** Charge the per-view/principal/Page state rate limiter, throwing 429 if exceeded. */
+  chargeStateRate(principal: string, target: string) {
+    this.stateRate ??= new StateRateLimiter();
+    const tripped = this.stateRate.charge(principal, String(target));
+    if (tripped)
+      throw new HttpError(
+        429,
+        `Too many view state updates (${tripped} rate limit).`,
+        "state_rate_limited",
+      );
   }
 
   /** The views the host lists (VIEW_KEY_PREFIX), `[view_id, format]` by
@@ -2028,24 +2335,42 @@ export class Page {
     // A failed delivery can resume from any caller, including a member's
     // Catalog check before this host can open the document format.
     const contentUpdatedAt = this.catalogContentTime();
-    const projections = recipients.map((principal) =>
-      withTimeout(
+    const { owner, pageId } = loadedPageValue(this.metadata, "metadata");
+    // An account with no Catalog yet finds this Page in D1 instead, from the
+    // report below (catalog-recipients.ts).
+    const others = recipients.filter((principal) => principal !== owner);
+    const placed = placedAccounts(this.env, others);
+    const deliver = (principal: string) => {
+      const body = JSON.stringify({
+        page_id: pageId,
+        title,
+        observed_at: observedAt,
+        ...(keepTime && { keep_time: true }),
+        ...(contentUpdatedAt && { content_updated_at: contentUpdatedAt }),
+        shared: principal !== owner,
+      });
+      return withTimeout(
         this.env.CATALOGS.getByName(principal).fetch(
-          new Request("https://pages.internal/internal/projection", {
-            method: "POST",
-            body: JSON.stringify({
-              page_id: loadedPageValue(this.metadata, "metadata").pageId,
-              title,
-              observed_at: observedAt,
-              ...(keepTime && { keep_time: true }),
-              ...(contentUpdatedAt && { content_updated_at: contentUpdatedAt }),
-              shared: principal !== loadedPageValue(this.metadata, "metadata").owner,
-            }),
-          }),
+          new Request("https://pages.internal/internal/projection", { method: "POST", body }),
         ),
         serialQueueBounds.projectionMs,
         "Catalog projection timed out",
-      ),
+      );
+    };
+    // `reported`: whether D1 took the row. If not, a Catalog far from its
+    // owner beats a share they never see. If so, an account placed meanwhile
+    // may have read D1 before the row landed, so it is told after all.
+    const deliverHeld = async (reported: boolean) => {
+      const known = await placed;
+      const held = others.filter((principal) => !known.has(principal));
+      if (!held.length) return;
+      const due = reported ? await placedAccounts(this.env, held) : new Set(held);
+      await Promise.allSettled([...due].map(deliver));
+    };
+    const projections = recipients.map((principal) =>
+      principal === owner
+        ? deliver(principal)
+        : placed.then((known) => (known.has(principal) ? deliver(principal) : { ok: true })),
     );
     this.ctx.waitUntil(
       Promise.allSettled(projections).then((results) => {
@@ -2086,11 +2411,15 @@ export class Page {
             readerOnly: !fanout,
             contentUpdatedAt,
             keepTime,
-          }).catch((error) => {
-            logFailure(error, "catalog-index-report");
-            if (reader && readers.get(reader.principal) === contentUpdatedAt)
-              readers.delete(reader.principal);
-          }),
+          }).then(
+            () => deliverHeld(true),
+            async (error) => {
+              logFailure(error, "catalog-index-report");
+              if (reader && readers.get(reader.principal) === contentUpdatedAt)
+                readers.delete(reader.principal);
+              await deliverHeld(false);
+            },
+          ),
         );
       }
     }
@@ -2225,11 +2554,7 @@ export class Page {
     return removeDeletedInboxPage({
       storage: this.ctx.storage,
       metadata: loadedPageValue(this.metadata, "metadata"),
-      send: (principal, path, body) =>
-        this.catalogSend(principal, path, body, {
-          timeoutMs: commentInboxBounds.timeoutMs,
-          label: "Comment inbox push",
-        }),
+      send: (principal, path, body) => this.inboxSend(principal, path, body),
       onError: (error) => logFailure(error, "comment-inbox-remove"),
     });
   }
@@ -2281,6 +2606,24 @@ export class Page {
     this.searchPush?.pump();
     this.commentInbox?.request();
     this.commentInbox?.pump();
+    // Notify active descendant sub-pages best-effort so open sockets drop or
+    // refresh inherited access immediately; the 60 s lease bounds missed pushes.
+    this.notifyDescendantsAccessChanged(metadata);
+  }
+
+  notifyDescendantsAccessChanged(metadata: PageHostRecord) {
+    if (!this.env.CATALOGS || !metadata.owner || !metadata.pageId) return;
+    const push = this.env.CATALOGS.getByName(metadata.owner)
+      .fetch(
+        new Request("https://pages.internal/internal/page/access-changed", {
+          method: "POST",
+          body: JSON.stringify({ page_id: metadata.pageId }),
+        }),
+      )
+      .then((response) => response.body?.cancel())
+      .catch(() => {});
+    if (typeof this.ctx.waitUntil === "function") this.ctx.waitUntil(push);
+    else void push;
   }
 
   /** The refusal for opening this Page's documents, or undefined. A record
@@ -2321,6 +2664,7 @@ export class Page {
       ...(this.sourcesHandle
         ? [derivedDocumentId(loadedPageValue(this.sourcesUuid, "sources ID"))]
         : []),
+      ...(this.stateHandle ? [derivedDocumentId(loadedPageValue(this.stateUuid, "state ID"))] : []),
       ...this.servedViews().map(([, entry]) => derivedDocumentId(entry.uuid)),
     ];
   }
@@ -2461,6 +2805,14 @@ export class Page {
   }
 
   async fetch(request: Request) {
+    // A viewer opening the Page waits for these two answers. The router puts
+    // their phases on a reader's (withOpenTiming).
+    if (
+      request.method === "GET" &&
+      ["/api/connect", "/api/sync"].includes(new URL(request.url).pathname) &&
+      serverTimingEnabled(this.env)
+    )
+      timingFor(attachTiming(request, createTiming())).start("page");
     // Permission changes/claims and HTTP mutations share one admission order.
     // Sync frames run directly through SyncHost's own queue. Both paths hold
     // the request until it settles (request-hold.ts): a save waits for heads
@@ -2478,6 +2830,7 @@ export class Page {
       [
         "/api/sync",
         "/api/saved",
+        "/internal/page/policy",
         "/internal/project-access-changed",
         "/internal/search-sync",
       ].includes(new URL(request.url).pathname)
@@ -2500,7 +2853,11 @@ export class Page {
    * `prepared` is what an earlier pass of the same request settled outside
    * the queue (`run` says what). */
   enqueue(request: Request, prepared?: PreparedAccess): Promise<Response> {
-    const next = this.tail.then(() => this.run(request, prepared, secrets));
+    const endQueue = timingFor(request).start("queue");
+    const next = this.tail.then(() => {
+      endQueue();
+      return this.run(request, prepared, secrets);
+    });
     this.tail = next.catch(() => {});
     const answer = next.then(finishPageRequest);
     holdUntilSettled(this.ctx, answer);
@@ -2657,6 +3014,10 @@ export class Page {
 
   writeView(request: Request, identity: PageIdentity, body: PageToolCall) {
     return pageTools.writeView(this, request, identity, body);
+  }
+
+  writeViewState(request: Request, identity: PageIdentity, body: PageToolCall) {
+    return pageTools.writeViewState(this, request, identity, body);
   }
 
   /** Owner or a valid viewer/editor grant on the deleted metadata. A role

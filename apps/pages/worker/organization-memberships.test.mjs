@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { secretHash, SERVER_SESSION_COOKIE } from "@nteract/session";
 import { startLocalKiloHandoff } from "../scripts/fixtures/local-kilo-handoff.mjs";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
+import { forgetServerAppSession } from "./session-memo.ts";
 import worker from "./index.ts";
 import { browserAccountMenu } from "./browser-account.ts";
 import { authenticate } from "./auth.ts";
@@ -11,6 +12,7 @@ import { kiloOrganizations, MAX_ORGANIZATIONS } from "./kilo-exchange.ts";
 import { handleKiloSignIn } from "./kilo-handoff.ts";
 import {
   CACHE_MS,
+  earlyEvidence,
   membershipRecord,
   organizationLeases,
   organizationProof,
@@ -704,10 +706,11 @@ test("each request on a leased answer writes for itself until one write succeeds
     };
   });
   const token = kilo.mintToken(account, { audience });
-  const requests = Promise.allSettled([
-    authenticate(bearer(token), env),
-    authenticate(bearer(token), env),
-  ]);
+  // Either request can reach D1 first. Make the first request own the
+  // write that fails before starting the second request on the same lease.
+  const first = authenticate(bearer(token), env);
+  await until(() => pending.length === 1, 2000, "the first request's write");
+  const requests = Promise.allSettled([first, authenticate(bearer(token), env)]);
   // The first write stays pending until the second request has started its
   // own: a request that waited on the first one's write would never get here.
   await until(() => pending.length === 2, 2000, "the second request's own write");
@@ -882,9 +885,16 @@ test("the private browser menu shows organization names or the signed-in person'
   );
   assert.equal(foreign.status, 403);
   assert.ok(!(await foreign.text()).includes(another.verifiedEmail));
-  assert.deepEqual(personal.accountMenu, { email: another.verifiedEmail });
+  assert.deepEqual(personal.accountMenu, { email: another.verifiedEmail, organizations: [] });
   assert.deepEqual(Object.keys(personal.identity).sort(), ["displayName", "driver", "principal"]);
-  assert.equal((await status(await browserSignIn(env, kilo, person([])))).accountMenu, undefined);
+  assert.deepEqual((await status(await browserSignIn(env, kilo, person([])))).accountMenu, {
+    organizations: [],
+  });
+  const hidden = person([{ id: "org-hidden", name: "org-hidden" }]);
+  assert.equal(
+    (await status(await browserSignIn(env, kilo, hidden))).accountMenu?.organizations,
+    undefined,
+  );
   const links = [{ label: "Profile", href: "https://app.example/profile" }];
   env.PAGES_ACCOUNT_LINKS = links;
   const configured = await status(cookie);
@@ -892,6 +902,7 @@ test("the private browser menu shows organization names or the signed-in person'
   assert.equal(configured.identity.links, undefined);
   assert.deepEqual((await status(personalCookie)).accountMenu, {
     email: another.verifiedEmail,
+    organizations: [],
     links,
   });
   env.PAGES_ACCOUNT_LINKS = "{";
@@ -998,4 +1009,119 @@ test("a removal an older build records during a rollback holds after rolling for
     [sentinel.id],
   );
   assert.equal(await forward.directoryCredential(env, holder), "credential-2");
+});
+
+/** Forget what this isolate remembers of `cookie`'s session and of everyone's
+ * evidence, as when a request reaches an isolate that has served neither. */
+async function forget(env, cookie) {
+  await forgetServerAppSession(env, request("/", { cookie }));
+  resetMembershipCache();
+}
+
+/** Every D1 read from now on, in `sent`. Each waits on `gate(sql)` before it
+ * reaches the database. */
+function watchReads(t, env, gate = () => {}) {
+  const sent = [];
+  const prepare = env.DB.prepare.bind(env.DB);
+  const wrap = (sql, statement) => ({
+    bind: (...values) => wrap(sql, statement.bind(...values)),
+    ...Object.fromEntries(
+      ["first", "all", "run"].map((method) => [
+        method,
+        async () => {
+          sent.push(sql);
+          await gate(sql);
+          return statement[method]();
+        },
+      ]),
+    ),
+  });
+  const mocked = t.mock.method(env.DB, "prepare", (sql) => wrap(sql, prepare(sql)));
+  return { sent, stop: () => mocked.mock.restore() };
+}
+const readsSession = (sql) => sql.startsWith("SELECT * FROM oidc_server_sessions");
+const readsEvidence = (sql) => /FROM pages_organization_memberships WHERE principal/.test(sql);
+
+test("a browser request reads its session and its organizations in one round trip", async (t) => {
+  const { env, kilo } = await fixture(t);
+  const cookie = await browserSignIn(env, kilo, person([sentinel]));
+  await forget(env, cookie);
+
+  // Neither read is answered until both are out.
+  let watch;
+  watch = watchReads(t, env, () =>
+    until(() => watch.sent.length === 2, 2000, "the other read to start"),
+  );
+  const identity = await authenticate(request("/", { cookie }), env);
+  assert.deepEqual(
+    identity.organizations.map(({ id }) => id),
+    [sentinel.id],
+  );
+  assert.equal(watch.sent.filter(readsSession).length, 1);
+  assert.equal(watch.sent.filter(readsEvidence).length, 1);
+
+  // Both are remembered, the evidence as an ordinary read's would be.
+  await authenticate(request("/", { cookie }), env);
+  assert.equal(watch.sent.length, 2);
+});
+
+test("organizations read early count only once the session does", async (t) => {
+  const { env, kilo } = await fixture(t);
+  const cookie = await browserSignIn(env, kilo, person([sentinel]));
+  await forget(env, cookie);
+  env.DB.sqlite.prepare("UPDATE oidc_server_sessions SET idle_expires_at = 1").run();
+
+  let answered = false;
+  const { sent } = watchReads(t, env, async (sql) => {
+    if (!readsEvidence(sql)) return;
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    answered = true;
+  });
+  await assert.rejects(authenticate(request("/", { cookie }), env), {
+    status: 401,
+    code: "auth_required",
+  });
+  assert.equal(sent.filter(readsEvidence).length, 1);
+  assert.ok(answered, "the refusal waits for the read it started");
+});
+
+test("a failed early read falls back to the ordinary one", async (t) => {
+  const { env, kilo } = await fixture(t);
+  const cookie = await browserSignIn(env, kilo, person([sentinel]));
+  await forget(env, cookie);
+  let failed = false;
+  const { sent } = watchReads(t, env, (sql) => {
+    if (failed || !readsEvidence(sql)) return;
+    failed = true;
+    throw new Error("injected D1 outage");
+  });
+  const identity = await authenticate(request("/", { cookie }), env);
+  assert.equal(identity.organizations.length, 1);
+  assert.equal(sent.filter(readsEvidence).length, 2);
+});
+
+test("an early read is used only for the person it names, and never past a write", async (t) => {
+  const { env, kilo } = await fixture(t);
+  const account = person([sentinel]);
+  const cookie = await browserSignIn(env, kilo, account);
+  const [{ id }] = env.DB.rows("SELECT id FROM oidc_server_sessions");
+  const other = "user:kilo:someone-else";
+  const at = Date.now();
+  await recordOrganizationMemberships(env, other, [second], at);
+
+  await forget(env, cookie);
+  const early = earlyEvidence(env, [id]);
+  assert.equal((await early).row.principal, principalOf(account));
+  assert.deepEqual((await membershipRecord(env, other, at, early)).organizations, [second]);
+
+  // A report that lands after the early read is what the request sees.
+  const before = earlyEvidence(env, [id]);
+  await before;
+  await recordOrganizationMemberships(env, principalOf(account), [second], at + 60_000);
+  assert.deepEqual((await membershipRecord(env, principalOf(account), at, before)).organizations, [
+    second,
+  ]);
+
+  assert.equal(await earlyEvidence(env, ["no-such-session"]), null);
+  assert.equal(await earlyEvidence(env, []), null);
 });

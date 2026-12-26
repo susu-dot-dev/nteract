@@ -1,6 +1,6 @@
 // A Page stored in a format this build doesn't open, in the browser. The
 // fixture Worker (fixtures/local-unopened-worker.mjs) stamps two Pages' host
-// records with an unwritten format and the harness restarts celld, so their
+// records with an unwritten format and the harness restarts the host, so their
 // hosts start cold over those records. Then:
 // - a collaborator opening one sees the refusal and no action;
 // - its owner moves it to Trash from the stopped screen, opens it from Trash
@@ -16,7 +16,7 @@ import {
   api,
   createStepLogger,
   launchSmokeBrowser,
-  restartCelld,
+  restartHost,
   signIn as signInLocal,
   smokeEnv,
   tool,
@@ -51,8 +51,15 @@ async function unopen(pageId) {
 }
 const listed = async (page, pageId, args = {}) =>
   (await tool(page, "list_pages", args)).body.pages.some((entry) => entry.page_id === pageId);
+/** Trash by Home's link when `page` is on Home, else by its address. */
 async function openTrash(page) {
-  await page.getByRole("button", { name: "Trash", exact: true }).click();
+  if (new URL(page.url()).pathname === "/")
+    await page
+      .getByRole("navigation", { name: "Lists" })
+      .getByRole("link", { name: "Trash", exact: true })
+      .click();
+  else await page.goto(origin + "/trash");
+  await expect(page).toHaveURL(origin + "/trash");
   await expect(page.locator(".trash-view")).toBeVisible();
 }
 /** This browser's local catalog entries for a Page: whether each is
@@ -118,7 +125,8 @@ const libraryRows = (page, pageId) =>
 /** Load the library and wait for the server's row of `keptId`, so the rows
  * this browser adds beside the server's have had their turn. */
 async function library(page, keptId) {
-  await page.goto(`${origin}/`);
+  // The full list shows each Page once; Home (/) can show one twice.
+  await page.goto(`${origin}/pages`);
   await expect(libraryRows(page, keptId)).toHaveCount(1, { timeout: 30000 });
 }
 const MESSAGE = "This Page is stored in a format this version of Pages doesn't open.";
@@ -162,7 +170,7 @@ try {
 
   await unopen(pageId);
   await unopen(openId);
-  await restartCelld();
+  await restartHost();
   const connect = await api(owner, `/api/connect?page=${pageId}`);
   assert.equal(connect.status, 409);
   assert.equal(connect.body.code, "document_format_unsupported");

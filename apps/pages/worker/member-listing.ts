@@ -17,9 +17,10 @@ import { validPageId } from "./registration.ts";
  * A Page with `memberListing: 1`, no Page ACL, no open sync sockets, and
  * settled title/content activity may delegate its listing fields
  * (`page_id`, `title`, `title_observed_at`, `content_updated_at`) to its
- * owner's Catalog. The Page must withdraw before any mutation that can change
- * a delegated fact (content edit, ACL write, lifecycle change, tombstone, or
- * sync socket admission). A failed withdrawal refuses that mutation with 503
+ * owner's Catalog. The
+ * Page must withdraw before any mutation that can change a delegated fact
+ * (content edit, ACL write, lifecycle change, tombstone, or sync socket
+ * admission). A failed withdrawal refuses that mutation with 503
  * and keeps the obligation.
  *
  * The owner Catalog never caches authorization: every listing re-reads live
@@ -284,6 +285,9 @@ export type MemberRows = {
   fence: string;
   rows: Map<string, DelegatedListingRow>;
   offers: DelegatedListingRow[];
+  /** The caller's role on every row, when the listing knows it: the role
+   * the check of the rows' parent reported (catalog-listing.ts). */
+  role?: unknown;
 };
 
 // A successful Page check may delegate its exact answer. Carry only
@@ -298,7 +302,12 @@ export function collectOffer(listing: MemberRows, pageId: string, page: unknown)
   )
     return;
   const { page_id, title, title_observed_at, content_updated_at } = page;
-  listing.offers.push({ page_id, title, title_observed_at, content_updated_at });
+  listing.offers.push({
+    page_id,
+    title,
+    title_observed_at,
+    content_updated_at,
+  });
 }
 
 // The caller already has verified answers. A lost offer costs another

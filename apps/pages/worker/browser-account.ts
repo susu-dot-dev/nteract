@@ -303,7 +303,7 @@ export async function browserAccountMenu(
   const names = (identity.organizations ?? []).flatMap((org) => {
     const orgProfile = organizations.get(org.id);
     const name = orgProfile && !orgProfile.removed ? orgProfile.displayName?.trim() : "";
-    return name ? [name] : [];
+    return name && name !== org.id ? [name] : [];
   });
   const menu: NonNullable<BrowserAccountMenuResult["accountMenu"]> = {};
   const links = configuredLinks(env.PAGES_ACCOUNT_LINKS);
@@ -313,6 +313,10 @@ export async function browserAccountMenu(
   else {
     const session = await rememberedServerAppSession(env, request);
     if (session && session.principal === identity.principal) {
+      // An empty list means no current leases, including expired evidence.
+      // Omit the field for providers without a directory and for hidden names.
+      if (identityProvider(env).organizations && !identity.organizations?.length)
+        menu.organizations = [];
       const email = await readServerAccountEmail(env as unknown as AppSessionEnvironment, session);
       if (email) menu.email = email;
     }

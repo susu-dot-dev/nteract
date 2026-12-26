@@ -26,7 +26,7 @@ import { ListSkeleton } from "./ListSkeleton.tsx";
 // for a complete reading (comment-inbox-machine.ts).
 import { useContext, useEffect, useId, useMemo, useRef } from "react";
 import { SubjectProfilesContext } from "./ProfilePicture.tsx";
-import { ArrowLeft, Check, CheckCheck, FileText, MessageSquare } from "lucide-react";
+import { Check, CheckCheck, FileText, MessageSquare } from "lucide-react";
 import { inboxPath, normalizeInboxView } from "../shared/routes.ts";
 import { INBOX_SCREEN_VIEWS, inboxView } from "./comment-inbox-machine.ts";
 import {
@@ -39,7 +39,7 @@ import {
 import type { SubjectProfiles } from "./response-values.ts";
 import { attribution, bylineParts, relativeTime } from "./comment-thread-display.ts";
 import { Avatar, useNow } from "./CommentAvatar.tsx";
-import { follow, useConnected } from "./IndexViews.tsx";
+import { follow, ListHeader, useConnected } from "./IndexViews.tsx";
 import { useStore } from "./store.ts";
 import "./comments.css";
 
@@ -209,13 +209,12 @@ export function Inbox({
   return (
     <SubjectProfilesContext.Provider value={shownProfiles}>
       <main className="page-library index-view inbox-view">
-        {onNavigate && (
-          <a href="/" className="index-back-link" onClick={follow(() => onNavigate("pages"))}>
-            <ArrowLeft size={15} aria-hidden="true" /> Pages
-          </a>
-        )}
-        <div className="library-heading inbox-heading">
-          <h1>Inbox</h1>
+        <ListHeader
+          title="Inbox"
+          showHome={Boolean(onNavigate)}
+          onHome={onNavigate ? () => onNavigate("pages") : undefined}
+          headingClassName="inbox-heading"
+        >
           {!view.unavailable && canWrite && (
             <Button
               type="button"
@@ -229,7 +228,7 @@ export function Inbox({
               <CheckCheck size={16} aria-hidden="true" /> Mark all read
             </Button>
           )}
-        </div>
+        </ListHeader>
         {!view.unavailable && (
           <div className="comments-filters inbox-filters">
             <div className="comments-segmented" role="tablist" aria-label="Show threads">

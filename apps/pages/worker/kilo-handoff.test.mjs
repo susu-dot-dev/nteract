@@ -91,16 +91,15 @@ async function fixture(t, extra = {}) {
   });
   return { env, kilo, profiles, lines };
 }
-const request = (path, { method = "GET", cookie, headers = {} } = {}) =>
+const request = (path, { method = "GET", cookie, headers = {}, body } = {}) =>
   new Request(new URL(path, origin), {
     method,
     headers: { ...(cookie ? { cookie } : {}), ...headers },
+    ...(body !== undefined ? { body } : {}),
   });
-const setCookie = (response, name) =>
-  response.headers
-    .getSetCookie()
-    .find((value) => value.startsWith(`${name}=`))
-    ?.split(";", 1)[0];
+const setCookieHeader = (response, name) =>
+  response.headers.getSetCookie().find((value) => value.startsWith(`${name}=`));
+const setCookie = (response, name) => setCookieHeader(response, name)?.split(";", 1)[0];
 const rows = (env) => env.DB.sqlite.prepare("SELECT * FROM kilo_handoffs").all();
 const reasons = (lines) =>
   lines.map((line) => JSON.parse(line)).filter((event) => event.action === "sign_in.failed");
@@ -114,6 +113,11 @@ async function begin(env, { returnTo = "/pages", cookie } = {}) {
   );
   assert.equal(response.status, 302);
   assert.equal(response.headers.get("cache-control"), "no-store");
+  const cookieHeader = setCookieHeader(response, BINDING);
+  assert.match(
+    cookieHeader,
+    /^__Host-pages_kilo_handoff=[A-Za-z0-9_-]{43}; Path=\/; Max-Age=600; HttpOnly; Secure; SameSite=None$/,
+  );
   return { cookie: setCookie(response, BINDING), enter: response.headers.get("location") };
 }
 /** What Kilo's page does for a signed-in browser: the callback address. */
@@ -128,6 +132,48 @@ async function sessionOf(env, response) {
   if (!cookie) return null;
   return readServerAppSession(env, request("/", { cookie }), Math.floor(Date.now() / 1000));
 }
+
+test("a new isolate checks both sign-in schemas at once, and times the session answer", async (t) => {
+  const { env } = await fixture(t);
+  const started = await begin(env);
+  const done = await callback(env, await throughKilo(started.enter), started.cookie);
+  const cookie = setCookie(done, SERVER_SESSION_COOKIE);
+  const events = [];
+  // A new binding object is a new isolate to the schema checks.
+  const { sqlite } = env.DB;
+  env.DB = Object.assign(new SqliteD1(), {
+    sqlite,
+    prepare(sql) {
+      const name = sql.includes("sqlite_master")
+        ? "session schema"
+        : sql.includes("FROM kilo_membership_schema")
+          ? "organization schema"
+          : null;
+      const wrap = (statement) => ({
+        ...statement,
+        bind: (...values) => wrap(statement.bind(...values)),
+        first: async () => {
+          if (name) events.push(`${name} asked`);
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          if (name) events.push(`${name} answered`);
+          return statement.first();
+        },
+      });
+      return wrap(SqliteD1.prototype.prepare.call({ sqlite }, sql));
+    },
+  });
+  const session = (headers) =>
+    worker.fetch(request("/api/auth/session", headers), env, { waitUntil() {} });
+  const response = await session({ cookie });
+  assert.ok((await response.json()).identity);
+  assert.deepEqual(events.slice(0, 2).sort(), [
+    "organization schema asked",
+    "session schema asked",
+  ]);
+  assert.match(response.headers.get("server-timing"), /setup;dur=.*status;dur=/);
+  // An answer about nobody carries no timings.
+  assert.equal((await session({})).headers.get("server-timing"), null);
+});
 
 test("scoped callbacks keep invalid attempts from consuming the browser handoff", async (t) => {
   const serviceBearer = "local.scoped.fixture";
@@ -427,6 +473,154 @@ test("a Kilo profile write failure still signs the person in", async (t) => {
   assert.equal(await getUserProfile(env, "user:kilo:person%3Aone"), null);
 });
 
+/** Records each D1 read or write as it starts and ends, taking `ms` each. */
+function traced(env, ms) {
+  const events = [];
+  const prepare = env.DB.prepare.bind(env.DB);
+  const wrap = (sql, statement) => ({
+    ...statement,
+    bind: (...values) => wrap(sql, statement.bind(...values)),
+    ...Object.fromEntries(
+      ["first", "all", "run"].map((method) => [
+        method,
+        async () => {
+          events.push({ at: "start", sql });
+          await new Promise((resolve) => setTimeout(resolve, ms));
+          try {
+            return await statement[method]();
+          } finally {
+            events.push({ at: "end", sql });
+          }
+        },
+      ]),
+    ),
+  });
+  env.DB.prepare = (sql) => wrap(sql, prepare(sql));
+  return events;
+}
+const STORE_SCHEMAS = /FROM (kilo_membership_schema|pages_organization_schema)/;
+
+test("the stores' schema checks run while Kilo's answer is out", async (t) => {
+  const { env } = await fixture(t);
+  // One sign-in writes the schemas; a new binding then checks them again.
+  const first = await begin(env);
+  await callback(env, await throughKilo(first.enter), first.cookie);
+  const { sqlite } = env.DB;
+  env.DB = Object.assign(new SqliteD1(), { sqlite });
+  const started = await begin(env);
+  const address = await throughKilo(started.enter);
+  const trace = traced(env, 2);
+  const real = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (...args) => {
+    trace.push({ at: "asked" });
+    const answer = await real(...args);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    trace.push({ at: "answered" });
+    return answer;
+  });
+  const signedIn = await callback(env, address, started.cookie);
+  const events = [...trace];
+  assert.equal(signedIn.status, 303);
+  assert.ok(await sessionOf(env, signedIn));
+  const answered = events.findIndex(({ at }) => at === "answered");
+  const checks = events.flatMap(({ at, sql }, i) =>
+    at === "end" && STORE_SCHEMAS.test(sql) ? [i] : [],
+  );
+  assert.equal(checks.length, 2, "two membership schemas");
+  assert.ok(Math.max(...checks) < answered, "none is left for after the answer");
+  const after = events.slice(answered).filter(({ at }) => at === "start");
+  assert.equal(after.filter(({ sql }) => /pages_organization_memberships/.test(sql)).length, 1);
+  assert.match(after.at(-1).sql, /INSERT/, "the session is written last");
+  assert.equal(
+    events.filter(({ at }) => at === "start").length,
+    events.filter(({ at }) => at === "end").length,
+  );
+});
+
+test("signing in creates the person's Catalog, without making them wait for it", async (t) => {
+  const { env } = await fixture(t);
+  const opened = [];
+  let sessionWritten = false;
+  const prepare = env.DB.prepare.bind(env.DB);
+  env.DB.prepare = (sql) => {
+    if (sql.startsWith("INSERT INTO oidc_server_sessions")) sessionWritten = true;
+    return prepare(sql);
+  };
+  let release;
+  const slow = new Promise((resolve) => (release = resolve));
+  env.CATALOGS = {
+    getByName: (principal) => ({
+      async fetch(sent) {
+        opened.push([principal, new URL(sent.url).pathname, sessionWritten]);
+        await slow;
+        return Response.json({ ok: true });
+      },
+    }),
+  };
+  const held = [];
+  const ctx = { waitUntil: (work) => held.push(work) };
+  const visit = (address, cookie) => worker.fetch(request(address, { cookie }), env, ctx);
+
+  const { cookie, enter } = await begin(env);
+  assert.deepEqual(opened, [], "starting a sign-in names nobody");
+  const address = await throughKilo(enter);
+  const refused = await visit(address);
+  assert.equal(await sessionOf(env, refused), null);
+
+  const again = await begin(env, { cookie });
+  const signedIn = await visit(await throughKilo(again.enter), again.cookie);
+  const session = await sessionOf(env, signedIn);
+  assert.ok(session, "answered while the Catalog was still opening");
+  assert.ok(sessionWritten);
+  release();
+  await Promise.all(held);
+  assert.deepEqual(
+    opened,
+    [[session.principal, "/internal/open", false]],
+    "once, before the session is written",
+  );
+});
+
+test("a refused callback waits for the schema checks it started", async (t) => {
+  const { env, kilo } = await fixture(t);
+  const started = await begin(env);
+  const address = await throughKilo(started.enter);
+  kilo.respond((_req, res) => res.writeHead(410).end("gone"));
+  const events = traced(env, 40);
+  const refused = await callback(env, address, started.cookie);
+  assert.equal(refused.status, 400);
+  assert.equal(refused.headers.get("server-timing"), null, "a refusal carries no timings");
+  assert.ok(events.some(({ sql }) => STORE_SCHEMAS.test(sql)));
+  const count = (name) => events.filter(({ at }) => at === name).length;
+  assert.equal(count("start"), count("end"), "no check is still running");
+});
+
+test("a finished sign-in reports its phases, unless the deployment turns timings off", async (t) => {
+  for (const off of [false, true]) {
+    const { env } = await fixture(t, off ? { PAGES_SERVER_TIMING: "off" } : {});
+    const started = await begin(env);
+    const signedIn = await callback(env, await throughKilo(started.enter), started.cookie);
+    assert.equal(signedIn.status, 303);
+    const names = signedIn.headers
+      .get("server-timing")
+      ?.split(", ")
+      .map((metric) => metric.split(";")[0]);
+    assert.deepEqual(
+      names?.sort(),
+      off
+        ? undefined
+        : [
+            "signin_account",
+            "signin_exchange",
+            "signin_handoff",
+            "signin_schema",
+            "signin_session",
+            "total",
+          ],
+    );
+  }
+});
+
 test("a callback that reaches another browser signs nobody in and ends that sign-in", async (t) => {
   const { env, kilo, lines } = await fixture(t);
   const other = await begin(env);
@@ -624,16 +818,212 @@ test("a deployment whose secret Kilo doesn't accept signs nobody in", async (t) 
   assert.equal(setCookie(failed, SERVER_SESSION_COOKIE), undefined);
 });
 
-test("sign-in starts only from this site, and only with GET", async (t) => {
+test("sign-in starts only from this site with GET, and callback rejects unsupported methods", async (t) => {
   const { env } = await fixture(t);
   for (const headers of [{ origin: "https://evil.example" }, { "sec-fetch-site": "cross-site" }]) {
     const refused = await handleKiloSignIn(request("/api/auth/login", { headers }), env);
     assert.equal(refused.status, 403);
   }
-  for (const path of ["/api/auth/login", "/api/auth/kilo/callback"])
-    assert.equal((await handleKiloSignIn(request(path, { method: "POST" }), env)).status, 405);
+  assert.equal(
+    (await handleKiloSignIn(request("/api/auth/login", { method: "POST" }), env)).status,
+    405,
+  );
+  for (const method of ["PUT", "DELETE", "PATCH"])
+    assert.equal(
+      (await handleKiloSignIn(request("/api/auth/kilo/callback", { method }), env)).status,
+      405,
+    );
   assert.deepEqual(rows(env), []);
   assert.equal(await handleKiloSignIn(request("/api/auth/session"), env), null);
+});
+
+test("POST callback completes legacy and scoped sign-ins through the gateway", async (t) => {
+  const { env, kilo } = await fixture(t);
+  const started = await begin(env, { returnTo: "/p/post-legacy?tab=1#sec" });
+  const address = new URL(await throughKilo(started.enter));
+  const formBody = new URLSearchParams({
+    code: address.searchParams.get("code"),
+    state: address.searchParams.get("state"),
+  }).toString();
+
+  // Route through worker.fetch to confirm gateway.ts does not block cross-site POST callback.
+  const response = await worker.fetch(
+    request("/api/auth/kilo/callback", {
+      method: "POST",
+      cookie: started.cookie,
+      headers: {
+        origin: kilo.origin,
+        "sec-fetch-site": "cross-site",
+        "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
+      },
+      body: formBody,
+    }),
+    env,
+  );
+  assert.equal(response.status, 303);
+  assert.equal(response.headers.get("location"), "/p/post-legacy?tab=1#sec");
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+  const session = await sessionOf(env, response);
+  assert.equal(session.principal, "user:kilo:person%3Aone");
+  assert.deepEqual(rows(env), []);
+
+  // Scoped exchange via POST callback.
+  const serviceBearer = "local.scoped.post.fixture";
+  const scoped = await fixture(t, {
+    PAGES_KILO_SCOPED_EXCHANGE: "true",
+    STS: {
+      async mintTokens({ tokens }) {
+        const [claim] = tokens;
+        return { status: "ok", tokens: [{ ...claim, status: "issued", token: serviceBearer }] };
+      },
+    },
+  });
+  const scopedStart = await begin(scoped.env, { returnTo: "/p/post-scoped" });
+  const scopedEnter = new URL(scopedStart.enter);
+  const scopedState = scopedEnter.searchParams.get("state");
+  const scopedChallenge = scopedEnter.searchParams.get("challenge");
+  const scopedAddress = new URL(await throughKilo(scopedStart.enter));
+  const scopedCode = scopedAddress.searchParams.get("code");
+  scoped.kilo.respond((req, res, body) => {
+    const accepted =
+      req.headers.authorization === `Bearer ${serviceBearer}` &&
+      body.code === scopedCode &&
+      body.audience === audience &&
+      body.origin === origin &&
+      body.state === scopedState &&
+      createHash("sha256").update(body.verifier).digest("base64url") === scopedChallenge;
+    res.writeHead(accepted ? 200 : 400).end(
+      JSON.stringify({
+        user: { id: user.id, name: user.name },
+        organizations: [{ id: "org-one", name: "One" }],
+      }),
+    );
+  });
+  const scopedResponse = await handleKiloSignIn(
+    request("/api/auth/kilo/callback", {
+      method: "POST",
+      cookie: scopedStart.cookie,
+      headers: {
+        origin: scoped.kilo.origin,
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({ code: scopedCode, state: scopedState }).toString(),
+    }),
+    scoped.env,
+  );
+  assert.equal(scopedResponse.status, 303);
+  assert.equal(scopedResponse.headers.get("location"), "/p/post-scoped");
+  assert.equal(scopedResponse.headers.get("cache-control"), "no-store");
+  assert.equal(scopedResponse.headers.get("referrer-policy"), "no-referrer");
+  assert.ok(await sessionOf(scoped.env, scopedResponse));
+  assert.deepEqual(rows(scoped.env), []);
+});
+
+test("POST callback rejects bad Origin, non-form Content-Type, oversized body, and query-only params", async (t) => {
+  const { env, kilo, lines } = await fixture(t);
+  const started = await begin(env);
+  const address = new URL(await throughKilo(started.enter));
+  const state = address.searchParams.get("state");
+  const code = address.searchParams.get("code");
+  const validBody = new URLSearchParams({ code, state }).toString();
+
+  // Wrong Origin (cross-site attacker or null) is rejected with 403.
+  for (const badOrigin of ["https://evil.example", "null", ""]) {
+    lines.length = 0;
+    const refused = await handleKiloSignIn(
+      request("/api/auth/kilo/callback", {
+        method: "POST",
+        cookie: started.cookie,
+        headers: {
+          origin: badOrigin,
+          "content-type": "application/x-www-form-urlencoded",
+        },
+        body: validBody,
+      }),
+      env,
+    );
+    assert.equal(refused.status, 403, `origin=${badOrigin}`);
+    assert.equal(refused.headers.get("cache-control"), "no-store");
+    assert.equal(refused.headers.get("referrer-policy"), "no-referrer");
+    assert.equal(reasons(lines)[0].reason, "callback_origin_mismatch", `origin=${badOrigin}`);
+  }
+
+  // Non-form Content-Type is rejected with 400.
+  for (const contentType of [undefined, "application/json", "text/plain", "multipart/form-data"]) {
+    lines.length = 0;
+    const refused = await handleKiloSignIn(
+      request("/api/auth/kilo/callback", {
+        method: "POST",
+        cookie: started.cookie,
+        headers: {
+          origin: kilo.origin,
+          ...(contentType ? { "content-type": contentType } : {}),
+        },
+        body: validBody,
+      }),
+      env,
+    );
+    assert.equal(refused.status, 400, `content-type=${contentType}`);
+    assert.equal(reasons(lines)[0].reason, "callback_malformed", `content-type=${contentType}`);
+  }
+
+  // Oversized body (> 16 KiB) is rejected with 400.
+  lines.length = 0;
+  const oversized = await handleKiloSignIn(
+    request("/api/auth/kilo/callback", {
+      method: "POST",
+      cookie: started.cookie,
+      headers: {
+        origin: kilo.origin,
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: `${validBody}&pad=${"a".repeat(16 * 1024)}`,
+    }),
+    env,
+  );
+  assert.equal(oversized.status, 400);
+  assert.equal(reasons(lines)[0].reason, "callback_malformed");
+
+  // Query-string-only code/state with empty POST body is rejected with 400.
+  lines.length = 0;
+  const queryOnly = await handleKiloSignIn(
+    request(
+      `/api/auth/kilo/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
+      {
+        method: "POST",
+        cookie: started.cookie,
+        headers: {
+          origin: kilo.origin,
+          "content-type": "application/x-www-form-urlencoded",
+        },
+        body: "",
+      },
+    ),
+    env,
+  );
+  assert.equal(queryOnly.status, 400);
+  assert.equal(reasons(lines)[0].reason, "callback_malformed");
+
+  // None of the rejected POST attempts consumed the handoff row or called Kilo.
+  assert.equal(rows(env).length, 1);
+  assert.equal(kilo.exchanges().length, 0);
+
+  // The same handoff still succeeds via POST with valid body.
+  const ok = await handleKiloSignIn(
+    request("/api/auth/kilo/callback", {
+      method: "POST",
+      cookie: started.cookie,
+      headers: {
+        origin: kilo.origin,
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: validBody,
+    }),
+    env,
+  );
+  assert.equal(ok.status, 303);
+  assert.ok(await sessionOf(env, ok));
 });
 
 test("a deployment without the setting has no Kilo routes, and a bad setting throws", async (t) => {
@@ -753,4 +1143,17 @@ test("Kilo sign-in initializes the profile picture shown in the account menu and
   ).json();
   assert.equal(nullSession.accountMenu?.picture, picture);
   assert.equal((await getUserProfile(env, principal)).pictureUrl, picture);
+});
+
+test("Kilo browser handoff preserves optional page_limit on the server session and identity", async (t) => {
+  const { env, kilo } = await fixture(t);
+  kilo.signIn({ ...user, pageLimit: 1200 });
+  const started = await begin(env);
+  const done = await callback(env, await throughKilo(started.enter), started.cookie);
+  assert.equal(done.status, 303);
+  const session = await sessionOf(env, done);
+  assert.equal(session?.entitledPageLimit, 1200);
+  const sessionCookie = setCookie(done, SERVER_SESSION_COOKIE);
+  const identity = await authenticate(request("/whoami", { cookie: sessionCookie }), env);
+  assert.equal(identity.entitledPageLimit, 1200);
 });

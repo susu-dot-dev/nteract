@@ -9,7 +9,7 @@ import { computeTableLayout } from "./table-layout.ts";
 import { readChildren, readKind } from "./native-read.ts";
 import { surfaceRead } from "./page-surface-read.ts";
 import { orderedBlockIds } from "./order.ts";
-import { MARK_REGISTRY, safeUrl } from "./marks.ts";
+import { MARK_REGISTRY, safeUrl, textColorAttributes } from "./marks.ts";
 import { unknownNodeNotice } from "./richtext-notices.ts";
 import { Leaf, Mark } from "wordgard/doc";
 import {
@@ -17,6 +17,7 @@ import {
   Emphasis,
   PagesForeignMarks,
   PagesHighlight,
+  PagesTextColor,
   PagesLink,
   Strikethrough,
   Strong,
@@ -50,6 +51,7 @@ const MARKS: Map<unknown, string> = new Map([
   [Strong.type, "strong"],
   [Strikethrough.type, "strike"],
   [PagesHighlight, "highlight"],
+  [PagesTextColor, "color"],
   [Code.type, "code"],
   [PagesForeignMarks, "foreign"],
 ] as [unknown, string][]);
@@ -102,6 +104,7 @@ export function renderNode(
           : [["span", {}, ...content]];
       } else if (name === "highlight")
         content = [["mark", { "data-highlight": mark.value }, ...content]];
+      else if (name === "color") content = [["span", textColorAttributes(mark.value), ...content]];
       else if (name === "foreign") content = [["span", { "data-unknown-mark": true }, ...content]];
       else if (name) content = [[name === "strike" ? "s" : name, {}, ...content]];
     }
@@ -169,23 +172,31 @@ export function renderNode(
       if (layout.minWidthPx > 0) tableAttrs["data-table-min-width"] = String(layout.minWidthPx);
       if (layout.prefersWide) tableAttrs["data-table-prefers-wide"] = "true";
       const rows = children();
-      // Mark row 0 cells as table headers so the preview matches Wordgard's
-      // first-row header styling without changing stored markers.
-      const firstRow = rows[0];
-      if (Array.isArray(firstRow) && firstRow[0] === "tr") {
-        for (let i = 2; i < firstRow.length; i++) {
-          const cell = firstRow[i];
-          if (Array.isArray(cell) && (cell[0] === "td" || cell[0] === "th")) {
-            const cellAttrs =
-              cell[1] && typeof cell[1] === "object" && !Array.isArray(cell[1])
-                ? (cell[1] as Record<string, unknown>)
-                : {};
-            firstRow[i] = [
-              cell[0],
-              { ...cellAttrs, "data-table-header": "true" },
-              ...cell.slice(2),
-            ];
-          }
+      // Mark row 0 cells as table headers and apply inferred numeric alignment
+      // to unaligned cells so the preview matches Wordgard without changing
+      // stored markers.
+      for (let r = 0; r < rows.length; r++) {
+        const row = rows[r];
+        if (!Array.isArray(row) || row[0] !== "tr") continue;
+        for (let i = 2; i < row.length; i++) {
+          const cell = row[i];
+          if (!Array.isArray(cell) || (cell[0] !== "td" && cell[0] !== "th")) continue;
+          const cellAttrs =
+            cell[1] && typeof cell[1] === "object" && !Array.isArray(cell[1])
+              ? (cell[1] as Record<string, unknown>)
+              : {};
+          const defaultAlign =
+            cellAttrs["data-align"] == null ? layout.columns[i - 2]?.defaultAlign : undefined;
+          if (r !== 0 && !defaultAlign) continue;
+          row[i] = [
+            cell[0],
+            {
+              ...cellAttrs,
+              ...(r === 0 && { "data-table-header": "true" }),
+              ...(defaultAlign && { "data-align": defaultAlign }),
+            },
+            ...cell.slice(2),
+          ];
         }
       }
       const cols: PreviewElement[] = layout.columns.map((col) => [

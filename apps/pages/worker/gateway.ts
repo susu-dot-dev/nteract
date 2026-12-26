@@ -2,7 +2,8 @@ import { requireActor } from "../model/author.ts";
 import { identityProvider } from "../identity-provider.ts";
 import { readAsset } from "./asset-reads.ts";
 import { DOWNLOAD_AUTHORIZE_PATH, downloadRefusal } from "./asset-downloads.ts";
-import { configuredStarters } from "../shared/starter-pages.ts";
+import { starterAssetResponse } from "./starter-assets.ts";
+import { starterOffers } from "./starter-pages.ts";
 import { emptyStateArt } from "./empty-state-art.ts";
 import {
   DEPLOYMENT_THEME_PATH,
@@ -40,6 +41,7 @@ import {
   completeServerOidcLogin,
   deleteServerOidcSession,
   loadServerSession,
+  SERVER_SESSION_COOKIE,
 } from "@nteract/session";
 import { sessionKeysFailure } from "./session-keys.ts";
 import { PagesSecretsError, withPagesSecrets } from "./sts-secrets.ts";
@@ -52,6 +54,7 @@ import {
   clientProvenanceDisabled,
   withoutClientLabels,
 } from "./authsu-config.ts";
+import { earlyFailureResponse } from "./error-page.ts";
 import { httpsRedirect, withTransportSecurity } from "./transport-security.ts";
 import {
   browserAccountMenu,
@@ -60,6 +63,7 @@ import {
   oidcUserProfileInitializer,
 } from "./browser-account.ts";
 import { logAuthEvent, sessionRowPrincipal } from "./auth-events.ts";
+import { connectedAgentOf } from "./oauth-store.ts";
 import { checkInlineBatchSize } from "../model/sources-doc.ts";
 import { handleMcp } from "../mcp.ts";
 import { withMcpAgent } from "./client-provenance.ts";
@@ -84,17 +88,26 @@ import {
   withRefusalCode,
 } from "./project-api.ts";
 import { agentGuideResponse } from "../agent-guide.ts";
+import { CLAUDE_PLUGIN_PATH, claudePluginResponse } from "../claude-plugin.ts";
+import { CODEX_INSTALLER_PATH } from "../codex-installer.ts";
+import { CODEX_PLUGIN_PATH, codexPluginResponse } from "../codex-plugin.ts";
 import { connectAgentResponse } from "../connect-agent.ts";
 import { handleOAuth, mcpAuthChallenge, withAuthsuChallenge } from "./oauth.ts";
 import { handleAccountAuth } from "./account-auth.ts";
-import { forgetServerAppSession } from "./session-memo.ts";
+import { openCatalog } from "./catalog-recipients.ts";
+import {
+  cookieSessionIds,
+  forgetServerAppSession,
+  rememberedServerAppSession,
+} from "./session-memo.ts";
 import {
   ASSET_UPLOAD_OPERATION,
   uploadSource,
   uploadCapabilityToken,
   uploadRefusal,
 } from "./asset-uploads.ts";
-import { sessionStoreReady } from "./isolate-setup.ts";
+import { membershipsReady, organizationDirectory } from "./organization-memberships.ts";
+import { beforeAnyChange, sessionStoreReady, type PagesD1Database } from "./isolate-setup.ts";
 import { isBrowserNavigation, startingPage } from "./starting-page.ts";
 import {
   browserSessionProvider,
@@ -108,7 +121,9 @@ import {
   accountIdentity,
   authsuScopesNeeded,
   presentsAuthsuToken,
+  maySharePages,
   requireSameOrigin,
+  requireSharing,
   requireWrite,
   HttpError,
   errorResponse,
@@ -146,6 +161,7 @@ import {
 import { setResponseHeaders } from "./response-headers.ts";
 import { pagesPublicOrigin } from "../shared/public-origin.ts";
 import { ORGANIZATION_MEMBERS_PATH, organizationMembersRoute } from "./organization-members.ts";
+import { holdUntilSettled } from "./request-hold.ts";
 import { handleAgentAvatarRead, handleAgentProfileRoutes } from "./agent-profiles.ts";
 import { enrichAccessProfiles, tryReadProfiles, tryReadUserProfile } from "./profile-display.ts";
 import { handleProfileRoutes } from "./profile-routes.ts";
@@ -158,6 +174,8 @@ import { isProjectId } from "../shared/routes.ts";
 import { handleSlackPreview } from "./slack-previews.ts";
 import { catalogTitle } from "./catalog.ts";
 import { PAGE_CARDS_MAX, parsePageCardIds, readPageCards } from "./page-cards.ts";
+import { streamSharedCards } from "./shared-card-stream.ts";
+import { CARD_THEME_HEADER } from "../shared/card-stream.ts";
 import { cardObjectReaders, handleCardImage } from "./card-images.ts";
 import {
   NO_TIMING,
@@ -170,7 +188,7 @@ import {
   withServerTiming,
 } from "./server-timing.ts";
 import { listArguments, tagFromSegment } from "./rest-api.ts";
-import { catalogIndexTimeouts } from "./catalog-index.ts";
+import { catalogIndexTimeouts, withTimeout } from "./catalog-index.ts";
 import { validPageId } from "./registration.ts";
 import { authenticateAssets, handleImageAssets, privateImageResponse } from "./image-assets.ts";
 import {
@@ -192,6 +210,7 @@ import {
   CARDS_LANE,
   CARDS_LANE_HEADER,
   CATALOG_LANE_HEADER,
+  EVENT_OPERATIONS,
   INBOX_LANE,
   INBOX_OPERATIONS,
   SEARCH_LANE,
@@ -293,6 +312,9 @@ const operations = new Set([
 /** Operations only the REST routes call (`PUT` and `DELETE`
  * /api/pages/<id>/tags/<tag>). Neither /mcp nor /api/tools names them. */
 const REST_OPERATIONS = new Set(["put_page_tag", "delete_page_tag"]);
+/** Operations only /mcp's `events/*` methods call (mcp-events.ts). No tool
+ * and no other route names them. */
+const EVENTS_TRANSPORT = "mcp-events";
 /** Project operations, under their stored Space names where a rollback build
  * reads the same records (project-api.ts maps callers' Project names onto
  * these); delete_project has no older name. Each goes through the caller's
@@ -349,12 +371,56 @@ async function quotaFields(
   if (!QUOTA_OPERATIONS.has(operation)) return {};
   const listing = operation === "list_pages";
   const quota = await timing.measure("quota", () =>
-    resolvePageQuota(env, identity, Date.now(), { includeFallback: listing }),
+    resolvePageQuota(env, identity, Date.now(), { includeFallback: listing, timing }),
   );
   return {
     page_limit: quota.limit,
     ...(listing && { page_fallback_limit: quota.fallbackLimit ?? quota.limit }),
   };
+}
+
+/** Create `principal`'s Catalog in the background, near this Worker and so near
+ * them (catalog-recipients.ts). */
+function openInBackground(
+  env: GatewayEnv,
+  principal: string | Promise<string | null>,
+  ctx: Context,
+) {
+  const opened = (async () => {
+    const named = await principal;
+    if (named) await openCatalog(env, named);
+  })().catch((error) => logFailure(error, "catalog-placement"));
+  holdUntilSettled(ctx, opened);
+}
+
+/**
+ * `response`, a provider's or generic OIDC's answer. If it signs someone in,
+ * their Catalog is created meanwhile, near this Worker and so near them, before
+ * a Page or Project they open could create it near itself
+ * (catalog-recipients.ts). The answer never waits for it.
+ */
+function openAfterSignIn(
+  request: Request,
+  env: GatewayEnv,
+  response: Response,
+  ctx: Context,
+): Response {
+  const cookie = response.headers
+    .getSetCookie()
+    .map((value) => value.split(";", 1)[0])
+    .find((value) => value.startsWith(`${SERVER_SESSION_COOKIE}=`));
+  // A refused sign-in may clear the cookie, which leaves it empty.
+  if (!cookie || cookie.endsWith("=") || !env.CATALOGS) return response;
+  const session = rememberedServerAppSession(
+    env,
+    new Request(request.url, { headers: { cookie } }),
+  );
+  openInBackground(
+    env,
+    session.then((found) => found?.principal ?? null),
+    ctx,
+  );
+  return response;
 }
 
 /** Ask the Catalog to time its phases on `internal`, a gateway forward, when
@@ -386,6 +452,9 @@ const READ_OPERATIONS = [
   "page_cards",
   "search_pages",
   "list_comment_inbox",
+  // A subscription changes no Page. It hands its owner what this credential
+  // can already read, so it needs no more than a read does.
+  ...EVENT_OPERATIONS,
   "read_page",
   "read_asset",
   "read_page_changes",
@@ -426,7 +495,8 @@ async function invoke(
   call?: Parameters<typeof checkArguments>[0],
 ) {
   const rest = call?.transport === "http-rest";
-  if (!operations.has(operation) && !(rest && REST_OPERATIONS.has(operation)))
+  const events = call?.transport === EVENTS_TRANSPORT && EVENT_OPERATIONS.includes(operation);
+  if (!operations.has(operation) && !(rest && REST_OPERATIONS.has(operation)) && !events)
     throw unknownOperation(operation, operations);
   if (!isMap(input)) throw invalidArguments();
   let args = hostArguments(operation, input);
@@ -444,8 +514,7 @@ async function invoke(
       "manage_page_access",
     ].includes(operation)
   ) {
-    if (identity.credentialKind === "oauth" && !identity.canShare)
-      throw new HttpError(403, "Pages sharing permission is required", "oauth_insufficient_scope");
+    requireSharing(identity);
     const read = operation.startsWith("get_");
     if (!read) requireWrite(identity);
     if (call) checkArguments(call, identity);
@@ -468,7 +537,7 @@ async function invoke(
     requireSpaceIdArgument(args.space_id);
   if (operation === "page_cards") return await pageCards(request, env, identity, args);
   if (operation === "search_pages") return await searchPages(request, env, identity, args);
-  if (INBOX_OPERATIONS.includes(operation))
+  if (INBOX_OPERATIONS.includes(operation) || events)
     return await commentInbox(request, env, identity, operation, args);
   if (
     [
@@ -485,7 +554,6 @@ async function invoke(
       typeof args.include_cards !== "boolean"
     )
       throw new HttpError(400, "include_cards must be a boolean", "invalid_arguments");
-    const includeCards = operation === "list_pages" && args.include_cards === true;
     const catalogArgs =
       operation === "list_pages" && Object.hasOwn(args, "include_cards")
         ? Object.fromEntries(Object.entries(args).filter(([key]) => key !== "include_cards"))
@@ -527,8 +595,7 @@ async function invoke(
       catalogArgs.action === "preview"
     )
       return enrichAccessProfiles(env, response);
-    if (!includeCards || response.status !== 200 || catalogArgs.in_trash === true) return response;
-    return await withListedCards(response, env, timing);
+    return response;
   }
   // A render link is for one Page, and its arguments name nothing else
   // (render-links.ts). With the feature off no Page host is asked; the host
@@ -833,6 +900,7 @@ async function withListedCards(
   response: Response,
   env: GatewayEnv,
   timing: ReturnType<typeof timingFor>,
+  theme: string | null,
 ): Promise<Response> {
   const listed = responseRecord(await response.json());
   const rawPages = Array.isArray(listed.pages) ? listed.pages : [];
@@ -856,6 +924,10 @@ async function withListedCards(
         : Object.fromEntries(cardIds.map((id) => [id, null]));
   const headers = new Headers(response.headers);
   headers.delete("content-length");
+  if (bucket && (theme === "light" || theme === "dark")) {
+    const stream = await streamSharedCards(bucket, rawPages, { ...listed, cards }, theme, headers);
+    if (stream) return stream;
+  }
   headers.set("content-type", "application/json; charset=utf-8");
   return new Response(JSON.stringify({ ...listed, cards }), { status: response.status, headers });
 }
@@ -906,6 +978,9 @@ async function searchPages(request: Request, env: GatewayEnv, identity: Identity
  * repeat reads nothing the first did not. A repeat can count as a thread's
  * latest mark (user-comment-inbox.ts pruneMarks); the mark naming a row's
  * newest message is kept whatever its age, so a read row stays read.
+ *
+ * MCP Events' operations (EVENT_OPERATIONS) take the same way. Each is safe to
+ * send again too: a subscription's identity is what it names.
  */
 async function commentInbox(
   request: Request,
@@ -1111,6 +1186,7 @@ const moduleHintFields = new Set([
   "include_images",
   "max_images",
   "max_image_bytes",
+  "outline",
   "outline_offset",
   "outline_limit",
   "max_bytes",
@@ -1266,6 +1342,7 @@ async function locationView(
 const USAGE_OPERATIONS = new Set([
   ...operations,
   ...REST_OPERATIONS,
+  ...EVENT_OPERATIONS,
   ...Object.values(RENAMED_TOOLS),
   "register_page",
 ]);
@@ -1423,19 +1500,23 @@ export default {
           service: "nteract-pages-native",
           event: "config.secrets_unavailable",
           reason: error.message,
+          transient: error.transient,
           timestamp: new Date().toISOString(),
         });
+        const retryAfterSeconds = error.retryAfterSeconds ?? 5;
         return withTransportSecurity(
           request,
-          Response.json(
-            { error: "Pages is misconfigured", code: "server_misconfigured" },
-            { status: 500, headers: { "cache-control": "no-store" } },
-          ),
+          error.transient
+            ? earlyFailureResponse(request, {
+                code: "secrets_unavailable",
+                retryAfterSeconds,
+              })
+            : earlyFailureResponse(request, { code: "server_misconfigured" }),
         );
       }
-      const misconfigured = sessionKeysFailure(secured);
+      const misconfigured = sessionKeysFailure(secured, request);
       if (misconfigured) return withTransportSecurity(request, misconfigured);
-      const authsuMisconfigured = authsuConfigFailure(secured);
+      const authsuMisconfigured = authsuConfigFailure(secured, request);
       if (authsuMisconfigured) return withTransportSecurity(request, authsuMisconfigured);
       return withTransportSecurity(
         request,
@@ -1473,6 +1554,10 @@ function privateHome(response: Response): Response {
   return new Response(response.body, { status: response.status, headers });
 }
 
+/** How long `/api/auth/session` waits for the connected-agent lookup once the
+ * rest of its answer is ready. Mutable so tests can shorten it. */
+export const connectedAgentBounds = { graceMs: 150 };
+
 const gateway = {
   async fetch(request: Request, env: GatewayEnv, ctx: Context): Promise<Response> {
     try {
@@ -1487,14 +1572,38 @@ const gateway = {
         const sync = await handleLocalAuthsuSync(request, env);
         if (sync) return sync;
       }
-      if (url.pathname === "/api/starters" && request.method === "GET")
-        return Response.json(
-          configuredStarters(env.PAGES_STARTERS).filter(
-            (id) => id !== "dashboard" || !!env.PAGES_ASSETS,
-          ),
-        );
+      // The starters this deployment offers. A signed-in account also gets
+      // the deployment's own Markdown for each, to preview it; without a
+      // session the answer names the starters only. A starter that stores
+      // assets is offered only where the asset bucket is bound.
+      if (url.pathname === "/api/starters" && request.method === "GET") {
+        // Only a refused credential means no session. Any other failure is
+        // an error, so a signed-in account is never shown the bundled text
+        // in place of the deployment's. A deployment with no Markdown of its
+        // own answers everyone alike, so it doesn't wait on the session store.
+        const offersTo = (signedIn: boolean) =>
+          starterOffers(env as Record<string, unknown>, signedIn);
+        const signedIn =
+          !offersTo(true).some((offer) => offer.markdown !== undefined) ||
+          (await authenticate(request, env).then(
+            () => true,
+            (error) => {
+              if (error instanceof HttpError && (error.status === 401 || error.status === 403))
+                return false;
+              throw error;
+            },
+          ));
+        return Response.json(offersTo(signedIn), {
+          headers: { "cache-control": "private, no-store" },
+        });
+      }
+      const starterAsset = starterAssetResponse(request, url.pathname);
+      if (starterAsset) return starterAsset;
       if (url.pathname === "/connect")
         return await decorateHtmlResponse(await connectAgentResponse(request, env), env, url);
+      if (url.pathname === CLAUDE_PLUGIN_PATH) return claudePluginResponse(request, env);
+      if (url.pathname === CODEX_PLUGIN_PATH || url.pathname === CODEX_INSTALLER_PATH)
+        return codexPluginResponse(request, env);
       if (url.pathname === DEPLOYMENT_THEME_PATH) return deploymentThemeResponse(request, env);
       const brandAsset = deploymentBrandAssetResponse(request, url, env);
       if (brandAsset) return brandAsset;
@@ -1505,11 +1614,16 @@ const gateway = {
       const agentAvatarRoute = url.pathname.match(/^\/api\/agent-avatars\/([^/]+)$/);
       if (agentAvatarRoute) return await handleAgentAvatarRead(request, env, agentAvatarRoute[1]!);
       if (url.pathname === SOCIAL_CARD_PATH) return await socialCardResponse(request, env);
-      if (url.pathname === "/api/slack/events") return await handleSlackPreview(request, env);
+      if (url.pathname === "/api/slack/events")
+        return await handleSlackPreview(request, env, {
+          background:
+            typeof ctx?.waitUntil === "function"
+              ? (work: Promise<unknown>) => ctx.waitUntil?.(work)
+              : undefined,
+        });
       if (url.pathname === "/llms.txt" || url.pathname.startsWith("/llms/"))
         return agentGuideResponse(request, env);
-      if (url.pathname === "/health")
-        return json({ ok: true, prototype: "pages-celld-native", ...buildAdvertisement() });
+      if (url.pathname === "/health") return json({ ok: true, ...buildAdvertisement() });
       // Only a browser opening the bare home URL should enter the sign-in flow.
       const signInHome =
         env.PAGES_SIGNED_OUT_HOME === "sign-in" &&
@@ -1517,8 +1631,30 @@ const gateway = {
         url.pathname === "/" &&
         !url.search &&
         isBrowserNavigation(request);
+      // The session route reports its phases, since Home waits for its answer.
+      const sessionTiming =
+        url.pathname === "/api/auth/session" &&
+        request.method === "GET" &&
+        !request.headers.has("authorization") &&
+        serverTimingEnabled(env)
+          ? createTiming()
+          : NO_TIMING;
+      const endSession = sessionTiming.start("total");
+      if (sessionTiming !== NO_TIMING) attachTiming(request, sessionTiming);
+      // A new isolate checks both schemas once. Nearly every signed-in request
+      // reads its account's organizations after its session, so the second
+      // check runs beside the first. A failed one is left to that read.
+      if (
+        env.DB &&
+        request.headers.has("cookie") &&
+        url.pathname.startsWith("/api/") &&
+        organizationDirectory(env)
+      )
+        void membershipsReady(env.DB as PagesD1Database, ctx).catch(noop);
       try {
-        await sessionStoreReady(request, env, signInHome, ctx);
+        await sessionTiming.measure("setup", () =>
+          beforeAnyChange(sessionStoreReady(request, env, signInHome, ctx)),
+        );
       } catch (error) {
         if (!ADMISSION_ROUTES.includes(url.pathname)) throw error;
         if (!isMap(error) || typeof error.status !== "number" || error.status >= 500)
@@ -1558,16 +1694,30 @@ const gateway = {
           credential: { kind: identity.credentialKind, can_write: identity.canWrite },
         });
       }
-      const providerSignIn = await handleProviderSignIn(request, env, ctx);
-      if (providerSignIn) return providerSignIn;
+      // A provider that names the person early gets their Catalog a head start:
+      // Home asks for it moments after this answer. A sign-in that then fails
+      // leaves an empty Catalog, which their next one finds.
+      let opening = false;
+      const providerSignIn = await handleProviderSignIn(request, env, ctx, (principal) => {
+        if (!env.CATALOGS) return;
+        opening = true;
+        openInBackground(env, principal, ctx);
+      });
+      if (providerSignIn)
+        return opening ? providerSignIn : openAfterSignIn(request, env, providerSignIn, ctx);
       if (url.pathname === "/api/auth/login" && request.method === "GET")
         return beginServerOidcLogin(request, env);
       if (url.pathname === "/oidc")
-        return completeServerOidcLogin(
+        return openAfterSignIn(
           request,
           env,
-          oidcUserProfileInitializer(env, undefined, ctx),
-          signInCallbackOptions(env),
+          await completeServerOidcLogin(
+            request,
+            env,
+            oidcUserProfileInitializer(env, undefined, ctx),
+            signInCallbackOptions(env),
+          ),
+          ctx,
         );
       if (url.pathname === "/api/auth/logout" && request.method === "POST") {
         requireSameOrigin(request, env);
@@ -1590,12 +1740,13 @@ const gateway = {
       if (account) return account;
       if (url.pathname === "/api/auth/session" && request.method === "GET") {
         let refreshed;
+        // For the header's Connect agent button. It starts with the first of
+        // the session's own reads, so the answer rarely waits for it.
+        let agent: ReturnType<typeof connectedAgentOf> | undefined;
         if (!request.headers.has("authorization")) {
-          refreshed = await browserSessionStatus(
-            request,
-            env,
-            browserSessionProvider(env, request, ctx),
-            ctx,
+          agent = cookieSessionIds(env, request).then((ids) => connectedAgentOf(env, ids));
+          refreshed = await sessionTiming.measure("status", () =>
+            browserSessionStatus(request, env, browserSessionProvider(env, request, ctx), ctx),
           );
           // A renewal may have changed or ended the session; the expiry
           // below comes from the row as it is now.
@@ -1608,19 +1759,22 @@ const gateway = {
         } catch (error) {
           if (!isMap(error) || error.status !== 401) throw error;
         }
-        const organizationRefs =
-          identity?.credentialKind === "oidc" && identity.organizations?.length
-            ? identity.organizations
-                .filter((org) => typeof org?.id === "string" && org.id.length > 0)
-                .map((org) => ({
-                  provider: identityProvider(env).id,
-                  id: org.id,
-                  ...(typeof org.expiresAt === "number" &&
-                    Number.isFinite(org.expiresAt) && { expiresAt: org.expiresAt }),
-                }))
-            : [];
-        const sessionProfiles = identity
-          ? await tryReadProfiles(env, {
+        let sessionBody: Record<string, unknown> = { identity: null, canWrite: false };
+        if (identity) {
+          const accountControls = identity.credentialKind === "oidc";
+          const organizationRefs =
+            accountControls && identity.organizations?.length
+              ? identity.organizations
+                  .filter((org) => typeof org?.id === "string" && org.id.length > 0)
+                  .map((org) => ({
+                    provider: identityProvider(env).id,
+                    id: org.id,
+                    ...(typeof org.expiresAt === "number" &&
+                      Number.isFinite(org.expiresAt) && { expiresAt: org.expiresAt }),
+                  }))
+              : [];
+          const [sessionProfiles, known] = await Promise.all([
+            tryReadProfiles(env, {
               principals: [identity.principal],
               ...(organizationRefs.length > 0 && {
                 organizations: {
@@ -1628,39 +1782,47 @@ const gateway = {
                   ids: organizationRefs.map((org) => org.id),
                 },
               }),
-            })
-          : null;
-        const profile =
-          identity && sessionProfiles
-            ? (sessionProfiles.users.get(identity.principal) ?? null)
-            : null;
-        const response = json(
-          identity
-            ? {
-                identity: {
-                  ...publicIdentity(identity),
-                  displayName: profile?.displayName?.trim() || "Collaborator",
-                },
-                ...(await browserAccountMenu(
-                  request,
-                  env,
-                  identity,
-                  profile,
-                  sessionProfiles?.organizations,
-                )),
-                ...(organizationRefs.length > 0 && { organizationRefs }),
-                canWrite: identity.canWrite,
-                expiresAt: identity.expiresAt,
-                // This host serves account-auth.ts, which only a browser
-                // session may call. A viewer shows Connected agents and Sign
-                // out everywhere only when this is true.
-                accountControls: identity.credentialKind === "oidc",
-              }
-            : { identity: null, canWrite: false },
-        );
+            }),
+            // Without an answer the button stays hidden, so a slow one is dropped.
+            accountControls && agent
+              ? sessionTiming
+                  .measure("agent", () => withTimeout(agent, connectedAgentBounds.graceMs))
+                  .catch(() => null)
+              : null,
+          ]);
+          const profile = sessionProfiles.users.get(identity.principal) ?? null;
+          const accountMenu = await browserAccountMenu(
+            request,
+            env,
+            identity,
+            profile,
+            sessionProfiles.organizations,
+          );
+          const hasConnectedAgent =
+            known && (known.principal === null || known.principal === identity.principal)
+              ? known.connected
+              : undefined;
+          sessionBody = {
+            identity: {
+              ...publicIdentity(identity),
+              displayName: profile?.displayName?.trim() || "Collaborator",
+            },
+            ...accountMenu,
+            ...(organizationRefs.length > 0 && { organizationRefs }),
+            canWrite: identity.canWrite,
+            expiresAt: identity.expiresAt,
+            // This host serves account-auth.ts, which only a browser
+            // session may call. A viewer shows Connected agents and Sign
+            // out everywhere only when this is true.
+            accountControls,
+            ...(typeof hasConnectedAgent === "boolean" && { hasConnectedAgent }),
+          };
+        }
+        const response = json(sessionBody);
         const cookie = refreshed?.headers.get("set-cookie");
         if (cookie) response.headers.set("set-cookie", cookie);
-        return response;
+        endSession();
+        return identity ? withServerTiming(response, sessionTiming) : response;
       }
       if (url.pathname === "/mcp") {
         requireSameOrigin(request, env);
@@ -1675,7 +1837,7 @@ const gateway = {
             env,
           );
         }
-        const identity = await authenticate(request, env);
+        const identity = await beforeAnyChange(authenticate(request, env));
         return await handleMcp(
           request,
           async (operation, args, { kind = "tool", agent, client } = {}) => {
@@ -1701,7 +1863,7 @@ const gateway = {
               response = await invokeProjectApi(
                 (internal, internalArgs) =>
                   invoke(invocationRequest, env, internal, internalArgs, usage.seen, {
-                    transport: "mcp",
+                    transport: kind === "event" ? EVENTS_TRANSPORT : "mcp",
                     operation,
                     args,
                   }),
@@ -1715,7 +1877,7 @@ const gateway = {
           },
           env,
           {
-            canShare: !(identity.credentialKind === "oauth" && !identity.canShare),
+            canShare: maySharePages(identity),
             onInitialize: (params) => {
               const declared = declaredLabels(request);
               const mcpClient = mcpClientLabel(params.clientInfo);
@@ -1815,6 +1977,22 @@ const gateway = {
             body.arguments,
             { env },
           );
+          // Only the browser tool route accepts include_cards. Attach the cards
+          // after Project names and links are mapped, before streaming any bytes.
+          if (
+            operation === "list_pages" &&
+            response.status === 200 &&
+            isMap(body.arguments) &&
+            body.arguments.include_cards === true &&
+            body.arguments.in_trash !== true
+          ) {
+            response = await withListedCards(
+              response,
+              env,
+              timing,
+              body.arguments.cursor ? null : request.headers.get(CARD_THEME_HEADER),
+            );
+          }
         } catch (error) {
           response = errorResponse(error, "gateway");
         }
@@ -1995,6 +2173,15 @@ const gateway = {
           forwarded(request, "/internal/view-snapshot", await readJson(request)),
         );
       }
+      const viewStateRoute = url.pathname.match(/^\/api\/pages\/([^/]+)\/view-state$/);
+      if (viewStateRoute && request.method === "POST") {
+        const pageId = viewStateRoute[1];
+        if (!validPageId(pageId)) throw new HttpError(400, "Invalid page_id");
+        requireWrite(await authenticate(request, env));
+        return await env.PAGES.getByName(pageId).fetch(
+          forwarded(request, "/internal/view-state", await readJson(request)),
+        );
+      }
       const cardImageRoute = url.pathname.match(
         /^\/api\/pages\/([^/]+)\/card-image(?:\/([^/]+))?$/,
       );
@@ -2099,8 +2286,8 @@ const gateway = {
       }
       // What a link to a Page or a Project shows its reader
       // (link-previews.ts). Only /p/<id>/{meta,card}.json and
-      // /project/<id>/{meta,card}.json; everything else under /p/, /project/
-      // and /s/ is the app's.
+      // /project/<id>/{meta,card}.json; everything else under /p/ and /project/
+      // is the app's.
       const isLocalDev = env.NOTEBOOK_CLOUD_LOCAL_OIDC === "true" && isLoopbackHost(url.hostname);
       const pictureOrigin = localPictureOrigin(env);
       const localImgSrc = isLocalDev
@@ -2128,6 +2315,12 @@ const gateway = {
       }
       const linkRoute = readLinkRoute(url.pathname);
       if (linkRoute) return await handleLinkPreview(request, env, linkRoute, { logFailure });
+      // The preview image route answers from stored records and checks them
+      // again behind the response when the runtime can hold that work.
+      const background =
+        typeof ctx?.waitUntil === "function"
+          ? (work: Promise<unknown>) => ctx.waitUntil?.(work)
+          : undefined;
       const publicPreview = /^\/p\/([^/]+)(?:\/(preview\.json|preview\.png))?\/?$/.exec(
         url.pathname,
       );
@@ -2138,18 +2331,33 @@ const gateway = {
         return await decorateHtmlResponse(
           agentShellResponse(
             request,
-            await publicPreviewResponse(request, env, publicPreview[1], publicPreview[2]),
+            await publicPreviewResponse(
+              request,
+              env,
+              publicPreview[1],
+              publicPreview[2],
+              undefined,
+              background,
+            ),
           ),
           env,
           url,
         );
-      const projectPreview =
-        /^\/(?:project|s)\/([^/]+)(?:\/(preview\.json|preview\.png))?\/?$/.exec(url.pathname);
+      const projectPreview = /^\/project\/([^/]+)(?:\/(preview\.json|preview\.png))?\/?$/.exec(
+        url.pathname,
+      );
       if (projectPreview && isProjectId(projectPreview[1]))
         return await decorateHtmlResponse(
           agentShellResponse(
             request,
-            await publicProjectPreviewResponse(request, env, projectPreview[1], projectPreview[2]),
+            await publicProjectPreviewResponse(
+              request,
+              env,
+              projectPreview[1],
+              projectPreview[2],
+              undefined,
+              background,
+            ),
           ),
           env,
           url,

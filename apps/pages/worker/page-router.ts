@@ -1,4 +1,5 @@
 import { LISTING_FENCE, memberListingEnabled } from "./member-listing.ts";
+import { timingFor, withOpenTiming } from "./server-timing.ts";
 import type { DurableObjectState } from "@cloudflare/workers-types";
 import * as A from "@automerge/automerge";
 import type { HostEnv } from "./host-env.ts";
@@ -24,6 +25,8 @@ import { agentPictureKey, agentProfileLabel, agentProfileSlug } from "../shared/
 import { withRegisteredAgentProfile } from "./agent-profiles-store.ts";
 import { commentThreads } from "../model/comments-doc.ts";
 import { listSources, readSource } from "../model/sources-doc.ts";
+import { boundVersion } from "../model/view-doc.ts";
+import { DATAFRAME_MEDIA_TYPES } from "../shared/dataset-assets.ts";
 import { commentsDocUuid, commentsDocumentId, derivedDocumentId } from "./comments-store.ts";
 import { MEMBER_FORMATS, pageDocuments, recordDocumentFormats } from "../model/document-types.ts";
 import { readTargets, writeTargets } from "../model/agent-presence.ts";
@@ -44,13 +47,22 @@ import { assetReadArguments } from "./asset-reads.ts";
 import { DOWNLOAD_AUTHORIZE_PATH, issueAssetDownload } from "./asset-downloads.ts";
 import { RENDER_HOST_PATHS, RENDER_SYNC_PATH } from "./render-links.ts";
 import { applyCommentRewrites, moveComments } from "../model/move-nodes.ts";
+import { titleLengthWarning } from "../model/title-length-warning.ts";
 import { openingTitleWarning } from "../model/title-warning.ts";
 import { listStartWarning } from "../model/list-start-warning.ts";
 import { mermaidSyntaxWarnings } from "../model/mermaid-warning.ts";
 import { pagePreview } from "../model/page-preview.ts";
 import { pageCard } from "../model/page-card.ts";
 import { currentSnapshots, saveViewSnapshot } from "./view-snapshots.ts";
-import { authenticate, requireWrite, HttpError, errorResponse, logFailure, json } from "./auth.ts";
+import {
+  authenticate,
+  requireSharing,
+  requireWrite,
+  HttpError,
+  errorResponse,
+  logFailure,
+  json,
+} from "./auth.ts";
 import { incompleteHistory } from "./history-admission.ts";
 import { revisionClock } from "./operation-journal.ts";
 import { headsFor, revisionPlan } from "./revisions.ts";
@@ -86,7 +98,11 @@ import { validPageId } from "./registration.ts";
 import { DatasetCopyRequired, checkHintedAssets, copyRequiredResponse } from "./dataset-copies.ts";
 import { SourceCopyRequired, sourceCopyRequiredResponse } from "./source-copies.ts";
 import {
+  claimParentInvitations,
   claimProjectInvitation,
+  inheritedFromSources,
+  resolveInheritedAccess,
+  type ParentAccessSnapshot,
   type ProjectAccessEnv,
   LISTING_HEADER,
   type ListingProject,
@@ -209,6 +225,7 @@ export interface PageRouterHost {
   readonly commentsHandle?: HostHandle;
   readonly commentsUuid?: string;
   readonly sourcesUuid?: string;
+  readonly stateUuid?: string;
   readonly plain?: PlainSync;
   readonly policy?: DocumentPolicy;
   readonly serverSenderId?: typeof HOST_SENDER_ID;
@@ -225,6 +242,7 @@ export interface PageRouterHost {
   cardDueWanted?: boolean;
   cardImageGuard?: CardImageGuard;
   linkPreviewResponse(request: Request): Promise<Response>;
+  pagePolicyResponse(request: Request): Promise<Response>;
   hasOpenSyncSockets(): boolean;
   documentReady(): Promise<void>;
   ensureRehydrated(): Promise<void>;
@@ -284,6 +302,8 @@ export interface PageRouterHost {
   cacheTitle(identity?: Partial<CompactIdentity> | null): void;
   projectAccessForCaller(identity?: object | null): ProjectAccessSnapshot | null;
   projectAccessResolutionUnavailable?(identity?: object | null): boolean;
+  parentAccessForCaller(identity?: object | null): readonly ParentAccessSnapshot[];
+  inheritedPartial(identity?: object | null): boolean;
   refreshProjectAccessFor(identity: object, metadata: PageHostRecord): Promise<void>;
   pageTitle(): unknown;
   pageReferences(): PageReferenceStore;
@@ -291,6 +311,12 @@ export interface PageRouterHost {
   enqueue(request: Request, prepared?: PreparedAccess): Promise<Response>;
   observeMemberName(identity: PageIdentity): Promise<void>;
   sourcesView(): ReturnType<HostHandle["doc"]> | undefined;
+  stateDoc(): import("../model/view-state-doc.ts").ViewStateDoc | undefined;
+  mutateViewState(
+    identity: PageIdentity,
+    request: import("../model/view-state-doc.ts").StatePatchRequest,
+  ): Promise<unknown>;
+  writeViewState(request: Request, identity: PageIdentity, body: PageToolCall): Promise<unknown>;
   viewDocumentIds(): Record<string, string>;
   profiles(): Record<string, unknown>;
   actorSnapshot(): Record<string, unknown>;
@@ -638,11 +664,17 @@ export async function run(
   const admissionRoute = ADMISSION_ROUTES.includes(url.pathname);
   let admissionIdentity: PageIdentity | undefined;
   try {
-    await host.ready;
+    await timingFor(request).measure("start", () => host.ready);
     // A link preview's check (link-previews.ts) never reaches the code
     // below: it records no usage, claims no invitation, writes no
     // projection or Catalog entry, and boots only for a reader it admitted.
     if (url.pathname === LINK_PREVIEW_PATH) return await host.linkPreviewResponse(request);
+    if (url.pathname === "/internal/page/policy") {
+      if (request.headers.has("authorization") || request.headers.has("cookie"))
+        throw new HttpError(403, "Host only");
+      if (request.method !== "POST") throw new HttpError(405, "Method not allowed");
+      return await host.pagePolicyResponse(request);
+    }
     if ([PREVIEW_READ, PREVIEW_MANAGE].includes(url.pathname))
       return await publicationHost(host, request);
     if (url.pathname === "/internal/project-access-changed") {
@@ -731,8 +763,10 @@ export async function run(
       const answer = await host.catalogFromRecord(request, listing);
       if (answer) return answer;
     }
-    await host.documentReady();
-    await host.ensureRehydrated();
+    await timingFor(request).measure("boot", async () => {
+      await host.documentReady();
+      await host.ensureRehydrated();
+    });
     // This request is live: content effects deferred from the repository's
     // loop, or a coalesced time whose timer never fired, run now, and so
     // does a search push pass that is queued or due for its retry.
@@ -852,6 +886,7 @@ export async function run(
           );
           assertDocumentLimits(doc);
           const warnings = [
+            titleLengthWarning(doc.title),
             openingTitleWarning(doc),
             listStartWarning(args.markdown),
             ...mermaidSyntaxWarnings(doc),
@@ -1040,14 +1075,20 @@ export async function run(
         identity.principal !== metadata.owner
       ) {
         const project = host.projectAccessForCaller(identity);
-        if (
-          await claimProjectInvitation(
-            host.env as ProjectAccessEnv,
-            request,
-            project,
-            identity as SharingIdentity,
-          )
-        ) {
+        const parents = host.parentAccessForCaller(identity);
+        const projectClaimed = await claimProjectInvitation(
+          host.env as ProjectAccessEnv,
+          request,
+          project,
+          identity as SharingIdentity,
+        );
+        const parentClaimed = await claimParentInvitations(
+          host.env as ProjectAccessEnv,
+          request,
+          parents,
+          identity as SharingIdentity,
+        );
+        if (projectClaimed || parentClaimed) {
           await host.refreshProjectAccessFor(identity, metadata);
         }
       }
@@ -1137,6 +1178,15 @@ export async function run(
         throw new HttpError(403, "Cannot save figure preview");
       return await saveViewSnapshot(host, request, args, prepared?.snapshotImage);
     }
+    if (url.pathname === "/internal/view-state" && request.method === "POST") {
+      const args = prepared?.args ?? (await pageArguments(request));
+      return json(
+        await host.mutateViewState(
+          identity,
+          args as import("../model/view-state-doc.ts").StatePatchRequest,
+        ),
+      );
+    }
     if (url.pathname === "/internal/card-image/authorize") {
       // A writer's grid card image (card-images.ts): this host's policy
       // and its loaded document decide, never D1.
@@ -1179,6 +1229,7 @@ export async function run(
           {
             ...loadedPageValue(host.metadata, "metadata"),
             projectAccess: host.projectAccessForCaller(identity),
+            parentAccess: host.parentAccessForCaller(identity),
           },
           identity,
           {
@@ -1190,6 +1241,7 @@ export async function run(
             },
             contentUpdatedAt: host.catalogContentTime(),
             formats: formatsReported(host.env),
+            rolePartial: host.inheritedPartial(identity),
           },
         ),
       );
@@ -1197,16 +1249,34 @@ export async function run(
       return response;
     }
     if (url.pathname === "/internal/access") {
+      requireSharing(identity);
       const args = prepared?.args ?? (await pageArguments(request));
       if (
         identity.principal !== loadedPageValue(host.metadata, "metadata").owner &&
         identity.credentialKind === "oauth"
       )
         throw new HttpError(403, "Only the Page owner can manage sharing");
-      if (args.read)
-        return json(
-          await sharingProjection(loadedPageValue(host.metadata, "metadata"), identity, host.env),
-        );
+      if (args.read) {
+        const metadata = loadedPageValue(host.metadata, "metadata");
+        const effective = {
+          ...metadata,
+          projectAccess: host.projectAccessForCaller(identity),
+          parentAccess: host.parentAccessForCaller(identity),
+        };
+        const projection = await sharingProjection(effective, identity, host.env);
+        if (identity.principal !== metadata.owner) return json(projection);
+        const inherited = await resolveInheritedAccess(
+          host.env as ProjectAccessEnv,
+          metadata,
+        ).catch(() => null);
+        const inheritedFrom = inheritedFromSources(inherited?.parents ?? []);
+        return json({
+          ...projection,
+          ...(inheritedFrom.length > 0 && { inheritedFrom }),
+          // The owner must not read a failed lookup as "not shared".
+          ...((!inherited || inherited.parentsUnavailable) && { inheritedFromUnavailable: true }),
+        });
+      }
       if (state === "trashed")
         throw new HttpError(409, "Restore this Page before changing access", "page_trashed");
       // A pick the Page holds no receipt for is resolved with the
@@ -1261,14 +1331,16 @@ export async function run(
         state === "active" &&
         !host.recoveryBlocked &&
         loadedPageValue(host.policy, "access policy").account(identity).canRead
-          ? currentSnapshots(host, Object.keys(viewIds)).catch(() => undefined)
+          ? timingFor(request)
+              .measure("snapshots", () => currentSnapshots(host, Object.keys(viewIds)))
+              .catch(() => undefined)
           : undefined,
         tryReadUserProfile(host.env, identity.principal),
       ]);
       const commentsId = host.commentsHandle
         ? commentsDocumentId(loadedPageValue(host.commentsUuid, "comments UUID"))
         : undefined;
-      return json({
+      const answer = json({
         page_id: loadedPageValue(host.metadata, "metadata").pageId,
         documentId: loadedPageValue(host.metadata, "metadata").documentId,
         // The comments document syncs on the same socket.
@@ -1286,6 +1358,9 @@ export async function run(
             ? derivedDocumentId(loadedPageValue(host.sourcesUuid, "sources UUID"))
             : undefined,
           viewIds,
+          host.stateDoc()
+            ? derivedDocumentId(loadedPageValue(host.stateUuid, "state UUID"))
+            : undefined,
         ),
         view_snapshots: pictures,
         recordStorage: "automerge",
@@ -1316,10 +1391,12 @@ export async function run(
             previewHeads: A.getHeads(doc),
           }),
       });
+      return withOpenTiming(answer, timingFor(request));
     }
     if (url.pathname === "/api/sync" && request.method === "GET") {
-      if (host.metadata?.memberListing === 1) await host.prepareListingSocket();
-      return host.connect(request, identity);
+      if (host.metadata?.memberListing === 1)
+        await timingFor(request).measure("listing", () => host.prepareListingSocket());
+      return withOpenTiming(host.connect(request, identity), timingFor(request));
     }
     if (url.pathname === "/api/saved" && request.method === "POST") {
       const { heads, comment_heads, schema_features } = await pageArguments(request);
@@ -1427,6 +1504,7 @@ export async function run(
           getPresence: (doc) => host.activityState().read(doc, { excludeAgent: identity }),
           commentsDoc: host.commentsView(),
           sourcesDoc: host.sourcesView(),
+          stateDoc: host.stateDoc(),
           datasetSummary: (assetId) => host.datasetSummary(assetId),
           sourceText: (assetId, maxBytes) => host.sourceText(assetId, maxBytes),
           profileEnv: host.env,
@@ -1594,6 +1672,15 @@ export async function run(
           );
         return json(await host.writeView(request, identity, body));
       }
+      if (ops.some((op) => op?.op === "set_view_state")) {
+        if (ops.length !== 1)
+          throw new HttpError(
+            400,
+            "A batch with set_view_state holds only that one operation. Send the other operations in a second edit_page request.",
+            "invalid_arguments",
+          );
+        return json(await host.writeViewState(request, identity, body));
+      }
       // A batch with a set_source writes the sources document and nothing
       // else.
       const sourceOps = ops.filter((op) => ["set_source", "delete_source"].includes(op?.op)).length;
@@ -1616,6 +1703,9 @@ export async function run(
         changeHashes?: string[];
         commentHeads?: string[];
       } = {};
+      const bindingKey = (binding: { source_id: string; revision?: string }) =>
+        `${binding.source_id}\0${binding.revision ?? ""}`;
+      const bindingMediaTypes = new Map<string, string>();
 
       // A move re-anchors the comment threads on the text it moves. Both the
       // Page change and the comments rewrite are journaled in one entry under
@@ -1686,15 +1776,24 @@ export async function run(
                 const binding = op.attrs?.binding;
                 if (!binding) continue;
                 const source = readSource(host.sourcesView(), binding.source_id);
-                if (
-                  binding.revision !== undefined &&
-                  !source.history.some((state) => state.revision === binding.revision)
-                )
+                const target = boundVersion(source, binding);
+                if (!target)
                   throw new HttpError(
                     400,
                     "The source history does not hold that revision",
                     "unknown_source_revision",
                   );
+                if (!DATAFRAME_MEDIA_TYPES.includes(target.media_type))
+                  throw new HttpError(
+                    415,
+                    `A dataframe can only bind Parquet or CSV sources; source "${binding.source_id}" is ${target.media_type}. Use a view to display it.`,
+                  );
+                if (op.attrs.media_type !== undefined && op.attrs.media_type !== target.media_type)
+                  throw new HttpError(
+                    415,
+                    `Source "${binding.source_id}" is ${target.media_type}, not ${op.attrs.media_type}`,
+                  );
+                bindingMediaTypes.set(bindingKey(binding), target.media_type);
               }
               // Each view node names a view this Page holds. The refusal
               // names the ones a view node can name, at most MAX_VIEWS.
@@ -1723,12 +1822,44 @@ export async function run(
         apply: (doc, effectiveArgs) => {
           try {
             const trace: import("../model/agent-presence.ts").EditTraceEntry[] = [];
+            const resolvedArgs =
+              bindingMediaTypes.size > 0 && Array.isArray(effectiveArgs.operations)
+                ? {
+                    ...effectiveArgs,
+                    operations: effectiveArgs.operations.map((op) => {
+                      if (
+                        !isMap(op) ||
+                        !(
+                          (op.op === "insert_node" && op.type === "dataframe") ||
+                          op.op === "set_node"
+                        ) ||
+                        !isMap(op.attrs) ||
+                        !isMap(op.attrs.binding) ||
+                        op.attrs.media_type !== undefined
+                      )
+                        return op;
+                      const media_type = bindingMediaTypes.get(
+                        bindingKey(op.attrs.binding as { source_id: string; revision?: string }),
+                      );
+                      return media_type ? { ...op, attrs: { ...op.attrs, media_type } } : op;
+                    }),
+                  }
+                : effectiveArgs;
             const options = {
               operation: body.operation,
-              arguments: effectiveArgs,
+              arguments: resolvedArgs,
               identity: publicIdentity(identity),
               trace,
               comments: moves,
+              sourceMediaType: (binding: import("../types/pages.d.ts").PagesSourceBinding) => {
+                try {
+                  return boundVersion(readSource(host.sourcesView(), binding.source_id), binding)
+                    ?.media_type;
+                } catch {
+                  // A deleted source has no type to correct the node to.
+                  return undefined;
+                }
+              },
             };
             const result = applyPageOperation(pageDocument(doc), options);
             if (body.operation === "edit_page") {

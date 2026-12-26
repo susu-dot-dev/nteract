@@ -249,7 +249,9 @@ test("an owner shares a Project only with an organization they hold a lease for,
   const stored = await w.projects.get(project_id).ctx.storage.get("space/record");
   assert.deepEqual(stored.acl.organizationAccess, grant("editor"));
   assert.deepEqual(stored.acl.members, {});
-  // Only the owner manages it.
+  // Only the owner manages it. The member's lease comes from an agent call,
+  // since the fixture's browser session brings none.
+  assert.equal((await w.call("member", "list_projects", {})).status, 200);
   const member = await manage(w, "member", { ...args, nonce: w.key(), expected_revision: 1 });
   assert.equal(member.status, 403);
   // Clearing needs no lease.
@@ -473,6 +475,7 @@ test("list_projects holds limit and cursor to one rule, with or without hints", 
 
 test("a member grant at 500 member hints behaves as before, whatever opened hints there are", async (t) => {
   const w = await world(t, { kilo: { owner: [acme], member: [acme] } });
+  await w.arrive("member");
   const opened = await fillOpened(w, OPENED_PROJECT_HINTS, (i) => 1_000_000 + i);
   // Hints for Projects that no longer exist, which the reclaim removes.
   for (let i = 0; i < 500; i++) {
@@ -527,7 +530,7 @@ test("moving a Page into an organization-shared Project grants organization memb
   const page = (await w.createPage({ title: "Personal" })).body;
   assert.equal((await share(w, project_id, acme.id, "viewer", 0)).status, 200);
   assert.equal((await w.call("member", "read_page", { page_id: page.page_id })).status, 403);
-  const moved = await w.call("owner", "move_page", {
+  const moved = await w.asPerson("owner", "move_page", {
     page_id: page.page_id,
     project_id,
     nonce: crypto.randomUUID(),

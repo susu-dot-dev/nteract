@@ -14,6 +14,7 @@ import {
   SERVER_SESSION_COOKIE,
 } from "@nteract/session";
 import { captureConsole, secretLines } from "./auth-events-fixture.mjs";
+import { connectedAgentBounds } from "./gateway.ts";
 import worker from "./index.ts";
 import { handleOAuth } from "./oauth.ts";
 import { readAccessToken } from "./oauth-store.ts";
@@ -298,17 +299,188 @@ test("the session answer advertises account controls to a browser session only",
 test("the session answer holds who is signed in and what they can do, and nothing else", async (t) => {
   const env = fixture(t);
   const login = await signIn(env);
-  const answer = await (
-    await call(env, "/api/auth/session", { origin: null, cookie: login.cookie })
-  ).json();
+  const session = async (options) =>
+    (await call(env, "/api/auth/session", { origin: null, ...options })).json();
+  const answer = await session({ cookie: login.cookie });
   assert.deepEqual(Object.keys(answer).sort(), [
     "accountControls",
     "canWrite",
     "expiresAt",
+    "hasConnectedAgent",
     "identity",
   ]);
-  const signedOut = await (await call(env, "/api/auth/session", { origin: null })).json();
+  assert.equal(answer.hasConnectedAgent, false);
+  await connectAgent(env, login);
+  assert.equal((await session({ cookie: login.cookie })).hasConnectedAgent, true);
+  const listed = await (await call(env, "/api/auth/grants", { cookie: login.cookie })).json();
+  assert.equal(listed.agents.length, 1);
+  assert.equal(
+    (
+      await call(env, `/api/auth/grants/${listed.agents[0].id}/revoke`, {
+        method: "POST",
+        cookie: login.cookie,
+      })
+    ).status,
+    200,
+  );
+  assert.equal((await session({ cookie: login.cookie })).hasConnectedAgent, false);
+  const signedOut = await session({});
   assert.deepEqual(signedOut, { identity: null, canWrite: false });
+});
+
+test("hasConnectedAgent handles fresh tables, legacy unbackfilled grants, bearer tokens, and D1 errors", async (t) => {
+  const env = fixture(t);
+  const login = await signIn(env);
+  const session = async (options, targetEnv = env) =>
+    call(targetEnv, "/api/auth/session", { origin: null, ...options });
+
+  // Fresh D1 before any OAuth table exists: read-only probe returns false without creating tables.
+  assert.equal(
+    env.DB.sqlite
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'pages_oauth_grants'",
+      )
+      .get(),
+    undefined,
+  );
+  const fresh = await (await session({ cookie: login.cookie })).json();
+  assert.equal(fresh.hasConnectedAgent, false);
+  assert.equal(
+    env.DB.sqlite
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'pages_oauth_grants'",
+      )
+      .get(),
+    undefined,
+    "/api/auth/session must not run DDL on D1",
+  );
+
+  // Connect an agent, then clear its backfilled principal column to simulate a legacy grant row.
+  const tokens = await connectAgent(env, login);
+  env.DB.sqlite.prepare("UPDATE pages_oauth_grants SET principal = NULL").run();
+  const legacy = await (await session({ cookie: login.cookie })).json();
+  assert.equal(legacy.hasConnectedAgent, true);
+
+  // An OAuth bearer token is refused on /api/auth/session and never receives hasConnectedAgent.
+  const bearerRes = await session({ headers: { Authorization: `Bearer ${tokens.access_token}` } });
+  assert.equal(bearerRes.status, 403);
+  const bearer = await bearerRes.json();
+  assert.equal("hasConnectedAgent" in bearer, false);
+
+  // Unbound DB or unexpected D1 failure omits hasConnectedAgent while keeping /api/auth/session 200.
+  const failingDb = {
+    ...env.DB,
+    prepare(sql) {
+      if (sql.includes("pages_oauth_grants")) {
+        return {
+          bind() {
+            return {
+              first: () => Promise.reject(new Error("D1 overloaded")),
+            };
+          },
+        };
+      }
+      return env.DB.prepare(sql);
+    },
+  };
+  const degradedRes = await session({ cookie: login.cookie }, { ...env, DB: failingDb });
+  assert.equal(degradedRes.status, 200);
+  const degraded = await degradedRes.json();
+  assert.equal(degraded.accountControls, true);
+  assert.equal("hasConnectedAgent" in degraded, false);
+});
+
+/** `env` with each D1 read passed to `read(sql, run)`. */
+const readingThrough = (env, read) => ({
+  ...env,
+  DB: Object.assign(Object.create(env.DB), {
+    prepare(sql) {
+      const wrap = (statement) => ({
+        ...statement,
+        bind: (...values) => wrap(statement.bind(...values)),
+        first: () => read(sql, () => statement.first()),
+      });
+      return wrap(env.DB.prepare(sql));
+    },
+  }),
+});
+const looksUpAgent = (sql) => sql.includes("pages_oauth_grants");
+
+test("the connected-agent lookup runs beside the session's own reads", async (t) => {
+  const env = fixture(t);
+  const login = await signIn(env);
+  await connectAgent(env, login);
+  const ask = (target) => call(target, "/api/auth/session", { origin: null, cookie: login.cookie });
+  const events = [];
+  const slow = readingThrough(env, async (sql, run) => {
+    const name = looksUpAgent(sql) ? "agent" : "session";
+    events.push(`${name} asked`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    events.push(`${name} answered`);
+    return run();
+  });
+  // A binding's first request also reads its schema version.
+  await ask(slow);
+  events.length = 0;
+  assert.equal((await (await ask(slow)).json()).hasConnectedAgent, true);
+  assert.equal(events.filter((event) => event === "agent asked").length, 1);
+  assert.ok(
+    events.indexOf("agent asked") < events.indexOf("session answered"),
+    `the lookup starts before the first session read answers: ${events.join(", ")}`,
+  );
+});
+
+test("the connected-agent lookup reads only the account's grants and unfilled ones", async (t) => {
+  const env = fixture(t);
+  const login = await signIn(env);
+  await connectAgent(env, login);
+  let lookup;
+  const seen = readingThrough(env, (sql, run) => {
+    if (looksUpAgent(sql)) lookup = sql;
+    return run();
+  });
+  await call(seen, "/api/auth/session", { origin: null, cookie: login.cookie });
+  const plan = env.DB.sqlite
+    .prepare(`EXPLAIN QUERY PLAN ${lookup}`)
+    .all(...Array(lookup.split("?").length - 1).fill(""))
+    .map(({ detail }) => detail)
+    .filter((detail) => /^(SEARCH|SCAN) g\b/.test(detail));
+  assert.deepEqual(
+    plan,
+    Array(2).fill("SEARCH g USING INDEX pages_oauth_grants_principal (principal=?)"),
+  );
+});
+
+test("a connected-agent lookup that hangs doesn't hold the session answer", async (t) => {
+  const env = fixture(t);
+  const login = await signIn(env);
+  const { graceMs } = connectedAgentBounds;
+  connectedAgentBounds.graceMs = 10;
+  t.after(() => (connectedAgentBounds.graceMs = graceMs));
+  const hung = readingThrough(env, (sql, run) =>
+    looksUpAgent(sql) ? new Promise(() => {}) : run(),
+  );
+  const response = await call(hung, "/api/auth/session", { origin: null, cookie: login.cookie });
+  assert.equal(response.status, 200);
+  const answer = await response.json();
+  assert.equal(answer.identity.principal, person);
+  assert.equal("hasConnectedAgent" in answer, false);
+});
+
+test("the connected-agent answer is only ever the checked account's own", async (t) => {
+  const env = fixture(t);
+  const login = await signIn(env);
+  const theirs = await signIn(env, other);
+  await connectAgent(env, theirs);
+  const ask = async (target, cookie) =>
+    (await call(target, "/api/auth/session", { origin: null, cookie })).json();
+  assert.equal((await ask(env, login.cookie)).hasConnectedAgent, false);
+  assert.equal((await ask(env, theirs.cookie)).hasConnectedAgent, true);
+  // The cookie's row naming someone else by the time the session is checked.
+  const swapped = readingThrough(env, (sql, run) =>
+    looksUpAgent(sql) ? Promise.resolve({ principal: other, connected: 1 }) : run(),
+  );
+  assert.equal("hasConnectedAgent" in (await ask(swapped, login.cookie)), false);
 });
 
 test("sign out everywhere needs this origin and a browser session", async (t) => {

@@ -384,7 +384,11 @@ export class PlainSync {
       actorProfiles: Record<string, { principal: string; displayName?: string; driver?: string }>;
       attestedChanges: Record<string, string>;
     }) => void;
-    onJoined?: (conn: PlainConnection, doc: HostDocument, hostMessages: boolean) => void;
+    onJoined?: (
+      conn: PlainConnection,
+      doc: Pick<HostDocument, "id">,
+      hostMessages: boolean,
+    ) => void;
     onWrite?: (conn: PlainConnection, doc: HostDocument) => void;
     pageReferences?: () => PageReferenceStore;
   }) {
@@ -454,7 +458,7 @@ export class PlainSync {
         // cannot spoof "typing…" in a thread.
         ephemeral: (conn, _doc, envelope) => {
           if (conn.ephemeral === false) return false;
-          if (!conn.canComment) {
+          if (!(conn.access as ConnectionAccessShape | undefined)?.canComment) {
             try {
               const decoded = cbor.decode(envelope.payload) as { kind?: unknown } | null;
               if (decoded && typeof decoded === "object" && decoded.kind === "comment-typing")
@@ -492,6 +496,10 @@ export class PlainSync {
         admitted: (conn, doc, fresh, claims) => this.#admitted(conn, doc, fresh, claims),
         joined: (conn, doc) => {
           if (!conn.trusted) onJoined(conn, doc, Boolean(this.#moduleOf(doc)?.hostMessages));
+        },
+        // Kept with the joined documents, so the wait outlasts hibernation.
+        awaited: (conn, id) => {
+          if (!conn.trusted) onJoined(conn, { id }, false);
         },
         refused: (conn, doc, refusal) => this.#refused(conn, doc, refusal),
         synced: (conn, _doc, round) => {
@@ -1022,7 +1030,7 @@ export class PlainSync {
     this.host.broadcast(doc.id, {
       messageId: crypto.randomUUID(),
       origin: { kind: "repo", id: HOST_SENDER_ID },
-      payload: new Uint8Array(cbor.encode(message)),
+      payload: cbor.encode(message),
     });
   }
 

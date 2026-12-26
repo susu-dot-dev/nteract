@@ -78,6 +78,8 @@ const DATA = new Set([
   "data-task-checked",
   "data-align",
   "data-highlight",
+  "data-text-color",
+  "data-variant",
   "data-table-header",
   "data-table-prefers-wide",
   // Cards (model/page-card.ts): image and dataframe stand-ins, and a code
@@ -124,8 +126,16 @@ function props(
   if (!attrs || typeof attrs !== "object" || Array.isArray(attrs)) return out;
   for (const [name, value] of Object.entries(attrs)) {
     if (typeof value !== "string") continue;
-    if (DATA.has(name)) out[name] = value;
-    else if (tag === "a" && name === "href") {
+    if (DATA.has(name)) {
+      out[name] = value;
+      if (
+        (tag === "td" || tag === "th") &&
+        name === "data-align" &&
+        (value === "center" || value === "right")
+      ) {
+        out.style = { textAlign: value };
+      }
+    } else if (tag === "a" && name === "href") {
       const href = previewHref(value);
       if (href) out.href = href;
       // The editor draws a link to another Page or a Project with its
@@ -280,7 +290,7 @@ function drawNodes(
     if (!TAGS.has(tag)) return createElement(React.Fragment, { key }, inner);
     if (inert && tag === "a")
       return createElement("span", { key, className: "preview-link" }, ...inner);
-    if (inert && tag === "img") return null;
+    if (inert && (tag === "img" || tag === "colgroup")) return null;
     if (inert && tag === "input") {
       const checkedAttr =
         attrs && typeof attrs === "object" && !Array.isArray(attrs)
@@ -302,6 +312,11 @@ function drawNodes(
       const prefersWide = elementProps["data-table-prefers-wide"] === "true";
       delete elementProps["data-table-prefers-wide"];
       const { key: tableKey, ...tableProps } = elementProps;
+      // Card previews lay out much narrower than the 960px prose measure used
+      // to compute colgroup percentages and scroll floors; let auto layout fit
+      // columns to the card instead of crushing short headers onto one letter
+      // per line.
+      if (inert) delete tableProps.style;
       const tableEl = createElement("table", tableProps, ...inner);
       if (inert)
         return createElement(
@@ -358,6 +373,7 @@ export function PagePreview({
         <p className="sr-only" role="status">
           Opening…
         </p>
+        <div className="document-location" />
         <h1 className="document-title document-preview-title">{preview.title || "Untitled"}</h1>
         {preview.blocks.map((block) => (
           <section className="page-block" data-preview-block={block.id} key={block.id}>

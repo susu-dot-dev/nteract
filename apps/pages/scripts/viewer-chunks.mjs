@@ -17,7 +17,7 @@ import { browserMermaidPlugin } from "./browser-mermaid.mjs";
 import { SIFT_CSV_WASM_URL, SIFT_WASM_URL, browserSiftPlugin } from "./browser-sift.mjs";
 import { browserTailwindPlugin } from "./browser-tailwind.mjs";
 import { BROWSER_WASM_URLS, browserWasmPlugin, wasmUrlDefine } from "./browser-wasm.mjs";
-import { BRAND_MARK_HTML, FAVICON_LINK } from "../shared/brand-mark.ts";
+import { BRAND_MARK_HTML, FAVICON_LINK, WAITING_MARK_HTML } from "../shared/brand-mark.ts";
 import { PRODUCT_NAME } from "../shared/product.ts";
 
 export const VIEWER_ENTRY = "public/app.js";
@@ -246,18 +246,23 @@ const BODY_SEARCH_ENTRY_INPUT = /(?:^|\/)viewer\/body-search-chunk\.ts$/;
  * The ceiling on the home route's critical path: app.js plus every chunk it
  * imports statically, in raw (uncompressed) bytes. The library at / can't
  * draw until all of it has downloaded and run. The shell holds React, RxJS,
- * routing, the Pages mark, header omni search, the Project filter bar and
- * popover (ProjectFilterBar.tsx), the library's device cache, Inbox count and
- * read-mark sender, profile pictures, and boot preview. The editor, body
- * search, Inbox, NextWaiting, StarterCards, TrashView, AccountDialogs,
- * PagePicker, and off-happy-path StateScreens all load dynamically. Raise the
- * ceiling only in a change that says why.
- * (+38 KB from 584_000 to 622_000 to include the zero-WASM versioned-SQLite
- * profile sync client statically in the shell — enabling live AccountMenu/org
- * updates, chunked subscribe/unsubscribe, rollback/epoch recovery, and a
- * persistent reader-scoped WebSocket across Home/Inbox/Projects/Page navigation
- * while staying under the 100-rule _headers limit.)
+ * routing, the Pages mark, header omni search, Home (LibraryHome.tsx), the
+ * library's device cache, Inbox count and read-mark sender, profile pictures,
+ * and boot preview. The editor, body search, the library's list
+ * (LibraryList.tsx: the Project filter bar, the sort, grouping and display
+ * controls, and the rows), Inbox, NextWaiting, GetStarted, TrashView,
+ * AccountDialogs, PagePicker, and off-happy-path StateScreens all load
+ * dynamically. Raise the ceiling only in a change that says why.
  */
+// The first grid response can carry images. The decoder, cancellation and
+// account-scoped reuse checks (including the IndexedDB lookup that prevents
+// retransmission on reload) must be ready before the first listing.
+// (+38 KB from 584_000 to 622_000 downstream to include the zero-WASM
+// versioned-SQLite profile sync client statically in the shell — enabling live
+// AccountMenu/org updates, chunked subscribe/unsubscribe, rollback/epoch
+// recovery, and a persistent reader-scoped WebSocket across
+// Home/Inbox/Projects/Page navigation while staying under the 100-rule
+// _headers limit. Upstream baseline is 614_400.)
 export const CRITICAL_PATH_CEILING = 622_000;
 
 /**
@@ -348,7 +353,7 @@ export function executableViewPreloads(metafile) {
     Object.keys(metafile.outputs).find((file) =>
       pattern.test(metafile.outputs[file].entryPoint ?? ""),
     );
-  const renderer = entry(/(?:^|\/)viewer\/anywidget-view\.ts$/);
+  const renderer = entry(/(?:^|\/)viewer\/module-view\.ts$/);
   const editor = entry(EDITOR_ENTRY_INPUT);
   if (!renderer || !editor) return { preload: [], prefetch: [] };
   const runtime = entry(/(?:^|\/)\.output-dist\/frame-runtime\.mjs$/);
@@ -449,6 +454,17 @@ export function withProductName(html, name = PRODUCT_NAME) {
   if (!named.includes(`<title>${name}</title>`) || !named.includes(brand))
     throw new Error("index.html must have one <title> and one brand link");
   return named;
+}
+
+/** index.html with the mark its waiting screen shows, as SessionGate.tsx draws
+ * it (shared/brand-mark.ts). The source must hold the empty emblem exactly once.
+ * @param {string} html
+ */
+export function withWaitingMark(html) {
+  const emblem = '<div class="session-gate-emblem" aria-hidden="true">';
+  const parts = html.split(`${emblem}</div>`);
+  if (parts.length !== 2) throw new Error("index.html must have one empty session-gate-emblem");
+  return parts.join(`${emblem}${WAITING_MARK_HTML}</div>`);
 }
 
 /** Rules a _headers file may hold. Cloudflare static assets and celld both

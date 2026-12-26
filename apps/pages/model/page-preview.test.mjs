@@ -10,6 +10,19 @@ const page = (markdown) =>
     initializePage(draft, markdown),
   );
 
+test("the preview keeps the color on the signed change inside a heading", (t) => {
+  const doc = page('# Growth <span data-text-color="green" data-variant="light">+12%</span>');
+  t.after(() => A.free(doc));
+  assert.deepEqual(pagePreview(doc).blocks[0].content, [
+    [
+      "h1",
+      {},
+      "Growth ",
+      ["span", { "data-text-color": "green", "data-variant": "light" }, "+12%"],
+    ],
+  ]);
+});
+
 test("the preview renders blocks with the schema's own tags and attributes", (t) => {
   const doc = page(
     [
@@ -52,6 +65,32 @@ test("the preview renders blocks with the schema's own tags and attributes", (t)
   assert.deepEqual(table[3][0], "tbody");
   assert.deepEqual(table[3][2][2][1], { "data-align": "left", "data-table-header": "true" });
   assert.deepEqual(figure, ["p", {}, ["img", { src: asset, alt: "Figure" }]]);
+});
+
+test("the preview auto-right-aligns numeric columns while keeping first-column solo integers left-aligned", (t) => {
+  const doc = page(
+    [
+      "| # | Fruit | Count | Price |",
+      "| --- | --- | :--- | --- |",
+      "| 1 | Apple | 12 | $1.50 |",
+      "| 2 | Banana | 4 | $0.75 |",
+    ].join("\n"),
+  );
+  t.after(() => A.free(doc));
+  const [table] = pagePreview(doc).blocks[0].content;
+  const tbody = table[3];
+  const headerRow = tbody[2];
+  const bodyRow = tbody[3];
+  // Col 0 (#): solo integers in first column stay left (no data-align).
+  assert.equal(headerRow[2][1]["data-align"], undefined);
+  assert.equal(bodyRow[2][1]["data-align"], undefined);
+  // Col 1 (Fruit): text stays left.
+  assert.equal(bodyRow[3][1]["data-align"], undefined);
+  // Col 2 (Count): explicit left alignment stays left.
+  assert.equal(bodyRow[4][1]["data-align"], "left");
+  // Col 3 (Price): unaligned numeric column gets inferred right alignment.
+  assert.equal(headerRow[5][1]["data-align"], "right");
+  assert.equal(bodyRow[5][1]["data-align"], "right");
 });
 
 // An unsafe link target is a mark value this build must not render: the

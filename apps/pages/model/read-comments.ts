@@ -2,6 +2,7 @@ import { selectionContext, threadsOf, validCommentId as validId } from "./commen
 import { commentBodyProjection } from "./comment-content.ts";
 import { addressIndex, nodeAddressAt, nodeAt, resolveAddressFor } from "./addresses.ts";
 import { blockReads, type BlockReads } from "./block-reads.ts";
+import { commentTables, type TableContext } from "./comment-table.ts";
 import { normalizeIconName } from "./icon-catalog.ts";
 import { actorOf, normalizedActor } from "./author.ts";
 
@@ -21,6 +22,7 @@ export type ReadSelectionContext =
   | {
       status: "attached";
       text: string;
+      table?: TableContext;
       start?: { offsetUtf16: number };
       end?: { offsetUtf16: number };
     }
@@ -214,6 +216,7 @@ export function projectReadComments(
   const filter = selectors(options),
     comments = threadsOf(doc, commentsDoc);
   const reads = blockReads(doc as PageDoc);
+  const tables = commentTables(doc as PageDoc, reads);
   const target = filter.block === undefined ? undefined : filterTarget(doc, filter.block, reads);
   if (filter.ids)
     for (const id of filter.ids)
@@ -238,7 +241,7 @@ export function projectReadComments(
       if (thread.target?.kind === "block")
         return nodeAddressAt(doc as PageDoc, target.key, undefined, reads) === filter.block;
       if (thread.target?.kind !== "selection") return false;
-      const resolved = selectionContext(doc, thread.target);
+      const resolved = selectionContext(doc, thread.target, { tables });
       resolvedByThread.set(thread, resolved);
       return (
         resolved?.status === "attached" &&
@@ -253,7 +256,7 @@ export function projectReadComments(
         thread.target?.kind === "selection"
           ? resolvedByThread.has(thread)
             ? resolvedByThread.get(thread)
-            : selectionContext(doc, thread.target)
+            : selectionContext(doc, thread.target, { tables })
           : undefined;
       const live =
         targetBlock !== null && Object.hasOwn(doc.blocks ?? {}, targetBlock) ? targetBlock : null;
