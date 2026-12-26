@@ -18,6 +18,15 @@ import type { EventArguments, EventName } from "./mcp-event-types.ts";
 
 export type EventsStorage = InboxStorage;
 
+/** Author identity deferred from synchronous enqueue to async webhook delivery
+ * so live `Profiles` DO names resolve without awaiting inside DO transitions. */
+export type EventAuthorRef = {
+  principal: string;
+  actorId?: string;
+  byAgent: boolean;
+  fallbackAgentName?: string | null;
+};
+
 /** A fact to publish, before a subscription's own envelope. `key` is what
  * its eventId is derived from. */
 export type EventRecord = {
@@ -26,6 +35,7 @@ export type EventRecord = {
   page_id: string;
   timestamp: string;
   data: Record<string, unknown>;
+  authorRef?: EventAuthorRef;
 };
 export type Subscription = {
   id: string;

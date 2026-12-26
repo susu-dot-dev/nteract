@@ -303,7 +303,7 @@ export async function browserAccountMenu(
   const names = (identity.organizations ?? []).flatMap((org) => {
     const orgProfile = organizations.get(org.id);
     const name = orgProfile && !orgProfile.removed ? orgProfile.displayName?.trim() : "";
-    return name && name !== org.id ? [name] : [];
+    return name && name !== org.id && !name.includes("@") ? [name] : [];
   });
   const menu: NonNullable<BrowserAccountMenuResult["accountMenu"]> = {};
   const links = configuredLinks(env.PAGES_ACCOUNT_LINKS);

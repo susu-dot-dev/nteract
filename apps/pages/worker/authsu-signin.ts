@@ -591,7 +591,17 @@ async function completeLogin(
     // The person's grant is stored before any session exists for it. If it
     // can't be, the tokens authsu just issued are dropped and nobody signs in.
     try {
-      await storeGrant(env, config, grant.identity.principal, grant.subject, tokens, sentAt);
+      await storeGrant(
+        env,
+        config,
+        grant.identity.principal,
+        grant.subject,
+        {
+          ...tokens,
+          pageLimit: grant.identity.metadata.entitledPageLimit ?? null,
+        },
+        sentAt,
+      );
     } catch {
       return finish(signInFailed(503, "grant_unrecorded", returnTo));
     }
@@ -685,14 +695,20 @@ export function authsuSessionProvider(
           throw new ServerSessionGrantRejected();
         throw error;
       }
-      // authsu issues an ID token only at the code exchange, so a renewal
-      // names the person by the one the session already holds.
+      // authsu issues an ID token only at the code exchange today, so a renewal
+      // reuses the session profile while applying any updated `pages_page_limit`
+      // recorded on the person's grant (from a newer sign-in or refresh ID token).
       const bundleProfile =
         bundle.profile && typeof bundle.profile === "object"
           ? (bundle.profile as Record<string, unknown>)
           : {};
+      const mergedProfile: Record<string, unknown> = { ...profileOf(config, bundleProfile) };
+      if (access.pageLimit !== undefined) {
+        if (access.pageLimit === null) delete mergedProfile[AUTHSU_PAGE_LIMIT_CLAIM];
+        else mergedProfile[AUTHSU_PAGE_LIMIT_CLAIM] = access.pageLimit;
+      }
       const identity = authsuIdentity(config, {
-        ...profileOf(config, bundleProfile),
+        ...mergedProfile,
         sub: bundle.subject,
       });
       // A failed evidence write leaves the previous lease and its expiry in
@@ -708,7 +724,7 @@ export function authsuSessionProvider(
       return {
         identity,
         expiresAt: Math.floor(Date.now() / 1000) + Math.min(secondsLeft, PROOF_CAP_SECONDS),
-        bundle: { ...kept, client: clientBinding(config) },
+        bundle: { ...kept, profile: mergedProfile, client: clientBinding(config) },
       };
     },
   };

@@ -3012,7 +3012,7 @@ function App() {
                 key={`${noAccess.kind}:${noAccess.targetId}:${noAccess.principal}`}
                 kind={noAccess.kind}
                 accountName={shownAccountName}
-                organizations={menuAccount?.organizations}
+                organizations={liveMenuAccount?.organizations}
                 signInHref={account ? signInHref(location) : undefined}
                 onHome={(event) => home(event)}
               />

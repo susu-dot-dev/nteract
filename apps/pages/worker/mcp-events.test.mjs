@@ -703,3 +703,136 @@ test("turning webhooks off holds what was waiting until they are back", async (t
   await w.run(eventBounds.offMs);
   assert.equal(w.events().length, 1);
 });
+
+test("webhook publish stays synchronous and deliver batches live Profiles DO author names", async (t) => {
+  const w = world(t);
+  await seedUserProfile(w.profiles, { principal: OTHER, displayName: "Before Rename" });
+  await seedUserProfile(w.profiles, { principal: ME, displayName: "Owner Name", removed: true });
+  const fetchSpy = t.mock.method(w.profiles.profiles, "fetch");
+
+  await w.subscribe({ arguments: { from: "anyone" } });
+  await w.comment(PAGE, "t1", "m1", person);
+  // Unlabeled unverified agent falls back to the owner's Profiles DO name (preserving tombstones).
+  await w.comment(SECOND, "t2", "m2", {
+    principal: ME,
+    displayName: "Stale Snapshot",
+    driver: "MCP",
+  });
+  assert.equal(fetchSpy.mock.callCount(), 0, "subscribe and publish never await Profiles DO");
+
+  // Rename before delivery: webhook delivery resolves the live name in one batch RPC.
+  await seedUserProfile(w.profiles, { principal: OTHER, displayName: "After Rename" });
+  const beforeDeliver = fetchSpy.mock.callCount();
+  await w.run();
+  assert.equal(
+    fetchSpy.mock.callCount() - beforeDeliver,
+    1,
+    "deliver batches Profiles DO resolution across due messages",
+  );
+  const events = w.events();
+  assert.equal(events.length, 2);
+  const byMessage = new Map(events.map(({ body }) => [body.data.message_id, body]));
+  assert.equal(byMessage.get("m1").data.author_name, "After Rename");
+  assert.equal(byMessage.get("m2").data.author_name, "Owner Name");
+  assert.equal("authorRef" in byMessage.get("m1"), false);
+  assert.equal("authorRef" in byMessage.get("m1").data, false);
+});
+
+test("webhook deliver enforces verified actor ownership, keeps non-agent event_json clean, and degrades on Profiles DO failure", async (t) => {
+  const w = world(t);
+  const ownedActor = "agent:authsu:019e2a000011";
+  const foreignActor = "agent:authsu:019e2a000012";
+  await seedVerifiedAgentProfile(w.profiles, {
+    agentId: ownedActor,
+    ownerPrincipal: ME,
+    displayName: "Retired Webhook Bot",
+    removed: true,
+  });
+  await seedVerifiedAgentProfile(w.profiles, {
+    agentId: foreignActor,
+    ownerPrincipal: OTHER,
+    displayName: "Foreign Webhook Bot",
+  });
+  await seedUserProfile(w.profiles, { principal: OTHER, displayName: "Robin Live" });
+
+  await w.subscribe({ arguments: { from: "anyone" } });
+  await w.comment(PAGE, "t-actor-ok", "m-ok", {
+    principal: ME,
+    displayName: "Stale Snapshot",
+    driver: "MCP",
+    actor: { id: ownedActor },
+  });
+  await w.comment(SECOND, "t-actor-bad", "m-bad", {
+    principal: ME,
+    displayName: "Stale Snapshot",
+    driver: "MCP",
+    actor: { id: foreignActor },
+  });
+  // A non-agent inbox row carrying a stray agent.name must not serialize
+  // fallbackAgentName into queued event_json.
+  applyInboxPush(
+    w.storage,
+    {
+      page_id: PAGE,
+      title: "Launch plan",
+      acl_revision: 1,
+      lifecycle_revision: 1,
+      revision: 99,
+      truncated: false,
+      threads: [
+        {
+          thread_id: "t-person",
+          status: "open",
+          quote: "the 14th",
+          opening: "Opening",
+          message_count: 1,
+          participating: true,
+          actors: [{ principal: OTHER, displayName: "Stale Person", driver: "Browser" }],
+          last: {
+            message_id: "m-person",
+            created_at: new Date(w.clock.now).toISOString(),
+            author: {
+              principal: OTHER,
+              displayName: "Stale Person",
+              driver: "Browser",
+              agent: { name: "Stray Label" },
+            },
+            preview: "Text of m-person",
+          },
+        },
+      ],
+    },
+    { source: "owned" },
+  );
+  w.storage.sql.exec(
+    "UPDATE comment_inbox_threads SET last_agent = 0 WHERE page_id = ? AND thread_id = ?",
+    PAGE,
+    "t-person",
+  );
+  await w.host.publish("comment.created");
+  const queued = w.storage.sql
+    .exec("SELECT event FROM mcp_event_deliveries")
+    .toArray()
+    .map((row) => JSON.parse(row.event));
+  const queuedPerson = queued.find((event) => event.data.message_id === "m-person");
+  assert.equal("fallbackAgentName" in queuedPerson.authorRef, false);
+
+  await w.run();
+  const byMessage = new Map(w.events().map(({ body }) => [body.data.message_id, body.data]));
+  assert.equal(byMessage.get("m-ok").author_name, "Retired Webhook Bot");
+  assert.equal(byMessage.get("m-ok").author_kind, "agent");
+  assert.equal("author_name" in byMessage.get("m-bad"), false);
+  assert.equal(byMessage.get("m-person").author_name, "Robin Live");
+
+  // A Profiles DO failure during deliver() omits author_name instead of stalling
+  // delivery or falling back to row.author.displayName.
+  t.mock.method(w.profiles.profiles, "fetch", async () => {
+    throw new Error("profiles unavailable");
+  });
+  await w.comment(SECOND, "t-outage", "m-outage", person);
+  await w.run();
+  const outageEvent = w.events().find(({ body }) => body.data.message_id === "m-outage");
+  assert.ok(outageEvent, "webhook still delivers when Profiles DO fails");
+  assert.equal("author_name" in outageEvent.body.data, false);
+  assert.equal(outageEvent.body.data.text, "Text of m-outage");
+});

@@ -60,6 +60,7 @@ import {
   watermark,
   writeSubscription,
   type Delivery,
+  type EventAuthorRef,
   type EventRecord,
   type EventsStorage,
   type Subscription,
@@ -161,16 +162,35 @@ function isoTime(value: string): string {
 
 type ResolvedProfiles = Awaited<ReturnType<typeof resolveProfileDisplays>>;
 
-function eventAuthorName(row: InboxArrival, profiles: ResolvedProfiles | undefined): string | null {
-  if (!profiles) return null;
-  const actorId = normalizeReadAgentId(row.author.actor?.id);
+function authorRefOf(row: InboxArrival): EventAuthorRef | undefined {
+  const principal = row.author.principal;
+  const actorId = normalizeReadAgentId(row.author.actor?.id) ?? undefined;
+  const fallbackAgentName = row.by_agent ? row.author.agent?.name?.trim() || null : null;
+  if (!principal && !fallbackAgentName) return undefined;
+  return {
+    principal,
+    ...(actorId && { actorId }),
+    byAgent: row.by_agent,
+    ...(fallbackAgentName && { fallbackAgentName }),
+  };
+}
+
+function resolveEventAuthorName(
+  ref: EventAuthorRef,
+  profiles: ResolvedProfiles | undefined,
+): string | null {
+  const actorId = normalizeReadAgentId(ref.actorId);
   if (actorId) {
-    const profile = profiles.agentPairs?.[actorPairKey(row.author.principal, actorId)];
-    return profile && !profile.removed ? profile.displayName?.trim() || null : null;
+    const profile = profiles?.agentPairs?.[actorPairKey(ref.principal, actorId)];
+    return profile?.displayName?.trim() || null;
   }
-  if (row.by_agent) return row.author.agent?.name?.trim() || null;
-  const profile = profiles.users[row.author.principal];
-  return profile && !profile.removed ? profile.displayName?.trim() || null : null;
+  if (ref.byAgent) {
+    const explicit = ref.fallbackAgentName?.trim();
+    if (explicit) return explicit;
+  }
+  if (!ref.principal) return null;
+  const profile = profiles?.users[ref.principal];
+  return profile?.displayName?.trim() || null;
 }
 
 export class EventsHost {
@@ -205,14 +225,14 @@ export class EventsHost {
     return commentInboxExists(this.storage) ? inboxPosition(this.storage) : 0;
   }
 
-  async #commentAuthorProfiles(rows: readonly InboxArrival[]): Promise<ResolvedProfiles> {
+  async #resolveAuthorProfiles(refs: readonly EventAuthorRef[]): Promise<ResolvedProfiles> {
     const principals = new Set<string>();
     const actors: Array<{ principal: string; actorId: AgentId }> = [];
-    for (const row of rows) {
-      if (!row.author.principal) continue;
-      const actorId = normalizeReadAgentId(row.author.actor?.id);
-      if (actorId) actors.push({ principal: row.author.principal, actorId });
-      else if (!row.by_agent) principals.add(row.author.principal);
+    for (const ref of refs) {
+      if (!ref.principal) continue;
+      const actorId = normalizeReadAgentId(ref.actorId);
+      if (actorId) actors.push({ principal: ref.principal, actorId });
+      else if (!ref.byAgent || !ref.fallbackAgentName?.trim()) principals.add(ref.principal);
     }
     if (!principals.size && !actors.length) return { users: {}, agents: {} };
     try {
@@ -231,7 +251,9 @@ export class EventsHost {
 
   #comment(row: InboxArrival, withText: boolean, profiles?: ResolvedProfiles): EventRecord {
     const title = withText ? row.title : null;
-    const authorName = withText ? eventAuthorName(row, profiles) : null;
+    const ref = withText ? authorRefOf(row) : undefined;
+    const authorName =
+      withText && ref && profiles !== undefined ? resolveEventAuthorName(ref, profiles) : null;
     return {
       position: row.activity_seq,
       key: JSON.stringify(["comment", row.page_id, row.thread_id, row.message_id]),
@@ -252,6 +274,8 @@ export class EventsHost {
           text: row.preview,
         }),
       },
+      // Defer Profiles DO resolution to async delivery so subscribe/publish stay atomic.
+      ...(withText && ref && profiles === undefined && { authorRef: ref }),
     };
   }
 
@@ -297,12 +321,21 @@ export class EventsHost {
     }));
   }
 
-  async #occurrence(name: EventName, event: EventRecord): Promise<Occurrence> {
+  async #occurrence(
+    name: EventName,
+    event: EventRecord,
+    profiles?: ResolvedProfiles,
+  ): Promise<Occurrence> {
+    let data = event.data;
+    if (event.authorRef) {
+      const authorName = resolveEventAuthorName(event.authorRef, profiles);
+      if (authorName) data = { ...event.data, author_name: authorName };
+    }
     return {
       eventId: await eventId(event.key),
       name,
       timestamp: event.timestamp,
-      data: event.data,
+      data,
     };
   }
 
@@ -367,10 +400,13 @@ export class EventsHost {
     const oldest = maxAgeMs === null ? null : this.now() - maxAgeMs;
     const fresh = reached.filter((row) => oldest === null || Date.parse(row.timestamp) >= oldest);
     const allowed = fresh.filter((row) => access.get(row.page_id) === "ok");
-    const allowedComments = allowed.flatMap((row) => (row.comment ? [row.comment] : []));
-    const profiles = allowedComments.length
-      ? await this.#commentAuthorProfiles(allowedComments)
-      : undefined;
+    const allowedRefs = allowed.flatMap((row) => {
+      const ref = row.comment ? authorRefOf(row.comment) : undefined;
+      return ref ? [ref] : [];
+    });
+    const profiles = allowedRefs.length
+      ? await this.#resolveAuthorProfiles(allowedRefs)
+      : { users: {}, agents: {} };
     const events = await Promise.all(
       allowed.map((row) => this.#occurrence(name, row.event(true, profiles))),
     );
@@ -451,7 +487,7 @@ export class EventsHost {
     };
     writeSubscription(this.storage, subscription);
     const oldest = !held && input.maxAgeMs !== undefined ? now - input.maxAgeMs : null;
-    await this.#publishTo(subscription, oldest);
+    this.#publishTo(subscription, oldest);
     const stored = readSubscription(this.storage, id, now) ?? subscription;
     const result = {
       id,
@@ -566,8 +602,10 @@ export class EventsHost {
   }
 
   /** Queue what arrived since a subscription's position. `oldest` (ms) drops
-   * a new subscription's replay of anything before it. */
-  async #publishTo(subscription: Subscription, oldest: number | null = null) {
+   * a new subscription's replay of anything before it. Stays synchronous so
+   * subscribe, unsubscribe and publish never interleave across storage reads
+   * and writes; live author profiles resolve in batch during `deliver()`. */
+  #publishTo(subscription: Subscription, oldest: number | null = null) {
     const rows = this.#arrivals(
       subscription.name,
       subscription.arguments,
@@ -576,17 +614,9 @@ export class EventsHost {
     );
     const over = rows.length > eventBounds.replay;
     const sliced = rows.slice(0, eventBounds.replay);
-    const dated = sliced.map((row) => ({ row, event: row.event(false) }));
-    const keptRows = dated
-      .filter(({ event }) => oldest === null || Date.parse(event.timestamp) >= oldest)
-      .map(({ row }) => row);
-    const ownedComments = keptRows.flatMap((row) =>
-      row.owned && row.comment ? [row.comment] : [],
-    );
-    const profiles = ownedComments.length
-      ? await this.#commentAuthorProfiles(ownedComments)
-      : undefined;
-    const kept = keptRows.map((row) => row.event(row.owned, profiles));
+    const kept = sliced
+      .map((row) => row.event(row.owned))
+      .filter((event) => oldest === null || Date.parse(event.timestamp) >= oldest);
     enqueue(this.storage, {
       subscriptionId: subscription.id,
       events: kept,
@@ -606,7 +636,7 @@ export class EventsHost {
       if (!this.active || !eventWebhooksEnabled(this.options.env)) return;
       let queued = 0;
       for (const subscription of liveSubscriptions(this.storage, this.now(), name))
-        queued += await this.#publishTo(subscription);
+        queued += this.#publishTo(subscription);
       if (queued) await this.#arm();
     } catch (error) {
       this.options.onError?.(error);
@@ -650,9 +680,17 @@ export class EventsHost {
       if (eventWebhooksEnabled(this.options.env)) {
         const subscriptions = await this.#admitted();
         const due = dueDeliveries(this.storage, this.now(), eventBounds.batch);
+        const authorRefs = due.flatMap((delivery) =>
+          subscriptions.has(delivery.subscriptionId) && delivery.event.authorRef
+            ? [delivery.event.authorRef]
+            : [],
+        );
+        const profiles = authorRefs.length
+          ? await this.#resolveAuthorProfiles(authorRefs)
+          : undefined;
         await boundedMap(due, eventBounds.concurrency, (delivery) => {
           const subscription = subscriptions.get(delivery.subscriptionId);
-          return subscription ? this.#attempt(subscription, delivery) : undefined;
+          return subscription ? this.#attempt(subscription, delivery, profiles) : undefined;
         });
       } else {
         // Webhooks are off. Nothing is sent, and what waits is kept for as long
@@ -735,7 +773,7 @@ export class EventsHost {
     });
   }
 
-  async #attempt(subscription: Subscription, delivery: Delivery) {
+  async #attempt(subscription: Subscription, delivery: Delivery, profiles?: ResolvedProfiles) {
     const { messageId } = delivery;
     const claimed = webhookDeliveryMachine.step(delivery.state, { type: "due", now: this.now() });
     if (claimed.rejected || !moveDelivery(this.storage, messageId, delivery.state, claimed.state))
@@ -749,7 +787,7 @@ export class EventsHost {
       });
       return;
     }
-    const occurrence = await this.#occurrence(subscription.name, delivery.event);
+    const occurrence = await this.#occurrence(subscription.name, delivery.event, profiles);
     const body = JSON.stringify({
       ...occurrence,
       cursor: encodeCursor(watermark(this.storage.sql, subscription, delivery.event.position)),

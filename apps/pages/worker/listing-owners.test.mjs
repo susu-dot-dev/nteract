@@ -204,13 +204,9 @@ test("a Page with no usable Profiles DO name lists with its role and no owner, i
   const body = JSON.stringify([...rows.values()]);
   assert.ok(!body.includes(w.owner) && !body.includes("owner@example.test"));
 
-  // A withheld/handle, cleared, or removed Profiles DO row omits owner rather
-  // than falling back to record.ownerName.
-  for (const patch of [
-    { displayName: "fixture.person" },
-    { displayName: null },
-    { displayName: "Removed Owner", removed: true },
-  ]) {
+  // A withheld/handle or cleared Profiles DO row omits owner rather than
+  // falling back to record.ownerName.
+  for (const patch of [{ displayName: "fixture.person" }, { displayName: null }]) {
     await seedUserProfile(w.env, { principal: w.owner, removed: false, ...patch });
     const bare = await shared(w);
     assert.equal(bare.length, 4);
@@ -220,8 +216,18 @@ test("a Page with no usable Profiles DO name lists with its role and no owner, i
       assert.ok(["viewer", "editor"].includes(page.role));
     }
     assert.ok(!JSON.stringify(bare).includes("fixture.person"));
-    assert.ok(!JSON.stringify(bare).includes("Removed Owner"));
   }
+
+  // A tombstone preserves its recorded display name for attribution, while a
+  // tombstoned row with no recorded name stays unnamed.
+  await seedUserProfile(w.env, {
+    principal: w.owner,
+    displayName: "Removed Owner",
+    removed: true,
+  });
+  const tombstoned = await shared(w);
+  assert.equal(tombstoned.length, 4);
+  for (const page of tombstoned) assert.equal(page.owner?.name, "Removed Owner");
 });
 
 test("a read-only credential lists the same owner and the account's role", async (t) => {

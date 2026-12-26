@@ -2959,6 +2959,84 @@ test("authsu sign-in propagates optional pages_page_limit through sessions and r
   const provider = authsuSessionProvider(f.env, f.request("/api/auth/session"));
   const renewed = await provider.refresh(bundle);
   assert.equal(renewed.identity.metadata.entitledPageLimit, 750);
+  assert.equal(renewed.bundle.profile.pages_page_limit, 750);
+
+  // A newer sign-in with an updated pages_page_limit propagates to an older
+  // browser session on renewal.
+  f.authsu.claims((claims) => ({ ...claims, pages_page_limit: 1200 }));
+  const startedRaise = await begin(f);
+  const doneRaise = await callback(
+    f,
+    await throughAuthsu(startedRaise.authorize),
+    startedRaise.cookie,
+  );
+  assert.equal(doneRaise.status, 303);
+  const raised = await provider.refresh(bundle);
+  assert.equal(raised.identity.metadata.entitledPageLimit, 1200);
+  assert.equal(raised.bundle.profile.pages_page_limit, 1200);
+
+  // A refresh ID token with pages_page_limit: 0 updates both identity and sealed profile.
+  const config = authsuSignIn(f.env, f.request("/api/auth/session"));
+  await storeFakeGrant(f, { access_token: "", expires_in: undefined, pageLimit: 1200 });
+  const nowSec = Math.floor(Date.now() / 1000);
+  f.authsu.respond((_req, res) =>
+    res.writeHead(200, { "content-type": "application/json" }).end(
+      JSON.stringify({
+        access_token: "susu_at_zero",
+        token_type: "Bearer",
+        expires_in: 900,
+        refresh_token: "susu_rt_zero",
+        id_token: f.authsu.sign({
+          iss: f.authsu.origin,
+          aud: config.clientId,
+          sub: person.id,
+          pages_page_limit: 0,
+          iat: nowSec,
+          exp: nowSec + 300,
+        }),
+      }),
+    ),
+  );
+  const zeroed = await provider.refresh(raised.bundle);
+  assert.equal(zeroed.identity.metadata.entitledPageLimit, 0);
+  assert.equal(zeroed.bundle.profile.pages_page_limit, 0);
+
+  // A newer sign-in omitting pages_page_limit (grant pageLimit: null) clears it
+  // from both the renewed identity and the renewed session bundle.
+  f.authsu.claims((claims) => claims);
+  const startedClear = await begin(f);
+  const doneClear = await callback(
+    f,
+    await throughAuthsu(startedClear.authorize),
+    startedClear.cookie,
+  );
+  assert.equal(doneClear.status, 303);
+  const cleared = await provider.refresh(zeroed.bundle);
+  assert.equal("entitledPageLimit" in cleared.identity.metadata, false);
+  assert.equal("pages_page_limit" in cleared.bundle.profile, false);
+
+  // A legacy session bundle adopted into authsu_user_grants (pageLimit: undefined)
+  // preserves its sealed bundle.profile.pages_page_limit when refresh returns no ID token.
+  const fLegacy = await fixture(t);
+  fLegacy.authsu.respond((_req, res) =>
+    res.writeHead(200, { "content-type": "application/json" }).end(
+      JSON.stringify({
+        access_token: "susu_at_legacy_next",
+        token_type: "Bearer",
+        expires_in: 900,
+        refresh_token: "susu_rt_legacy_next",
+      }),
+    ),
+  );
+  const legacyProvider = authsuSessionProvider(fLegacy.env, fLegacy.request("/api/auth/session"));
+  const legacyRenewed = await legacyProvider.refresh({
+    ...refreshBundle(fLegacy),
+    refreshToken: "susu_rt_legacy",
+    profile: { name: person.name, pages_page_limit: 320 },
+  });
+  assert.equal(legacyRenewed.identity.metadata.entitledPageLimit, 320);
+  assert.equal(legacyRenewed.bundle.profile.pages_page_limit, 320);
+  assert.equal("refreshToken" in legacyRenewed.bundle, false);
 
   // Invalid pages_page_limit is silently ignored and never blocks sign-in.
   const f2 = await fixture(t);

@@ -122,14 +122,15 @@ export async function ownerKey(env: CatalogHostEnv, caller: string, owner: strin
 }
 
 /**
- * A listing runs in its Catalog's serial queue, so a picture read gets a
- * short deadline. A read that fails or misses it stops further reads in this
- * isolate for `cooldown`: a stalled store costs each listing already waiting
- * the deadline, and later ones nothing. A late read that then succeeds ends
- * the cooldown it started, so a cold isolate's slow first read, which sets
- * the store's schema up, does not hide pictures the store can serve.
+ * A listing runs in its Catalog's serial queue, so the batch `Profiles` DO read
+ * gets a bounded deadline. Because `Profiles` is the sole source of truth for
+ * both owner names and pictures (and may sit in another region from a caller's
+ * Catalog DO), give it enough headroom for cross-region RTT + DO wake while
+ * keeping the isolate cooldown brief so a transient blip does not collapse
+ * "Shared with you" grouping into "Someone" for a full minute. A late read that
+ * succeeds ends the cooldown it started.
  */
-export const ownerPictureBounds = { timeout: 400, cooldown: 60_000 };
+export const ownerPictureBounds = { timeout: 1_200, cooldown: 10_000 };
 let picturesCoolUntil = 0;
 /** Ends the cooldown, for tests. */
 export const resetOwnerPictureCooldown = () => {
@@ -166,9 +167,10 @@ async function ownerProfiles(
  * the sole source of truth for names and pictures. Stored Page/Project host
  * `ownerName` snapshots are never read or used as a fallback. One batch read
  * covers every distinct owner on the listing page. Nothing here fails a
- * listing: when a profile is absent, removed, withheld, or unavailable (error,
+ * listing: when a profile is absent, cleared, withheld, or unavailable (error,
  * timeout, cooldown, or unbound), the row keeps its title and role with no
- * `owner` (the viewer shows its usual "Someone" fallback).
+ * `owner` (the viewer shows its usual "Someone" fallback). Tombstones
+ * (`removed: true`) preserve their recorded display values for attribution.
  */
 export async function attachOwners(
   env: CatalogHostEnv,
@@ -188,7 +190,6 @@ export async function attachOwners(
     const names = new Map<string, string>();
     const pictures = new Map<string, string>();
     for (const [principal, profile] of profiles) {
-      if (profile.removed) continue;
       const safeName = listedOwnerName(profile.displayName, principal);
       if (safeName) names.set(principal, safeName);
       if (profile.pictureUrl) pictures.set(principal, profile.pictureUrl);
