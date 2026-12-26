@@ -586,6 +586,34 @@ test("refused searches never read candidate profiles", async (t) => {
   assert.equal(reads, 0);
 });
 
+test("a cleared or removed profile in Profiles DO does not fall back to directory name or image", async (t) => {
+  const { kilo, profiles, search } = await signedIn(t);
+  kilo.members(acme.id, [
+    { id: "jesse-person", name: "Jesse Directory", image_url: "https://dir.example/jesse.png" },
+    { id: "jessica-person", name: "Jessica Directory", image_url: "https://dir.example/jess.png" },
+  ]);
+  await seedUserProfile(profiles, {
+    principal: "user:kilo:jesse-person",
+    displayName: null,
+    pictureUrl: null,
+    removed: false,
+  });
+  await seedUserProfile(profiles, {
+    principal: "user:kilo:jessica-person",
+    displayName: "Jessica Removed",
+    pictureUrl: "https://profiles.example/jess.png",
+    removed: true,
+  });
+  const found = await search({ organization_id: acme.id, query: "jes" });
+  assert.equal(found.status, 200, JSON.stringify(found.body));
+  assert.deepEqual(found.body, {
+    members: [
+      { id: "jesse-person", name: "Collaborator", image_url: null },
+      { id: "jessica-person", name: "Collaborator", image_url: null },
+    ],
+  });
+});
+
 test("a failed profile read falls back to live directory member info", async (t) => {
   const { profiles, search } = await signedIn(t);
   const originalFetch = profiles.profiles.fetch.bind(profiles.profiles);
@@ -1188,4 +1216,49 @@ test("granting a Kilo colleague whose directory record has image_url: null leave
   assert.equal(pageRead.status, 200, JSON.stringify(pageRead.body));
   assert.equal(pageRead.body.members[0].displayName, "Jesse Existing");
   assert.equal(pageRead.body.members[0].imageUrl, existingSignInPhoto);
+});
+
+test("resolveOrganizationMember bounds slow profile initialization and holds it on ctx.waitUntil", async (t) => {
+  const { kilo, env } = await signedIn(t);
+  kilo.members(acme.id, [
+    { id: "slow-person", name: "Slow Colleague", image_url: "https://avatars.example/slow.png" },
+  ]);
+  const logs = [];
+  t.mock.method(console, "error", (...args) => logs.push(args));
+
+  let releaseWrite;
+  const stalledProfiles = {
+    getByName: () => ({
+      fetch: () =>
+        new Promise((resolve) => {
+          releaseWrite = () => resolve(Response.json({ error: "outage" }, { status: 500 }));
+        }),
+    }),
+  };
+  const held = [];
+  const ctx = { waitUntil: (promise) => held.push(promise) };
+  const now = Date.now();
+  const startedAt = now;
+  const picked = await resolveOrganizationMember(
+    { ...env, PROFILES: stalledProfiles },
+    kiloIdentity("user:kilo:searcher-person", now),
+    { organization_id: acme.id, member_id: "slow-person" },
+    now,
+    ctx,
+  );
+  const elapsedMs = Date.now() - startedAt;
+  assert.deepEqual(picked, {
+    principal: "user:kilo:slow-person",
+    displayName: "Slow Colleague",
+  });
+  assert.ok(elapsedMs < 2_000, `expected bounded settle wait, took ${elapsedMs}ms`);
+  assert.equal(
+    held.length,
+    1,
+    "expected background profile write to be registered on ctx.waitUntil",
+  );
+
+  releaseWrite();
+  await Promise.all(held);
+  assert.ok(logs.length > 0, "expected failed background profile write to be logged");
 });

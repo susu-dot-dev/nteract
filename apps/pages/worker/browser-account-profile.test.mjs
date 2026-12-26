@@ -452,3 +452,85 @@ test("a renewal saves the provider's rotated refresh token when Profiles is down
     assert.equal(refreshes, expected);
   }
 });
+
+test("browserAccountMenu excludes removed organizations and reuses prefetched organizations without extra RPCs", async () => {
+  let profileReads = 0;
+  const countingEnv = {
+    PROFILES: {
+      getByName: () => ({
+        fetch: async () => {
+          profileReads++;
+          return Response.json({
+            users: {},
+            agents: {},
+            organizations: {
+              "oidc\0org-live": {
+                provider: "oidc",
+                organizationId: "org-live",
+                displayName: "Live Org",
+                pictureUrl: null,
+                removed: false,
+              },
+              "oidc\0org-deleted": {
+                provider: "oidc",
+                organizationId: "org-deleted",
+                displayName: "Deleted Org",
+                pictureUrl: null,
+                removed: true,
+              },
+            },
+          });
+        },
+      }),
+    },
+  };
+  const identity = {
+    principal: "user:example:ada",
+    credentialKind: "oidc",
+    organizations: [
+      { id: "org-live", name: "Live Org" },
+      { id: "org-deleted", name: "Deleted Org" },
+    ],
+  };
+
+  const fetched = await browserAccountMenu(
+    new Request("https://pages.example/api/auth/session"),
+    countingEnv,
+    identity,
+    null,
+  );
+  assert.deepEqual(fetched.accountMenu?.organizations, ["Live Org"]);
+  assert.equal(profileReads, 1);
+
+  const prefetched = new Map([
+    [
+      "org-live",
+      {
+        provider: "oidc",
+        organizationId: "org-live",
+        displayName: "Prefetched Live Org",
+        pictureUrl: null,
+        removed: false,
+      },
+    ],
+    [
+      "org-deleted",
+      {
+        provider: "oidc",
+        organizationId: "org-deleted",
+        displayName: "Prefetched Deleted Org",
+        pictureUrl: null,
+        removed: true,
+      },
+    ],
+  ]);
+  const reused = await browserAccountMenu(
+    new Request("https://pages.example/api/auth/session"),
+    countingEnv,
+    identity,
+    null,
+    prefetched,
+  );
+  assert.deepEqual(reused.accountMenu?.organizations, ["Prefetched Live Org"]);
+  assert.equal(profileReads, 1, "prefetched organizations should avoid a second Profiles DO RPC");
+});

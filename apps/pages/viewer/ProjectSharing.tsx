@@ -39,7 +39,7 @@ export type ProjectAccessInvite = {
 };
 export type ProjectAccessValue = {
   revision: number;
-  owner?: { principal?: string; imageUrl?: string | null };
+  owner?: { principal?: string; displayName?: string | null; imageUrl?: string | null };
   members?: Record<string, ProjectAccessMember>;
   invites?: readonly ProjectAccessInvite[];
   memberSearch?: boolean;
@@ -195,7 +195,13 @@ export function projectAccessRows(
   const members = Object.entries(value.members ?? {}).filter(([, member]) =>
     Object.hasOwn(ROLE_LABELS, member.role),
   );
-  const nameEntries: DirectMemberNameEntry[] = identity ? [identity] : [];
+  const hasOwnerDisplayName = Boolean(value.owner && Object.hasOwn(value.owner, "displayName"));
+  const ownerDisplayName = hasOwnerDisplayName
+    ? value.owner?.displayName?.trim() || null
+    : identity?.displayName?.trim() || null;
+  const nameEntries: DirectMemberNameEntry[] = ownerDisplayName
+    ? [{ principal: value.owner?.principal ?? identity?.principal, displayName: ownerDisplayName }]
+    : [];
   for (const [principal, { displayName }] of members) {
     if (displayName) nameEntries.push({ principal, displayName });
   }
@@ -206,7 +212,7 @@ export function projectAccessRows(
       id: "owner",
       kind: "acl",
       imageUrl: value.owner?.imageUrl ?? identity?.picture ?? null,
-      label: identity?.displayName || "You",
+      label: ownerDisplayName || "You",
       detail: identity?.email || "",
       badge: "Owner",
     }),

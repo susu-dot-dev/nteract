@@ -310,7 +310,7 @@ export async function listPages(
   const accountProfile = await tryReadUserProfile(host.env, identity.principal);
   const account = {
     ...accountIdentity(identity),
-    display_name: accountProfile?.displayName ?? null,
+    display_name: accountProfile?.displayName?.trim() || null,
   };
   // Every item is a Page today; other kinds list nothing until they exist.
   if (options.kind && options.kind !== "page")

@@ -30,7 +30,11 @@ const bundle = await build({
     },
   ],
 });
-const { ProjectSharing, projectSharingTransition: step } = await import(
+const {
+  ProjectSharing,
+  projectAccessRows,
+  projectSharingTransition: step,
+} = await import(
   `data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].contents).toString("base64")}`
 );
 
@@ -645,6 +649,33 @@ test("Project sharing rows render profile pictures and fall back to the person i
   await act(async () => reactProps.onError());
   assert.equal(rows[1].querySelector("img[data-sharing-avatar]"), null);
   assert.ok(rows[1].querySelector("svg"), "errored avatar falls back to the person icon");
+});
+
+test("Project sharing prefers live owner.displayName over stale session identity and handles cleared owner names", async () => {
+  const renamedRows = projectAccessRows(
+    {
+      revision: 3,
+      owner: { principal: "user:kilo:owner", displayName: "Ada Live" },
+      members: {
+        "user:kilo:other": { role: "editor", displayName: "ada live" },
+      },
+      invites: [],
+    },
+    { principal: "user:kilo:owner", displayName: "Stale Owner" },
+  );
+  assert.equal(renamedRows[0].label, "Ada Live");
+  assert.match(renamedRows[1].detail, /Account/, "duplicate check uses live owner displayName");
+
+  const clearedRows = projectAccessRows(
+    {
+      revision: 4,
+      owner: { principal: "user:kilo:owner", displayName: null },
+      members: {},
+      invites: [],
+    },
+    { principal: "user:kilo:owner", displayName: "Stale Owner" },
+  );
+  assert.equal(clearedRows[0].label, "You");
 });
 
 test("Project sharing copies the link with the session title's slug, falling back to project title and address slug", async (t) => {

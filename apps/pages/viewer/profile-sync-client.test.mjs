@@ -1450,3 +1450,202 @@ for (const [name, skewMs] of [
     await waitFor(() => sent.length === 2, "the renewed grant before the first expires");
     assert.deepEqual(sent, ["grant-1", "grant-2"]);
   });
+
+test("a WebSocket stalled in CONNECTING times out, backs off, and recovers on retry", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  let attempts = 0;
+  const sockets = [];
+  const client = new ProfileSyncClient({
+    readerPrincipal: READER,
+    includeSelf: true,
+    store: null,
+    connectTimeoutMs: 500,
+    fetch: async () => {
+      throw new Error("no grant fetch expected");
+    },
+    createSocket: () => {
+      attempts++;
+      const socket = new EventTarget();
+      socket.readyState = attempts === 1 ? 0 : 1;
+      socket.closed = false;
+      socket.close = (code, reason) => {
+        socket.closed = true;
+        socket.closeCode = code;
+        socket.closeReason = reason;
+        socket.readyState = 3;
+      };
+      socket.send = (data) => {
+        const msg = JSON.parse(data);
+        if (msg.type === "subscribe") {
+          queueMicrotask(() =>
+            socket.dispatchEvent(
+              new MessageEvent("message", {
+                data: JSON.stringify({ type: "snapshot", epoch: "e1", profiles: [] }),
+              }),
+            ),
+          );
+        }
+      };
+      sockets.push(socket);
+      return socket;
+    },
+  });
+  t.after(() => client.stop());
+  client.start();
+
+  await waitFor(() => attempts === 1, "initial connecting attempt");
+  assert.equal(client.shardState(DEFAULT_PROFILE_SHARD).status, "connecting");
+
+  t.mock.timers.tick(500);
+  assert.equal(sockets[0].closed, true, "stalled CONNECTING socket is closed on timeout");
+  assert.equal(sockets[0].closeCode, 4000);
+  assert.equal(client.shardState(DEFAULT_PROFILE_SHARD).status, "reconnecting");
+
+  t.mock.timers.tick(1_000);
+  await waitFor(() => {
+    const state = client.shardState(DEFAULT_PROFILE_SHARD);
+    return state.status === "connected" && state.attempt === 0;
+  }, "second socket connects and syncs");
+  assert.equal(attempts, 2);
+});
+
+test("partial multi-batch admission failure preserves earlier batch grant expiry on retry", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  let now = 1_700_000_000_000;
+  const ttlMs = 15 * 60_000;
+  const principals = Array.from(
+    { length: 55 },
+    (_, i) => `user:authsu:019c0000-0000-7000-8000-${String(i + 1).padStart(12, "0")}`,
+  );
+  const keyMap = Object.fromEntries(
+    await Promise.all(principals.map(async (p) => [p, await userProfileKey(p)])),
+  );
+  let batch2Calls = 0;
+  const client = new ProfileSyncClient({
+    pageId: "page-1",
+    readerPrincipal: READER,
+    store: null,
+    now: () => now,
+    createSocket: () => {
+      const socket = new EventTarget();
+      socket.readyState = 1;
+      socket.close = () => {};
+      socket.send = (data) => {
+        const msg = JSON.parse(data);
+        if (msg.type === "subscribe") {
+          queueMicrotask(() =>
+            socket.dispatchEvent(
+              new MessageEvent("message", {
+                data: JSON.stringify({ type: "snapshot", epoch: "e1", profiles: [] }),
+              }),
+            ),
+          );
+        }
+      };
+      return socket;
+    },
+    fetch: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.principals.length === 50) {
+        const users = Object.fromEntries(body.principals.map((p) => [p, keyMap[p]]));
+        return Response.json({
+          shard: DEFAULT_PROFILE_SHARD,
+          grant: "batch-0-grant",
+          exp: now + ttlMs,
+          expiresInMs: ttlMs,
+          keys: { users, agentPairs: {} },
+          readerPrincipal: READER,
+          admittedActors: [],
+        });
+      }
+      batch2Calls++;
+      if (batch2Calls === 1) {
+        return Response.json({ error: "transient" }, { status: 503 });
+      }
+      return Response.json({
+        shard: DEFAULT_PROFILE_SHARD,
+        grant: null,
+        exp: null,
+        keys: { users: {}, agentPairs: {} },
+        readerPrincipal: READER,
+        admittedActors: [],
+        notAdmitted: { principals: body.principals },
+      });
+    },
+  });
+  t.after(() => client.stop());
+  client.setTargets({ principals, actors: [] });
+  client.start();
+
+  await waitFor(() => client.grantState.status === "retrying", "enters retrying after batch 2 503");
+  now += 1_000;
+  t.mock.timers.tick(1_000);
+  await waitFor(() => client.grantState.status === "granted", "preserves batch 0 grant expiry");
+  assert.equal(client.grantState.exp, 1_700_000_000_000 + ttlMs);
+});
+
+test("pruning an expired grant on reconnect unmarks and re-admits stranded subjects", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  let now = 1_700_000_000_000;
+  const ttlMs = 15 * 60_000;
+  const aliceKey = await userProfileKey(ALICE);
+  const sockets = [];
+  let grantRequests = 0;
+
+  const client = new ProfileSyncClient({
+    pageId: "page-1",
+    readerPrincipal: READER,
+    store: null,
+    now: () => now,
+    createSocket: () => {
+      const socket = new EventTarget();
+      socket.readyState = 1;
+      socket.close = () => {
+        socket.readyState = 3;
+      };
+      socket.send = (data) => {
+        const msg = JSON.parse(data);
+        if (msg.type === "subscribe") {
+          queueMicrotask(() =>
+            socket.dispatchEvent(
+              new MessageEvent("message", {
+                data: JSON.stringify({ type: "snapshot", epoch: "e1", profiles: [] }),
+              }),
+            ),
+          );
+        }
+      };
+      sockets.push(socket);
+      return socket;
+    },
+    fetch: async () => {
+      grantRequests++;
+      return Response.json({
+        shard: DEFAULT_PROFILE_SHARD,
+        grant: `grant-${grantRequests}`,
+        exp: now + ttlMs,
+        expiresInMs: ttlMs,
+        keys: { users: { [ALICE]: aliceKey }, agentPairs: {} },
+        readerPrincipal: READER,
+        admittedActors: [],
+      });
+    },
+  });
+  t.after(() => client.stop());
+  client.setTargets({ principals: [ALICE], actors: [] });
+  client.start();
+
+  await waitFor(
+    () => grantRequests === 1 && client.grantState.status === "granted",
+    "initial grant",
+  );
+
+  // Simulate device sleep past grant expiry (without firing renewal timer first) followed by socket close.
+  now += ttlMs + 60_000;
+  sockets[0].dispatchEvent(new CloseEvent("close", { code: 1006, reason: "sleep" }));
+  t.mock.timers.tick(1_000);
+
+  await waitFor(() => grantRequests === 2, "re-admits Alice after expired grant is pruned");
+  assert.equal(client.grantState.status, "granted");
+  assert.equal(client.grantState.exp, now + ttlMs);
+});

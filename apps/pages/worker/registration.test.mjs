@@ -173,7 +173,7 @@ test("registration imports the original history and native ID with host-owned id
     heads: A.getHeads(doc),
   });
   assert.equal(p.page.metadata.owner, `user:anaconda-fixture:${f.auth.subject}`);
-  assert.equal(p.page.metadata.ownerName, "Fixture Person");
+  assert.equal(p.page.metadata.ownerName, undefined);
   assert.deepEqual(p.imports, [args.document_id]);
   assert.deepEqual(A.getHeads(p.handle.doc()), A.getHeads(doc));
   assert.equal(await p.storage.get("host/creation"), undefined);

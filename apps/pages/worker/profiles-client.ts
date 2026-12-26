@@ -231,41 +231,54 @@ function normalizeOrganizationQuery(query: OrganizationQuery | undefined): {
   return { singleProvider: null, groups };
 }
 
-async function postProfilesJson<T>(
+type PostProfilesOptions = {
+  timeoutMs?: number;
+  abortOnTimeout?: boolean;
+};
+
+function noop(): void {}
+
+function postProfilesJson<T>(
   stub: PagesDurableObjectStub,
   path: string,
   body: unknown,
+  options?: PostProfilesOptions,
 ): Promise<T> {
+  const timeoutMs = options?.timeoutMs ?? PROFILES_CALL_TIMEOUT_MS;
+  const controller = options?.abortOnTimeout ? new AbortController() : null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(
-      () =>
-        reject(
-          Object.assign(new Error(`Profiles DO ${path} timed out`), {
-            status: 503,
-            code: "profile_unavailable",
-            retryable: true,
-          }),
-        ),
-      PROFILES_CALL_TIMEOUT_MS,
-    );
+    timer = setTimeout(() => {
+      controller?.abort();
+      reject(
+        Object.assign(new Error(`Profiles DO ${path} timed out`), {
+          status: 503,
+          code: "profile_unavailable",
+          retryable: true,
+        }),
+      );
+    }, timeoutMs);
   });
-  // The deadline stops the wait, not the call: a write may still land after it.
-  return Promise.race([sendProfilesJson<T>(stub, path, body), deadline]).finally(() =>
-    clearTimeout(timer),
-  );
+  // For writes, the deadline stops the wait, not the call: a write may still
+  // land after it. For read-only calls (`abortOnTimeout`), aborting releases
+  // the subrequest promptly. Silence late rejections from the losing branch.
+  const request = sendProfilesJson<T>(stub, path, body, controller?.signal);
+  request.then(noop, noop);
+  return Promise.race([request, deadline]).finally(() => clearTimeout(timer));
 }
 
 async function sendProfilesJson<T>(
   stub: PagesDurableObjectStub,
   path: string,
   body: unknown,
+  signal?: AbortSignal,
 ): Promise<T> {
   const response = await stub.fetch(
     new Request(`${PROFILES_INTERNAL_ORIGIN}${path}`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
+      ...(signal && { signal }),
     }),
   );
   if (!response.ok) {
@@ -302,9 +315,14 @@ function hasWriteEntries(batch: ProfileWriteBatch): boolean {
  * the returned `organizations` Map is keyed by `organizationId`. When it uses
  * the multi-provider array form, the Map is keyed by `${provider}\0${organizationId}`.
  */
+export type ReadProfilesOptions = {
+  timeoutMs?: number;
+};
+
 export async function readProfiles(
   env: ProfilesEnv | null | undefined,
   query: ProfileReadQuery,
+  options?: ReadProfilesOptions,
 ): Promise<ProfileReadResult> {
   const stub = profilesStub(env, profileShardFor());
   if (!stub) return emptyProfileReadResult();
@@ -320,11 +338,16 @@ export async function readProfiles(
   if (principals.length === 0 && agentIds.length === 0 && groups.length === 0)
     return emptyProfileReadResult();
 
-  const payload = await postProfilesJson<WireReadResponse>(stub, PROFILES_READ_PATH, {
-    ...(principals.length > 0 && { principals }),
-    ...(agentIds.length > 0 && { agentIds }),
-    ...(groups.length > 0 && { organizations: groups }),
-  });
+  const payload = await postProfilesJson<WireReadResponse>(
+    stub,
+    PROFILES_READ_PATH,
+    {
+      ...(principals.length > 0 && { principals }),
+      ...(agentIds.length > 0 && { agentIds }),
+      ...(groups.length > 0 && { organizations: groups }),
+    },
+    { timeoutMs: options?.timeoutMs, abortOnTimeout: true },
+  );
 
   const users = new Map<string, UserProfile>();
   for (const [principal, profile] of Object.entries(payload.users ?? {})) {

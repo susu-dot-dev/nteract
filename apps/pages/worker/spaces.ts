@@ -78,7 +78,6 @@ export type SpaceRecord = {
   title: string;
   description?: string;
   owner: string;
-  owner_name?: string;
   acl?: PageAcl | null;
   document_id: string;
   revision: number;
@@ -468,7 +467,6 @@ export class Space {
         return json({
           space_id: record.space_id,
           owner: record.owner,
-          owner_name: record.owner_name,
           acl: record.acl,
         });
       }
@@ -640,7 +638,13 @@ export class Space {
               let pick: { picked?: PickedOrganizationMember; pickError?: unknown };
               try {
                 pick = {
-                  picked: await resolveOrganizationMember(this.env, identity, args),
+                  picked: await resolveOrganizationMember(
+                    this.env,
+                    identity,
+                    args,
+                    Date.now(),
+                    this.ctx,
+                  ),
                 };
               } catch (error) {
                 pick = { pickError: error };
@@ -817,7 +821,6 @@ export class Space {
       title: title as string,
       description: description ?? "",
       owner: identity.principal,
-      owner_name: identity.displayName,
       // Membership starts restricted to the owner.
       acl: { revision: 0, members: {} },
       document_id: args.document_id,

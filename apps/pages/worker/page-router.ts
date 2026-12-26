@@ -256,7 +256,7 @@ export interface PageRouterHost {
     owner: unknown,
     pageId: unknown,
     identity: PageIdentity,
-  ): Promise<{ owner_name?: unknown }>;
+  ): Promise<unknown>;
   finishCreation(intent: PageCreationIntent): Promise<void>;
   flush(): Promise<void>;
   createdReply(
@@ -834,9 +834,7 @@ export async function run(
       if (!validPageId(args?.page_id) || (host.ctx.id.name && args.page_id !== host.ctx.id.name))
         throw new HttpError(400, "Invalid page_id");
       validateCreateInput(args);
-      const creation = delegated
-        ? await host.requireDelegatedCreation(args.owner, args.page_id, identity)
-        : null;
+      if (delegated) await host.requireDelegatedCreation(args.owner, args.page_id, identity);
       let intent = await host.ctx.storage.get<PageCreationIntent>("host/creation");
       let created;
       if (intent) {
@@ -864,13 +862,10 @@ export async function run(
             ...(memberListingEnabled(host.env) && { memberListing: 1 }),
             pageId: args.page_id,
             owner: delegated ? owner : identity.principal,
-            ...(delegated
-              ? typeof creation?.owner_name === "string" && { ownerName: creation.owner_name }
-              : { ownerName: identity.displayName }),
             // Who asked for the Page when that isn't its owner: a Project
             // member adding a Page the Project owner owns.
             ...(delegated && {
-              creator: { principal: identity.principal, displayName: identity.displayName },
+              creator: { principal: identity.principal },
             }),
             documentId,
             // The Page's comments document, by its deployment-relative id.
@@ -1228,7 +1223,15 @@ export async function run(
         return new AfterQueue(async () => {
           let pick;
           try {
-            pick = { picked: await resolveOrganizationMember(host.env, identity, args) };
+            pick = {
+              picked: await resolveOrganizationMember(
+                host.env,
+                identity,
+                args,
+                Date.now(),
+                host.ctx,
+              ),
+            };
           } catch (error) {
             pick = { pickError: error };
           }

@@ -218,7 +218,7 @@ export async function placedElsewhere(host: CatalogCreationHost, args: CatalogOb
 }
 
 /** The policy snapshot of Project `spaceId` as its owner `owner` holds it:
- * `{ space_id, owner, owner_name, acl }`. Host only, never the caller's
+ * `{ space_id, owner, acl }`. Host only, never the caller's
  * credential. */
 async function projectPolicy(
   host: CatalogCreationHost,
@@ -483,7 +483,7 @@ export async function projectCreate(host: CatalogCreationHost, request: Request)
       return json(intent.receipt);
     }
     if (!intent) {
-      const policy = await forwardedPolicy(host, identity, body, parentId);
+      await forwardedPolicy(host, identity, body, parentId);
       const limit = await ownerPageLimit(host, owner);
       const { room } = await host.capacity("page/", limit);
       if (!room) throw projectOwnerQuotaError(limit);
@@ -510,7 +510,6 @@ export async function projectCreate(host: CatalogCreationHost, request: Request)
           updated_at: intent.createdAt,
           pending: true,
           creator: identity.principal,
-          ...(typeof policy.owner_name === "string" && { owner_name: policy.owner_name }),
           ...location,
         },
       });

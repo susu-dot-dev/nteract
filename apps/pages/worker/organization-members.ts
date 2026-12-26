@@ -25,6 +25,7 @@
  * credential travels only from D1 to the directory: it never reaches a
  * response, an identity or a log line. */
 import { HttpError, json, readJson } from "./auth.ts";
+import { initializeSignInProfiles, settleProfileWrite } from "./browser-account.ts";
 import {
   DirectoryProtocolError,
   DirectoryRateLimited,
@@ -36,7 +37,6 @@ import {
   organizationDirectory,
   organizationProof,
 } from "./organization-memberships.ts";
-import { initializeProfiles } from "./profiles-client.ts";
 import { tryReadProfiles } from "./profile-display.ts";
 
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
@@ -45,6 +45,7 @@ export type DirectoryRefusal = import("./organization-directory.ts").DirectoryRe
 export type OrganizationDirectoryAdapter =
   import("./organization-directory.ts").OrganizationDirectoryAdapter;
 export type MemberSearchIdentity = PagesIdentity & { canShare?: boolean };
+type WaitUntilContext = import("./request-hold.ts").WaitUntilContext;
 
 /** A query's length after trimming. */
 export const MIN_QUERY_LENGTH = 2;
@@ -219,10 +220,16 @@ export async function searchOrganizationMembers(
   return {
     members: candidates.map(({ member: { id, name, imageUrl, accountId }, principal }) => {
       const profile = byPrincipal.get(principal);
+      // When a Profiles DO row exists, treat it as authoritative even if cleared
+      // or removed; fall back to the live directory response only when absent or
+      // when the Profiles read returned no row for this principal.
+      const activeProfile = profile && !profile.removed ? profile : null;
       return {
         id,
-        name: profile?.displayName?.trim() || name.trim() || "Collaborator",
-        image_url: profile ? profile.pictureUrl || null : imageUrl || null,
+        name: profile
+          ? activeProfile?.displayName?.trim() || "Collaborator"
+          : name.trim() || "Collaborator",
+        image_url: profile ? activeProfile?.pictureUrl || null : imageUrl || null,
         ...(accountId && { account_id: accountId }),
       };
     }),
@@ -239,6 +246,7 @@ export async function resolveOrganizationMember(
   identity: MemberSearchIdentity,
   args: { organization_id?: unknown; member_id?: unknown } | null | undefined,
   now: number = Date.now(),
+  ctx?: WaitUntilContext | null,
 ): Promise<{ principal: string; displayName: string }> {
   const memberId = checkedId(args?.member_id, "a person");
   const { directory, input } = await searchContext(env, identity, args?.organization_id, now);
@@ -253,18 +261,20 @@ export async function resolveOrganizationMember(
   const principal = directory.memberPrincipal(answer.member.id);
   // Seed missing profiles via write-once initializeProfiles so colleagues who
   // have never signed into Pages still render with their directory name and
-  // picture after being granted access, without overwriting existing profiles.
+  // picture after being granted access, without overwriting existing profiles
+  // or blocking sharing if Profiles DO is slow or unavailable.
   const trimmedName = answer.member.name.trim() || null;
   if (trimmedName || answer.member.imageUrl) {
-    await initializeProfiles(env, {
-      users: [
-        {
+    await settleProfileWrite(
+      ctx,
+      initializeSignInProfiles(env, {
+        user: {
           principal,
-          ...(trimmedName && { displayName: trimmedName }),
-          ...(answer.member.imageUrl && { pictureUrl: answer.member.imageUrl }),
+          displayName: trimmedName,
+          pictureUrl: answer.member.imageUrl,
         },
-      ],
-    }).catch(() => {});
+      }),
+    );
   }
   return {
     principal,

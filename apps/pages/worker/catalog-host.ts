@@ -316,7 +316,6 @@ export class Catalog {
         return json({
           page_id: entry.page_id,
           creator: entry.creator,
-          owner_name: typeof entry.owner_name === "string" ? entry.owner_name : null,
         });
       }
       const {
