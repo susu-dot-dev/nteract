@@ -340,3 +340,47 @@ test("enrichAccessProfiles enriches snake_case organization_access from Profiles
   });
   assert.ok(logs.length > 0, "expected outage to be logged");
 });
+
+test("bounded profile reads abort the DO request on timeout, log outages, and never emit unhandled rejections", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const logs = [];
+  t.mock.method(console, "error", (...args) => logs.push(args));
+
+  let signalAborted = false;
+  let rejectLate;
+  const stalledEnv = {
+    PROFILES: {
+      getByName: () => ({
+        fetch: (request) =>
+          new Promise((_, reject) => {
+            rejectLate = reject;
+            request.signal.addEventListener("abort", () => {
+              signalAborted = true;
+            });
+          }),
+      }),
+    },
+  };
+
+  const pendingRead = tryReadProfiles(stalledEnv, { principals: ["user:a"] });
+  t.mock.timers.tick(PROFILE_READ_TIMEOUT_MS);
+  const degraded = await pendingRead;
+  assert.equal(signalAborted, true, "expected read timeout to abort the underlying DO request");
+  assert.equal(degraded.users.size, 0);
+  assert.ok(logs.length > 0, "expected best-effort read timeout to be logged");
+
+  // Rejecting the lost branch after timeout must not surface an unhandled rejection.
+  rejectLate(new Error("late failure after timeout"));
+  await Promise.resolve();
+
+  let rejectWrapped;
+  const wrapped = withProfileRead(
+    new Promise((_, reject) => {
+      rejectWrapped = reject;
+    }),
+  );
+  t.mock.timers.tick(PROFILE_READ_TIMEOUT_MS);
+  await assert.rejects(wrapped, /Profile read timed out/);
+  rejectWrapped(new Error("late wrapped failure"));
+  await Promise.resolve();
+});

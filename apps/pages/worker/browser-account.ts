@@ -19,6 +19,7 @@ import {
   initializeProfiles,
   profilesStub,
   upsertProfiles,
+  type OrganizationProfile,
   type OrganizationProfileWriteInput,
   type UserProfileWriteInput,
 } from "./profiles-client.ts";
@@ -288,14 +289,20 @@ export async function browserAccountMenu(
   env: PagesEnv,
   identity: BrowserAccountIdentity,
   profile: ProfileValues | null,
+  prefetchedOrganizations?: ReadonlyMap<string, OrganizationProfile> | null,
 ): Promise<BrowserAccountMenuResult> {
   if (identity.credentialKind !== "oidc") return {};
   const orgIds = (identity.organizations ?? []).map((org) => org.id);
-  const { organizations } = await tryReadProfiles(env, {
-    organizations: { provider: identityProvider(env).id, ids: orgIds },
-  });
+  const organizations =
+    prefetchedOrganizations ??
+    (
+      await tryReadProfiles(env, {
+        organizations: { provider: identityProvider(env).id, ids: orgIds },
+      })
+    ).organizations;
   const names = (identity.organizations ?? []).flatMap((org) => {
-    const name = organizations.get(org.id)?.displayName?.trim();
+    const orgProfile = organizations.get(org.id);
+    const name = orgProfile && !orgProfile.removed ? orgProfile.displayName?.trim() : "";
     return name ? [name] : [];
   });
   const menu: NonNullable<BrowserAccountMenuResult["accountMenu"]> = {};

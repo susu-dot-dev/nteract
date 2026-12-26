@@ -38,6 +38,7 @@ import {
 } from "./profile-local-cache.ts";
 import {
   PROFILE_GRANT_IDLE,
+  PROFILE_GRANT_RENEW_LEAD_MS,
   PROFILE_SHARD_STOPPED,
   profileGrantRenewDelayMs,
   profileGrantStep,
@@ -52,6 +53,7 @@ import type { OrganizationProfileRef, SubjectProfile, SubjectProfiles } from "./
 export const DEFAULT_PROFILE_SHARD = "default";
 export const PROFILE_GRANT_BATCH = 50;
 export const PROFILE_ADMISSION_TIMEOUT_MS = 10_000;
+export const PROFILE_CONNECT_TIMEOUT_MS = 15_000;
 export const PROFILE_NEGATIVE_ADMISSION_TTL_MS = 30_000;
 
 export const EMPTY_SUBJECT_PROFILES: SubjectProfiles = Object.freeze({
@@ -106,6 +108,7 @@ export type ProfileSyncClientOptions = {
   store?: Pick<LocalStore, "run"> | null;
   now?: () => number;
   origin?: string;
+  connectTimeoutMs?: number;
   negativeAdmissionTtlMs?: number;
   /**
    * Refreshes the browser session after the host asks for sign-in, and resolves
@@ -220,9 +223,11 @@ class ShardConnection {
   #origin: string;
   #createSocket: (url: string) => ProfileSocketLike;
   #now: () => number;
+  #connectTimeoutMs: number;
   #onSnapshot: (msg: ProfileSnapshotMessage) => void;
   #onUpdate: (records: readonly ProfileRecord[], epoch: string | undefined) => void;
   #onRejectedGrants: (keys: readonly string[]) => void;
+  #onExpiredGrants: (keys: readonly string[]) => void;
   #onAuthFailed: () => void;
   #checkSignedOut: () => Promise<boolean>;
   #onError: (error: ProfileSyncError) => void;
@@ -231,6 +236,7 @@ class ShardConnection {
   #state: ProfileShardState = PROFILE_SHARD_STOPPED;
   #socket: ProfileSocketLike | null = null;
   #retrySub: Subscription | null = null;
+  #connectTimeoutSub: Subscription | null = null;
   #onlineSub: Subscription | null = null;
   #generation = 0;
 
@@ -246,10 +252,13 @@ class ShardConnection {
     origin: string;
     createSocket: (url: string) => ProfileSocketLike;
     now: () => number;
+    connectTimeoutMs: number;
     onSnapshot: (msg: ProfileSnapshotMessage) => void;
     onUpdate: (records: readonly ProfileRecord[], epoch: string | undefined) => void;
     /** Subject keys the refused grants alone covered. */
     onRejectedGrants: (keys: readonly string[]) => void;
+    /** Subject keys whose retained grants expired and are no longer covered. */
+    onExpiredGrants: (keys: readonly string[]) => void;
     onAuthFailed: () => void;
     checkSignedOut: () => Promise<boolean>;
     onError: (error: ProfileSyncError) => void;
@@ -259,9 +268,11 @@ class ShardConnection {
     this.#origin = options.origin;
     this.#createSocket = options.createSocket;
     this.#now = options.now;
+    this.#connectTimeoutMs = options.connectTimeoutMs;
     this.#onSnapshot = options.onSnapshot;
     this.#onUpdate = options.onUpdate;
     this.#onRejectedGrants = options.onRejectedGrants;
+    this.#onExpiredGrants = options.onExpiredGrants;
     this.#onAuthFailed = options.onAuthFailed;
     this.#checkSignedOut = options.checkSignedOut;
     this.#onError = options.onError;
@@ -293,6 +304,11 @@ class ShardConnection {
     this.#retrySub = null;
   }
 
+  #cancelConnectTimeout(): void {
+    this.#connectTimeoutSub?.unsubscribe();
+    this.#connectTimeoutSub = null;
+  }
+
   #closeSocket(code = 1000, reason = "client_close"): void {
     const ws = this.#socket;
     this.#socket = null;
@@ -315,13 +331,36 @@ class ShardConnection {
     }
   }
 
-  #pruneExpiredGrants(): void {
+  earliestGrantExp(): number | null {
     const now = this.#now();
+    let earliest: number | null = null;
+    for (const entry of this.#grants.values()) {
+      if (entry.exp <= now) continue;
+      if (earliest === null || entry.exp < earliest) earliest = entry.exp;
+    }
+    return earliest;
+  }
+
+  #pruneExpiredGrants(excludeKeys?: ReadonlySet<string>): void {
+    const now = this.#now();
+    const expiredKeys = new Set<string>();
     for (const [token, entry] of this.#grants) {
       if (entry.exp <= now) {
         this.#grants.delete(token);
         this.#pendingTokens.delete(token);
+        for (const key of entry.keys) expiredKeys.add(key);
       }
+    }
+    if (expiredKeys.size === 0) return;
+    for (const key of this.#autoKeys) expiredKeys.delete(key);
+    if (excludeKeys) {
+      for (const key of excludeKeys) expiredKeys.delete(key);
+    }
+    for (const entry of this.#grants.values()) {
+      for (const key of entry.keys) expiredKeys.delete(key);
+    }
+    if (expiredKeys.size > 0) {
+      this.#onExpiredGrants([...expiredKeys]);
     }
   }
 
@@ -427,6 +466,7 @@ class ShardConnection {
   }
 
   #openSocket(): void {
+    this.#cancelConnectTimeout();
     this.#closeSocket(1000, "reconnect");
     const generation = ++this.#generation;
     const url = profileSyncSocketUrl(this.#origin, this.shard);
@@ -441,6 +481,7 @@ class ShardConnection {
 
     const onOpen = () => {
       if (generation !== this.#generation || this.#socket !== ws) return;
+      this.#cancelConnectTimeout();
       this.#transition({ type: "open" });
       this.#flushSubscriptions(true);
     };
@@ -518,11 +559,20 @@ class ShardConnection {
         if (generation !== this.#generation || this.#socket !== ws) return;
         if (this.#state.status === "connecting") onOpen();
       });
+    } else if (this.#connectTimeoutMs > 0) {
+      this.#connectTimeoutSub = timer(this.#connectTimeoutMs).subscribe(() => {
+        this.#connectTimeoutSub = null;
+        if (generation !== this.#generation || this.#socket !== ws) return;
+        if (this.#state.status !== "connecting") return;
+        this.#closeSocket(4000, "connect_timeout");
+        this.#handleClose(generation, 4000, "connect_timeout");
+      });
     }
   }
 
   #handleProtocolError(generation: number, code: string, message: string): void {
     if (generation !== this.#generation) return;
+    this.#cancelConnectTimeout();
     this.#socket = null;
     this.#cancelRetry();
     this.#transition({ type: "close", fatal: true, fatalReason: "protocol" });
@@ -531,6 +581,7 @@ class ShardConnection {
 
   #handleClose(generation: number, code: number, reason?: string): void {
     if (generation !== this.#generation) return;
+    this.#cancelConnectTimeout();
     this.#socket = null;
     const retry = admissionCloseOutcome({ code, reason })?.retry;
     const next = this.#transition({
@@ -606,8 +657,8 @@ class ShardConnection {
 
   attachGrant(token: string, exp: number, keys: readonly string[]): void {
     if (this.#state.status === "fatal") return;
-    this.#pruneExpiredGrants();
     const newKeySet = new Set(keys);
+    this.#pruneExpiredGrants(newKeySet);
     // Drop fully superseded older grants with <= expiry so reconnects never accumulate redundant tokens.
     for (const [oldToken, oldEntry] of this.#grants) {
       if (oldToken === token || oldEntry.exp > exp) continue;
@@ -668,6 +719,7 @@ class ShardConnection {
 
   stop(): void {
     this.#generation++;
+    this.#cancelConnectTimeout();
     this.#cancelRetry();
     this.#onlineSub?.unsubscribe();
     this.#onlineSub = null;
@@ -696,6 +748,7 @@ export class ProfileSyncClient {
   readonly #cacheWriteEpoch = captureProfileCacheWriteEpoch();
   #now: () => number;
   #origin: string;
+  #connectTimeoutMs: number;
   #negativeAdmissionTtlMs: number;
   #onError?: (error: ProfileSyncError) => void;
   #refreshSession: ProfileSyncClientOptions["refreshSession"];
@@ -754,6 +807,7 @@ export class ProfileSyncClient {
     this.#createSocket = options.createSocket ?? defaultCreateSocket;
     this.#now = options.now ?? (() => Date.now());
     this.#origin = options.origin ?? defaultOrigin();
+    this.#connectTimeoutMs = options.connectTimeoutMs ?? PROFILE_CONNECT_TIMEOUT_MS;
     this.#negativeAdmissionTtlMs =
       options.negativeAdmissionTtlMs ?? PROFILE_NEGATIVE_ADMISSION_TTL_MS;
     this.#onError = options.onError;
@@ -838,11 +892,26 @@ export class ProfileSyncClient {
         origin: this.#origin,
         createSocket: this.#createSocket,
         now: this.#now,
+        connectTimeoutMs: this.#connectTimeoutMs,
         onSnapshot: (msg) => this.#applySnapshotMessage(msg),
         onUpdate: (records, epoch) => this.#applyIncomingRecords(records, epoch),
         onRejectedGrants: (keys) => {
           // Unmark the refused subjects so the retry asks for them again.
           if (this.#revokeAdmissionsForKeys(keys)) this.#dispatchGrant({ type: "rejected" });
+        },
+        onExpiredGrants: (keys) => {
+          // Unmark subjects whose retained grants expired (e.g. after device
+          // sleep or reconnect) so they are re-admitted instead of stranded.
+          if (
+            this.#revokeAdmissionsForKeys(keys) &&
+            this.#grantScope &&
+            (this.#grantState.status === "idle" ||
+              this.#grantState.status === "granted" ||
+              this.#grantState.status === "admitting" ||
+              this.#grantState.status === "renewing")
+          ) {
+            this.#dispatchGrant({ type: "targets_changed" });
+          }
         },
         onAuthFailed: () => this.#handleAuthFailed(),
         checkSignedOut: () => this.#checkSignedOut(),
@@ -1480,6 +1549,15 @@ export class ProfileSyncClient {
     }
   }
 
+  #earliestActiveGrantExp(): number | null {
+    let earliest: number | null = null;
+    for (const shard of this.#shards.values()) {
+      const exp = shard.earliestGrantExp();
+      if (exp !== null && (earliest === null || exp < earliest)) earliest = exp;
+    }
+    return earliest;
+  }
+
   async #runAdmission(renewAll: boolean): Promise<void> {
     const scope = this.#grantScope;
     if (!scope || this.#stopped) return;
@@ -1487,13 +1565,22 @@ export class ProfileSyncClient {
     const generation = this.#admitGeneration;
     const startNow = this.#now();
 
+    // If an active grant is already within its renewal lead window (e.g. after
+    // a prolonged partial outage or backoff), renew all wanted subjects now so
+    // surviving grants do not silently expire.
+    const retainedEarliestExp = this.#earliestActiveGrantExp();
+    const effectiveRenewAll =
+      renewAll ||
+      (retainedEarliestExp !== null &&
+        retainedEarliestExp <= startNow + PROFILE_GRANT_RENEW_LEAD_MS);
+
     const skippedNegPrincipals: string[] = [];
     const skippedNegActors: string[] = [];
     const skippedNegAgents: string[] = [];
 
     const principals = [...this.#wantedPrincipals]
       .filter((p) => {
-        if (renewAll) return true;
+        if (effectiveRenewAll) return true;
         if (this.#admittedPrincipals.has(p)) return false;
         const negExp = this.#notAdmittedPrincipals.get(p) ?? 0;
         if (negExp > startNow) {
@@ -1505,7 +1592,7 @@ export class ProfileSyncClient {
       .sort();
     const actors = [...this.#wantedActors.entries()]
       .filter(([pair]) => {
-        if (renewAll) return true;
+        if (effectiveRenewAll) return true;
         if (this.#admittedActorPairs.has(pair)) return false;
         const negExp = this.#notAdmittedActors.get(pair) ?? 0;
         if (negExp > startNow) {
@@ -1517,7 +1604,7 @@ export class ProfileSyncClient {
       .map(([, ref]) => ref);
     const agents = [...this.#wantedAgents.entries()]
       .filter(([key]) => {
-        if (renewAll) return true;
+        if (effectiveRenewAll) return true;
         if (this.#admittedAgentKeys.has(key)) return false;
         const negExp = this.#notAdmittedAgents.get(key) ?? 0;
         if (negExp > startNow) {
@@ -1529,11 +1616,7 @@ export class ProfileSyncClient {
       .map(([, ref]) => ref);
 
     if (principals.length === 0 && actors.length === 0 && agents.length === 0) {
-      const existingExp =
-        this.#grantState.status === "admitting" || this.#grantState.status === "renewing"
-          ? this.#grantState.exp
-          : null;
-      this.#dispatchGrant({ type: "admitted", exp: existingExp });
+      this.#dispatchGrant({ type: "admitted", exp: this.#earliestActiveGrantExp() });
       this.#scheduleNegativeRetry();
       return;
     }
@@ -1542,10 +1625,10 @@ export class ProfileSyncClient {
       Math.ceil(principals.length / PROFILE_GRANT_BATCH),
       Math.ceil(actors.length / PROFILE_GRANT_BATCH),
       Math.ceil(agents.length / PROFILE_GRANT_BATCH),
+      1,
     );
 
-    let earliestExp: number | null =
-      this.#grantState.status === "admitting" ? this.#grantState.exp : null;
+    let earliestExp: number | null = null;
     let needsFollowUp = false;
 
     for (let i = 0; i < totalBatches; i++) {
@@ -1762,10 +1845,16 @@ export class ProfileSyncClient {
           (this.#notAdmittedAgents.get(key) ?? 0) <= endNow,
       );
 
+    const activeExp = this.#earliestActiveGrantExp();
+    const settledExp =
+      earliestExp !== null && activeExp !== null
+        ? Math.min(earliestExp, activeExp)
+        : (activeExp ?? earliestExp);
+
     if (needsFollowUp || skippedNegativeExpired) {
       this.#dispatchGrant({ type: "targets_changed" });
     }
-    this.#dispatchGrant({ type: "admitted", exp: earliestExp });
+    this.#dispatchGrant({ type: "admitted", exp: settledExp });
     this.#scheduleNegativeRetry();
   }
 

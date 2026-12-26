@@ -147,7 +147,7 @@ import { setResponseHeaders } from "./response-headers.ts";
 import { pagesPublicOrigin } from "../shared/public-origin.ts";
 import { ORGANIZATION_MEMBERS_PATH, organizationMembersRoute } from "./organization-members.ts";
 import { handleAgentAvatarRead, handleAgentProfileRoutes } from "./agent-profiles.ts";
-import { enrichAccessProfiles, tryReadUserProfile } from "./profile-display.ts";
+import { enrichAccessProfiles, tryReadProfiles, tryReadUserProfile } from "./profile-display.ts";
 import { handleProfileRoutes } from "./profile-routes.ts";
 import {
   PREVIEW_MANAGE,
@@ -1551,7 +1551,10 @@ const gateway = {
         const identity = await authenticate(request, env);
         const profile = await tryReadUserProfile(env, identity.principal);
         return json({
-          account: { ...accountIdentity(identity), display_name: profile?.displayName ?? null },
+          account: {
+            ...accountIdentity(identity),
+            display_name: profile?.displayName?.trim() || null,
+          },
           credential: { kind: identity.credentialKind, can_write: identity.canWrite },
         });
       }
@@ -1605,7 +1608,6 @@ const gateway = {
         } catch (error) {
           if (!isMap(error) || error.status !== 401) throw error;
         }
-        const profile = identity ? await tryReadUserProfile(env, identity.principal) : null;
         const organizationRefs =
           identity?.credentialKind === "oidc" && identity.organizations?.length
             ? identity.organizations
@@ -1617,14 +1619,35 @@ const gateway = {
                     Number.isFinite(org.expiresAt) && { expiresAt: org.expiresAt }),
                 }))
             : [];
+        const sessionProfiles = identity
+          ? await tryReadProfiles(env, {
+              principals: [identity.principal],
+              ...(organizationRefs.length > 0 && {
+                organizations: {
+                  provider: identityProvider(env).id,
+                  ids: organizationRefs.map((org) => org.id),
+                },
+              }),
+            })
+          : null;
+        const profile =
+          identity && sessionProfiles
+            ? (sessionProfiles.users.get(identity.principal) ?? null)
+            : null;
         const response = json(
           identity
             ? {
                 identity: {
                   ...publicIdentity(identity),
-                  displayName: profile?.displayName || "Collaborator",
+                  displayName: profile?.displayName?.trim() || "Collaborator",
                 },
-                ...(await browserAccountMenu(request, env, identity, profile)),
+                ...(await browserAccountMenu(
+                  request,
+                  env,
+                  identity,
+                  profile,
+                  sessionProfiles?.organizations,
+                )),
                 ...(organizationRefs.length > 0 && { organizationRefs }),
                 canWrite: identity.canWrite,
                 expiresAt: identity.expiresAt,

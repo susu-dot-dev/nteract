@@ -28,7 +28,11 @@ import {
 } from "./auth.ts";
 import { INBOX_SUBJECT_PROFILES_PATH } from "./catalog-lanes.ts";
 import { forwarded } from "./gateway-forward.ts";
-import { actorPairKey, parseSubjectProfileRequest, withProfileRead } from "./profile-display.ts";
+import {
+  actorPairKey,
+  parseSubjectProfileRequest,
+  PROFILE_READ_TIMEOUT_MS,
+} from "./profile-display.ts";
 import { DEFAULT_PROFILE_SHARD, signProfileGrant, type ProfileGrantEnv } from "./profile-grants.ts";
 import {
   openProfilesSync,
@@ -268,10 +272,12 @@ async function mintSubjectProfileGrants({
   if (admittedActors.length > 0 && profilesStub(env, shard)) {
     let agentProfiles: Awaited<ReturnType<typeof readProfiles>>["agents"];
     try {
-      const read = await withProfileRead(
-        readProfiles(env, {
+      const read = await readProfiles(
+        env,
+        {
           agentIds: [...new Set(admittedActors.map((a) => a.actorId))],
-        }),
+        },
+        { timeoutMs: PROFILE_READ_TIMEOUT_MS },
       );
       agentProfiles = read.agents;
     } catch (error) {

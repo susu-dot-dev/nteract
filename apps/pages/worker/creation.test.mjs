@@ -263,7 +263,7 @@ test("delegated creation pins the actual verified creator rather than the owner"
     ctx: { id: { name: pageId }, storage },
     documentReady: async () => {},
     ensureRehydrated: async () => {},
-    requireDelegatedCreation: async () => ({ owner_name: "Owner" }),
+    requireDelegatedCreation: async () => ({}),
     initializeRepo: async () => {},
     finishCreation: async (value) => {
       intent = value;

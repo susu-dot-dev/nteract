@@ -96,10 +96,9 @@ test("a Project editor creates Pages the Project owner owns, at the top level an
   // Ownership: the Project owner's Page, with the editor recorded as creator.
   const host = w.page(top.body.page_id);
   assert.equal(host.metadata.owner, w.owner);
-  assert.equal(host.metadata.ownerName, "Fixture Person");
+  assert.equal(host.metadata.ownerName, undefined);
   assert.deepEqual(host.metadata.creator, {
     principal: w.member,
-    displayName: "Fixture Person",
   });
   const entry = await w.catalogStorage(w.owner).get(`page/${top.body.page_id}`);
   assert.equal(entry.creator, w.member);

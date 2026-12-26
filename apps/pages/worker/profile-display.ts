@@ -82,8 +82,12 @@ export function parseSubjectProfileRequest(body: unknown): {
   };
 }
 
+function noop(): void {}
+
 /** A presentation read must not indefinitely delay an otherwise usable request. */
 export function withProfileRead<T>(work: Promise<T>): Promise<T> {
+  // Silence a late rejection if the timeout branch settles the race first.
+  work.then(noop, noop);
   let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([
     work,
@@ -94,6 +98,13 @@ export function withProfileRead<T>(work: Promise<T>): Promise<T> {
       );
     }),
   ]).finally(() => clearTimeout(timer));
+}
+
+function boundedReadProfiles(
+  env: ProfilesEnv | null | undefined,
+  query: ProfileReadQuery,
+): Promise<ProfileReadResult> {
+  return readProfiles(env, query, { timeoutMs: PROFILE_READ_TIMEOUT_MS });
 }
 
 function hasProfileReadTargets(query: ProfileReadQuery): boolean {
@@ -114,7 +125,10 @@ export async function tryReadProfiles(
   query: ProfileReadQuery,
 ): Promise<ProfileReadResult> {
   if (!profilesStub(env) || !hasProfileReadTargets(query)) return emptyProfileReadResult();
-  return withProfileRead(readProfiles(env, query)).catch(emptyProfileReadResult);
+  return boundedReadProfiles(env, query).catch((error) => {
+    logFailure(error, "profiles");
+    return emptyProfileReadResult();
+  });
 }
 
 /** Best-effort bounded single-user profile read for presentation paths. */
@@ -147,9 +161,10 @@ export async function resolveProfileDisplays(
   if (!profilesStub(env) || (!input.principals.length && !requestedAgentIds.length)) {
     return actorRefs.length ? { users: {}, agents: {}, agentPairs: {} } : { users: {}, agents: {} };
   }
-  const { users, agents } = await withProfileRead(
-    readProfiles(env, { principals: input.principals, agentIds: requestedAgentIds }),
-  );
+  const { users, agents } = await boundedReadProfiles(env, {
+    principals: input.principals,
+    agentIds: requestedAgentIds,
+  });
   const display = ({ displayName, pictureUrl, removed }: ProfileValues): ProfileValues => ({
     displayName,
     pictureUrl,
@@ -255,7 +270,7 @@ export async function enrichAccessProfiles(
     : {};
   if (env && profilesStub(env) && hasProfileReadTargets(query)) {
     try {
-      const result = await withProfileRead(readProfiles(env, query));
+      const result = await boundedReadProfiles(env, query);
       userProfiles = result.users;
       orgProfiles = result.organizations;
     } catch (error) {

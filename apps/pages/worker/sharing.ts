@@ -125,7 +125,7 @@ export async function sharingProjection(
   const domainView = configuredDomainView(metadata, env);
   return {
     access,
-    owner: { principal: metadata.owner, displayName: metadata.ownerName },
+    owner: { principal: metadata.owner, displayName: null },
     domainOptions,
     domainProof,
     domainView,
