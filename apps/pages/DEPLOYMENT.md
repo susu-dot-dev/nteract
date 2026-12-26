@@ -1083,7 +1083,7 @@ one-time backfill reads current subjects and reconciles existing Pages profiles.
 
 Setting `PAGES_AUTHSU_URL` also opts into a one-time automatic profile backfill
 using that admin credential and the existing hourly scheduled trigger. Each run
-processes one page of up to 10 subjects: first scanning authsu users, agents,
+processes one page of up to 100 subjects: first scanning authsu users, agents,
 and standard organizations, then reconciling the Pages profile inventory and
 tombstoning subjects authsu reports missing. Sandbox expiry is still not
 signalled. Pages persists progress and completion per issuer and principal

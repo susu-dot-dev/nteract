@@ -56,7 +56,7 @@ function lists(t, handler) {
   t.mock.method(globalThis, "fetch", async (input, init) => {
     const url = new URL(input);
     assert.equal(init.headers.Authorization, `Bearer ${SECRET}`);
-    assert.equal(url.searchParams.get("limit"), "10");
+    assert.equal(url.searchParams.get("limit"), "100");
     requests.push({ path: url.pathname, cursor: url.searchParams.get("cursor") });
     return handler(url, requests.length);
   });
@@ -295,7 +295,7 @@ test("invalid list responses and transient failures never advance the checkpoint
     { users: [{ id: "not-a-uuid" }] },
     { users: [{ id: USER_2 }, { id: USER }] },
     { users: [{ id: USER }], next: USER_2 },
-    { users: Array.from({ length: 11 }, () => ({ id: USER })) },
+    { users: Array.from({ length: 101 }, () => ({ id: USER })) },
   ];
   for (const body of badBodies) {
     reply = () => Response.json(body);
@@ -333,7 +333,7 @@ test("inventory reconciliation resumes across more than one bounded page", async
     return Response.json({ error: { code: "user_not_found" } }, { status: 404 });
   });
   const ids = Array.from(
-    { length: 12 },
+    { length: 102 },
     (_, i) => `019c0000-0000-7000-8000-${(i + 1).toString(16).padStart(12, "0")}`,
   );
   await initializeProfiles(env, {
