@@ -92,7 +92,11 @@ async function holdConnection(page) {
   const held = [];
   const sockets = [];
   let releasedAt;
-  page.on("websocket", () => sockets.push(releasedAt === undefined ? "held" : "released"));
+  // Profile sync uses its own WebSocket (/api/profiles/sync), independent of /api/connect.
+  page.on("websocket", (socket) => {
+    if (new URL(socket.url()).pathname === "/api/profiles/sync") return;
+    sockets.push(releasedAt === undefined ? "held" : "released");
+  });
   const handler = (route) => held.push(route);
   await page.route("**/api/connect?*", handler);
   return {

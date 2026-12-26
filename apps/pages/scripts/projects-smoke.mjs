@@ -82,7 +82,7 @@ const glideLog = (tab) =>
 function caretAtEnd(tab, text) {
   return tab.evaluate((text) => {
     const caret = [...document.querySelectorAll(".wordgard-caret-layer .peer-caret")].find(
-      (element) => element.textContent.includes("Projects E2E agent"),
+      (element) => element.querySelector("em")?.textContent === "agent",
     );
     if (!caret || caret.getAnimations().some((animation) => animation.playState !== "finished"))
       return false;
@@ -668,9 +668,11 @@ try {
     await expect(tab.locator("wg-content").first()).toContainText(replacement, {
       timeout: 30000,
     });
-    await expect(
-      tab.locator(".wordgard-caret-layer .peer-caret", { hasText: "Projects E2E agent" }),
-    ).toBeVisible({ timeout: 30000 });
+    const caret = tab.locator(".wordgard-caret-layer .peer-caret", {
+      has: tab.locator("em", { hasText: /^agent$/ }),
+    });
+    await expect(caret).toBeVisible({ timeout: 30000 });
+    await expect(caret).not.toContainText("Projects E2E agent");
   };
   const fitsScreen = async (label) => {
     const width = await phone.evaluate(() => [
