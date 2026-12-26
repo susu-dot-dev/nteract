@@ -292,7 +292,8 @@ try {
     await openActivity(page);
     await expect(popover(page)).toContainText(first.message);
     await expect(popover(page)).toContainText(second.message);
-    await expect(popover(page)).toContainText(driver);
+    await expect(popover(page)).toContainText("Agent");
+    await expect(popover(page)).not.toContainText(driver);
     await expect(popover(page)).toContainText("on behalf of");
   }
   await update(first, { message: "Checking sources beside the passage" });
@@ -534,7 +535,9 @@ try {
   const phoneActivity = phone.getByRole("dialog", { name: "Page activity" });
   await expect(phoneActivity).toContainText("Checking sources beside the passage");
   await expect(phoneActivity).toContainText("Reviewing the introduction");
-  await expect(phoneActivity).toContainText(driver);
+  await expect(phoneActivity).toContainText("Agent");
+  await expect(phoneActivity).not.toContainText(driver);
+  await expect(phoneActivity).toContainText("on behalf of");
   await withinViewport(phoneActivity, "activity");
   await phone.screenshot({ path: output + "/phone-activity.png" });
   report.screenshots.push("phone-activity.png");
