@@ -1,6 +1,8 @@
 // main.tsx's real session startup, mounted in jsdom: the shell, browser
 // session maintenance and the banner region, with only the network and the
 // editor chunk replaced.
+import { readFile } from "node:fs/promises";
+import { withWaitingMark } from "../scripts/viewer-chunks.mjs";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,7 +15,7 @@ import { JSDOM, VirtualConsole } from "jsdom";
 import { PAGE_RECONNECTING, SERVER_UNREACHABLE_ACTION, SESSION_ENDED } from "./alerts.ts";
 import { store as localCatalog } from "./local-catalog.ts";
 import { PRODUCT_NAME } from "../shared/product.ts";
-import { readPageRoute } from "../shared/routes.ts";
+import { EXPANDED_STATE_KEY, FOCUS_LINK_EVENT, readPageRoute } from "../shared/routes.ts";
 import { safeReturnTo } from "../worker/http-safety.ts";
 
 // Sign-out leaves for / through location.href, a navigation jsdom can't
@@ -145,6 +147,8 @@ const bundle = await build({
           resolveDir: path.dirname(fileURLToPath(import.meta.url)),
           contents:
             'export {watchDashboard} from "./dashboard-preview.ts";export {openPageWithRetry} from "./page-open.ts";\n' +
+            // The rail's machine and tree order are real: Go to's levels run them.
+            'export {initialRail, railHomeLevel, railTransition} from "./rail-machine.ts";export {projectTree} from "./projects.ts";\n' +
             'import { ProjectPages as RealProjectPages } from "./ProjectPages.tsx";\n' +
             'import { PageTitleInput as RealPageTitleInput } from "./PageTitleInput.tsx";\n' +
             'import { PageWorkspace as RealPageWorkspace } from "./PageWorkspace.tsx";\n' +
@@ -158,10 +162,15 @@ const bundle = await build({
             "const pick = (name, fallback) => (...args) => (globalThis.__editor?.[name] ?? fallback)(...args);\n" +
             "export function prepareExecutableImage(img) { if (img) img.dataset.prepared = 'yes'; }\n" +
             "export const SaveStatus = pick('SaveStatus', () => null);\n" +
+            "export const GoToPage = pick('GoToPage', () => null);\n" +
+            "export const copyMarkdownAction = pick('copyMarkdownAction', () => null);\n" +
             "export const PageControls = pick('PageControls', () => null);\n" +
             "export const CommentsPanel = pick('CommentsPanel', () => null);\n" +
             "export const MarginThreads = pick('MarginThreads', () => null);\n" +
             "export const SourcesLine = pick('SourcesLine', () => null);\n" +
+            "export const SubPages = pick('SubPages', () => null);\n" +
+            "export const PageRail = pick('PageRail', () => null);\n" +
+            "export const PageFootnotes = pick('PageFootnotes', () => null);\n" +
             "export const ProjectPages = pick('ProjectPages', RealProjectPages);\n" +
             "export const PageTitleInput = pick('PageTitleInput', RealPageTitleInput);\n" +
             "export const PageWorkspace = pick('PageWorkspace', RealPageWorkspace);\n" +
@@ -170,6 +179,8 @@ const bundle = await build({
             "export const orderedBlockIds = pick('orderedBlockIds', () => []);\n" +
             "export const isEmptyPage = pick('isEmptyPage', () => false);\n" +
             "export const pageHeads = pick('pageHeads', () => []);\n" +
+            "export const trackVisualViewport = pick('trackVisualViewport', () => () => {});\n" +
+            "export const holdKeyboard = pick('holdKeyboard', () => () => {});\n" +
             "export const titleSnapshot = pick('titleSnapshot', () => null);\n" +
             "export const composingTitle = pick('composingTitle', () => false);",
           loader: "js",
@@ -283,7 +294,7 @@ async function boot(session, tools = {}, { connect, head, paths = {} } = {}) {
   await act(() => import(`${bundleUrl}?${instance}#${instance}`));
   for (
     let i = 0;
-    i < 20 && document.querySelector('[role="status"]')?.textContent === "Checking your session…";
+    i < 20 && document.querySelector('[role="status"]')?.textContent === "Opening…";
     i++
   )
     await act(() => new Promise((resolve) => setTimeout(resolve, 10)));
@@ -322,6 +333,32 @@ test("a first visit whose session check answers 401 lands signed out with no ban
   assert.equal(connect?.getAttribute("href"), "/connect");
   assert.equal(document.title, PRODUCT_NAME);
   assert.equal(document.querySelector(".brand")?.textContent, PRODUCT_NAME);
+});
+
+test("Sign in shows the wait at once, and Back brings the page as it was", async () => {
+  await boot(() => Response.json({ error: "Sign in required" }, { status: 401 }));
+  const signIn = () =>
+    [...document.querySelectorAll("a")].find((link) => link.textContent === "Sign in");
+  const click = (init) =>
+    act(async () => {
+      const event = new window.MouseEvent("click", { bubbles: true, cancelable: true, ...init });
+      signIn().dispatchEvent(event);
+      assert.equal(event.defaultPrevented, false, "the browser follows the link");
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+  await click({ metaKey: true });
+  assert.ok(signIn(), "a new tab leaves this one alone");
+  await click({});
+  assert.equal(document.querySelector("main.session-gate")?.dataset.state, "pending");
+  assert.equal(signIn(), undefined);
+  const shown = (persisted) =>
+    act(() => {
+      window.dispatchEvent(Object.assign(new window.Event("pageshow"), { persisted }));
+    });
+  await shown(false);
+  assert.equal(signIn(), undefined);
+  await shown(true);
+  assert.ok(signIn());
 });
 
 test("a signed-out visit to a Page link asks to sign in to that Page and returns to it", async () => {
@@ -409,19 +446,58 @@ test("a slow first session check offers reload at the shared address, then settl
   });
   try {
     const app = await boot(() => pending);
-    assert.equal(document.querySelector('[role="status"]')?.textContent, "Checking your session…");
+    assert.equal(document.querySelector('[role="status"]')?.textContent, "Opening…");
+    // index.html draws the same screen, so the app starting changes nothing.
+    const shell = new window.DOMParser().parseFromString(
+      withWaitingMark(await readFile(new URL("./index.html", import.meta.url), "utf8")),
+      "text/html",
+    );
+    const drawn = (root) => {
+      const screen = root.querySelector("main.session-gate").cloneNode(true);
+      for (const node of screen.querySelectorAll("noscript")) node.remove();
+      for (const link of screen.querySelectorAll("a")) link.replaceWith(link.textContent);
+      const flat = root.createElement("div");
+      flat.append(screen);
+      return flat.innerHTML
+        .replace(/<!--[^]*?-->/g, "")
+        .replace(/\s+/g, " ")
+        .replace(/> | </g, (gap) => gap.trim());
+    };
+    assert.equal(drawn(document), drawn(shell));
     assert.equal(document.querySelector('a[href^="/api/auth/login"]'), null);
     assert.equal(document.querySelector("main.session-gate")?.dataset.state, "pending");
     assert.equal(document.querySelector(".session-gate-badge"), null);
+    assert.equal(document.querySelectorAll(".session-cursors > svg > path").length, 3);
     assert.equal(document.querySelector(".welcome a")?.href, `http://localhost${path}`);
     assert.deepEqual(app.banners(), []);
     await act(async () => {
       answer(Response.json({ identity: null, canWrite: false }));
     });
     assert.equal(document.querySelector("h1")?.textContent, "Sign in to open this Page.");
+    assert.equal(document.querySelector(".session-cursors"), null);
     assert.equal(document.querySelector(".welcome a")?.textContent, "agent guide");
   } finally {
     history.replaceState(null, "", "/");
+  }
+});
+
+test("a pending session keeps the deployment's own marks as images", async () => {
+  const meta = document.createElement("meta");
+  meta.name = "pages-brand";
+  const mark = "/brand-mark.svg?v=123";
+  const markDark = "/brand-mark-dark.svg?v=456";
+  meta.content = JSON.stringify({ mark, markDark });
+  document.head.append(meta);
+  try {
+    await boot(() => new Promise(() => {}));
+    const emblem = document.querySelector(".session-gate-emblem");
+    assert.equal(emblem.querySelector("svg"), null);
+    assert.deepEqual(
+      [...emblem.querySelectorAll("img")].map((img) => img.getAttribute("src")),
+      [mark, markDark],
+    );
+  } finally {
+    meta.remove();
   }
 });
 
@@ -480,9 +556,25 @@ test("initial session error detail stays in disclosure while signed-in renewal b
   assert.deepEqual(app.banners(), [SESSION_ENDED]);
 });
 
-test("/pages and /projects render from the shell without importing the editor", async () => {
+test("the lists import the editor once a session names an account, and never signed out", async () => {
+  for (const path of ["/pages", "/projects", "/inbox"]) {
+    history.replaceState(null, "", path);
+    const before = globalThis.__editorImports ?? 0;
+    await boot(() => Response.json({ error: "Sign in required" }, { status: 401 }));
+    await settle();
+    assert.equal(globalThis.__editorImports ?? 0, before, `${path} signed out`);
+    let answer;
+    await boot(() => new Promise((resolve) => (answer = resolve)), catalog);
+    assert.equal(globalThis.__editorImports ?? 0, before, `${path} before the session answers`);
+    await act(() => answer(signedIn()));
+    await settle();
+    assert.equal(globalThis.__editorImports, before + 1, `${path} signed in`);
+  }
+});
+
+test("/pages and /projects render from the shell and warm the editor", async () => {
   for (const [path, heading, tab, listing] of [
-    ["/pages", "Pages", "Pages", "list_pages"],
+    ["/pages", "All Pages", "Pages", "list_pages"],
     ["/projects/", "Projects", "Projects · Pages", "list_projects"],
   ]) {
     history.replaceState(null, "", path);
@@ -492,7 +584,7 @@ test("/pages and /projects render from the shell without importing the editor", 
     assert.equal(document.querySelector("main h1")?.textContent, heading, path);
     assert.equal(document.title, tab, `${path} tab title`);
     assert.ok(app.requests.includes(listing), path);
-    assert.equal(globalThis.__editorImports ?? 0, before, `${path} imported the editor`);
+    assert.equal(globalThis.__editorImports, before + 1, `${path} warms the editor`);
     assert.deepEqual(app.banners(), []);
   }
   assert.equal(location.pathname, "/projects", "the trailing slash is dropped");
@@ -544,7 +636,7 @@ test("/inbox renders from the shell, keeps its filter in the address, and the li
       document.querySelector('[role="tab"][aria-selected="true"]')?.textContent,
       "Resolved",
     );
-    assert.equal(globalThis.__editorImports ?? 0, before, "/inbox imported the editor");
+    assert.equal(globalThis.__editorImports, before + 1, "/inbox warms the editor");
     await act(() => [...document.querySelectorAll('[role="tab"]')][2].click());
     await settle();
     assert.equal(location.pathname + location.search, "/inbox?view=open");
@@ -598,23 +690,143 @@ test("an inbox found unavailable from /inbox hides the library's Inbox without a
   }
 });
 
-test("Home is the Pages library with header search, Inbox corner, Trash tab, and no Browse pill", async () => {
+test("Home has header search, Inbox corner and links to the lists, and leaves the list's controls to /pages", async () => {
+  const listing = {
+    ...catalog,
+    list_pages: {
+      pages: [{ page_id: "1a160b47-6df1-4983-81eb-489ca5a26812", title: "Roadmap" }],
+      next_cursor: null,
+      principal: "one",
+    },
+  };
   history.replaceState(null, "", "/");
   const before = globalThis.__editorImports ?? 0;
-  await boot(signedIn, catalog);
+  await boot(signedIn, listing);
   await settle();
-  assert.equal(document.querySelector("main h1")?.textContent, "Pages");
+  assert.equal(document.querySelector("main h1")?.textContent, "Home");
+  assert.ok(document.querySelector("main.library-home"), "Home shows at /");
   assert.equal(globalThis.__editorImports, before + 1);
   assert.equal(document.querySelector(".index-nav"), null, "no floating Pages/Projects pill nav");
   assert.equal(document.querySelector(".pages-trigger"), null, "no Browse pill on the dashboard");
   assert.ok(document.querySelector('header input[type="search"]'), "omni search lives in header");
   assert.ok(document.querySelector("header a.library-inbox"), "Inbox sits in the header corner");
-  assert.ok(document.querySelector(".library-tab-trash"), "Trash sits in the dashboard tabs");
-  assert.ok(document.querySelector('[role="group"][aria-label="Display"]'), "no flag needed");
+  assert.ok(
+    document.querySelector('header nav.home-lists[aria-label="Lists"]'),
+    "wide viewports place Home's list links in the header",
+  );
+  assert.equal(
+    document.querySelector('main nav.home-lists[aria-label="Lists"]'),
+    null,
+    "wide viewports omit the duplicate list nav inside main",
+  );
+  assert.ok(
+    document.querySelector("header button.header-create-button"),
+    "Home places New Page in the header",
+  );
+  assert.deepEqual(
+    [...document.querySelectorAll('nav.home-lists[aria-label="Lists"] a')].map((link) => [
+      link.textContent.trim(),
+      link.getAttribute("href"),
+    ]),
+    [
+      ["All Pages", "/pages"],
+      ["Shared with you", "/?show=shared"],
+      ["Trash", "/trash"],
+    ],
+    "Home links to each list",
+  );
+  assert.equal(markup('[role="group"][aria-label="Show"]'), null, "Home has no tab row");
+  for (const label of ["Display", "Group by"])
+    assert.equal(markup(`[role="group"][aria-label="${label}"]`), null, `Home has no ${label}`);
+  // The full list keeps them.
+  history.pushState(null, "", "/pages");
+  await act(() => window.dispatchEvent(new window.PopStateEvent("popstate")));
+  await until(() => document.querySelector('[role="group"][aria-label="Display"]'));
+  assert.match(document.querySelector("main h1")?.textContent, /^All Pages/);
+  assert.equal(markup("main.library-home"), null);
+  assert.equal(markup("nav.home-lists"), null, "a list has no links to the other lists");
+  assert.equal(
+    document.querySelector("header button.header-create-button"),
+    null,
+    "lists keep their own New Page button instead of the header button",
+  );
+  assert.equal(document.querySelector("main a.index-back-link")?.getAttribute("href"), "/");
   assert.equal(
     document.querySelector('[aria-label="List view"]').getAttribute("aria-pressed"),
     "true",
   );
+});
+
+test("compact Home moves list links beside Jump back in, and header Connect agent tracks session grants", async () => {
+  const listing = {
+    ...catalog,
+    list_pages: {
+      pages: [{ page_id: "1a160b47-6df1-4983-81eb-489ca5a26812", title: "Roadmap" }],
+      next_cursor: null,
+      principal: "one",
+    },
+  };
+  const previousMatchMedia = globalThis.matchMedia;
+  const listeners = new Map();
+  let compact = true;
+  globalThis.matchMedia = (query) => ({
+    get matches() {
+      return query === "(max-width: 1024px)" ? compact : false;
+    },
+    addEventListener(_type, fn) {
+      const set = listeners.get(query) ?? new Set();
+      set.add(fn);
+      listeners.set(query, set);
+    },
+    removeEventListener(_type, fn) {
+      listeners.get(query)?.delete(fn);
+    },
+  });
+  let connected = false;
+  history.replaceState(null, "", "/");
+  try {
+    await boot(
+      () =>
+        Response.json({
+          identity: { principal: "one", displayName: "One" },
+          canWrite: true,
+          accountControls: true,
+          hasConnectedAgent: connected,
+        }),
+      listing,
+    );
+    await settle();
+    assert.equal(
+      document.querySelector("header nav.home-lists"),
+      null,
+      "compact viewports drop list links out of the header",
+    );
+    assert.ok(
+      document.querySelector("main .home-recent-head nav.home-lists"),
+      "compact viewports tuck list links beside Jump back in",
+    );
+    const connect = document.querySelector("header a.header-connect-link");
+    assert.ok(connect, "Connect agent shows when no agent grant is active");
+    assert.equal(connect.getAttribute("href"), "/connect");
+    assert.equal(connect.getAttribute("target"), "_blank");
+
+    // Expanding past the breakpoint moves list links back into the header.
+    compact = false;
+    await act(() => {
+      for (const fn of listeners.get("(max-width: 1024px)") ?? []) fn();
+    });
+    assert.ok(document.querySelector("header nav.home-lists"));
+    assert.equal(document.querySelector("main nav.home-lists"), null);
+
+    // Once the account connects an agent and returns to the tab, the header CTA hides.
+    connected = true;
+    Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
+    await act(() => document.dispatchEvent(new window.Event("visibilitychange")));
+    await until(() => document.querySelector("header a.header-connect-link") === null);
+    assert.equal(document.querySelector("header a.header-connect-link"), null);
+  } finally {
+    globalThis.matchMedia = previousMatchMedia;
+  }
 });
 
 test("?grid=1 opens the library on the grid; a no-query reload keeps the stored choice", async () => {
@@ -662,39 +874,65 @@ test("?grid=1 opens the library on the grid; a no-query reload keeps the stored 
 });
 
 test("a library choice pushes the address at / and /pages, and Back restores the view", async () => {
-  for (const base of ["/", "/pages"]) {
-    history.replaceState(null, "", base);
-    const app = await boot(signedIn, {
-      ...catalog,
-      list_pages: {
-        pages: [{ page_id: "1a160b47-6df1-4983-81eb-489ca5a26812", title: "Roadmap" }],
-        next_cursor: null,
-      },
-    });
-    await settle();
-    const tab = (label) =>
-      [...document.querySelectorAll('[role="group"][aria-label="Show"] button')].find(
-        (element) => element.textContent === label,
-      );
-    await act(() => {
-      tab("Shared with you").dispatchEvent(
-        new window.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }),
-      );
-    });
-    await settle();
-    const shared = base === "/" ? "/?show=shared" : "/pages?show=shared";
-    assert.equal(location.pathname + location.search, shared, base);
-    assert.equal(tab("Shared with you").getAttribute("aria-pressed"), "true");
-    history.back();
-    await settle();
-    assert.equal(location.pathname + location.search, base, `${base}: Back`);
-    assert.equal(tab("All").getAttribute("aria-pressed"), "true", `${base}: Back restores All`);
-    history.forward();
-    await settle();
-    assert.equal(location.pathname + location.search, shared, `${base}: Forward`);
-    assert.equal(tab("Shared with you").getAttribute("aria-pressed"), "true");
-    assert.deepEqual(app.banners(), []);
-  }
+  const listed = {
+    ...catalog,
+    list_pages: {
+      pages: [{ page_id: "1a160b47-6df1-4983-81eb-489ca5a26812", title: "Roadmap" }],
+      next_cursor: null,
+    },
+  };
+  const heading = () => document.querySelector("main h1")?.firstChild?.textContent;
+  // Home's link to Shared with you is a choice at /.
+  history.replaceState(null, "", "/");
+  const home = await boot(signedIn, listed);
+  await settle();
+  await click(document.querySelector('nav.home-lists a[href="/?show=shared"]'));
+  await settle();
+  assert.equal(location.pathname + location.search, "/?show=shared");
+  assert.equal(heading(), "Shared with you");
+  assert.equal(
+    document.activeElement,
+    document.querySelector("main h1"),
+    "the link left with Home, so the list's heading takes the keyboard",
+  );
+  history.back();
+  await settle();
+  assert.equal(location.pathname + location.search, "/", "Back");
+  assert.ok(document.querySelector("main.library-home"), "Back restores Home");
+  history.forward();
+  await settle();
+  assert.equal(location.pathname + location.search, "/?show=shared", "Forward");
+  assert.equal(heading(), "Shared with you");
+  // Its Home link is the way back, as a new entry.
+  await click(document.querySelector("main a.index-back-link"));
+  await settle();
+  assert.equal(location.pathname + location.search, "/");
+  assert.ok(document.querySelector("main.library-home"));
+  assert.deepEqual(home.banners(), []);
+
+  // A sort is a choice at /pages.
+  history.replaceState(null, "", "/pages");
+  const pages = await boot(signedIn, listed);
+  await settle();
+  const sortPressed = () =>
+    document.querySelector('.library-sort-switch button[aria-pressed="true"]').textContent;
+  await click(
+    [...document.querySelectorAll(".library-sort-switch button")].find(
+      (button) => button.textContent === "Title",
+    ),
+  );
+  await settle();
+  assert.equal(sortPressed(), "Title");
+  assert.equal(location.pathname + location.search, "/pages?sort=title");
+  history.back();
+  await settle();
+  assert.equal(location.pathname + location.search, "/pages", "/pages: Back");
+  assert.equal(sortPressed(), "Last activity", "Back restores the order");
+  history.forward();
+  await settle();
+  assert.equal(location.pathname + location.search, "/pages?sort=title", "/pages: Forward");
+  assert.equal(sortPressed(), "Title");
+  assert.deepEqual(pages.banners(), []);
   history.replaceState(null, "", "/");
 });
 
@@ -723,9 +961,7 @@ test("a Page opened from a /pages search keeps its address when the editor fails
     );
     await settle();
     assert.equal(location.pathname + location.search, "/pages?q=road");
-    const row = [...document.querySelectorAll(".index-row-link")].find(
-      (link) => link.textContent === "Roadmap",
-    );
+    const row = pageLinks().find((link) => linkTitle(link) === "Roadmap");
     await act(() => {
       row.dispatchEvent(
         new window.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }),
@@ -736,7 +972,7 @@ test("a Page opened from a /pages search keeps its address when the editor fails
     assert.equal(shownPagePath(), `/p/${pageId}`);
     assert.ok(document.querySelector(".build-update[role=alert]"), "the reload banner shows");
     // The listing behind the banner kept the search that was typed.
-    assert.equal(document.querySelector("main h1")?.textContent, "Pages");
+    assert.equal(document.querySelector("main h1")?.textContent, "Search results");
     assert.equal(document.querySelector('input[type="search"]').value, "road");
     // Back returns to that search, and from there the address follows it again.
     history.back();
@@ -774,8 +1010,13 @@ const gatedCatalog = (
     return { pages, next_cursor: null, principal: who.current };
   },
 });
-const rows = () =>
-  [...document.querySelectorAll(".index-row-link")].map((link) => link.textContent);
+/** The links that open a Page: a list row, or one of Home's cards and rows. */
+const PAGE_LINKS = ".index-row-link, .home-card-link, .home-row, .home-loose-page";
+const linkTitle = (link) =>
+  (link.querySelector(".home-card-title, .home-row-title, .home-loose-title") ?? link).textContent;
+const pageLinks = () => [...document.querySelectorAll(PAGE_LINKS)];
+/** The titles on screen, each once: Home can show a Page in two sections. */
+const rows = () => [...new Set(pageLinks().map(linkTitle))];
 /** The start of what `selector` matches, or null. Assert on this, not on the
  * element: a failing assertion holding a jsdom node makes the test runner
  * serialize the whole DOM, which hangs the file instead of naming the test. */
@@ -800,7 +1041,8 @@ test("a cold library visit lists once and asks list_projects once, at / and /pag
   await settle();
   assert.deepEqual(
     listings(projects.requests),
-    { list_pages: 0, list_projects: 1 },
+    // One list_pages orders the covers; no Project here has a cover to fill.
+    { list_pages: 1, list_projects: 1 },
     "/projects and the shell share one list_projects",
   );
   history.replaceState(null, "", "/");
@@ -815,7 +1057,7 @@ test("/ keeps its view in the canonical address", async () => {
 });
 
 test("Back and Forward over a grouping ask for nothing", async () => {
-  history.replaceState(null, "", "/");
+  history.replaceState(null, "", "/pages");
   const app = await boot(signedIn, gatedCatalog({}));
   await settle();
   const from = app.requests.length;
@@ -825,12 +1067,12 @@ test("Back and Forward over a grouping ask for nothing", async () => {
     );
   await click(groupButton("By Project"));
   await settle();
-  assert.equal(location.pathname + location.search, "/?group=project");
+  assert.equal(location.pathname + location.search, "/pages?group=project");
   const control = groupButton("By Project");
   control.focus();
   history.back();
   await settle();
-  assert.equal(location.pathname + location.search, "/");
+  assert.equal(location.pathname + location.search, "/pages");
   assert.equal(
     document.querySelector(".library-group-heading")?.dataset.accent,
     "date",
@@ -838,7 +1080,7 @@ test("Back and Forward over a grouping ask for nothing", async () => {
   );
   history.forward();
   await settle();
-  assert.equal(location.pathname + location.search, "/?group=project");
+  assert.equal(location.pathname + location.search, "/pages?group=project");
   assert.equal(
     document.querySelector(".library-group-heading")?.dataset.accent,
     "items",
@@ -846,11 +1088,11 @@ test("Back and Forward over a grouping ask for nothing", async () => {
   );
   await click(groupButton("By Project"));
   await settle();
-  assert.equal(location.pathname + location.search, "/?group=none");
+  assert.equal(location.pathname + location.search, "/pages?group=none");
   assert.equal(markup(".library-group"), null);
   history.back();
   await settle();
-  assert.equal(location.pathname + location.search, "/?group=project");
+  assert.equal(location.pathname + location.search, "/pages?group=project");
   assert.ok(document.querySelector(".library-group"));
   assert.deepEqual(listings(app.requests, from), { list_pages: 0, list_projects: 0 });
   assert.equal(document.activeElement, control, "focus stays on the control");
@@ -865,9 +1107,7 @@ test("Back from a Page paints the library from memory and lists it once", async 
   const gate = {};
   const app = await boot(signedIn, gatedCatalog(gate));
   await settle();
-  const row = [...document.querySelectorAll(".index-row-link")].find(
-    (link) => link.textContent === "Roadmap",
-  );
+  const row = pageLinks().find((link) => linkTitle(link) === "Roadmap");
   await click(row);
   await settle();
   // The row knew the title: the address carries its slug from the click on,
@@ -910,10 +1150,7 @@ test("the stopped screen for a Page in an unopened format leaves with its route"
   });
   await settle();
   const stopped = () => document.querySelector("main.unopened-page")?.dataset.state ?? null;
-  const open = () =>
-    click(
-      [...document.querySelectorAll(".index-row-link")].find((l) => l.textContent === "Roadmap"),
-    );
+  const open = () => click(pageLinks().find((l) => linkTitle(l) === "Roadmap"));
   await open();
   await settle();
   assert.equal(shownPagePath(), `/p/${ROADMAP}`);
@@ -1202,7 +1439,11 @@ const editorSurface = {
       "div",
       { className: "fake-page-actions" },
       actions.map((action) =>
-        createElement("button", { key: action.key, onClick: action.run }, action.label),
+        createElement(
+          "button",
+          { key: action.key, "data-group": action.group, onClick: action.run },
+          action.label,
+        ),
       ),
     ),
 };
@@ -1688,9 +1929,7 @@ const pageAction = (label) =>
     (button) => button.textContent === label,
   );
 const openRow = async (title) => {
-  await click(
-    [...document.querySelectorAll(".index-row-link")].find((link) => link.textContent === title),
-  );
+  await click(pageLinks().find((link) => linkTitle(link) === title));
   await settle();
 };
 /** Open `pageId`'s address and leave the library behind; the open never ends. */
@@ -1730,7 +1969,32 @@ const cleanUp = (t) =>
     history.replaceState(null, "", "/");
   });
 
-test("Project and legacy links open the existing document editor and tree", async (t) => {
+test("a Page's sources and the Pages it holds share one row under the title after updates", async (t) => {
+  cleanUp(t);
+  globalThis.__editor = {
+    ...editorSurface,
+    SubPages: () => createElement("nav", { "aria-label": "Sub-pages" }),
+    SourcesLine: () => createElement("div", { "aria-label": "Sources" }),
+  };
+  const session = fakeSession(ROADMAP, "one", "Roadmap");
+  globalThis.__openPage = async () => session;
+  history.replaceState(null, "", `/p/${ROADMAP}`);
+  await boot(signedIn, { ...catalog, read_page: { kind: "page", breadcrumbs: [] } });
+  const menu = await until(() => document.querySelector('nav[aria-label="Sub-pages"]'));
+  assert.ok(menu);
+  await act(() => session.rename("Roadmap v2"));
+  assert.equal(document.querySelectorAll('article [aria-label="Sources"]').length, 1);
+  const facts = menu.parentElement;
+  assert.equal(facts.className, "page-facts");
+  assert.ok(facts.previousElementSibling.matches(".document-title"));
+  // Sources first, then the Pages line.
+  assert.deepEqual(
+    [...facts.children].map((element) => element.getAttribute("aria-label")),
+    ["Sources", "Sub-pages"],
+  );
+});
+
+test("Project and content Page links open the existing document editor and tree", async (t) => {
   cleanUp(t);
   const opened = [];
   globalThis.__editor = editorSurface;
@@ -1747,7 +2011,7 @@ test("Project and legacy links open the existing document editor and tree", asyn
     opened.push(id);
     return fakeSession(id, "one", "Existing project content");
   };
-  for (const prefix of ["project", "s", "p"]) {
+  for (const prefix of ["project", "p"]) {
     history.replaceState(null, "", `/${prefix}/${prefix === "p" ? ROADMAP : PROJECT}`);
     const app = await boot(signedIn, {
       ...catalog,
@@ -1857,6 +2121,32 @@ test("signed-out Project links name the Project and failed opens offer a way bac
     (link) => link.textContent === "Back to Projects",
   );
   assert.equal(back?.getAttribute("href"), "/projects");
+});
+
+test("a refused Project shows this session's organizations and links back through sign-in", async (t) => {
+  cleanUp(t);
+  const address = "/project/" + PROJECT + "?thread=t1#section\\one";
+  history.replaceState(null, "", address);
+  await boot(
+    () =>
+      Response.json({
+        identity: { principal: "one", displayName: "Kyle" },
+        accountControls: true,
+        accountMenu: { organizations: ["Kilo", "Example Labs"] },
+      }),
+    {
+      ...catalog,
+      get_project: () =>
+        Response.json({ error: "Unavailable", code: "project_not_found" }, { status: 404 }),
+    },
+  );
+  const screen = await until(() => document.querySelector(".no-access"));
+  assert.match(screen.textContent, /Kyle \(Kilo, Example Labs\)/);
+  const login = new URL(screen.querySelector('a[href^="/api/auth/login"]').href);
+  assert.equal(
+    safeReturnTo(login.searchParams.get("return_to"), location.origin),
+    address.replaceAll("\\", "%5C"),
+  );
 });
 
 test("leaving a resolving Project cannot install its late document", async (t) => {
@@ -1986,7 +2276,7 @@ test("retrying Project access updates only the installed content document's shar
   globalThis.__openPage = async (id) => fakeSession(id, "one", "Project content");
   history.replaceState(null, "", `/p/${ROADMAP}`);
   let fail = true;
-  await boot(signedIn, {
+  const app = await boot(signedIn, {
     ...catalog,
     read_page: { page_id: ROADMAP, kind: "project", project_id: PROJECT, breadcrumbs: [] },
     get_project: () =>
@@ -2062,6 +2352,76 @@ test("a late document location cannot disclose a Project after an account change
   assert.equal(projectListings.length, 0, "the stale Project tree is never requested");
   assert.equal(document.querySelector(".project-eyebrow"), null);
   assert.doesNotMatch(document.body.textContent, /Private Project/);
+});
+
+test("a Project's Pages line gives way to the rail and returns when the rail hides", async (t) => {
+  cleanUp(t);
+  // A window wide enough for the rail; not a phone.
+  const narrow = globalThis.matchMedia;
+  globalThis.matchMedia = (query) => ({
+    matches: /min-width/.test(query),
+    addEventListener() {},
+    removeEventListener() {},
+  });
+  t.after(() => {
+    globalThis.matchMedia = narrow;
+    localStorage.removeItem("nteract.pages.rail");
+  });
+  // The rail's own button, without its stylesheet.
+  const PageRail = ({ state, dispatch }) =>
+    createElement(
+      "div",
+      null,
+      createElement(
+        "button",
+        {
+          type: "button",
+          className: "page-rail-toggle",
+          "data-level": state.level,
+          onClick: () => dispatch({ type: "toggle" }),
+        },
+        "rail",
+      ),
+      createElement(
+        "button",
+        { type: "button", className: "fake-rail-back", onClick: () => dispatch({ type: "back" }) },
+        "back",
+      ),
+    );
+  globalThis.__editor = { ...editorSurface, PageRail };
+  globalThis.__openPage = async (id) => fakeSession(id, "one", "Content");
+  history.replaceState(null, "", `/project/${PROJECT}`);
+  await boot(signedIn, {
+    ...catalog,
+    get_project: { project_id: PROJECT, document_id: ROADMAP, title: "Launch", role: "owner" },
+    read_page: { project_id: PROJECT, kind: "project", breadcrumbs: [] },
+    list_pages: {
+      principal: "one",
+      pages: [{ page_id: PLAN, project_id: PROJECT, parent_id: null, title: "Plan" }],
+      next_cursor: null,
+    },
+  });
+  const toggle = await until(() => document.querySelector(".page-rail-toggle"));
+  assert.ok(toggle, "the rail is offered on a Project");
+  await settle();
+  assert.equal(document.querySelector(".project-pages"), null, "the rail holds the Pages");
+  // Hidden: the line is the way to the Pages again, and focus stays put.
+  toggle.focus();
+  await click(toggle);
+  assert.ok(await until(() => document.querySelector(".project-pages a")), "the line returns");
+  assert.equal(localStorage.getItem("nteract.pages.rail"), "hidden");
+  assert.equal(document.activeElement, document.querySelector(".page-rail-toggle"));
+  // Shown from inside the line: the line goes and focus moves to the rail.
+  document.querySelector(".project-pages a").focus();
+  await click(document.querySelector(".page-rail-toggle"));
+  await settle();
+  assert.equal(document.querySelector(".project-pages"), null);
+  assert.equal(document.activeElement, document.querySelector(".page-rail-toggle"));
+  assert.notEqual(document.activeElement, document.body);
+  // Zoomed out to the Project list, the rail no longer holds the Pages.
+  await click(document.querySelector(".fake-rail-back"));
+  assert.ok(await until(() => document.querySelector(".project-pages a")), "the line returns");
+  assert.equal(document.querySelector(".page-rail-toggle").dataset.level, "projects");
 });
 
 test("late Project tree rows never paint over the next document", async (t) => {
@@ -2452,6 +2812,40 @@ test("a tool call refused as signed out forgets the rows, checks the session and
   assert.deepEqual(rows(), ["Roadmap"]);
 });
 
+test("the page menu puts each action in its section and has no Save recovery copy", async (t) => {
+  cleanUp(t);
+  globalThis.__editor = editorSurface;
+  const session = Object.assign(fakeSession(ROADMAP, "one", "Roadmap"), {
+    canWrite: true,
+    // A refused sync is when the notice offers Save recovery copy. The menu
+    // still has no such entry.
+    refusalEvidence: { code: "schema_refused", correlated: true },
+    recoveryCapture: { state: { name: "idle" } },
+  });
+  globalThis.__openPage = async () => session;
+  history.replaceState(null, "", `/p/${ROADMAP}`);
+  await boot(signedIn, {
+    ...catalog,
+    read_page: ({ page_id }) => ({ page_id, kind: "page", breadcrumbs: [] }),
+  });
+  await until(() => pageAction("Move to Trash"));
+  const groups = [...document.querySelectorAll(".fake-page-actions button")].map((button) => [
+    button.textContent,
+    button.dataset.group,
+  ]);
+  assert.deepEqual(groups, [
+    ["Show formatting", "view"],
+    ["Copy link", "copy"],
+    ["Sources", "page"],
+    ["Move to…", "page"],
+    ["Move to Trash", "danger"],
+  ]);
+  assert.equal(
+    groups.some(([label]) => /recovery copy/i.test(label)),
+    false,
+  );
+});
+
 test("Project content documents offer neither Move nor Trash", async (t) => {
   cleanUp(t);
   globalThis.__editor = editorSurface;
@@ -2694,6 +3088,49 @@ test("a rename shows when Back returns to the library", async (t) => {
   await settle();
 });
 
+test("the header's Go to field names the Project and the Page, apart, and a Project's own content has no prefix", async (t) => {
+  cleanUp(t);
+  globalThis.__editor = editorSurface;
+  globalThis.__openPage = async (id) => fakeSession(id, "one", "Design Doc");
+  const projects = { list_projects: { projects: [{ project_id: PROJECT, title: "Search beta" }] } };
+  const field = () => document.querySelector("button.pages-trigger.document-switcher");
+  history.replaceState(null, "", `/p/${ROADMAP}`);
+  await boot(signedIn, {
+    ...catalog,
+    ...projects,
+    read_page: { page_id: ROADMAP, project_id: PROJECT, kind: "page", breadcrumbs: [] },
+  });
+  await until(() => field()?.querySelector(".go-to-field-project"));
+  assert.equal(field().querySelector(".go-to-field-label").textContent, "Search beta / Design Doc");
+  // The Project and the Page are separate parts, so a long Project name is
+  // cut before the Page's title.
+  assert.equal(field().querySelector(".go-to-field-project").textContent, "Search beta");
+  assert.match(field().querySelector(".go-to-field-dot")?.dataset.accent ?? "", /^[1-6]$/);
+  assert.equal(field().querySelector(".go-to-field-label b").textContent, "Design Doc");
+  assert.equal(field().getAttribute("aria-label"), "Go to, Search beta, Design Doc");
+  assert.equal(field().querySelector(".go-to-field-label").getAttribute("aria-hidden"), "true");
+});
+
+test("the header's Go to field has no Project prefix on a Project's own content", async (t) => {
+  cleanUp(t);
+  globalThis.__editor = editorSurface;
+  globalThis.__openPage = async (id) => fakeSession(id, "one", "Search beta");
+  const field = () => document.querySelector("button.pages-trigger.document-switcher");
+  history.replaceState(null, "", `/p/${ROADMAP}`);
+  const placed = deferredAnswer();
+  await boot(signedIn, {
+    ...catalog,
+    list_projects: { projects: [{ project_id: PROJECT, title: "Search beta" }] },
+    read_page: () => placed.promise,
+  });
+  await until(() => field()?.querySelector(".go-to-field-label"));
+  placed.resolve({ page_id: ROADMAP, project_id: PROJECT, kind: "project", breadcrumbs: [] });
+  await settle();
+  assert.equal(field().querySelector(".go-to-field-project"), null);
+  assert.equal(field().querySelector(".go-to-field-label").textContent, "Search beta");
+  assert.equal(field().getAttribute("aria-label"), "Go to, Search beta");
+});
+
 test("Back from an open Page closes the switcher picker and hides it on the dashboard", async (t) => {
   cleanUp(t);
   globalThis.__editor = editorSurface;
@@ -2702,7 +3139,7 @@ test("Back from an open Page closes the switcher picker and hides it on the dash
   await boot(signedIn, { ...gatedCatalog({}), read_page: { breadcrumbs: [] } });
   await settle();
   assert.equal(document.querySelector(".pages-trigger"), null, "no Browse pill on /");
-  await click(document.querySelector(".index-row-link"));
+  await click(pageLinks()[0]);
   await settle();
   const switcher = document.querySelector("button.pages-trigger.document-switcher");
   assert.ok(switcher, "switcher chevron appears on an open Page");
@@ -2789,7 +3226,8 @@ test("a Page created in this tab is in the library when Back returns there", asy
 test("a library answer for another account sets no quota and checks the session", async (t) => {
   cleanUp(t);
   const full = { limit: 10, count: 10, trash_count: 0 };
-  const notice = () => document.querySelector(".quota-notice")?.textContent ?? null;
+  const notice = () => document.querySelector(".status-stack .quota-banner")?.textContent ?? null;
+  const usage = () => document.querySelector(".account-usage")?.textContent ?? null;
   for (const answeredBy of ["one", "bob"]) {
     history.replaceState(null, "", "/pages");
     const app = await boot(signedIn, {
@@ -2803,13 +3241,75 @@ test("a library answer for another account sets no quota and checks the session"
     });
     await settle();
     if (answeredBy === "one") {
-      assert.match(notice() ?? "", /10 Pages of 10 Pages/, "this account's quota shows");
+      assert.match(notice() ?? "", /10 of 10 Pages/, "this account's quota shows");
+      assert.match(usage() ?? "", /10 of 10 Pages/, "and its menu says so");
       assert.equal(sessionRequests(app), 1);
     } else {
       assert.equal(notice(), null, "Bob's quota is not this account's");
+      assert.equal(usage(), null);
       assert.equal(sessionRequests(app), 2, "and the session is asked again");
     }
   }
+});
+
+test("usage lives in the account menu, and warns on the avatar near the limit", async (t) => {
+  cleanUp(t);
+  for (const [count, warned] of [
+    [5, false],
+    [9, true],
+  ]) {
+    history.replaceState(null, "", "/");
+    await boot(signedIn, {
+      ...catalog,
+      list_pages: {
+        pages: [{ page_id: ROADMAP, title: "Roadmap" }],
+        next_cursor: null,
+        quota: { limit: 10, count, trash_count: 0 },
+        principal: "one",
+      },
+    });
+    await settle();
+    const summary = document.querySelector(".account-actions summary");
+    assert.equal(
+      summary.getAttribute("aria-label"),
+      warned ? "Account, using 9 of 10 Pages" : "Account",
+    );
+    assert.equal(!!summary.querySelector(".account-usage-dot"), warned);
+    assert.equal(document.querySelector(".quota-banner"), null, "no banner below the limit");
+    const row = document.querySelector(".account-usage");
+    assert.match(row.textContent, new RegExp(`${count} of 10 Pages`));
+    assert.equal(!!row.querySelector(".account-usage-hint"), warned);
+    await click(row);
+    await settle();
+    assert.equal(location.pathname, "/pages", "the row opens every Page");
+  }
+});
+
+test("the limit banner is Home's and /pages', with no usage row when creating is off", async (t) => {
+  cleanUp(t);
+  const banner = () => document.querySelector(".quota-banner")?.textContent ?? null;
+  history.replaceState(null, "", "/");
+  await boot(signedIn, {
+    ...catalog,
+    list_projects: {
+      projects: [{ project_id: `prj_${ROADMAP}`, title: "Launch", role: "owner", page_count: 0 }],
+      principal: "one",
+    },
+    list_pages: {
+      pages: [{ page_id: ROADMAP, title: "Roadmap" }],
+      next_cursor: null,
+      quota: { limit: 0, count: 1, trash_count: 0 },
+      principal: "one",
+    },
+  });
+  await settle();
+  assert.match(banner() ?? "", /Creating Pages is turned off/);
+  assert.equal(document.querySelector(".account-usage"), null);
+  assert.equal(document.querySelector(".account-usage-dot"), null);
+  await click(document.querySelector('.home a[href="/projects"]'));
+  await settle();
+  assert.equal(location.pathname, "/projects");
+  assert.equal(banner(), null, "no New Page on /projects");
 });
 
 test("closing the switcher picker aborts its walk, whose late 401 starts no recovery", async (t) => {
@@ -2839,7 +3339,7 @@ test("closing the switcher picker aborts its walk, whose late 401 starts no reco
   await click(document.querySelector("button.pages-trigger.document-switcher"));
   await settle();
   assert.ok(document.querySelector("dialog.page-picker[open]"), "the walk is in flight");
-  await click(document.querySelector('button[aria-label="Close Pages"]'));
+  await click(document.querySelector('button[aria-label="Close Go to"]'));
   await settle();
   gate.release();
   await settle();
@@ -2868,10 +3368,7 @@ test("a list_projects answer for another account checks the session, and stops a
   for (let i = 0; i < 4; i++) await settle();
   assert.equal(sessionRequests(app), sessions, "and then it stops");
   assert.equal(toolCalls(app, "list_projects"), projects);
-  const choices = [...document.querySelectorAll(".project-filter-bar .project-chit-label")].map(
-    (label) => label.textContent,
-  );
-  assert.equal(choices.includes("His"), false, `Bob's Projects never show: ${choices.join(", ")}`);
+  assert.doesNotMatch(document.body.textContent, /\bHis\b/, "Bob's Projects never show");
 });
 
 test("the switcher picker never repaints a walk past the age limit or after a 401", async (t) => {
@@ -2903,14 +3400,17 @@ test("the switcher picker never repaints a walk past the age limit or after a 40
   });
   await settle();
   const switcher = () => document.querySelector("button.pages-trigger.document-switcher");
+  // Go to's Recent: the walk's Pages but the open one, by title.
   const picked = () =>
-    [...document.querySelectorAll("dialog.page-picker .picker-page span")].map(
+    [...document.querySelectorAll("dialog.page-picker .picker-page > span:first-of-type")].map(
       (span) => span.textContent,
     );
-  const pickerStatus = () =>
-    document.querySelector('dialog.page-picker [role="status"]')?.textContent ?? null;
+  // Recent holds the place of its rows until the walk's first answer.
+  const waiting = () =>
+    document.querySelectorAll('dialog.page-picker [data-go-to-group="recent"] .go-to-skeleton-row')
+      .length > 0;
   const reopen = async () => {
-    await click(document.querySelector('button[aria-label="Close Pages"]'));
+    await click(document.querySelector('button[aria-label="Close Go to"]'));
     await settle();
     Object.assign(gate, closed());
     await click(switcher());
@@ -2918,42 +3418,38 @@ test("the switcher picker never repaints a walk past the age limit or after a 40
   };
   await click(switcher());
   await settle();
-  assert.deepEqual(picked(), ["Roadmap", "Their plan"]);
+  assert.deepEqual(picked(), ["Their plan"]);
 
   // Six minutes on: nothing remembered is young enough to paint.
   const realNow = performance.now.bind(performance);
   t.mock.method(performance, "now", () => realNow() + 6 * 60_000);
   await reopen();
   assert.deepEqual(picked(), [], "no rows from the last walk");
-  assert.equal(pickerStatus(), "Loading…");
+  assert.equal(waiting(), true);
   gate.release();
   await settle();
-  assert.deepEqual(picked(), ["Roadmap", "Their plan"]);
+  assert.deepEqual(picked(), ["Their plan"]);
   t.mock.restoreAll();
 
   // A tool call refused as signed out, while the picker is closed.
-  await click(document.querySelector('button[aria-label="Close Pages"]'));
+  await click(document.querySelector('button[aria-label="Close Go to"]'));
   await settle();
   await click(document.querySelector("header a.brand"));
   await settle();
   delete gate.promise;
   gate.refuse = true;
-  await click(
-    [...document.querySelectorAll('[role="group"][aria-label="Show"] button')].find(
-      (element) => element.textContent === "Your items",
-    ),
-  );
+  await click(document.querySelector('nav.home-lists a[href="/?show=shared"]'));
   await settle();
   gate.refuse = false;
   await click(button("Try again"));
   await settle();
-  await click(document.querySelector(".index-row-link"));
+  await click(pageLinks()[0]);
   await settle();
   Object.assign(gate, closed());
   await click(switcher());
   await settle();
   assert.deepEqual(picked(), [], "no rows from before the 401");
-  assert.equal(pickerStatus(), "Loading…");
+  assert.equal(waiting(), true);
   gate.release();
   await settle();
 });
@@ -3044,7 +3540,7 @@ test("a 401 with the switcher picker open stops, says why while signed in, and c
         SIGNED_OUT_MESSAGE,
       );
       assert.equal(document.querySelectorAll("dialog.page-picker .picker-page").length, 0);
-      await click(document.querySelector('button[aria-label="Close Pages"]'));
+      await click(document.querySelector('button[aria-label="Close Go to"]'));
       await settle();
     }
   }
@@ -3076,13 +3572,13 @@ test("a switcher walk answered for another account says to retry once the sessio
   assert.equal(listings(app.requests, from).list_pages, 1, "one walk, and no other");
   assert.ok(sessionRequests(app) > sessions, "the session was checked");
   // Reopening is the retry: one more walk.
-  await click(document.querySelector('button[aria-label="Close Pages"]'));
+  await click(document.querySelector('button[aria-label="Close Go to"]'));
   await settle();
   await click(document.querySelector("button.pages-trigger.document-switcher"));
   for (let i = 0; i < 6; i++) await settle();
   assert.equal(listings(app.requests, from).list_pages, 2);
   assert.equal(error(), SAME_ACCOUNT_MESSAGE);
-  await click(document.querySelector('button[aria-label="Close Pages"]'));
+  await click(document.querySelector('button[aria-label="Close Go to"]'));
   await settle();
 });
 
@@ -3115,7 +3611,7 @@ test("a switcher walk's session check that answers counts, even when the Project
     document.querySelector("dialog.page-picker .picker-error")?.textContent,
     SAME_ACCOUNT_MESSAGE,
   );
-  await click(document.querySelector('button[aria-label="Close Pages"]'));
+  await click(document.querySelector('button[aria-label="Close Go to"]'));
   await settle();
 });
 
@@ -3148,13 +3644,14 @@ test("a switcher walk answered for another account says so when the session chec
   assert.equal(document.querySelectorAll("dialog.page-picker .picker-page").length, 0);
   assert.equal(listings(app.requests, from).list_pages, 1, "one walk, and no other");
   assert.ok(sessions > 1, "the session was checked");
-  await click(document.querySelector('button[aria-label="Close Pages"]'));
+  await click(document.querySelector('button[aria-label="Close Go to"]'));
   await settle();
 });
 
 test("a 401 during recovery still ends with the account's Projects shown", async (t) => {
   cleanUp(t);
-  history.replaceState(null, "", "/pages");
+  // A search lists the Projects its text matches, whatever list_pages says.
+  history.replaceState(null, "", "/pages?q=Launch");
   const server = { refusePages: false, projectRefusals: 0 };
   const refused = () =>
     Response.json({ error: "Sign in required", code: "unauthenticated" }, { status: 401 });
@@ -3184,18 +3681,15 @@ test("a 401 during recovery still ends with the account's Projects shown", async
   await settle();
   await settle();
   assert.equal(toolCalls(app, "list_projects"), projects + 3, "Back, recovery, and its rerun");
-  await until(() =>
-    [...document.querySelectorAll(".project-filter-bar .project-chit-label")].some(
-      (label) => label.textContent === "Launch",
-    ),
-  );
-  const choices = [...document.querySelectorAll(".project-filter-bar .project-chit-label")].map(
-    (label) => label.textContent,
-  );
-  assert.ok(choices.includes("Launch"), `the Projects show: ${choices.join(", ")}`);
+  const matched = () =>
+    [...document.querySelectorAll(".library-matching-project-link")].map(
+      (link) => link.textContent,
+    );
+  await until(() => matched().includes("Launch"));
+  assert.ok(matched().includes("Launch"), `the Projects show: ${matched().join(", ")}`);
 });
 
-test("dashboard Trash tab and header omni search transition cleanly within the unified shell", async (t) => {
+test("Trash has its own address, and header omni search leaves it for the search results", async (t) => {
   cleanUp(t);
   history.replaceState(null, "", "/");
   await boot(signedIn, {
@@ -3229,12 +3723,29 @@ test("dashboard Trash tab and header omni search transition cleanly within the u
   );
   assert.equal(document.activeElement, document.querySelector('header input[type="search"]'));
 
-  await click(document.querySelector(".library-tab-trash"));
+  const heading = () => document.querySelector("main h1")?.firstChild?.textContent;
+  await click(document.querySelector('nav.home-lists a[href="/trash"]'));
   await settle();
-  assert.equal(document.querySelector("main h1")?.textContent, "Trash");
+  assert.equal(location.pathname + location.search, "/trash", "Trash is an address");
+  assert.equal(document.title, "Trash · Pages");
+  assert.equal(heading(), "Trash");
+  assert.equal(document.querySelector("main h1 .library-list-note")?.textContent, "1 Page");
   assert.ok(document.querySelector("main.index-view.library-view.trash-view"));
-  assert.equal(document.querySelector(".library-tab-trash")?.getAttribute("aria-current"), "page");
+  assert.equal(markup('[role="group"][aria-label="Show"]'), null, "Trash has no tab row");
   assert.equal(document.querySelector(".pages-trigger"), null, "no Browse pill in Trash");
+  assert.deepEqual(
+    [...document.querySelectorAll(".trash-row .trash-row-title")].map((node) => node.textContent),
+    ["Old draft"],
+  );
+  // Back returns to Home, and Forward to Trash.
+  history.back();
+  await settle();
+  assert.equal(location.pathname, "/");
+  assert.ok(document.querySelector("main.library-home"), "Back from Trash shows Home");
+  history.forward();
+  await settle();
+  assert.equal(location.pathname, "/trash");
+  assert.equal(heading(), "Trash");
 
   // Typing in header Omni Search from Trash transitions directly back to the library with the query.
   const search = document.querySelector('header input[type="search"]');
@@ -3245,14 +3756,56 @@ test("dashboard Trash tab and header omni search transition cleanly within the u
     search.dispatchEvent(new window.Event("input", { bubbles: true }));
   });
   await settle();
-  assert.equal(document.querySelector("main h1")?.textContent, "Pages");
+  assert.equal(heading(), "Search results");
+  assert.equal(location.pathname + location.search, "/?q=road");
   assert.equal(document.querySelector('header input[type="search"]').value, "road");
 
-  // Switching to Trash clears the stale library query from the header search input.
-  await click(document.querySelector(".library-tab-trash"));
+  // Trash's Home link goes to Home, and a visit to Trash clears the stale
+  // library query from the header search input.
+  await click(document.querySelector("main a.index-back-link"));
   await settle();
-  assert.equal(document.querySelector("main h1")?.textContent, "Trash");
+  assert.ok(document.querySelector("main.library-home"));
+  await click(document.querySelector('nav.home-lists a[href="/trash"]'));
+  await settle();
+  assert.equal(heading(), "Trash");
   assert.equal(document.querySelector('header input[type="search"]').value, "");
+  await click(document.querySelector("main a.index-back-link"));
+  await settle();
+  assert.equal(location.pathname, "/", "Trash's Home link goes to Home");
+});
+
+test("/trash opens from a pasted link and a reload, without importing the editor", async (t) => {
+  cleanUp(t);
+  history.replaceState(null, "", "/trash/");
+  const before = globalThis.__editorImports ?? 0;
+  const app = await boot(signedIn, {
+    ...catalog,
+    list_pages: (args) => ({
+      pages: args.in_trash ? [] : [{ page_id: ROADMAP, title: "Roadmap" }],
+      next_cursor: null,
+      principal: "one",
+    }),
+  });
+  await settle();
+  assert.equal(location.pathname, "/trash", "the trailing slash is dropped");
+  assert.equal(document.querySelector("main h1")?.textContent, "Trash");
+  assert.match(document.querySelector("main")?.textContent ?? "", /Trash is empty\./);
+  assert.equal(document.querySelector("main h1 .library-list-note"), null, "no count when empty");
+  assert.equal(button("Empty Trash"), undefined, "nothing to empty");
+  assert.equal(globalThis.__editorImports ?? 0, before, "/trash imported the editor");
+  assert.deepEqual(app.banners(), []);
+});
+
+test("an address that names nothing lands on Home and says the link is not valid", async (t) => {
+  cleanUp(t);
+  for (const path of ["/nowhere", "/p/not-a-page", "/project/nope"]) {
+    history.replaceState(null, "", path);
+    const app = await boot(signedIn, catalog);
+    await settle();
+    assert.equal(location.pathname + location.search, "/", `${path} lands on Home's address`);
+    assert.ok(document.querySelector("main.library-home"), `${path} shows Home`);
+    assert.deepEqual(app.banners(), ["This Page link is not valid."], path);
+  }
 });
 
 test("Move to… opens nothing if the account changed while read_page was asked", async (t) => {
@@ -3409,7 +3962,7 @@ test("creating a Project falls back to get_project when the receipt omits docume
   assert.equal(shownPagePath(), `/project/${PROJECT}`);
 });
 
-test("renaming a Project updates the dashboard Project filter immediately on return", async (t) => {
+test("renaming a Project updates its Home cover immediately on return", async (t) => {
   cleanUp(t);
   globalThis.__editor = editorSurface;
   history.replaceState(null, "", "/");
@@ -3445,7 +3998,7 @@ test("renaming a Project updates the dashboard Project filter immediately on ret
   });
   await settle();
   assert.equal(
-    document.querySelector(".project-chit-label")?.textContent,
+    document.querySelector(".home-project-title")?.textContent,
     "Launch",
     "initial Project title shows on the dashboard",
   );
@@ -3461,7 +4014,7 @@ test("renaming a Project updates the dashboard Project filter immediately on ret
   await settle();
   assert.equal(location.pathname, "/");
   assert.equal(
-    document.querySelector(".project-chit-label")?.textContent,
+    document.querySelector(".home-project-title")?.textContent,
     "Launch v2",
     "projectList.retitle shows the renamed title before list_projects resolves",
   );
@@ -3469,7 +4022,7 @@ test("renaming a Project updates the dashboard Project filter immediately on ret
   holdList = false;
   for (const release of pendingLists.splice(0)) release();
   await settle();
-  assert.equal(document.querySelector(".project-chit-label")?.textContent, "Launch v2");
+  assert.equal(document.querySelector(".home-project-title")?.textContent, "Launch v2");
 });
 
 test("Back from a regular Page requests list_projects immediately without waiting for close", async (t) => {
@@ -3513,6 +4066,71 @@ test("Back from a regular Page requests list_projects immediately without waitin
   );
   finishClose?.();
   await settle();
+});
+
+test("Library tab return and stale project_not_found filter refresh list_projects without looping 404s", async (t) => {
+  cleanUp(t);
+  const deletedProject = "prj_3d2f8c10-4b7a-4e92-8f61-9a0b1c2d3e4f";
+  // An older link to one Project's list: nothing in the app links here now.
+  history.replaceState(null, "", `/?project=${deletedProject}`);
+  const launchDoc = "2b160b47-6df1-4983-81eb-489ca5a26812";
+  let deleted = false;
+  let missingProjectPageCalls = 0;
+  const app = await boot(signedIn, {
+    list_pages: (args) => {
+      if (deleted && args?.project_id === deletedProject) {
+        missingProjectPageCalls += 1;
+        return Response.json(
+          { error: "Project not found", code: "project_not_found" },
+          { status: 404 },
+        );
+      }
+      return { pages: [], next_cursor: null, principal: "one" };
+    },
+    list_projects: () => ({
+      projects: deleted
+        ? [{ project_id: PROJECT, document_id: launchDoc, title: "Launch", role: "owner" }]
+        : [
+            { project_id: deletedProject, document_id: ROADMAP, title: "Archive", role: "owner" },
+            { project_id: PROJECT, document_id: launchDoc, title: "Launch", role: "owner" },
+          ],
+      next_cursor: null,
+      principal: "one",
+    }),
+  });
+  await settle();
+  const banner = () => document.querySelector(".library-project-banner-title")?.textContent;
+  assert.equal(banner(), "Archive", "the Project's banner shows before deletion");
+  assert.equal(document.querySelector("main h1")?.textContent, "Project Pages");
+
+  // Delete the Project externally, then come back to the tab.
+  deleted = true;
+  await act(() => window.dispatchEvent(new window.Event("blur")));
+  await act(() => window.dispatchEvent(new window.Event("focus")));
+  await settle();
+  assert.equal(missingProjectPageCalls, 1);
+  assert.equal(banner(), undefined, "the stale Project title drops after project_not_found");
+  assert.match(
+    document.querySelector(".library-filter-notice")?.textContent ?? "",
+    /This Project isn't one you can open\./,
+  );
+
+  // Focusing away and returning does not loop 404 list_pages calls, while still refreshing Projects.
+  const projectsBeforeReturn = toolCalls(app, "list_projects");
+  await act(() => window.dispatchEvent(new window.Event("blur")));
+  await act(() => window.dispatchEvent(new window.Event("focus")));
+  await settle();
+  assert.equal(missingProjectPageCalls, 1, "tab return does not repeat 404 list_pages");
+  assert.equal(toolCalls(app, "list_projects"), projectsBeforeReturn + 1);
+
+  // Access can also be granted again after a Project was hidden from this account.
+  deleted = false;
+  await act(() => window.dispatchEvent(new window.Event("blur")));
+  await act(() => window.dispatchEvent(new window.Event("focus")));
+  await settle();
+  assert.equal(banner(), "Archive");
+  assert.ok(!document.querySelector(".library-filter-notice"));
+  assert.match(document.body.textContent, /No Pages in this Project/);
 });
 
 const previewCatalog = {
@@ -3624,7 +4242,7 @@ for (const [from, gesture] of [
       paths: { [path]: () => previewAnswer("one") },
     });
     await settle();
-    const row = document.querySelector("a.index-row-link");
+    const row = pageLinks()[0];
     const other = document.createElement(from === "another link" ? "a" : "input");
     if (from === "another link") {
       other.href = "#";
@@ -3666,7 +4284,7 @@ test("scrolling cancels a dashboard touch read and a later click cannot reuse it
     paths: { [path]: () => passive.promise },
   });
   await settle();
-  const row = document.querySelector("a.index-row-link");
+  const row = pageLinks()[0];
   const touch = (type) =>
     row.dispatchEvent(
       Object.assign(new window.Event(type, { bubbles: true }), {
@@ -3704,7 +4322,7 @@ for (const [name, owner] of [
     });
     await settle();
     assert.equal(toolCalls(app, path), 0);
-    const row = document.querySelector("a.index-row-link");
+    const row = pageLinks()[0];
     await act(() => {
       row.dispatchEvent(
         Object.assign(new window.Event("pointerover", { bubbles: true }), { pointerType: "mouse" }),
@@ -3794,4 +4412,436 @@ test("leaving a dashboard Page before adoption cancels discovery and ignores a l
   answer.resolve(previewAnswer("one"));
   await settle();
   assert.equal(showing(), false);
+});
+
+const EMPTY_LIBRARY = {
+  ...catalog,
+  list_pages: { pages: [], next_cursor: null, principal: "one" },
+};
+const waitingOnProjects = () => !!document.querySelector(".library-body .nb-skeleton");
+
+test("the same account signing back in asks for its Projects again", async (t) => {
+  cleanUp(t);
+  history.replaceState(null, "", "/pages");
+  let signedOut = false;
+  const app = await boot(
+    () => (signedOut ? Response.json({ error: "Sign in required" }, { status: 401 }) : signedIn()),
+    EMPTY_LIBRARY,
+  );
+  await settle();
+  assert.equal(waitingOnProjects(), false);
+  signedOut = true;
+  await sessionCheck();
+  assert.equal(markup(".library-view"), null, "signed out");
+  const projects = toolCalls(app, "list_projects");
+  signedOut = false;
+  await sessionCheck();
+  await settle();
+  assert.ok(document.querySelector(".library-view"));
+  assert.equal(toolCalls(app, "list_projects"), projects + 1);
+  assert.equal(waitingOnProjects(), false, "the skeleton gives way to the answer");
+});
+
+test("a refusal whose session check goes unanswered offers the Projects again", async (t) => {
+  cleanUp(t);
+  history.replaceState(null, "", "/pages");
+  let refuse = true;
+  let down = false;
+  const app = await boot(
+    () => (down ? Response.json({ error: "Down" }, { status: 503 }) : signedIn()),
+    {
+      ...EMPTY_LIBRARY,
+      list_projects: () => {
+        if (!refuse) return catalog.list_projects;
+        // The session check that follows this refusal finds the host down.
+        down = true;
+        return Response.json(
+          { error: "Sign in required", code: "unauthenticated" },
+          { status: 401 },
+        );
+      },
+    },
+  );
+  const failed = () => /Your Projects didn’t load\./.test(document.body.textContent);
+  await until(failed);
+  assert.equal(failed(), true, "nothing else asks, so the screen says so");
+  assert.equal(waitingOnProjects(), false);
+  const projects = toolCalls(app, "list_projects");
+  refuse = false;
+  await click([...document.querySelectorAll("button")].find((b) => b.textContent === "Try again"));
+  await settle();
+  assert.equal(toolCalls(app, "list_projects"), projects + 1);
+  assert.equal(failed(), false);
+  assert.equal(waitingOnProjects(), false);
+});
+
+/** An empty library whose answers and session name `who.current`; its
+ * Projects name `owner()`, when given. */
+const bootEmptyAs = (who, owner = () => who.current) =>
+  boot(accountSession(who), {
+    ...EMPTY_LIBRARY,
+    list_pages: () => ({ pages: [], next_cursor: null, principal: who.current }),
+    list_projects: () => ({ projects: [], next_cursor: null, principal: owner() }),
+  });
+const projectsFailed = () => /Your Projects didn’t load\./.test(document.body.textContent);
+/** Back to the tab: what it lists is asked for again. */
+const returnToTab = async () => {
+  await act(() => window.dispatchEvent(new window.Event("blur")));
+  await act(() => window.dispatchEvent(new window.Event("focus")));
+  for (let i = 0; i < 4; i++) await settle();
+};
+
+test("an account change found by a recovery under the library lists the new account's Projects", async (t) => {
+  cleanUp(t);
+  history.replaceState(null, "", "/pages");
+  const who = { current: "one" };
+  const app = await bootEmptyAs(who);
+  await settle();
+  const sessions = sessionRequests(app);
+  const projects = toolCalls(app, "list_projects");
+  // Bob signs in from another window; the library's next answer names him.
+  who.current = "bob";
+  await returnToTab();
+  assert.ok(sessionRequests(app) > sessions, "the answer started a recovery");
+  assert.ok(toolCalls(app, "list_projects") > projects, "Bob's Projects were asked for");
+  assert.equal(projectsFailed(), false);
+  assert.equal(waitingOnProjects(), false);
+});
+
+test("an account change found by a recovery under an open Page leaves the new account's Projects listed", async (t) => {
+  cleanUp(t);
+  globalThis.__editor = editorSurface;
+  globalThis.__openPage = async (id) => fakeSession(id, "one", "Roadmap");
+  history.replaceState(null, "", `/p/${ROADMAP}`);
+  const who = { current: "one" };
+  const app = await bootEmptyAs(who);
+  await settle();
+  const projects = toolCalls(app, "list_projects");
+  const goTo = () => click(document.querySelector("button.pages-trigger.document-switcher"));
+  // Bob signs in from another window; Go to's walk names him.
+  who.current = "bob";
+  await goTo();
+  for (let i = 0; i < 4; i++) await settle();
+  if (!document.querySelector('.picker-index a[href="/pages"]')) await goTo();
+  await click(document.querySelector('.picker-index a[href="/pages"]'));
+  await settle();
+  assert.ok(markup(".library-view"), "All Pages shows");
+  assert.equal(projectsFailed(), false, "no failure for Projects nobody asked for");
+  assert.equal(waitingOnProjects(), false);
+  assert.equal(toolCalls(app, "list_projects"), projects + 1, "the recovery asks for Bob");
+});
+
+test("Projects that keep naming someone else after an account change stop at the cap", async (t) => {
+  cleanUp(t);
+  history.replaceState(null, "", "/pages");
+  const who = { current: "one" };
+  const app = await bootEmptyAs(who, () => (who.current === "one" ? "one" : "carol"));
+  await settle();
+  const projects = toolCalls(app, "list_projects");
+  who.current = "bob";
+  await returnToTab();
+  const asked = toolCalls(app, "list_projects");
+  // Bob's first screen asks, then each check does.
+  assert.ok(asked - projects <= 2 + RECOVERY_RERUNS, `${asked - projects} asks`);
+  for (let i = 0; i < 4; i++) await settle();
+  assert.equal(toolCalls(app, "list_projects"), asked, "and then it stops");
+  assert.equal(projectsFailed(), true, "Try again is what is left");
+});
+
+/** View transitions as the browser runs them: the update waits for a frame,
+ * which the test takes. */
+function viewTransitions(t) {
+  const views = [];
+  document.startViewTransition = (update) => {
+    const view = { released: false, frame: null };
+    let ran = null;
+    view.frame = () => act(async () => void (ran ??= update().then(() => (view.released = true))));
+    views.push(view);
+    return {
+      skipTransition: () => queueMicrotask(() => (ran ??= update())),
+      ready: Promise.resolve(),
+      finished: Promise.resolve(),
+    };
+  };
+  t.after(() => delete document.startViewTransition);
+  return views;
+}
+
+test("opening a Page keeps the library until it is pictured, then holds it for the preview", async (t) => {
+  cleanUp(t);
+  t.mock.method(localCatalog, "list", async () => []);
+  history.replaceState(null, "", "/");
+  globalThis.__openPage = () => new Promise(() => {});
+  const answer = deferredAnswer();
+  await boot(signedIn, previewCatalog, { connect: () => answer.promise });
+  await settle();
+  const views = viewTransitions(t);
+  await click(pageLinks().find((link) => linkTitle(link) === "Private plan"));
+  assert.equal(views.length, 1);
+  assert.equal(location.pathname, "/", "nothing moves before the picture");
+  assert.ok(document.querySelector(".library-view"));
+  await views[0].frame();
+  assert.equal(shownPagePath(), `/p/${PREVIEW_PAGE}`);
+  assert.equal(views[0].released, false, "the picture covers the bare wait");
+  answer.resolve(previewAnswer("one"));
+  await settle();
+  assert.equal(showing(), true);
+  assert.equal(views[0].released, true, "the preview draws, so the picture goes");
+});
+
+test("a refused open ends the hold on its own screen, and Back ends it on the library", async (t) => {
+  cleanUp(t);
+  history.replaceState(null, "", "/");
+  let refuse;
+  globalThis.__openPage = () => new Promise((_, reject) => (refuse = reject));
+  await boot(signedIn, previewCatalog);
+  await settle();
+  const views = viewTransitions(t);
+  const row = () => pageLinks().find((link) => linkTitle(link) === "Private plan");
+  await click(row());
+  await views[0].frame();
+  assert.ok(await until(() => refuse));
+  assert.equal(views[0].released, false);
+  await act(async () =>
+    refuse(Object.assign(new Error("No access"), { status: 403, code: "access_denied" })),
+  );
+  assert.ok(await until(() => views[0].released));
+  assert.equal(document.querySelector("main.session-gate"), null);
+
+  await act(async () => {
+    history.pushState(null, "", "/");
+    window.dispatchEvent(new window.PopStateEvent("popstate"));
+  });
+  await settle();
+  await click(row());
+  await views[1].frame();
+  assert.equal(shownPagePath(), `/p/${PREVIEW_PAGE}`);
+  await act(async () => {
+    history.pushState(null, "", "/");
+    window.dispatchEvent(new window.PopStateEvent("popstate"));
+  });
+  await settle();
+  assert.equal(views[1].released, true);
+  assert.ok(document.querySelector(".library-view"));
+  assert.equal(document.documentElement.hasAttribute("aria-busy"), false);
+});
+
+test("a link in the loading preview opens its Page in place", async (t) => {
+  t.after(() => delete globalThis.__openPage);
+  const answer = deferredAnswer();
+  await bootPreview({ current: "one" }, answer);
+  const response = await previewAnswer("one").json();
+  response.preview.blocks[0].content = [
+    ["p", {}, ["a", { href: `/p/${ROADMAP}?thread=t1` }, "Next"]],
+  ];
+  answer.resolve(Response.json(response));
+  await settle();
+  const link = document.querySelector(".page-preview a");
+  const event = new window.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 });
+  await act(async () => void link.dispatchEvent(event));
+  await settle();
+  assert.equal(event.defaultPrevented, true, "no document load");
+  assert.equal(`${location.pathname}${location.search}`, `/p/${ROADMAP}?thread=t1`);
+});
+
+test("a slow open draws the session check's mark over its status", async (t) => {
+  cleanUp(t);
+  history.replaceState(null, "", `/p/${PREVIEW_PAGE}`);
+  globalThis.__openPage = () => new Promise(() => {});
+  await boot(signedIn, catalog);
+  await settle();
+  const screen = document.querySelector("main.session-gate");
+  assert.equal(screen?.querySelector('[role="status"]')?.textContent, "Opening…");
+  assert.ok(screen.querySelector(".session-gate-emblem[aria-hidden] .session-cursors svg"));
+});
+
+test("Back within an open Project, and links to its own views, keep its session", async (t) => {
+  cleanUp(t);
+  globalThis.__editor = editorSurface;
+  windowEvents(t);
+  const opened = [];
+  globalThis.__openPage = async (id) => {
+    opened.push(id);
+    return fakeSession(id, "one", "Launch");
+  };
+  history.replaceState(null, "", `/project/${PROJECT}`);
+  const app = await boot(signedIn, {
+    ...catalog,
+    read_page: { page_id: ROADMAP, kind: "project", project_id: PROJECT, breadcrumbs: [] },
+    get_project: { project_id: PROJECT, document_id: ROADMAP, role: "owner" },
+  });
+  assert.ok(await until(() => pageAction("Copy link")));
+  await settle();
+  const heard = [];
+  const listen = (event) => heard.push(`${event.type} ${location.search}`);
+  for (const type of ["popstate", FOCUS_LINK_EVENT]) {
+    window.addEventListener(type, listen);
+    t.after(() => window.removeEventListener(type, listen));
+  }
+  const listed = app.requests.length;
+  const link = document.createElement("a");
+  link.href = `/project/${PROJECT}?view=sales#goals`;
+  document.body.append(link);
+  t.after(() => link.remove());
+  await click(link);
+  await settle();
+  assert.equal(location.search, "?view=sales");
+  assert.equal(location.hash, "#goals");
+  // The shell's Back handling and HeadingScroll both run on popstate alone.
+  assert.deepEqual(heard, [`${FOCUS_LINK_EVENT} ?view=sales`]);
+  assert.equal(app.requests.length, listed, "the shell doesn't follow its own address again");
+  await act(async () => history.back());
+  await settle();
+  assert.equal(location.search, "");
+  assert.deepEqual(opened, [ROADMAP]);
+});
+
+const popTo = (path) =>
+  act(async () => {
+    history.pushState(null, "", path);
+    window.dispatchEvent(new window.PopStateEvent("popstate"));
+  });
+/** Follow a link to `href` from the open screen. */
+const followHref = async (t, href) => {
+  const link = document.createElement("a");
+  link.href = href;
+  document.body.append(link);
+  t.after(() => link.remove());
+  await click(link);
+};
+/** The shell's own events have to be the document's kind. */
+const windowEvents = (t) => {
+  const { Event } = globalThis;
+  globalThis.Event = window.Event;
+  t.after(() => (globalThis.Event = Event));
+};
+
+for (const [name, move] of [
+  ["Back", () => popTo(`/p/${PLAN}#h1`)],
+  ["a heading link", (t) => followHref(t, "#h1")],
+  ["a thread link", (t) => followHref(t, `/p/${PLAN}?thread=t1`)],
+])
+  test(`${name} within the Page calls off an open still waiting for its picture`, async (t) => {
+    cleanUp(t);
+    windowEvents(t);
+    globalThis.__editor = editorSurface;
+    const opened = [];
+    globalThis.__openPage = async (id) => {
+      opened.push(id);
+      return fakeSession(id, "one", "Plan");
+    };
+    history.replaceState(null, "", `/p/${PLAN}#h2`);
+    await boot(signedIn, {
+      ...catalog,
+      read_page: { page_id: PLAN, kind: "page", breadcrumbs: [] },
+    });
+    assert.ok(await until(() => pageAction("Copy link")));
+    const views = viewTransitions(t);
+    await followHref(t, `/p/${ROADMAP}`);
+    assert.equal(views.length, 1);
+    await move(t);
+    const shown = location.href;
+    await views[0].frame();
+    await settle();
+    assert.equal(location.href, shown);
+    assert.equal(readPageRoute(shown).pageId, PLAN);
+    assert.deepEqual(opened, [PLAN]);
+    assert.equal(document.documentElement.hasAttribute("aria-busy"), false);
+  });
+
+test("Restore replaces the trashed session at once, so going Home can't drop it", async (t) => {
+  cleanUp(t);
+  globalThis.__editor = editorSurface;
+  const left = [];
+  let opens = 0;
+  globalThis.__openPage = (id) => {
+    if (++opens > 1) return new Promise(() => {});
+    const session = fakeSession(id, "one", "Plan");
+    const { leave } = session;
+    return Promise.resolve(
+      Object.assign(session, {
+        canRestore: true,
+        leave: () => (left.push("leave"), leave()),
+        restore: () => (left.push("restore"), leave()),
+      }),
+    );
+  };
+  history.replaceState(null, "", `/p/${PLAN}`);
+  await boot(signedIn, {
+    ...catalog,
+    read_page: { page_id: PLAN, kind: "page", breadcrumbs: [] },
+    restore_page: { page_id: PLAN, applied: true },
+  });
+  const restore = await until(() => pageAction("Restore from Trash"));
+  assert.ok(restore);
+  const views = viewTransitions(t);
+  await click(restore);
+  assert.ok(await until(() => opens === 2));
+  assert.equal(views.length, 0, "the same Page isn't a screen to hold");
+  await popTo("/");
+  await settle();
+  assert.deepEqual(left, ["restore"]);
+  assert.ok(document.querySelector(".library-view"));
+});
+
+test("Back to a Project just as another Page installs opens the Project", async (t) => {
+  cleanUp(t);
+  globalThis.__editor = editorSurface;
+  const opened = [];
+  globalThis.__openPage = async (id) => {
+    opened.push(id);
+    const session = fakeSession(id, "one", id === ROADMAP ? "Launch" : "Plan");
+    if (id !== PLAN) return session;
+    // The shell subscribes while it installs, before its render commits.
+    const { subscribe } = session;
+    session.subscribe = (listener) => {
+      session.subscribe = subscribe;
+      history.pushState(null, "", `/project/${PROJECT}`);
+      window.dispatchEvent(new window.PopStateEvent("popstate"));
+      return subscribe(listener);
+    };
+    return session;
+  };
+  history.replaceState(null, "", `/project/${PROJECT}`);
+  await boot(signedIn, {
+    ...catalog,
+    read_page: ({ page_id }) =>
+      page_id === ROADMAP
+        ? { page_id, kind: "project", project_id: PROJECT, breadcrumbs: [] }
+        : { page_id, kind: "page", breadcrumbs: [] },
+    get_project: { project_id: PROJECT, document_id: ROADMAP, role: "owner" },
+  });
+  assert.ok(await until(() => pageAction("Copy link")));
+  await settle();
+  await popTo(`/p/${PLAN}`);
+  await until(() => opened.length === 3);
+  await settle();
+  assert.deepEqual(opened, [ROADMAP, PLAN, ROADMAP]);
+  assert.equal(document.querySelector(".document-print-title")?.textContent, "Launch");
+});
+
+test("every link followed within the open Page tells its overlays", async (t) => {
+  cleanUp(t);
+  windowEvents(t);
+  globalThis.__editor = editorSurface;
+  globalThis.__openPage = async (id) => fakeSession(id, "one", "Plan");
+  history.replaceState(null, "", `/p/${PLAN}`);
+  await boot(signedIn, {
+    ...catalog,
+    read_page: { page_id: PLAN, kind: "page", breadcrumbs: [] },
+  });
+  assert.ok(await until(() => pageAction("Copy link")));
+  await settle();
+  const heard = [];
+  const listen = () => heard.push(`${location.search}${location.hash}`);
+  window.addEventListener(FOCUS_LINK_EVENT, listen);
+  t.after(() => window.removeEventListener(FOCUS_LINK_EVENT, listen));
+  // A maximized table's own entry.
+  history.pushState({ pageId: PLAN, [EXPANDED_STATE_KEY]: true }, "", location.href);
+  await followHref(t, "#goals");
+  assert.equal(EXPANDED_STATE_KEY in history.state, false, "the heading's entry is no overlay's");
+  await followHref(t, `/p/${PLAN}?thread=t1`);
+  assert.deepEqual(heard, ["#goals", "?thread=t1"]);
+  await popTo(`/p/${PLAN}`);
+  assert.equal(heard.length, 2, "Back is a popstate, which overlays hear themselves");
 });

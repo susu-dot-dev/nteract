@@ -1,10 +1,13 @@
 import { useState } from "react";
-import { ArrowUpRight, LogOut, Plug, Unplug, UserRound } from "lucide-react";
+import { ArrowUpRight, Files, LogOut, Plug, Unplug, UserRound } from "lucide-react";
 import { accountLinks, type AccountLink } from "../shared/account-links.ts";
+import { PAGES_PATH } from "../shared/routes.ts";
 import { AppearanceControls } from "./AppearanceControls.tsx";
+import { follow } from "./IndexViews.tsx";
 import { LazyDialogBoundary } from "./LazyDialogBoundary.tsx";
 import { ProfilePicture } from "./ProfilePicture.tsx";
 import type { OrganizationProfileRef } from "./response-values.ts";
+import { usageLabel, usageParts, type QuotaUsage } from "./quota.ts";
 import { lazyDialog } from "./ShellDialogs.tsx";
 import { useDismissibleDisclosure } from "./use-dismissible-disclosure.ts";
 
@@ -35,6 +38,9 @@ export type AccountMenuProps = {
   signedIn: boolean;
   controls: boolean;
   onOpen?: () => void;
+  /** Pages used of the account's limit, once a listing has answered. */
+  usage: QuotaUsage | null;
+  onShowPages: () => void;
   onSignOut: () => void;
   onSignedOut: () => void;
 };
@@ -44,6 +50,8 @@ export function AccountMenu({
   signedIn,
   controls,
   onOpen,
+  usage,
+  onShowPages,
   onSignOut,
   onSignedOut,
 }: AccountMenuProps) {
@@ -59,6 +67,9 @@ export function AccountMenu({
 
   const shownAccountName = displayAccountName(account);
   const accountName = shownAccountName ?? "Your account";
+  const warned = usage?.level === "near" || usage?.level === "full";
+  const [used, allowed] = usage ? usageParts(usage) : [];
+  const summaryName = warned ? `Account, using ${usageLabel(usage)}` : "Account";
   const organizationNames = account?.organizations?.join(", ");
 
   return (
@@ -71,12 +82,13 @@ export function AccountMenu({
             if (event.currentTarget.open) onOpen?.();
           }}
         >
-          <summary className="icon-button" aria-label="Account" title="Account">
+          <summary className="icon-button" aria-label={summaryName} title={summaryName}>
             <ProfilePicture
               imageUrl={account.picture}
               className="account-avatar"
               fallback={<UserRound size={19} aria-hidden="true" />}
             />
+            {warned && <span className="account-usage-dot" aria-hidden="true" />}
           </summary>
           <div className="menu-popover">
             <p className="account-name" title={organizationNames ? undefined : account.email}>
@@ -87,6 +99,37 @@ export function AccountMenu({
                 </span>
               )}
             </p>
+            {usage && usage.level !== "off" && (
+              <a
+                className="account-usage"
+                data-level={usage.level}
+                href={PAGES_PATH}
+                onClick={follow(() => {
+                  closeMenu();
+                  onShowPages();
+                })}
+              >
+                <Files size={16} aria-hidden="true" />
+                <span className="account-usage-text">
+                  <span className="account-usage-count">
+                    <strong>{used}</strong> {allowed}
+                  </span>
+                  <span className="account-usage-meter" aria-hidden="true">
+                    <span
+                      style={{ width: `${Math.min(100, (usage.count / usage.limit) * 100)}%` }}
+                    />
+                  </span>
+                  {warned && (
+                    <span className="account-usage-hint">
+                      {usage.level === "full"
+                        ? "Full house. Something has to go."
+                        : "Getting cozy. Time for a tidy?"}
+                    </span>
+                  )}
+                </span>
+              </a>
+            )}
+            {usage && usage.level !== "off" && <hr />}
             {accountLinks(account.links).map(({ label, href }) => (
               <a
                 key={href}

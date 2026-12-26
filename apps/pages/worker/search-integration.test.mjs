@@ -22,8 +22,9 @@ import { clearSearchText } from "./user-search-index.ts";
  * unsets it (search on, the default), a string is that label, and `false`
  * is `false` (search off).
  */
-async function searchWorld(t, { gate = true } = {}) {
+async function searchWorld(t, { gate = true, newcomer = false } = {}) {
   const w = await world(t, { storage: () => new SqlStorage(t), search: true });
+  if (!newcomer) await w.arrive("member");
   const setGate = (on) => {
     if (on === true) delete w.env.PAGES_SEARCH_INDEX;
     else w.env.PAGES_SEARCH_INDEX = on === false ? "false" : on;
@@ -238,6 +239,26 @@ test("with PAGES_SEARCH_INDEX unset, a new Page is indexed and search_pages find
   ]);
 });
 
+test("a Page shared before someone's first visit is found once they search", async (t) => {
+  const w = await searchWorld(t, { newcomer: true });
+  const { page_id: pageId } = await w.create("Theta ledger", "The sanderling runs.");
+  await w.setRole(pageId, "viewer");
+  // The first request is a listing, as Home's is. The search it leads to finds
+  // the Page unindexed and asks its host, whose record says it was pushed.
+  assert.equal((await w.call("member", "list_pages", {})).body.pages[0]?.page_id, pageId);
+  await w.search("member", { query: "sanderling" });
+  await w.backfill(w.member);
+  assert.deepEqual(await w.found("member", "sanderling"), [pageId]);
+});
+
+test("an account that only ever searches finds a Page shared with it later", async (t) => {
+  const w = await searchWorld(t, { newcomer: true });
+  assert.deepEqual(await w.found("member", "turnstone"), []);
+  const { page_id: pageId } = await w.create("Iota ledger", "The turnstone flips a shell.");
+  await w.setRole(pageId, "viewer");
+  assert.deepEqual(await w.found("member", "turnstone"), [pageId]);
+});
+
 test("an owner finds a Page by body and title; sharing, revoking, Trash and restore move it", async (t) => {
   const w = await searchWorld(t);
   const { page_id: pageId } = await w.create(
@@ -367,6 +388,7 @@ test("a Catalog that cleared its text gets it back in one backfill pass", async 
 
 test("with the gate off no host keeps a push record, no Catalog runs SQL, and search is refused", async (t) => {
   const w = await searchWorld(t, { gate: false });
+  w.env.PAGES_MCP_EVENTS = "false";
   const { page_id: pageId } = await w.create("Gamma ledger", "The plover runs.");
   await w.edit(pageId, [{ op: "insert_markdown", markdown: "A plover again." }]);
   await w.setRole(pageId, "viewer");

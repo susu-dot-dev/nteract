@@ -1,6 +1,7 @@
 // Real local OIDC/PKCE/consent and MCP SDK qualification. No hosted credentials.
 import { launchSmokeBrowser } from "./smoke-harness.ts";
 import assert from "node:assert/strict";
+import { createHmac, randomBytes } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { expect } from "@playwright/test";
@@ -177,7 +178,7 @@ export async function runOAuthSmoke({ origin, output, restart, ownerKey } = {}) 
   async function startGrant(
     page,
     scope,
-    { fresh = false, cancel = false, screenshots = false, fixture = local } = {},
+    { fresh = false, cancel = false, screenshots = false, share = false, fixture = local } = {},
   ) {
     const client = provider(scope, fixture);
     const countBefore = callbackHits.get(fixture.callback) ?? 0;
@@ -205,6 +206,11 @@ export async function runOAuthSmoke({ origin, output, restart, ownerKey } = {}) 
         true,
       );
       await page.setViewportSize({ width: 1280, height: 900 });
+    }
+    if (scope.includes("pages:write")) {
+      const sharing = page.getByRole("checkbox", { name: "Also let this agent manage sharing" });
+      await expect(sharing).not.toBeChecked();
+      if (share) await sharing.check();
     }
     const approval = page.waitForResponse(
       (response) =>
@@ -272,6 +278,7 @@ export async function runOAuthSmoke({ origin, output, restart, ownerKey } = {}) 
       client.data.tokens.scope.split(" ").includes("pages:write"),
       scope.includes("pages:write"),
     );
+    assert.equal(client.data.tokens.scope.split(" ").includes("pages:share"), share);
     client.data.authorizationCode = code;
     return client;
   }
@@ -331,6 +338,67 @@ export async function runOAuthSmoke({ origin, output, restart, ownerKey } = {}) 
       },
       allowed,
     );
+  }
+  /** One MCP Events call, as ChatGPT makes it. */
+  async function events(token, method, params) {
+    const response = await localFetch(endpoint, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+    const { result, error } = await response.json();
+    assert.equal(error, undefined, `${method}: ${JSON.stringify(error)}`);
+    return result;
+  }
+  const webhookSecret = `whsec_${randomBytes(32).toString("base64")}`;
+  const subscription = () => ({
+    name: "comment.created",
+    arguments: { page_id: pageId },
+    delivery: {
+      mode: "webhook",
+      url: "https://receiver.example.com/e2e",
+      secret: webhookSecret,
+    },
+  });
+  const webhooks = async () => (await localFetch(origin + "/e2e/webhooks")).json();
+  /** The owner comments in the browser. */
+  async function personComments(body) {
+    const read = await sessionApi(owner, "/api/tools", {
+      operation: "read_page",
+      arguments: { page_id: pageId },
+    });
+    const added = await sessionApi(owner, "/api/tools", {
+      operation: "manage_page_comment",
+      arguments: {
+        page_id: pageId,
+        action: "add",
+        node_id: read.body.outline.entries[0].node_id,
+        body,
+        revision: read.body.revision,
+        nonce: crypto.randomUUID(),
+      },
+    });
+    assert.equal(added.status, 200, JSON.stringify(added.body));
+  }
+  /** The signed webhook for a comment, once it arrives. */
+  async function webhookFor(text) {
+    for (let tries = 0; tries < 60; tries++) {
+      for (const { body, headers } of await webhooks()) {
+        const event = JSON.parse(body);
+        if (event.data?.text !== text) continue;
+        const signed = createHmac("sha256", Buffer.from(webhookSecret.slice(6), "base64"))
+          .update(`${headers["webhook-id"]}.${headers["webhook-timestamp"]}.${body}`)
+          .digest("base64");
+        assert.equal(headers["webhook-signature"], `v1,${signed}`);
+        return event;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    throw new Error(`No webhook arrived for the comment "${text}"`);
   }
   async function access(action) {
     const current = await sessionApi(owner, `/api/access?page=${pageId}`);
@@ -406,6 +474,11 @@ export async function runOAuthSmoke({ origin, output, restart, ownerKey } = {}) 
     const inventory = await ownerClient.listTools();
     assert.ok(inventory.tools.some((tool) => tool.name === "read_page"));
     assert.ok(inventory.tools.some((tool) => tool.name === "edit_page"));
+    const sharingTools = async (client) =>
+      (await client.listTools()).tools
+        .map((tool) => tool.name)
+        .filter((name) => ["get_access", "manage_access"].includes(name));
+    assert.deepEqual(await sharingTools(ownerClient), []);
     const catalog = await call(ownerClient, "list_pages");
     const created = await call(ownerClient, "create_page", {
       title: "Local OAuth garden",
@@ -425,6 +498,10 @@ export async function runOAuthSmoke({ origin, output, restart, ownerKey } = {}) 
     complete(
       "Fresh browser OIDC login, consent, SDK PKCE exchange, initialize/list/create/read/edit",
     );
+    const sharingClient = await sdkConnection(await startGrant(owner, fullScope, { share: true }));
+    assert.deepEqual(await sharingTools(sharingClient), ["get_access", "manage_access"]);
+    await call(sharingClient, "get_access", { page_id: pageId });
+    complete("Sharing tools appear and work only after the person checks the consent box");
     await startGrant(owner, "pages:read", { cancel: true });
     complete("Canceled consent returns access_denied, state and issuer without a code");
     const chatgptGrant = await startGrant(owner, fullScope, { fixture: chatgpt });
@@ -527,13 +604,41 @@ export async function runOAuthSmoke({ origin, output, restart, ownerKey } = {}) 
         ? "Synthetic Anaconda API key still coexists with OAuth"
         : "API-key coexistence not requested",
     );
+    const ownerToken = () => ownerGrant.data.tokens.access_token;
+    assert.deepEqual(
+      (await events(ownerToken(), "events/list", {})).events.map(({ name }) => name),
+      ["comment.created", "page.updated"],
+    );
+    const { cursor } = await events(ownerToken(), "events/poll", { name: "comment.created" });
+    await events(ownerToken(), "events/subscribe", subscription());
+    const queue = await call(ownerClient, "list_page_comments");
+    const asked = Date.now();
+    const held = call(ownerClient, "list_page_comments", {
+      after: queue.cursor,
+      wait_seconds: 15,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    await personComments("First question");
+    assert.equal((await held).threads[0].last.preview, "First question");
+    assert.ok(Date.now() - asked < 10_000, "the held read answered when the comment arrived");
+    complete("A held comment queue read answers when a person comments");
+    const delivered = await webhookFor("First question");
+    const polled = await events(ownerToken(), "events/poll", { name: "comment.created", cursor });
+    assert.deepEqual(
+      polled.events.map(({ eventId }) => eventId),
+      [delivered.eventId],
+    );
+    complete("A person's comment reaches an MCP Events webhook and poll as one signed event");
     if (restart) {
       await Promise.all([...clients].map((client) => client.close()));
       clients.clear();
       await restart();
       ownerClient = await sdkConnection(ownerGrant);
       await call(ownerClient, "read_page", { page_id: pageId });
-      complete("Existing OAuth access token and Page survive a real celld process restart");
+      await personComments("Second question");
+      await webhookFor("Second question");
+      complete("An MCP Events subscription survives a workerd restart");
+      complete("Existing OAuth access token and Page survive a real workerd process restart");
     }
     const prior = ownerGrant.data.tokens.refresh_token;
     assert.ok(prior);
@@ -566,6 +671,12 @@ export async function runOAuthSmoke({ origin, output, restart, ownerKey } = {}) 
     assert.equal(await bearerStatus(ownerGrant.data.tokens.access_token), 401);
     assert.equal(await bearerStatus(besideTokens.access_token), 401);
     complete("Replay after the reuse window revokes the grant and every descendant access token");
+    const before = (await webhooks()).length;
+    await personComments("Third question");
+    // A live subscription's webhook leaves within a second of its comment.
+    await new Promise((resolve) => setTimeout(resolve, 5000));
+    assert.equal((await webhooks()).length, before);
+    complete("A revoked grant's MCP Events subscription sends nothing more");
     const revoked = await form("/oauth/revoke", {
       token: collaboratorGrant.data.tokens.refresh_token,
       client_id: clientId,

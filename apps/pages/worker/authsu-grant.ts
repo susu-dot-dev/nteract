@@ -31,6 +31,7 @@ import {
 } from "@nteract/session";
 import { migrateSchema } from "./d1-schema.ts";
 import { isolateSetup } from "./isolate-setup.ts";
+import { AUTHSU_PAGE_LIMIT_CLAIM, authsuPageLimit } from "./authsu-config.ts";
 import {
   AuthsuGrantRefused,
   AuthsuProtocolError,
@@ -46,12 +47,15 @@ export type PagesD1Database = import("../types/pages.d.ts").PagesD1Database;
 export type ServerSessionEnvironment = import("@nteract/session").ServerSessionEnvironment;
 export type AuthsuSignInConfig = import("./authsu-config.ts").AuthsuSignInConfig;
 export type ClientBinding = { clientId: string; resource: string; namespace: string };
-/** The person's tokens as sealed in the row. */
+/** The person's tokens as sealed in the row. `pageLimit` is `undefined` on
+ * legacy rows predating entitlement storage, `null` when the latest ID token
+ * explicitly carried no `pages_page_limit`, or the verified non-negative integer. */
 export type SealedGrant = {
   refreshToken: string;
   accessToken: string;
   accessExpiresAtMs: number;
   subject: string;
+  pageLimit?: number | null;
 };
 /** The exchanged token as cached in the row (`api_sealed`). */
 export type ApiToken = { token: string; scope: string; expiresAtMs: number };
@@ -321,7 +325,12 @@ export async function storeGrant(
   config: AuthsuSignInConfig,
   principal: string,
   subject: string,
-  tokens: { refresh_token: string; access_token?: string; expires_in?: number },
+  tokens: {
+    refresh_token: string;
+    access_token?: string;
+    expires_in?: number;
+    pageLimit?: number | null;
+  },
   now: number = Date.now(),
 ): Promise<void> {
   const db = database(env);
@@ -332,6 +341,7 @@ export async function storeGrant(
     accessToken: known ? (tokens.access_token as string) : "",
     accessExpiresAtMs: known ? now + (tokens.expires_in as number) * 1000 : 0,
     subject,
+    ...(tokens.pageLimit !== undefined && { pageLimit: tokens.pageLimit }),
   });
   await db
     .prepare(
@@ -422,7 +432,7 @@ async function spendRefreshToken(
   held: SealedGrant,
   fetcher: typeof fetch,
   nonce?: string,
-): Promise<import("./authsu-http.ts").AuthsuTokenResponse> {
+): Promise<import("./authsu-http.ts").AuthsuTokenResponse & { pageLimit?: number | null }> {
   await assertOidcSigningAlgorithmsSupported(parseOidcSigningAlgorithms(config.signingAlgorithms));
   const endpoints = await authsuEndpoints(config, fetcher);
   let tokens;
@@ -441,13 +451,16 @@ async function spendRefreshToken(
     if (error instanceof AuthsuGrantRefused) throw new AuthsuRefreshRefused();
     throw error;
   }
+  let refreshedPageLimit: number | null | undefined;
   if (tokens.id_token) {
     try {
-      await verifyOidcIdTokenClaims(config, tokens.id_token, {
+      const claims = await verifyOidcIdTokenClaims(config, tokens.id_token, {
         subject: held.subject,
         nonce,
         allowMissingNonce: true,
+        numericExtensionClaims: [AUTHSU_PAGE_LIMIT_CLAIM],
       });
+      refreshedPageLimit = authsuPageLimit(claims as unknown as Record<string, unknown>) ?? null;
     } catch (error) {
       // Only a token that fails identity or claim checks names someone else.
       // A signing-policy mismatch is retryable, not a verdict on the grant.
@@ -469,7 +482,7 @@ async function spendRefreshToken(
       throw new AuthsuUnavailable();
     }
   }
-  return tokens;
+  return { ...tokens, pageLimit: refreshedPageLimit };
 }
 
 /** Internal: authsu ended the grant. The driver turns it into `AuthsuGrantRevoked`. */
@@ -505,7 +518,13 @@ export async function grantAccessToken(
     nonce,
     minRemainingMs = ACCESS_MIN_REMAINING_MS,
   }: GrantAccessOptions = {},
-): Promise<{ accessToken: string; expiresAtMs: number; subject: string; generation: number }> {
+): Promise<{
+  accessToken: string;
+  expiresAtMs: number;
+  subject: string;
+  generation: number;
+  pageLimit?: number | null;
+}> {
   const db = database(env);
   await ready(db);
   let state = { name: "reading", waitedMs: 0, baseline: null } as RefreshState;
@@ -558,11 +577,13 @@ export async function grantAccessToken(
         const { generation, grant: held } = current;
         try {
           const answer = await spendRefreshToken(config, held, fetcher, nonce);
+          const pageLimit = answer.pageLimit !== undefined ? answer.pageLimit : held.pageLimit;
           const next: SealedGrant = {
             refreshToken: answer.refresh_token,
             accessToken: answer.access_token,
             accessExpiresAtMs: runtime.now() + answer.expires_in * 1000,
             subject: held.subject,
+            ...(pageLimit !== undefined && { pageLimit }),
           };
           const result = await db
             .prepare(
@@ -605,6 +626,7 @@ export async function grantAccessToken(
           expiresAtMs: current.grant.accessExpiresAtMs,
           subject: current.grant.subject,
           generation: current.generation,
+          ...(current.grant.pageLimit !== undefined && { pageLimit: current.grant.pageLimit }),
         };
       case "missing":
         throw new AuthsuGrantMissing();

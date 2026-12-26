@@ -57,7 +57,9 @@ function isBrowserSession(value: unknown): value is BrowserSessionValue {
         o.id.length > 0 &&
         (o.expiresAt === undefined ||
           (typeof o.expiresAt === "number" && Number.isFinite(o.expiresAt))),
-    )
+    ) ||
+    !optionalFlag(value.accountControls) ||
+    !optionalFlag(value.hasConnectedAgent)
   )
     return false;
   const menu = value.accountMenu;

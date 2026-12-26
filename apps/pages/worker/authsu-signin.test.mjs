@@ -477,7 +477,7 @@ test("a superseded authsu callback leaves the newer browser session untouched", 
   assert.deepEqual(rows(f.env), []);
 });
 
-test("only a transaction created before per-state cookies can finish with the shared cookie", async (t) => {
+test("shared non-scoped binding cookies and unprefixed binding hashes are refused", async (t) => {
   const f = await fixture(t);
   const started = await begin(f);
   const secret = started.cookie.split("=")[1];
@@ -488,14 +488,13 @@ test("only a transaction created before per-state cookies can finish with the sh
   assert.equal(f.authsu.exchanges().length, 0);
 
   const old = await begin(f);
-  // Before the switch the row held the bare hash of the shared cookie.
   f.env.DB.sqlite
     .prepare("UPDATE authsu_login_transactions SET binding_hash = ?")
     .run(await secretHash(secret));
-  const completed = await callback(f, await throughAuthsu(old.authorize), legacyCookie);
-  assert.equal(completed.status, 303);
-  assert.ok(await sessionOf(f, completed));
-  assert.equal(setCookie(completed, LEGACY_BINDING), undefined);
+  const refused = await callback(f, await throughAuthsu(old.authorize), legacyCookie);
+  assert.equal(refused.status, 400);
+  assert.equal(reasons(f.lines).at(-1).reason, "binding_mismatch");
+  assert.equal(f.authsu.exchanges().length, 0);
 });
 
 test("a sign-in left longer than its deadline can't finish", async (t) => {
@@ -1356,6 +1355,14 @@ test("a sign-in turns the oid claim into one organization lease for the browser"
   const identity = await authenticate(f.request("/", { cookie }), f.env);
   assert.equal(identity.principal, principalFor(withOrg));
   assert.deepEqual(leaseNames(identity), [{ id: orgId, name: AUTHSU_ORGANIZATION_NAME }]);
+  const status = await worker.fetch(f.request("/api/auth/session", { cookie }), f.env);
+  const body = await status.json();
+  // Downstream serves org display names from Profiles DO rather than the
+  // placeholder stored in membership evidence, and passes organizationRefs
+  // (never identity.organizations) so the browser can subscribe for live updates.
+  assert.equal(body.accountMenu?.organizations, undefined);
+  assert.equal(body.identity.organizations, undefined);
+  assert.equal(body.organizationRefs?.[0]?.id, orgId);
   const [lease] = identity.organizations;
   assert.equal(lease.namespace, "user:authsu");
   assert.ok(lease.expiresAt <= identity.expiresAt);
@@ -2922,4 +2929,125 @@ test("a renewal with the grant's token near its end refreshes once and returns a
   const status = await worker.fetch(f.request("/api/auth/session", { cookie }), f.env);
   assert.ok((await status.json()).identity);
   assert.equal(refreshesOf(f).length, 1);
+});
+
+test("authsu sign-in propagates optional pages_page_limit through sessions and renewals", async (t) => {
+  const f = await fixture(t);
+  f.authsu.claims((claims) => ({ ...claims, pages_page_limit: 750 }));
+  const started = await begin(f);
+  const done = await callback(f, await throughAuthsu(started.authorize), started.cookie);
+  assert.equal(done.status, 303);
+  const sessionCookie = setCookie(done, SERVER_SESSION_COOKIE);
+  const session = await readServerAppSession(
+    f.env,
+    f.request("/", { cookie: sessionCookie }),
+    Math.floor(Date.now() / 1000),
+  );
+  assert.equal(session?.entitledPageLimit, 750);
+  const identity = await authenticate(f.request("/whoami", { cookie: sessionCookie }), f.env);
+  assert.equal(identity.entitledPageLimit, 750);
+
+  // Refresh without an ID token preserves the stored pages_page_limit from the sealed profile.
+  const [stored] = f.env.DB.sqlite
+    .prepare("SELECT id, context, sealed FROM oidc_server_sessions")
+    .all();
+  const bundle = await openServerSecret(
+    f.env,
+    stored.sealed,
+    `session:${stored.id}:${stored.context}`,
+  );
+  const provider = authsuSessionProvider(f.env, f.request("/api/auth/session"));
+  const renewed = await provider.refresh(bundle);
+  assert.equal(renewed.identity.metadata.entitledPageLimit, 750);
+  assert.equal(renewed.bundle.profile.pages_page_limit, 750);
+
+  // A newer sign-in with an updated pages_page_limit propagates to an older
+  // browser session on renewal.
+  f.authsu.claims((claims) => ({ ...claims, pages_page_limit: 1200 }));
+  const startedRaise = await begin(f);
+  const doneRaise = await callback(
+    f,
+    await throughAuthsu(startedRaise.authorize),
+    startedRaise.cookie,
+  );
+  assert.equal(doneRaise.status, 303);
+  const raised = await provider.refresh(bundle);
+  assert.equal(raised.identity.metadata.entitledPageLimit, 1200);
+  assert.equal(raised.bundle.profile.pages_page_limit, 1200);
+
+  // A refresh ID token with pages_page_limit: 0 updates both identity and sealed profile.
+  const config = authsuSignIn(f.env, f.request("/api/auth/session"));
+  await storeFakeGrant(f, { access_token: "", expires_in: undefined, pageLimit: 1200 });
+  const nowSec = Math.floor(Date.now() / 1000);
+  f.authsu.respond((_req, res) =>
+    res.writeHead(200, { "content-type": "application/json" }).end(
+      JSON.stringify({
+        access_token: "susu_at_zero",
+        token_type: "Bearer",
+        expires_in: 900,
+        refresh_token: "susu_rt_zero",
+        id_token: f.authsu.sign({
+          iss: f.authsu.origin,
+          aud: config.clientId,
+          sub: person.id,
+          pages_page_limit: 0,
+          iat: nowSec,
+          exp: nowSec + 300,
+        }),
+      }),
+    ),
+  );
+  const zeroed = await provider.refresh(raised.bundle);
+  assert.equal(zeroed.identity.metadata.entitledPageLimit, 0);
+  assert.equal(zeroed.bundle.profile.pages_page_limit, 0);
+
+  // A newer sign-in omitting pages_page_limit (grant pageLimit: null) clears it
+  // from both the renewed identity and the renewed session bundle.
+  f.authsu.claims((claims) => claims);
+  const startedClear = await begin(f);
+  const doneClear = await callback(
+    f,
+    await throughAuthsu(startedClear.authorize),
+    startedClear.cookie,
+  );
+  assert.equal(doneClear.status, 303);
+  const cleared = await provider.refresh(zeroed.bundle);
+  assert.equal("entitledPageLimit" in cleared.identity.metadata, false);
+  assert.equal("pages_page_limit" in cleared.bundle.profile, false);
+
+  // A legacy session bundle adopted into authsu_user_grants (pageLimit: undefined)
+  // preserves its sealed bundle.profile.pages_page_limit when refresh returns no ID token.
+  const fLegacy = await fixture(t);
+  fLegacy.authsu.respond((_req, res) =>
+    res.writeHead(200, { "content-type": "application/json" }).end(
+      JSON.stringify({
+        access_token: "susu_at_legacy_next",
+        token_type: "Bearer",
+        expires_in: 900,
+        refresh_token: "susu_rt_legacy_next",
+      }),
+    ),
+  );
+  const legacyProvider = authsuSessionProvider(fLegacy.env, fLegacy.request("/api/auth/session"));
+  const legacyRenewed = await legacyProvider.refresh({
+    ...refreshBundle(fLegacy),
+    refreshToken: "susu_rt_legacy",
+    profile: { name: person.name, pages_page_limit: 320 },
+  });
+  assert.equal(legacyRenewed.identity.metadata.entitledPageLimit, 320);
+  assert.equal(legacyRenewed.bundle.profile.pages_page_limit, 320);
+  assert.equal("refreshToken" in legacyRenewed.bundle, false);
+
+  // Invalid pages_page_limit is silently ignored and never blocks sign-in.
+  const f2 = await fixture(t);
+  f2.authsu.claims((claims) => ({ ...claims, pages_page_limit: "invalid" }));
+  const started2 = await begin(f2);
+  const done2 = await callback(f2, await throughAuthsu(started2.authorize), started2.cookie);
+  assert.equal(done2.status, 303);
+  const session2 = await readServerAppSession(
+    f2.env,
+    f2.request("/", { cookie: setCookie(done2, SERVER_SESSION_COOKIE) }),
+    Math.floor(Date.now() / 1000),
+  );
+  assert.equal("entitledPageLimit" in session2, false);
 });

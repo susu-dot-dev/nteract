@@ -1,7 +1,6 @@
 import { EMPTY_STATE_ART } from "../shared/empty-state-art.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createRequire } from "node:module";
 import {
   existsSync,
   mkdirSync,
@@ -12,12 +11,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import { execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 import { build } from "esbuild";
-import { celldCborPlugin } from "./celld-cbor.mjs";
 import { releaseFilesOf } from "./stage-artifacts.mjs";
 import { USAGE_D1 } from "./d1-databases.mjs";
 import { AUTH_CRON, USAGE_CRON } from "../shared/schedule.ts";
@@ -48,10 +47,12 @@ import {
   withInlineFavicon,
   withModulePreloads,
   withProductName,
+  withWaitingMark,
 } from "./viewer-chunks.mjs";
 import {
   BRAND_MARK_DARK_SVG,
   BRAND_MARK_HTML,
+  WAITING_MARK_HTML,
   BRAND_MARK_SVG,
   FAVICON_HREF,
   FAVICON_LINK,
@@ -62,7 +63,6 @@ import { createHash } from "node:crypto";
 import { crc32 } from "node:zlib";
 
 const app = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const require = createRequire(import.meta.url);
 async function bundle(options = {}) {
   const result = await build({
     stdin: {
@@ -80,41 +80,6 @@ async function bundle(options = {}) {
   });
   return result.outputFiles[0].text;
 }
-function evaluate(source) {
-  // Static class methods are callable but not constructors, matching celld's
-  // Buffer allocator. Keep this stub inside the VM; never change Node globals.
-  class WorkerBuffer extends Uint8Array {
-    static allocUnsafeSlow(size) {
-      return new WorkerBuffer(size);
-    }
-  }
-  const context = vm.createContext({ Buffer: WorkerBuffer, TextEncoder, TextDecoder });
-  vm.runInContext(source, context);
-  return { context, buffer: WorkerBuffer, allocator: WorkerBuffer.allocUnsafeSlow };
-}
-
-test("celld CBOR workaround round-trips text and binary past initial buffer size", async () => {
-  const original = evaluate(await bundle());
-  assert.throws(
-    () => original.context.CborProbe.roundTrip({ hello: "world" }),
-    /ByteArrayAllocate is not a constructor/,
-  );
-  const fixed = evaluate(await bundle({ plugins: [celldCborPlugin()] }));
-  const result = vm.runInContext(
-    'CborProbe.roundTrip({text:"🌊 collaboration".repeat(1500),binary:new Uint8Array([0,1,254,255])})',
-    fixed.context,
-  );
-  assert.equal(result.text, "🌊 collaboration".repeat(1500));
-  assert.deepEqual([...result.binary], [0, 1, 254, 255]);
-  assert.strictEqual(fixed.context.Buffer, fixed.buffer);
-  assert.strictEqual(fixed.context.Buffer.allocUnsafeSlow, fixed.allocator);
-  const packageRoot = path.dirname(require.resolve("cbor-x/package.json"));
-  assert.match(
-    readFileSync(path.join(packageRoot, "encode.js"), "utf8"),
-    /const hasNodeBuffer = typeof Buffer !== 'undefined'/,
-  );
-});
-
 test("the viewer round-trips CBOR without attempting dynamic code generation", async () => {
   const { alias } = viewerBuildOptions(app, path.join(app, "dist"));
   let attempts = 0;
@@ -134,19 +99,6 @@ test("the viewer round-trips CBOR without attempting dynamic code generation", a
   assert.equal(decoded.name, "Page");
   assert.deepEqual([...decoded.bytes], [0, 255]);
   assert.equal(attempts, 0);
-});
-
-test("celld CBOR workaround fails closed on an unexpected upstream allocation check", async () => {
-  let loader;
-  celldCborPlugin().setup({
-    onLoad(_options, callback) {
-      loader = callback;
-    },
-  });
-  await assert.rejects(
-    loader({ path: path.join(app, "package.json") }),
-    /allocation check changed/,
-  );
 });
 
 for (const fails of [true, false])
@@ -172,7 +124,6 @@ for (const fails of [true, false])
           write("viewer/empty-states/" + state + ".webp", "fixture image");
         write("node_modules/lucide-react/index.js", "exports.Bookmark = {};");
         write("scripts/build.mjs", readFileSync(new URL("./build.mjs", import.meta.url), "utf8"));
-        write("scripts/celld-cbor.mjs", "export const celldCborPlugin = () => ({});");
         write(
           "scripts/browser-mermaid.mjs",
           readFileSync(new URL("./browser-mermaid.mjs", import.meta.url), "utf8"),
@@ -214,7 +165,7 @@ for (const fails of [true, false])
           ].join("\n"),
         );
         for (const name of [
-          "anywidget-view.ts",
+          "output-view.ts",
           "output-frame-paths.ts",
           "viewer-csp.ts",
           "brand-mark.ts",
@@ -294,6 +245,7 @@ for (const fails of [true, false])
             readFileSync(new URL("../viewer/index.html", import.meta.url), "utf8"),
           );
           write("viewer/connect-agent.ts", "export {};");
+          write("viewer/connect-agent.css", "");
         }
         write("dist/build-receipt.json", JSON.stringify({ fingerprint: { sha256: "source-A" } }));
         write("dist/index.js", "source-A bundle");
@@ -369,6 +321,7 @@ for (const fails of [true, false])
             "pages.comments": [2],
             "pages.sources": [1],
             "pages.view": [1],
+            "pages.state": [1],
           });
           // The receipt records the bootstrap an installer must find served.
           assert.equal(options.outputFrameBootstrapSha256, "fixture-bootstrap-sha256");
@@ -690,7 +643,7 @@ test("app.js renders the shell without a static path to the WASM runtimes", asyn
   };
   assert.ok(inputsOf([...editorLoads(editor)]).includes("wasm-ready:pages-wasm-ready"));
   const renderer = chunks.find(
-    (file) => local(outputs[file].entryPoint ?? "") === "viewer/anywidget-view.ts",
+    (file) => local(outputs[file].entryPoint ?? "") === "viewer/module-view.ts",
   );
   assert.ok(renderer);
   const { prefetch: deferred, preload } = executableViewPreloads(result.metafile);
@@ -851,11 +804,11 @@ test("app.js renders the shell without a static path to the WASM runtimes", asyn
   );
   for (const input of inputsOf(nextLoads))
     assert.doesNotMatch(input, /wordgard|CommentRichText/, `the next-thread chunk loads ${input}`);
-  const starterCards = chunks.find(
-    (file) => local(outputs[file].entryPoint ?? "") === "viewer/StarterCards.tsx",
+  const getStarted = chunks.find(
+    (file) => local(outputs[file].entryPoint ?? "") === "viewer/GetStarted.tsx",
   );
-  assert.ok(starterCards, "the first-visit picker loads only for an empty library");
-  assert.equal(shell.includes("viewer/StarterCards.tsx"), false);
+  assert.ok(getStarted, "the Get started screen loads only for an empty library");
+  assert.equal(shell.includes("viewer/GetStarted.tsx"), false);
   // The shared shadcn/Radix modal shell loads only when a ContainerDialog opens.
   const [dialogSurface] = chunks.filter(
     (file) => local(outputs[file].entryPoint ?? "") === "viewer/DialogSurface.tsx",
@@ -864,15 +817,19 @@ test("app.js renders the shell without a static path to the WASM runtimes", asyn
   assert.equal(shell.includes("viewer/DialogSurface.tsx"), false);
   const dialogLoads = [...staticClosure(dialogSurface)];
   assert.equal(dialogLoads.includes(editor), false, "the dialog chunk doesn't load the editor");
-  const [trashView] = chunks.filter(
-    (file) => local(outputs[file].entryPoint ?? "") === "viewer/TrashView.tsx",
+  // The full list, its controls and Trash share one chunk. Home (/) shows
+  // none of them, so the shell holds none of them.
+  const [libraryList] = chunks.filter(
+    (file) => local(outputs[file].entryPoint ?? "") === "viewer/LibraryList.tsx",
   );
-  assert.ok(trashView, "TrashView.tsx loads only for /trash");
-  assert.equal(shell.includes("viewer/TrashView.tsx"), false);
+  assert.ok(libraryList, "LibraryList.tsx loads only for a list, a search or /trash");
+  for (const module of ["viewer/LibraryList.tsx", "viewer/TrashView.tsx", "viewer/ChoiceMenu.tsx"])
+    assert.equal(shell.includes(module), false, `${module} stays out of the shell`);
+  assert.ok(shell.includes("viewer/LibraryHome.tsx"), "Home renders from the shell");
   assert.equal(
-    [...staticClosure(trashView)].includes(editor),
+    [...staticClosure(libraryList)].includes(editor),
     false,
-    "the Trash chunk doesn't load the editor",
+    "the list chunk doesn't load the editor",
   );
   const [accountDialogs] = chunks.filter(
     (file) => local(outputs[file].entryPoint ?? "") === "viewer/AccountDialogs.tsx",
@@ -936,8 +893,8 @@ test("app.js renders the shell without a static path to the WASM runtimes", asyn
       cardPasses,
       bodySearch,
       inbox,
-      starterCards,
-      trashView,
+      getStarted,
+      libraryList,
       accountDialogs,
       pagePicker,
       stateScreens,
@@ -965,7 +922,7 @@ test("app.js renders the shell without a static path to the WASM runtimes", asyn
     "viewer/save-status.css",
     "viewer/sharing-panel.css",
     "viewer/sources-panel.css",
-    "viewer/starter-cards.css",
+    "viewer/get-started.css",
     "viewer/wordgard.css",
   ]) {
     assert.equal(appCssInputs.includes(lazyStyle), false, `app.css must not bundle ${lazyStyle}`);
@@ -1206,6 +1163,12 @@ test("index.html names the product in its tab title and header brand", () => {
   assert.throws(() => withProductName("<p>no shell</p>"), /one <title> and one brand link/);
 });
 
+test("index.html shows the waiting mark", () => {
+  const html = withWaitingMark(readFileSync(path.join(app, "viewer/index.html"), "utf8"));
+  assert.equal(html.split(WAITING_MARK_HTML).length, 2);
+  assert.throws(() => withWaitingMark(html), /one empty session-gate-emblem/);
+});
+
 test("_headers caches exactly the hashed files as immutable", () => {
   assert.equal(IMMUTABLE, "public, max-age=31536000, immutable");
   const assets = VIEWER_ASSETS.map((name) => hashedAssetPath(name, name));
@@ -1227,6 +1190,7 @@ test("_headers caches exactly the hashed files as immutable", () => {
   for (const file of [
     "public/index.html",
     "public/connect.js",
+    "public/connect.css",
     "public/app.js",
     "public/chunks/x.js",
   ])
@@ -1343,7 +1307,9 @@ test("bundled /mcp stamps __PAGES_BUILD__ into serverInfo.version for both proto
   const serverInfo = (await legacy.json()).result.serverInfo;
   assert.equal(serverInfo.name, PRODUCT_NAME);
   assert.equal(serverInfo.version, buildId);
-  assert.equal(serverInfo.icons[0].src, "https://pages.example/brand-mark.svg");
+  assert.match(serverInfo.icons[0].src, /^data:image\/png;base64,/);
+  assert.ok(JSON.stringify(serverInfo).length < 16000, "serverInfo fits Claude's 16k icon budget");
+  assert.equal(serverInfo.icons[1].src, "https://pages.example/brand-mark.svg");
 
   const modern = await bundled.handleMcp(
     post(

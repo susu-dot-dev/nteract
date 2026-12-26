@@ -6,6 +6,7 @@ import { kiloPrincipalNamespace } from "./kilo-config.ts";
 import { tailscalePrincipalNamespace } from "./tailscale-config.ts";
 import { isolateSetup } from "./isolate-setup.ts";
 import { logAuthEvent } from "./auth-events.ts";
+import { validPageLimit } from "./quota-rule-match.ts";
 import { OAUTH_REFRESH_REUSE_SECONDS, OAUTH_REFRESH_SECONDS } from "../shared/oauth-grant.ts";
 
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
@@ -35,6 +36,7 @@ export type OAuthIdentitySnapshot = {
   namespace: string;
   displayName?: string;
   emailProof?: OAuthEmailProof;
+  entitledPageLimit?: number;
 };
 export type OAuthIdentityInput = {
   principal: string;
@@ -47,6 +49,7 @@ export type OAuthIdentityInput = {
     verifiedEmailBinding?: string;
     verifiedEmailDomainBinding?: string;
   };
+  entitledPageLimit?: number;
 };
 export type OAuthTokenResponse = {
   access_token: string;
@@ -303,6 +306,9 @@ function identitySnapshot(identity: OAuthIdentityInput | null | undefined): OAut
         verifiedEmailDomainBinding: boundedString(proof.verifiedEmailDomainBinding, 512),
       }),
     };
+  }
+  if (validPageLimit(identity?.entitledPageLimit)) {
+    snapshot.entitledPageLimit = identity!.entitledPageLimit as number;
   }
   return snapshot;
 }
@@ -1077,6 +1083,60 @@ export async function listGrantsFor(
       expiresAt: row.expires_at,
     })),
   );
+}
+
+/** Whether an account has a live OAuth grant here. A null `principal` is an
+ * answer for every account: this deployment has issued no grant. */
+export type ConnectedAgent = { principal: string | null; connected: boolean };
+
+/**
+ * Whether the account that the browser session row in `sessionIds` names has a
+ * live OAuth grant in this deployment, read before that session is checked, so
+ * it can run beside the check. The ids are alternatives for one cookie, so at
+ * most one has a row. The session may be expired or revoked: use the answer
+ * only for a checked session with the same principal.
+ *
+ * Read-only: it skips the schema setup and principal backfill, so
+ * `/api/auth/session` writes nothing here. Settles null, never rejects, when
+ * there is no such row or D1 can't answer.
+ */
+export async function connectedAgentOf(
+  env: PagesEnv,
+  sessionIds: readonly string[],
+  { now }: { now?: number } = {},
+): Promise<ConnectedAgent | null> {
+  try {
+    const db = env.DB as PagesD1Database | undefined;
+    if (!db?.prepare || !sessionIds.length) return null;
+    const live = [contextFor(env), seconds(now)];
+    // The second read finds grants that the backfill hasn't reached. `+` keeps
+    // it off the revoked_at index, which would read every live grant here, and
+    // on the principal one, where such rows are few.
+    const row = (await statement(
+      db,
+      `SELECT person.principal AS principal,
+        EXISTS (SELECT 1 FROM pages_oauth_grants g WHERE g.principal = person.principal
+          AND g.context = ? AND g.revoked_at IS NULL AND g.expires_at > ?)
+        OR EXISTS (SELECT 1 FROM pages_oauth_grants g WHERE g.principal IS NULL
+          AND g.context = ? AND +g.revoked_at IS NULL AND g.expires_at > ?
+          AND json_valid(g.identity_json)
+          AND json_extract(g.identity_json, '$.principal') = person.principal) AS connected
+      FROM (SELECT json_extract(session_json, '$.principal') AS principal
+        FROM oidc_server_sessions WHERE id IN (${sessionIds.map(() => "?").join(", ")})) person
+      LIMIT 1`,
+      ...live,
+      ...live,
+      ...sessionIds,
+    ).first()) as { principal: unknown; connected: unknown } | null;
+    return typeof row?.principal === "string"
+      ? { principal: row.principal, connected: Boolean(row.connected) }
+      : null;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return /no such table: pages_oauth_grants/i.test(message)
+      ? { principal: null, connected: false }
+      : null;
+  }
 }
 
 async function revokeGrantRows(

@@ -14,6 +14,7 @@ for (const name of [
   "HTMLElement",
   "Text",
   "Range",
+  "DOMRect",
   "Selection",
   "DocumentFragment",
   "ShadowRoot",
@@ -35,6 +36,7 @@ dom.window.Range.prototype.getClientRects = () => [];
 dom.window.Range.prototype.getBoundingClientRect = empty;
 
 const { Wordgard } = await import("wordgard/editor");
+const { Leaf } = await import("wordgard/doc");
 const { GardState, GardSelection } = await import("wordgard/state");
 const { tables } = await import("wordgard/table");
 const { Cell, HeaderCell } = await import("wordgard/types");
@@ -43,6 +45,7 @@ const { richFromSource } = await import("../model/richtext-test-support.mjs");
 const { decode, schema } = await import("./wordgard-model.ts");
 const { selectedTable, syncScrollIndicators, tableKeys, tablePresentation } =
   await import("./wordgard-tables.ts");
+const { tableMaximization } = await import("./wordgard-table-maximize.ts");
 
 function editor(markdown) {
   const native = A.change(A.from({ blocks: { one: { markdown } } }), (d) =>
@@ -53,6 +56,7 @@ function editor(markdown) {
     config: [
       ...schema.elements.map((e) => GardState.schemaElement.of(e)),
       tables(),
+      tableMaximization,
       tablePresentation,
       tableKeys,
     ],
@@ -127,6 +131,33 @@ test("tablePresentation mounts scroll wrapper, proportional colgroup, and header
   assert.equal(block.getAttribute("data-wide"), "true");
   toggle.click();
   assert.equal(block.getAttribute("data-wide"), null);
+  wg.dom.remove();
+});
+
+test("maximizing follows the selected table across edits and releases it when selection leaves", () => {
+  const wg = editor("Intro\n\n| A | B |\n| --- | --- |\n| C | D |\n\nEnd");
+  const expanded = () => {
+    wg.flush();
+    return wg.contentDOM.querySelector("[data-table-expanded]");
+  };
+  const button = () => wg.contentDOM.querySelector(".pages-table-maximize");
+  assert.equal(button().getAttribute("aria-label"), "Maximize table");
+  button().click();
+  assert.ok(expanded());
+  assert.equal(button().getAttribute("aria-label"), "Close expanded table");
+  assert.ok(selectedTable(wg.state));
+  const pos = wg.state.selection.head;
+  wg.dispatch({ changes: { from: pos, insert: [Leaf.text("New ")] } });
+  assert.ok(expanded().textContent.includes("New A"));
+  wg.dispatch({ changes: { from: 2, insert: [Leaf.text("prefix")] } });
+  assert.ok(expanded());
+  button().click();
+  assert.equal(expanded(), null);
+  const caret = wg.state.selection.head;
+  button().click();
+  assert.equal(wg.state.selection.head, caret);
+  wg.dispatch({ selection: GardSelection.cursor(2) });
+  assert.equal(expanded(), null);
   wg.dom.remove();
 });
 
@@ -234,4 +265,33 @@ test("4-column and 6-column tables default to fit and can still widen via the ho
     assert.equal(toggle.getAttribute("aria-pressed"), "false");
     wg.dom.remove();
   }
+});
+
+test("tablePresentation auto-right-aligns numeric columns except first-column solo integers and respects explicit alignment", () => {
+  const wg = editor(
+    [
+      "| # | Fruit | Count | Price |",
+      "| --- | --- | :--- | --- |",
+      "| 1 | Apple | 12 | $1.50 |",
+      "| 2 | Banana | 4 | $0.75 |",
+      "| 3 | Cherry | 108 | $3.25 |",
+    ].join("\n"),
+  );
+  const rows = [...wg.contentDOM.querySelectorAll("tbody > tr")];
+  assert.equal(rows.length, 4);
+  for (const row of rows) {
+    const cells = [...row.children];
+    // Col 0 (# = 1, 2, 3): bare first-column integers stay left (no auto-align).
+    assert.equal(cells[0].getAttribute("data-auto-align"), null);
+    assert.equal(cells[0].style.textAlign, "");
+    // Col 1 (Fruit): text stays left.
+    assert.equal(cells[1].getAttribute("data-auto-align"), null);
+    // Col 2 (Count): explicit :---: wins over auto-right-align.
+    assert.equal(cells[2].getAttribute("data-auto-align"), null);
+    assert.equal(cells[2].style.textAlign, "left");
+    // Col 3 (Price): unaligned numeric column gets data-auto-align="right".
+    assert.equal(cells[3].getAttribute("data-auto-align"), "right");
+    assert.equal(cells[3].style.textAlign, "");
+  }
+  wg.dom.remove();
 });

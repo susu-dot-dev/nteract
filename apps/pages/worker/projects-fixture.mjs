@@ -1,6 +1,7 @@
 // Test support for the Catalog, Project and Page hosts over in-memory
 // storage. projects.test.mjs and move-page.test.mjs share it; the Worker
 // never imports it.
+import { placeCatalog } from "./catalog-recipients.ts";
 import assert from "node:assert/strict";
 import * as A from "@automerge/automerge";
 import { readRevision } from "./operation-journal.ts";
@@ -11,6 +12,7 @@ import { DocumentPolicy } from "./policy.ts";
 import { plainStub } from "./plain-stub.mjs";
 import { createProfilesFixture } from "./profiles-fixture.mjs";
 import { operationKey } from "./mutations.ts";
+import { browserSession, SESSION_SECRET, sharesAsPerson } from "./browser-session-fixture.mjs";
 import { LOCATION_SHAPE_KEY, shapeState } from "./location-shape.ts";
 import { startLocalKiloHandoff } from "../scripts/fixtures/local-kilo-handoff.mjs";
 import { resetMembershipCache } from "./organization-memberships.ts";
@@ -190,6 +192,7 @@ export async function world(
     },
   });
   const env = {
+    NOTEBOOK_CLOUD_APP_SESSION_SECRET: SESSION_SECRET,
     ...providerEnv,
     DB: db,
     PROFILES: profiles.namespace,
@@ -258,17 +261,44 @@ export async function world(
     pages.set(id, page);
     return page;
   }
-  const request = (who, path, body) =>
+  const principals = {
+    owner,
+    member,
+    stranger: kilo ? "user:kilo:stranger-person" : "user:anaconda-fixture:stranger-user",
+  };
+  // The name the session carries is the one the agent credential carries.
+  const names = kilo
+    ? { owner: "Owner Person", member: "Member Person", stranger: "Stranger Person" }
+    : { owner: "Fixture Person", member: "Fixture Person", stranger: "Fixture Person" };
+  const sessions = new Map();
+  /** What `who` signs a call with: their agent credential, or for sharing
+   * their browser session. The `reader` is only a read-scoped API key. */
+  const credential = async (who, path, operation, person = sharesAsPerson(path, operation)) => {
+    if (!principals[who] || !person) return { authorization: `Bearer ${tokens[who]}` };
+    if (!sessions.has(who))
+      sessions.set(
+        who,
+        browserSession(env, principals[who], {
+          origin: "https://pages.invalid",
+          displayName: names[who],
+        }),
+      );
+    return sessions.get(who);
+  };
+  const request = async (who, path, body, person) =>
     new Request(`https://pages.invalid${path}`, {
       method: "POST",
-      headers: { authorization: `Bearer ${tokens[who]}`, "x-pages-driver": "Projects test" },
+      headers: {
+        ...(await credential(who, path, body.operation, person)),
+        "x-pages-driver": "Projects test",
+      },
       body: JSON.stringify(body),
     });
   /** The public HTTP tool route, through the gateway. A body that isn't
    * JSON comes back as its text. */
-  const call = async (who, operation, args = {}) => {
+  const call = async (who, operation, args = {}, person = undefined) => {
     const response = await worker.fetch(
-      request(who, "/api/tools", { operation, arguments: args }),
+      await request(who, "/api/tools", { operation, arguments: args }, person),
       env,
     );
     const text = await response.text();
@@ -299,7 +329,7 @@ export async function world(
    * caller's Catalog, without the Project API. */
   const oldGateway = async (who, operation, args = {}) => {
     const response = await env.CATALOGS.getByName(who === "owner" ? owner : member).fetch(
-      request(who, "/internal/catalog", { operation, arguments: args }),
+      await request(who, "/internal/catalog", { operation, arguments: args }),
     );
     return { status: response.status, body: await response.json() };
   };
@@ -309,7 +339,7 @@ export async function world(
       new Request("https://pages.invalid/mcp", {
         method: "POST",
         headers: {
-          authorization: `Bearer ${tokens[who]}`,
+          ...(await credential(who, "/mcp", name)),
           "content-type": "application/json",
           accept: "application/json, text/event-stream",
         },
@@ -351,6 +381,12 @@ export async function world(
     return created;
   };
   const heads = (pageId) => A.getHeads(pages.get(pageId).handle.doc());
+  /** `who` has used Pages, so hosts deliver to its Catalog
+   * (catalog-recipients.ts). */
+  const arrive = (who) => {
+    const principal = who === "owner" ? owner : member;
+    return placeCatalog(env, env.CATALOGS.getByName(principal).ctx.storage, principal);
+  };
   const catalogStorage = (principal = owner) => env.CATALOGS.getByName(principal).ctx.storage;
   /** The storage key of `principal`'s receipt for `nonce` in `lane`. */
   const receiptKey = (nonce, principal = owner, lane = "catalog") =>
@@ -366,11 +402,15 @@ export async function world(
   };
   return {
     settle,
+    arrive,
     auth,
     /** The fake Kilo, with `kilo`. */
     kilo,
     /** The bearer token each role sends, for a test's own requests. */
     token: (who) => tokens[who],
+    /** The headers a call carries: the browser session for sharing, and the
+     * bearer token otherwise. */
+    credential,
     organizations,
     owner,
     member,
@@ -383,6 +423,9 @@ export async function world(
     hooks,
     jobs,
     call,
+    /** A call signed with the browser session, as when a person moves a Page
+     * into a shared place. */
+    asPerson: (who, operation, args) => call(who, operation, args, true),
     rest,
     oldGateway,
     mcp,

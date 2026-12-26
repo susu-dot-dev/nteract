@@ -1,3 +1,4 @@
+import { SUGGESTED_PAGE_TITLE } from "./shared/page-title.ts";
 import type { ImageManifest } from "./model/read-content.ts";
 import { pagePath, pageThreadUrl, readPageRoute } from "./shared/routes.ts";
 import { hasNonce } from "./model/nonce.ts";
@@ -8,13 +9,13 @@ import {
   brandAssetHref,
   resolveDeploymentBrand,
 } from "./worker/deployment-brand.ts";
+import { PAGES_MCP_ICON_DATA_URL } from "./claude-plugin-icon.ts";
 import { PRODUCT_NAME } from "./shared/product.ts";
 import { PAGES_BUILD } from "./shared/build-identity.ts";
 import { MARK_NAMES, formatAddSchema } from "./model/marks.ts";
 import { ALIGNMENTS, SETTABLE_ATTRS, retypeTargets } from "./model/node-registry.ts";
 import { richContentInstructions } from "./model/rich-content-guide.ts";
 import { INLINE_SOURCE_MEDIA_TYPES } from "./shared/sources.ts";
-import { VIEW_FORMATS } from "./shared/views.ts";
 import { DATAFRAME_MEDIA_TYPES } from "./shared/dataset-assets.ts";
 import { RENAMED_TOOLS, refusalCode, withBrowserLinks } from "./worker/project-api.ts";
 import { mcpSessionId, usageDropped } from "./worker/usage.ts";
@@ -27,12 +28,22 @@ import { renderLinksEnabled } from "./worker/render-links.ts";
 import { SEARCH_SORTS } from "./worker/search-text.ts";
 import { ASSET_UPLOAD_OPERATION, ASSET_UPLOAD_TYPES } from "./worker/asset-uploads.ts";
 import {
+  EVENTS_EXTENSION_ID,
+  eventDescriptors,
+  refusalFromBody,
+  type EventsDialect,
+} from "./worker/mcp-event-types.ts";
+import { mcpEventsEnabled } from "./worker/mcp-events-gate.ts";
+import {
+  CLIENT_CAPABILITIES_META_KEY,
   CLIENT_INFO_META_KEY,
+  ProtocolError,
   SERVER_INFO_META_KEY,
   Server,
   WebStandardStreamableHTTPServerTransport,
   createMcpHandler,
   isLegacyRequest,
+  type StandardSchemaV1,
 } from "@modelcontextprotocol/server";
 
 export type SettableAttrEntry = import("./model/node-registry.ts").SettableAttrEntry;
@@ -44,6 +55,9 @@ export type JsonSchema = Extract<
 export type McpEnv = {
   NOTEBOOK_CLOUD_PUBLIC_ORIGIN: string;
   PAGES_SEARCH_INDEX?: string;
+  PAGES_COMMENT_INBOX?: string;
+  PAGES_MCP_EVENTS?: string;
+  PAGES_OAUTH_METADATA_EGRESS?: string;
   [key: string]: unknown;
 };
 export type ToolAnnotations = {
@@ -65,7 +79,7 @@ export type McpToolDescriptor = {
   _meta?: Record<string, unknown>;
 };
 export type McpInvokeOptions = {
-  kind?: "tool" | "resource";
+  kind?: "tool" | "resource" | "event";
   agent?: ReturnType<typeof normalizeAgentAssertions>;
   client?: Record<string, unknown> | null;
 };
@@ -80,6 +94,8 @@ export type InitializeParams = {
 };
 export type HandleMcpOptions = {
   onInitialize?: (params: InitializeParams) => void;
+  /** Whether the credential may manage sharing. False lists no sharing tools and
+   * sends their calls to the host, which refuses them. */
   canShare?: boolean;
 };
 
@@ -99,7 +115,7 @@ const project = { ...string };
  * content document is not in the Page tree.
  */
 const PROJECT_CONTENT_TOOLS = PROJECT_CONTENT_OPERATIONS;
-const readBudget = { ...integer, description: "Max bytes (default 131072)." };
+const readBudget = { ...integer, description: "Default 131072." };
 /** A Page revision handle (r…) from a read or receipt. since_comment_revision
  * takes the comments' (c…). The host checks the letter for each argument
  * (worker/revisions.ts parseRevision, invalid_revision). */
@@ -107,28 +123,29 @@ const revision = { ...string, description: "Revision (r…) from read/receipt." 
 const readSelectors = {
   include_images: {
     ...boolean,
-    description: "Attach up to four images (5 MiB total outside max_bytes). Requires content.",
+    description: "Attach up to four images. Needs content.",
   },
   max_images: {
     ...integer,
-    description: "Native images to include (default 4). Others remain in the manifest.",
+    description: "Default 4; rest in manifest.",
   },
   max_image_bytes: {
     ...integer,
-    description: "Combined native image bytes (default 5 MiB), separate from max_bytes.",
+    description: "Default 5 MiB combined, apart from max_bytes.",
   },
   revision: { ...string, description: "Required for outline_offset > 0." },
   node_ids: { type: "array", items: string },
   section: { ...string, description: "Exact heading text." },
-  section_occurrence: { ...integer, description: "1-based heading occurrence." },
+  section_occurrence: { ...integer, description: "1-based." },
   search: {
     type: "array",
     items: string,
-    description: "OR search terms.",
+    description: "OR terms, any case.",
   },
-  context_nodes: { ...integer, description: "Search hit neighbors (0-2, default 1)." },
+  context_nodes: { ...integer, description: "Hit neighbors (0-2, default 1)." },
   include_content: { ...boolean, description: "false=outline only." },
   comments: { ...choice("none", "summary", "open", "all"), description: "none for body work." },
+  outline: { ...choice("none", "toc", "nodes"), description: "toc=sized headings." },
   outline_offset: integer,
   outline_limit: integer,
   sources: { ...boolean, description: "List sources." },
@@ -198,6 +215,7 @@ const editOperation = {
         "set_source",
         "delete_source",
         "set_view",
+        "set_view_state",
       ),
       description: "Op fields only; see /llms/editing.txt, /llms/views.txt.",
     },
@@ -235,17 +253,25 @@ const editOperation = {
     },
     source_id: string,
     name: string,
-    source_revision: { ...nullableString, description: "Revision, or null/omit to create." },
+    source_revision: { ...nullableString, description: "Revision (omit to create)." },
     view_id: string,
-    view_type: choice(...Object.keys(VIEW_FORMATS)),
-    module: { ...sourceBinding, description: "JS entry: render({model, el, signal})." },
-    imports: { type: "object", description: "Alias -> {source_id, revision?}." },
-    spec: { type: "object", description: "Vega-Lite/anywidget spec." },
-    data: {
-      type: "object",
-      description: "Alias/dataset -> {source_id, revision?} (.parquet/.csv/.json/.text).",
+    module: {
+      ...sourceBinding,
+      description: "JS: render({model, el, signal, host}).",
     },
-    view_revision: { ...nullableString, description: "Revision, or null/omit to create." },
+    data: { type: "object", description: "Key -> source (.parquet/.csv/.json)." },
+    state: { type: "object" },
+    persistence: { type: "object" },
+    reset_state: { type: "boolean" },
+    channel: string,
+    patch: { type: "object" },
+    expected: { type: "object" },
+    reset: { type: "array", items: string },
+    imports: { type: "object", description: "Custom Page JS helpers only." },
+    stylesheet: sourceBinding,
+    models: { type: "object" },
+    spec: { type: "object" },
+    view_revision: { ...nullableString, description: "Revision (omit to create)." },
     align: choice("inline", ...ALIGNMENTS),
     dark_asset_id: {
       ...nullableString,
@@ -253,10 +279,16 @@ const editOperation = {
     },
     alt: string,
     ...locator,
-    column: { ...string, description: "Header text for replace/format_match on a row." },
-    replacement: { ...string, description: "Literal text." },
-    replacement_markdown: { ...string, description: "Inline Markdown." },
-    add: addSchema,
+    column: {
+      ...string,
+      description: "Table header for row node_id (omit match_text for whole cell).",
+    },
+    replacement: { ...string, description: "Literal." },
+    replacement_markdown: { ...string, description: "Inline MD." },
+    add: {
+      ...addSchema,
+      description: 'Marks; {"variant":"light"} softens; remove:["color"] clears.',
+    },
     remove: { type: "array", items: choice(...MARK_NAMES) },
     all: { ...boolean, description: "format_match: all in node." },
     type: {
@@ -360,7 +392,7 @@ export const tools: McpToolDescriptor[] = [
   ),
   tool(
     "manage_access",
-    "Share a Page (direct only, excludes sub-pages) or whole Project as owner (pages:share). Pass page_id or project_id, never both. role:'none' removes; no invite email sent.",
+    "Share a Page (and its sub-pages) or whole Project as owner (pages:share). Pass page_id or project_id, never both. role:'none' removes; no invite email sent.",
     {
       page_id: page,
       project_id: project,
@@ -386,14 +418,14 @@ export const tools: McpToolDescriptor[] = [
   ),
   tool(
     "list_pages",
-    "List Pages (or in_trash). Without project_id, unopened Project Pages may be omitted. Tags syntax: /llms/tags.txt.",
+    "List Pages (or in_trash). No project_id: unopened Project Pages may be omitted.",
     {
       query: { ...string, description: "Title substring." },
       cursor: string,
       limit: integer,
       in_trash: boolean,
-      project_id: { ...project, description: "Project Pages (owners/members)." },
-      parent_id: { ...nullableString, description: "Parent ID (null=Project root)." },
+      project_id: { ...project, description: "Project Pages (owners/members) or 'none'." },
+      parent_id: { ...nullableString, description: "Parent (null=Project root)." },
       kind: choice("page", "notebook", "dashboard", "result"),
       access: { ...choice("owned", "shared"), description: "shared excludes in_trash/project_id." },
       sort: choice("activity", "created", "title"),
@@ -407,7 +439,10 @@ export const tools: McpToolDescriptor[] = [
     "create_page",
     "Create Page (returns url, revision; in chat, refer to it by title or url, never page_id). Omit project_id/parent_id for Your items.",
     {
-      title: string,
+      title: {
+        ...string,
+        description: `Short name, under ${SUGGESTED_PAGE_TITLE} characters; put any subtitle in the body.`,
+      },
       markdown: string,
       project_id: project,
       parent_id: string,
@@ -418,7 +453,7 @@ export const tools: McpToolDescriptor[] = [
   ),
   tool(
     "read_page",
-    "Read Page or Project content, outline (include_content:false), comments, sources, or views. Pass page_id or project_id, never both. /llms/reading.txt.",
+    "Read Page or Project content, outline, comments, sources, or views. Pass page_id or project_id, never both. /llms/reading.txt.",
     {
       page_id: page,
       ...readSelectors,
@@ -475,10 +510,11 @@ export const tools: McpToolDescriptor[] = [
       thread_ids: { type: "array", items: string },
       include_messages: boolean,
       max_bytes: readBudget,
-      revision: { ...string, description: "Optional Page revision guard (r…)." },
-      after: { ...integer, description: "Queue: cursor from previous response." },
-      before: { ...integer, description: "Queue: next_before cursor from previous response." },
+      revision: { ...string, description: "Page revision guard (r…)." },
+      after: { ...integer, description: "Queue: prior cursor." },
+      before: { ...integer, description: "Queue: prior next_before." },
       limit: { ...integer, description: "Queue: 1-100." },
+      wait_seconds: { ...integer, description: "Queue: await a thread, max 50." },
     },
     ["page_id"],
     READ,
@@ -518,18 +554,18 @@ export const tools: McpToolDescriptor[] = [
   },
   tool(
     "edit_page",
-    "Atomic Page/Project edits. Pass page_id or project_id, never both. /llms/editing.txt, /llms/views.txt.\n" +
-      "set_node: {op, node_id, match_text (omit for dataframe), type?, attrs?} (no markdown — use replace_match/replace_nodes).\n" +
-      "set_footnote: {op, note_id, markdown} (new notes: [^label] + [^label]: line).\n" +
-      "set_source: {op, source_id, name?, text, media_type} | {..., asset_id} | {..., source_from:{project_id,source_id,revision:source_revision}} from read_page project_sources (keep Page revision r…; no type/attrs/view_type)\n" +
-      "set_view: {op, view_id, title?, view_type, spec|module, data?, imports?, view_revision?} (solo; vega-lite allows data.values)\n" +
+    "Atomic Page/Project edits (no H1 repeating title). Pass page_id or project_id, never both. /llms/editing.txt, /llms/views.txt.\n" +
+      "replace_match: match_text + replacement|replacement_markdown; replace_nodes: {op, node_id, through_node_id?, markdown}.\n" +
+      "set_node: {op, node_id, match_text (omit for dataframe), type?, attrs?} (no markdown). set_footnote: {op, note_id, markdown}.\n" +
+      "set_source: {op, source_id, source_revision?, text|asset_id|source_from:{project_id,source_id,revision:source_revision}, media_type}.\n" +
+      "set_view: {op, view_id, title?, module|spec, data?, state?, persistence?, imports?, view_revision?} (solo; /llms/figures.txt for Figure + FigureControls).\n" +
+      "set_view_state: {op, view_id|channel, patch?, expected?, reset?}.\n" +
       "insert_node: {op, type: 'view'|'dataframe', attrs: {view_id} | {binding: {source_id}}, after_node_id?}",
     {
       ...guard,
       conflict_scope: {
         ...choice("page", "target"),
-        description:
-          "Omit: replace/format_match, set_node, inserts apply past unrelated changes. page: exact revision.",
+        description: "Omit for target-scoped rebase; page for exact revision.",
       },
       operations: { type: "array", items: editOperation },
     },
@@ -572,11 +608,11 @@ export const tools: McpToolDescriptor[] = [
   ),
   tool(
     "manage_project",
-    "Create a Project (action:'create', title, description?, nonce) or update its catalog title/description (action:'update', project_id, expected_revision, nonce; doesn't edit content).",
+    "Create a Project (action:'create', title, description?, nonce) or update its title/description (action:'update', project_id, expected_revision, nonce; body unchanged).",
     {
       action: choice("create", "update"),
       project_id: project,
-      title: string,
+      title: { ...string, description: `Under ${SUGGESTED_PAGE_TITLE} characters.` },
       description: string,
       expected_revision: { ...integer, description: "From list_projects." },
       nonce,
@@ -687,11 +723,12 @@ const failed = (body: Record<string, unknown>) => ({
 });
 
 /** Freshness hints for cacheable results under protocol revision 2026-07-28.
- * The tool catalog and discovery are the same for every caller; resources are
- * account data and are never reused. */
+ * The tool catalog and the discovery instructions depend on whether the
+ * connection may share, so no shared cache may hold them; resources are account
+ * data and are never reused. */
 const CACHE_HINTS = Object.freeze({
-  "server/discover": { ttlMs: 60_000, cacheScope: "public" as const },
-  "tools/list": { ttlMs: 60_000, cacheScope: "public" as const },
+  "server/discover": { ttlMs: 60_000, cacheScope: "private" as const },
+  "tools/list": { ttlMs: 60_000, cacheScope: "private" as const },
   "resources/list": { ttlMs: 0, cacheScope: "private" as const },
   "resources/read": { ttlMs: 0, cacheScope: "private" as const },
 });
@@ -722,6 +759,10 @@ export const SEARCH_TOOL = tool(
 /** list_pages' `query` description where search_pages is listed beside it. */
 const SEARCHED_QUERY_DESCRIPTION = "Title substring (body: search_pages).";
 
+/** Ends the server instructions of a connection that may not share. */
+const SHARING_OFF =
+  "\nSharing is off (no pages:share). A person uses the browser's Share button, or connects with OAuth and allows sharing.";
+
 const isShareTool = (entry: McpToolDescriptor) =>
   entry.securitySchemes?.[0]?.scopes?.includes("pages:share") === true;
 
@@ -741,14 +782,15 @@ const linklessTools = tools.map(withoutRender);
  * on it is `tools` itself. With render links off, the default, read_page is
  * listed without `render`. With search on, the default, SEARCH_TOOL follows
  * list_pages, and list_pages is a new descriptor whose `query` description
- * points to it; the shared `tools` entry is never changed. When `canShare` is
- * false (an OAuth token without `pages:share`), sharing tools are omitted
- * from `tools/list` while remaining callable so direct calls still receive
- * the `WWW-Authenticate` `pages:share` scope challenge.
+ * points to it; the shared `tools` entry is never changed. Sharing tools are
+ * included only when `canShare` is true: a person granted the connection
+ * `pages:share`. Omitting them is not authorization; the host checks every
+ * call, and an OAuth token without the scope receives the `WWW-Authenticate`
+ * `pages:share` challenge.
  */
 export function listedTools(
   env: Record<string, unknown> | undefined,
-  { canShare = true }: { canShare?: boolean } = {},
+  { canShare = false }: { canShare?: boolean } = {},
 ): McpToolDescriptor[] {
   const rendered = renderLinksEnabled(env) ? tools : linklessTools;
   const base = !searchIndexEnabled(env)
@@ -771,7 +813,7 @@ export function listedTools(
   return canShare ? base : base.filter((entry) => !isShareTool(entry));
 }
 
-function deploymentServerInfo(env: McpEnv, origin: string) {
+function deploymentServerInfo(env: McpEnv, origin: string, includeInlineIcon: boolean) {
   const brand = resolveDeploymentBrand(env);
   // Custom marks redirect to an operator-supplied asset of unknown media type.
   const icon = (path: string, target: string | null) => ({
@@ -779,17 +821,27 @@ function deploymentServerInfo(env: McpEnv, origin: string) {
     ...(target ? {} : { mimeType: "image/svg+xml", sizes: ["any"] }),
   });
   const light = icon(BRAND_MARK_PATH, brand.markUrl);
+  // Claude ignores URL icons and strips inline SVGs in serverInfo.icons, so
+  // lead with a 96x96 inline PNG on discovery/initialize for the default Pages
+  // mark, followed by the https:// light and dark entries for other clients.
+  // Non-discovery 2026-07-28 responses stamp serverInfo into _meta on every
+  // tool call, so those omit the inline PNG to keep response byte budgets small.
+  const urlIcons =
+    brand.markUrl && brand.markUrl === brand.markDarkUrl
+      ? [light]
+      : [
+          { ...light, theme: "light" as const },
+          { ...icon(BRAND_MARK_DARK_PATH, brand.markDarkUrl), theme: "dark" as const },
+        ];
+  const icons =
+    !includeInlineIcon || brand.markUrl
+      ? urlIcons
+      : [{ src: PAGES_MCP_ICON_DATA_URL, mimeType: "image/png", sizes: ["96x96"] }, ...urlIcons];
   return {
     name: PRODUCT_NAME,
     version: PAGES_BUILD,
     ...(brand.name ? { title: brand.name } : {}),
-    icons:
-      brand.markUrl && brand.markUrl === brand.markDarkUrl
-        ? [light]
-        : [
-            { ...light, theme: "light" as const },
-            { ...icon(BRAND_MARK_DARK_PATH, brand.markDarkUrl), theme: "dark" as const },
-          ],
+    icons,
   };
 }
 
@@ -839,7 +891,7 @@ export const MCP_RENAMED_TOOLS: Readonly<Record<string, string>> = Object.freeze
  * only QUEUE_ARGUMENTS, and the one-Page form takes none of them.
  */
 export const QUEUE_OPERATION = "list_comment_inbox";
-export const QUEUE_ARGUMENTS = Object.freeze(["after", "before", "limit"]);
+export const QUEUE_ARGUMENTS = Object.freeze(["after", "before", "limit", "wait_seconds"]);
 
 /**
  * A list_page_comments call as the host operation it runs as.
@@ -1090,14 +1142,13 @@ export async function handleMcp(
   request: Request,
   invoke: McpInvokeFn,
   env: McpEnv,
-  { onInitialize, canShare }: HandleMcpOptions = {},
+  { onInitialize, canShare = false }: HandleMcpOptions = {},
 ): Promise<Response> {
   if (request.method !== "POST")
     return new Response(null, { status: 405, headers: { Allow: "POST" } });
   // A tunnel may terminate TLS before this request reaches the runtime. Only
   // deployment configuration identifies the public browser/resource origin.
   const origin = pagesPublicOrigin(env);
-  const serverInfo = deploymentServerInfo(env, origin);
   let oversizedChangeRequestId = false;
   const tooLarge = () =>
     securityHeaders(
@@ -1176,6 +1227,11 @@ export async function handleMcp(
    *  `client`: the declared clientInfo object, or null when there is none.
    */
   function createServer(modern: boolean): Server {
+    const serverInfo = deploymentServerInfo(
+      env,
+      origin,
+      !modern || request.headers.get("Mcp-Method") === "server/discover",
+    );
     const withClient = (
       options: McpInvokeOptions | undefined,
       ctx: { mcpReq: { envelope?: Record<string, unknown> } },
@@ -1200,8 +1256,17 @@ export async function handleMcp(
           _meta: { ...result._meta, [SERVER_INFO_META_KEY]: serverInfo },
         })
       : (result) => result;
+    const eventsOn = mcpEventsEnabled(env);
     const server = new Server(serverInfo, {
-      capabilities: { tools: {}, resources: {} },
+      capabilities: {
+        tools: {},
+        resources: {},
+        ...(eventsOn && {
+          // The key ChatGPT reads (mcp-event-types.ts EventsDialect).
+          events: {},
+          ...(modern && { extensions: { [EVENTS_EXTENSION_ID]: {} } }),
+        }),
+      },
       instructions:
         `Start with list_pages or list_projects. Guides: ${origin}/llms.txt (/llms/views.txt, /llms/assets-and-sources.txt).\n` +
         "Pages documents, named sources, and views sync live to open browsers via Automerge.\n" +
@@ -1209,19 +1274,11 @@ export async function handleMcp(
         "Projects have editable content (pass project_id prj_… instead of page_id, never both, to Page tools) and nested Pages. Link with url field; in chat, use [Title](url) or bare url, never raw/truncated page_id. Don't repeat title in H1 (opening_heading_repeats_title).\n" +
         "Every write takes a unique nonce (1-128 chars; reuse to retry). Copy revisions verbatim (r… Page, c… comments, s… source); superseded:true with applied:false means not applied.\n" +
         richContentInstructions(origin) +
-        (canShare === false
-          ? "\nSharing tools are hidden (no pages:share): reconnect and approve sharing, or use the Share button in the browser."
-          : ""),
-      cacheHints:
-        canShare === false
-          ? {
-              ...CACHE_HINTS,
-              "tools/list": { ttlMs: 60_000, cacheScope: "private" as const },
-            }
-          : CACHE_HINTS,
+        (canShare ? "" : SHARING_OFF),
+      cacheHints: CACHE_HINTS,
     });
     const allTools = listedTools(env, { canShare: true });
-    const listed = canShare === false ? listedTools(env, { canShare: false }) : allTools;
+    const listed = canShare ? allTools : listedTools(env);
     server.setRequestHandler("tools/list", async () => ({
       tools: listed,
     }));
@@ -1250,7 +1307,7 @@ export async function handleMcp(
       }
 
       let dispatched: { operation: string; args: Record<string, unknown> };
-      if (canShare === false && isShareTool(descriptor)) {
+      if (!canShare && isShareTool(descriptor)) {
         // Scope checks always run before argument validation so a token lacking
         // pages:share receives the WWW-Authenticate challenge even on malformed args.
         dispatched = {
@@ -1441,6 +1498,7 @@ export async function handleMcp(
         );
       }
     });
+    if (eventsOn) serveEvents(server, modern, withClient);
     server.setRequestHandler("resources/list", async ({ params }, ctx) => {
       const result = await invoke(
         "list_pages",
@@ -1496,6 +1554,85 @@ export async function handleMcp(
       };
     });
     return server;
+  }
+
+  /** The `events/*` methods (worker/mcp-events.ts). The SDK's own Events
+   * extension answers only 2026-07-28 clients and keeps deliveries in process
+   * memory, so these run on the plain request handlers instead. */
+  function serveEvents(
+    server: Server,
+    modern: boolean,
+    withClient: (
+      options: McpInvokeOptions | undefined,
+      ctx: { mcpReq: { envelope?: Record<string, unknown> } },
+    ) => McpInvokeOptions | undefined,
+  ) {
+    server.setRequestHandler("events/list", { params: ANY_PARAMS }, async () => ({
+      events: eventDescriptors(env),
+    }));
+    for (const [method, operation] of Object.entries(EVENT_METHODS))
+      server.setRequestHandler(method, { params: ANY_PARAMS }, async (params, ctx) => {
+        const named = request.headers.get("Mcp-Name");
+        // The beta asks for this header. A client that leaves it out is still
+        // served, because ChatGPT's draft never mentions it.
+        if (modern && named !== null && headerText(named) !== params["name"])
+          throw new ProtocolError(HEADER_MISMATCH, "Mcp-Name does not match params.name");
+        const envelope: Record<string, unknown> = ctx.mcpReq.envelope ?? {};
+        const capabilities = envelope[CLIENT_CAPABILITIES_META_KEY] as
+          | { extensions?: Record<string, unknown> }
+          | undefined;
+        const dialect: EventsDialect =
+          modern && capabilities?.extensions?.[EVENTS_EXTENSION_ID] ? "beta" : "draft";
+        const response = await invoke(
+          operation,
+          { dialect, params },
+          withClient({ kind: "event" }, ctx),
+        );
+        const body = (await response.json()) as Record<string, unknown>;
+        if (response.ok) return body;
+        const refused = refusalFromBody(body, dialect);
+        if (refused) throw new ProtocolError(refused.code, refused.message, refused.data);
+        throw new ProtocolError(
+          INTERNAL_ERROR,
+          "Pages could not answer. Try again.",
+          typeof body["code"] === "string" ? { reason: body["code"] } : undefined,
+        );
+      });
+  }
+}
+
+/** The operation each `events/*` method runs (worker/catalog-lanes.ts
+ * EVENT_OPERATIONS). */
+const EVENT_METHODS = Object.freeze({
+  "events/poll": "poll_events",
+  "events/subscribe": "subscribe_events",
+  "events/unsubscribe": "unsubscribe_events",
+});
+const INTERNAL_ERROR = -32603;
+const HEADER_MISMATCH = -32020;
+
+/** Accepts any params object: worker/mcp-events.ts checks them, and refuses
+ * with the codes the extension defines. */
+const ANY_PARAMS: StandardSchemaV1<Record<string, unknown>> = {
+  "~standard": {
+    version: 1,
+    vendor: "nteract-pages",
+    validate: (value) =>
+      value && typeof value === "object" && !Array.isArray(value)
+        ? { value: value as Record<string, unknown> }
+        : { issues: [{ message: "params must be an object" }] },
+  },
+};
+
+/** A header value, out of the transport's `=?base64?…?=` form when it is in
+ * it. */
+function headerText(value: string): string {
+  const encoded = /^=\?base64\?([A-Za-z0-9+/]*={0,2})\?=$/.exec(value.trim())?.[1];
+  if (encoded === undefined) return value.trim();
+  try {
+    return new TextDecoder().decode(Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0)));
+  } catch {
+    return value;
   }
 }
 

@@ -616,6 +616,32 @@ test("liveAccountMenu overlays live user name, cleared avatar, and updated organ
     });
     assert.equal(nameless.displayName, undefined, String(blank));
   }
+
+  // Server-filtered account.organizations (shorter than organizationRefs) must not
+  // duplicate another org by index when an earlier ref has no live entry, and hidden
+  // org IDs or email-shaped names stay excluded on live sync.
+  const filtered = liveAccountMenu(
+    {
+      principal: "user:authsu:me",
+      organizations: ["Beta Corp"],
+      organizationRefs: [
+        { provider: "authsu", id: "org-missing" },
+        { provider: "authsu", id: "org-beta" },
+        { provider: "authsu", id: "org-opaque" },
+        { provider: "authsu", id: "org-personal" },
+      ],
+    },
+    {
+      users: {},
+      agents: {},
+      organizations: {
+        "org-beta": { displayName: "Beta Live", pictureUrl: null, removed: false },
+        "org-opaque": { displayName: "org-opaque", pictureUrl: null, removed: false },
+        "org-personal": { displayName: "me@example.test", pictureUrl: null, removed: false },
+      },
+    },
+  );
+  assert.deepEqual(filtered.organizations, ["Beta Live"]);
 });
 
 test("resolveProfileBridgeScope never mixes an open Page account with a switched cookie account", () => {

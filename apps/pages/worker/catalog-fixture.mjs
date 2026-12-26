@@ -1,6 +1,8 @@
 // Test support: real Catalog hosts and stubbed Page hosts over in-memory
 // storage and SQLite D1, for listing tests that need many shared Pages
 // without creating each one. The Worker never imports it.
+import { CATALOG_LANE_HEADER } from "./catalog-lanes.ts";
+import { placeCatalog } from "./catalog-recipients.ts";
 import assert from "node:assert/strict";
 import * as A from "@automerge/automerge";
 import { createAuthFixture } from "../auth-fixtures.mjs";
@@ -50,11 +52,14 @@ export class SqlStorage extends Storage {
   }
 }
 
-/** With `sql`, each Catalog's storage is a SqlStorage. */
-export async function catalogFixture(t, { index = "1", sql = false } = {}) {
+/** With `sql`, each Catalog's storage is a SqlStorage. `db` replaces the D1
+ * binding. */
+export async function catalogFixture(
+  t,
+  { index = "1", sql = false, db = sqliteD1(t).open() } = {},
+) {
   const auth = await createAuthFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
-  const db = sqliteD1(t).open();
   const profiles = createProfilesFixture(t, { installWebSocket: false });
   const pages = new Map();
   const catalogs = new Map();
@@ -93,15 +98,22 @@ export async function catalogFixture(t, { index = "1", sql = false } = {}) {
     [member]: auth.apiKey({ userId: "member" }),
   };
   const catalog = (principal) => env.CATALOGS.getByName(principal);
-  /** One list_pages call, whatever its status. */
-  const listRaw = async (principal, args = {}) => {
-    const response = await catalog(principal).fetch(
+  /** One operation of `principal`'s own on its Catalog, in `lane`
+   * (catalog-lanes.ts), or the queue without one. */
+  const ask = (principal, operation, args = {}, lane) =>
+    catalog(principal).fetch(
       new Request("https://pages.invalid/internal/catalog", {
         method: "POST",
-        headers: { authorization: `Bearer ${tokens[principal]}` },
-        body: JSON.stringify({ operation: "list_pages", arguments: args }),
+        headers: {
+          authorization: `Bearer ${tokens[principal]}`,
+          ...(lane && { [CATALOG_LANE_HEADER]: lane }),
+        },
+        body: JSON.stringify({ operation, arguments: args }),
       }),
     );
+  /** One list_pages call, whatever its status. */
+  const listRaw = async (principal, args = {}) => {
+    const response = await ask(principal, "list_pages", args);
     return {
       status: response.status,
       source: response.headers.get("x-pages-catalog-source"),
@@ -138,6 +150,9 @@ export async function catalogFixture(t, { index = "1", sql = false } = {}) {
   const settle = async () => {
     while (jobs.length) await Promise.allSettled(jobs.splice(0));
   };
+  /** `principal` has used Pages, so hosts deliver to its Catalog
+   * (catalog-recipients.ts). */
+  const arrive = (principal) => placeCatalog(env, catalog(principal).ctx.storage, principal);
   /** List until the account's index serves, and return how many listings
    * that took. */
   const untilReady = async (principal) => {
@@ -170,9 +185,11 @@ export async function catalogFixture(t, { index = "1", sql = false } = {}) {
     pages,
     catalog,
     list,
+    ask,
     listRaw,
     addPage,
     settle,
+    arrive,
     untilReady,
     walk,
   };

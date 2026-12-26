@@ -118,13 +118,14 @@ export function liveAccountMenu(
   }
   const orgs = profiles.organizations;
   if (orgs && account.organizationRefs?.length) {
+    const aligned = account.organizations?.length === account.organizationRefs.length;
     let synced = false;
     const names = account.organizationRefs.flatMap((ref, i) => {
       const live = ownProfileEntry(orgs, ref.id);
-      if (!live) return account.organizations?.[i] ? [account.organizations[i]] : [];
+      if (!live) return aligned && account.organizations?.[i] ? [account.organizations[i]] : [];
       synced = true;
       const name = live.displayName?.trim();
-      return !live.removed && name ? [name] : [];
+      return !live.removed && name && name !== ref.id && !name.includes("@") ? [name] : [];
     });
     if (synced) next = { ...next, organizations: names.length ? names : undefined };
   }

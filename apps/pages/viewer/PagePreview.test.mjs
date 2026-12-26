@@ -135,7 +135,7 @@ test("the preview renders auto-fitted tables in the editor's scroll wrapper and 
               "tr",
               {},
               ["th", { "data-table-header": "true", "data-align": "left" }, "Key"],
-              ["th", { "data-table-header": "true" }, "Details"],
+              ["th", { "data-table-header": "true", "data-align": "right" }, "Score"],
             ],
           ],
         ],
@@ -148,7 +148,62 @@ test("the preview renders auto-fitted tables in the editor's scroll wrapper and 
   );
   assert.equal(html.includes('data-wide="true"'), false);
   assert.match(html, /<th data-table-header="true" data-align="left">Key<\/th>/);
+  assert.match(
+    html,
+    /<th data-table-header="true" data-align="right" style="text-align:right">Score<\/th>/,
+  );
   assert.equal(html.includes("color:red"), false);
+});
+
+test("inert card previews omit prose-width colgroups and min-width on tables", () => {
+  const html = renderToStaticMarkup(
+    createElement(
+      "div",
+      null,
+      ...previewNodes(
+        [
+          [
+            "table",
+            { "data-table-min-width": "880", "data-table-prefers-wide": "true" },
+            [
+              "colgroup",
+              {},
+              ["col", { "data-col-width": "84" }],
+              ["col", { "data-col-width": "8" }],
+              ["col", { "data-col-width": "8" }],
+            ],
+            [
+              "tbody",
+              {},
+              [
+                "tr",
+                {},
+                ["th", { "data-table-header": "true", "data-align": "left" }, "Decision"],
+                ["th", { "data-table-header": "true", "data-align": "left" }, "Owner"],
+                ["th", { "data-table-header": "true", "data-align": "left" }, "Status"],
+              ],
+            ],
+          ],
+        ],
+        "card",
+        { inert: true },
+      ),
+    ),
+  );
+  assert.equal(
+    html.includes("<colgroup"),
+    false,
+    "prose-calibrated column percentages stay out of narrow cards",
+  );
+  assert.equal(
+    html.includes("--pages-table-min-width"),
+    false,
+    "card tables do not carry a horizontal scroll floor",
+  );
+  assert.match(
+    html,
+    /<div class="pages-table-block"><div class="pages-table-scroll"><table><tbody><tr><th data-table-header="true" data-align="left">Decision<\/th>/,
+  );
 });
 
 test("preview link and image rules", () => {

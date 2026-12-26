@@ -93,6 +93,26 @@ test("a lower revision in a newly resolved Project replaces the old placement", 
   assert.equal(page.projectAccess.revision, 0);
 });
 
+test("beside a shared Project, one of the caller's own still carries its count", async (t) => {
+  const w = await world(t);
+  const project = await w.createProject("Shared");
+  const granted = await w.call("owner", "manage_project_access", {
+    project_id: project.project_id,
+    action: "set_role",
+    principal: w.member,
+    role: "editor",
+    expected_revision: 0,
+    nonce: w.key(),
+  });
+  assert.equal(granted.status, 200, JSON.stringify(granted.body));
+  const own = (await w.call("member", "create_project", { title: "Mine", nonce: w.key() })).body;
+  const both = (await w.call("member", "list_projects")).body.projects;
+  assert.deepEqual(Object.fromEntries(both.map((entry) => [entry.project_id, entry.page_count])), {
+    [project.project_id]: undefined,
+    [own.project_id]: 0,
+  });
+});
+
 test("membership discovery, inherited Pages, revocation, and owner-only sharing and moves", async (t) => {
   const w = await world(t);
   const project = await w.createProject("Shared");
@@ -112,7 +132,9 @@ test("membership discovery, inherited Pages, revocation, and owner-only sharing 
     (await w.call("member", "get_project", { project_id: project.project_id })).body.role,
     "editor",
   );
-  assert.equal((await w.call("member", "list_projects")).body.projects.length, 1);
+  const [shared] = (await w.call("member", "list_projects")).body.projects;
+  assert.equal(shared.project_id, project.project_id);
+  assert.equal("page_count" in shared, false, "only the owner's listing counts its Pages");
   const pages = await w.call("member", "list_pages", { project_id: project.project_id });
   assert.equal(pages.status, 200, JSON.stringify(pages.body));
   assert.ok(pages.body.pages.some((page) => page.page_id === child.page_id));
@@ -141,14 +163,14 @@ test("membership discovery, inherited Pages, revocation, and owner-only sharing 
   assert.equal(within.status, 200, JSON.stringify(within.body));
   // Owner can move a Page out of a shared Project to another owned Project or Your items.
   const privateProject = await w.createProject("Private");
-  const movedAcross = await w.call("owner", "move_page", {
+  const movedAcross = await w.asPerson("owner", "move_page", {
     page_id: nested.page_id,
     project_id: privateProject.project_id,
     nonce: crypto.randomUUID(),
   });
   assert.equal(movedAcross.status, 200, JSON.stringify(movedAcross.body));
   assert.equal((await w.call("member", "read_page", { page_id: nested.page_id })).status, 403);
-  const movedOut = await w.call("owner", "move_page", {
+  const movedOut = await w.asPerson("owner", "move_page", {
     page_id: added.body.page_id,
     project_id: null,
     nonce: crypto.randomUUID(),
@@ -157,7 +179,7 @@ test("membership discovery, inherited Pages, revocation, and owner-only sharing 
   assert.equal((await w.call("member", "read_page", { page_id: added.body.page_id })).status, 403);
   assert.equal((await w.call("member", "read_page", { page_id: child.page_id })).status, 200);
   // Moving back into the shared Project restores inherited access.
-  const movedIn = await w.call("owner", "move_page", {
+  const movedIn = await w.asPerson("owner", "move_page", {
     page_id: nested.page_id,
     project_id: project.project_id,
     nonce: crypto.randomUUID(),
@@ -210,6 +232,7 @@ test("failed membership durability is rechecked before policy reads and exact re
 
 test("stale discovery capacity is reclaimed before a new legitimate grant", async (t) => {
   const w = await world(t);
+  await w.arrive("member");
   const project = await w.createProject("Discoverable");
   const storage = w.catalogStorage(w.member);
   for (let i = 0; i < 500; i++) {
@@ -482,13 +505,13 @@ test("owner can move Pages across a Project with pending email invitations and c
     nonce: w.key(),
   });
   assert.equal(invited.status, 200);
-  const movedOut = await w.call("owner", "move_page", {
+  const movedOut = await w.asPerson("owner", "move_page", {
     page_id: leaving.page_id,
     project_id: target.project_id,
     nonce: crypto.randomUUID(),
   });
   assert.equal(movedOut.status, 200, JSON.stringify(movedOut.body));
-  const movedIn = await w.call("owner", "move_page", {
+  const movedIn = await w.asPerson("owner", "move_page", {
     page_id: arriving.page_id,
     project_id: source.project_id,
     nonce: crypto.randomUUID(),
@@ -544,7 +567,7 @@ test("cross-Project move between two shared Projects owned by the same principal
     operations: [{ op: "insert_markdown", markdown: "Edited in source Project" }],
   });
   assert.equal(editBefore.status, 200, JSON.stringify(editBefore.body));
-  const moved = await w.call("owner", "move_page", {
+  const moved = await w.asPerson("owner", "move_page", {
     page_id: parent.page_id,
     project_id: viewerProject.project_id,
     nonce: crypto.randomUUID(),
@@ -852,6 +875,7 @@ test("Space sharing mutations keep host/receipt/ keys bounded to 64 entries in b
 test("a failing Catalog discovery removal does not turn a committed member removal into a 500", async (t) => {
   for (const mode of ["throw", "status-500"]) {
     const w = await world(t);
+    await w.arrive("member");
     const project = await w.createProject(`Resilient ${mode}`);
     const granted = await w.call("owner", "manage_project_access", {
       project_id: project.project_id,

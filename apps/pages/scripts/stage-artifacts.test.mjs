@@ -203,7 +203,7 @@ test("staging refuses a receipt that lists an extra file", (t) => {
 });
 
 test("staging refuses a receipt that leaves a release file out", (t) => {
-  for (const missing of ["index.js", "public/connect.js", chunk]) {
+  for (const missing of ["index.js", "public/connect.js", "public/connect.css", chunk]) {
     const { root, dist } = bundle(t, ({ [missing]: _, ...files }) => files);
     assert.throws(
       () => stageArtifacts(dist, path.join(root, "release")),
@@ -278,7 +278,7 @@ test("release staging copies only built artifacts, never development credentials
     for (const secret of [
       ".dev.vars",
       ".env",
-      ".celld/dev/account.sqlite",
+      ".cloudflare/state/workerd/v1/d1/account.sqlite",
       "node_modules/extra.js",
       "public/.env",
       "unreviewed-worker.js",

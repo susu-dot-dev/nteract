@@ -49,6 +49,7 @@ export interface PagesCompactIdentity {
 export interface PagesIdentity extends PagesCompactIdentity {
   email?: string;
   avatarUrl?: string;
+  entitledPageLimit?: number;
   scopes?: readonly string[];
   [key: string]: unknown;
 }
@@ -206,6 +207,8 @@ export interface PagesViewDependency {
   location: string;
   source: PagesSourceBinding;
   mediaType?: string;
+  /** What a data key holds instead of a file object (shared/module-view.ts). */
+  as?: "bytes" | "json";
 }
 
 export interface PagesSessionCheckEntry {

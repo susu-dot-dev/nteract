@@ -1,4 +1,4 @@
-// Shared Playwright + local-OIDC + JSON-RPC MCP + celld IPC helpers for
+// Shared Playwright + local-OIDC + JSON-RPC MCP + host-restart IPC helpers for
 // local-sharing-e2e smoke scripts.
 import assert from "node:assert/strict";
 import { mkdir, readFile } from "node:fs/promises";
@@ -162,6 +162,21 @@ export function keepListView() {
 }
 
 /**
+ * Start a browser context with the left rail hidden, for steps that read what
+ * the rail replaces at a wide window: a Project's Pages line and the Project
+ * breadcrumb. Add with `context.addInitScript`. A toggle the smoke makes
+ * still sticks.
+ */
+export function hideRail() {
+  try {
+    if (!localStorage.getItem("nteract.pages.rail"))
+      localStorage.setItem("nteract.pages.rail", "hidden");
+  } catch {
+    // Storage can be blocked on an opaque origin before the first navigation.
+  }
+}
+
+/**
  * Sign a fresh browser context into the local OIDC issuer as `email` and wait
  * until the Pages library shell is ready.
  */
@@ -207,22 +222,45 @@ export async function signIn(
 }
 
 /**
- * Ask the parent `local-sharing-e2e.mjs` harness to restart `celld` over IPC,
- * optionally swapping build id or `.dev.vars` overrides.
+ * A caller for the operations Pages refuses from an API key: the sharing ones,
+ * and a move into a shared place. It signs `email` into its own browser
+ * context on the first call and returns the operation's body.
  */
-export function restartCelld(
+export function createSharer(browser: Browser, origin: string, email = "dev@localhost") {
+  let signedIn: Promise<Page> | undefined;
+  return async function share(
+    operation:
+      | "get_page_access"
+      | "manage_page_access"
+      | "get_project_access"
+      | "manage_project_access"
+      | "move_page",
+    args: Record<string, unknown>,
+  ) {
+    const page = await (signedIn ??= signIn(browser, origin, email));
+    const { status, body } = await tool(page, operation, args);
+    assert.equal(status, 200, `${operation}: ${JSON.stringify(body)}`);
+    return body;
+  };
+}
+
+/**
+ * Ask the parent `local-sharing-e2e.mjs` harness to restart workerd over IPC,
+ * optionally swapping build id or variable overrides.
+ */
+export function restartHost(
   payload: { build?: string; vars?: Record<string, string> } = {},
 ): Promise<void> {
-  assert.equal(typeof process.send, "function", "restartCelld requires local-sharing-e2e IPC");
+  assert.equal(typeof process.send, "function", "restartHost requires local-sharing-e2e IPC");
   return new Promise((resolve, reject) => {
     const listener = (message: { type?: string; message?: string } | null) => {
-      if (message?.type === "celld-restarted") resolve();
-      else if (message?.type === "celld-restart-failed") reject(new Error(message.message));
+      if (message?.type === "host-restarted") resolve();
+      else if (message?.type === "host-restart-failed") reject(new Error(message.message));
       else return;
       process.off("message", listener);
     };
     process.on("message", listener);
-    process.send?.({ type: "restart-celld", ...payload });
+    process.send?.({ type: "restart-host", ...payload });
   });
 }
 

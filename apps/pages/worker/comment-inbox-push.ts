@@ -25,6 +25,8 @@
  * number for the Page, so a change to any thread sends each recipient its
  * rows again, changed or not.
  */
+import { commentTables, tableCommentPreview } from "../model/comment-table.ts";
+import { selectionContext, type PageDoc } from "../model/comments.ts";
 import { actorOf, normalizedActor, WRITER_LIMITS } from "../model/author.ts";
 import { normalizeIconName } from "../model/icon-catalog.ts";
 import { actorKey } from "../model/comment-actor.ts";
@@ -191,7 +193,8 @@ const preview = (message: Parameters<typeof commentBodyProjection>[0]) =>
  * display.
  * @param commentsDoc The comments document, or nothing.
  */
-export function inboxThreads(commentsDoc: unknown): InboxThread[] {
+export function inboxThreads(commentsDoc: unknown, page?: PageDoc): InboxThread[] {
+  const tables = page && commentTables(page);
   const rows: InboxThread[] = [];
   for (const [thread_id, thread] of Object.entries(commentThreads(commentsDoc))) {
     const messages = Object.entries(thread?.messages ?? {})
@@ -213,10 +216,15 @@ export function inboxThreads(commentsDoc: unknown): InboxThread[] {
       const key = actorKey(author);
       if (!actors.has(key)) actors.set(key, author);
     }
+    const context = page && selectionContext(page, thread.target, { tables });
+    const quote =
+      context?.status === "attached" && context.table
+        ? tableCommentPreview(context.table, context.text)
+        : thread.target?.quote;
     rows.push({
       thread_id,
       status: String(thread.status?.value) === "resolved" ? "resolved" : "open",
-      quote: line(thread.target?.quote, COMMENT_INBOX_BOUNDS.text),
+      quote: line(quote, COMMENT_INBOX_BOUNDS.text),
       opening: preview(messages[0].message),
       message_count: messages.length,
       actors: [...actors.values()].slice(0, COMMENT_INBOX_BOUNDS.actors),

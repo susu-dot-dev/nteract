@@ -1,10 +1,10 @@
 // When the library and a Page load the editor, on a real local host
-// (viewer/wasm-preload.ts editorBoot). Home (/) starts the editor at boot,
-// with theme.js preloading Automerge's WASM at fetchpriority="low" beside
-// app.js. /pages lists from the shell alone: neither the editor chunk nor the
-// WASM loads until a Page opens, and a click on a row opens it. A direct Page
-// load preloads the WASM from theme.js at the default priority. Each WASM
-// downloads once. Each load is a fresh browser context, so nothing comes from
+// (viewer/wasm-preload.ts editorStart). Home (/) starts the editor once the
+// session names an account, preloading Automerge's WASM at
+// fetchpriority="low"; signed out, it loads neither. /pages, /projects and /inbox
+// do the same. /trash loads neither until a Page opens. A direct Page load
+// preloads the WASM from theme.js at the default priority. Each WASM downloads
+// once. Each load is a fresh browser context, so nothing comes from
 // the HTTP cache. Records request start times in report.json.
 import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
@@ -24,7 +24,8 @@ const complete = createStepLogger("Home boot E2E", report);
 const browser = await launchSmokeBrowser();
 const WIDE = { width: 1440, height: 900 };
 const NARROW = { width: 390, height: 844 };
-const ROWS = ".index-row-link, .index-card-link";
+// A Page link on Home (/): a card of Jump back in.
+const ROWS = ".home-card-link";
 
 const signIn = (email) =>
   signInLocal(browser, origin, email, { viewport: WIDE, initScripts: [keepListView] });
@@ -67,6 +68,17 @@ const appEntry = (page) =>
         .getEntriesByType("resource")
         .find((entry) => /\/app-[A-Z2-7]{8}\.js$/.test(entry.name))
         ?.toJSON() ?? null,
+  );
+/** Where the waiting screen draws its brand, mark and words. */
+const waitingAt = (page) =>
+  page.evaluate(() =>
+    ["header .brand", ".session-gate-emblem", ".session-gate-status", ".session-gate-fallback"].map(
+      (selector) => {
+        const { x, y, width, height } = document.querySelector(selector).getBoundingClientRect();
+        // Text widths vary by a fraction of a pixel with how the text is split.
+        return [selector, ...[x, y, width, height].map(Math.round)].join(" ");
+      },
+    ),
   );
 const round = (value) => Math.round(value * 10) / 10;
 const preloadPriority = (page) =>
@@ -132,10 +144,12 @@ try {
     await firstStart(page, wasm);
     const found = await entries(page, wasm);
     assert.equal(found.length, 1, "the WASM downloads once: the editor reuses the preload");
-    assert.equal(found[0].initiatorType, "link", "theme.js preloaded it");
+    assert.equal(found[0].initiatorType, "link", "app.js preloaded it");
     assert.equal(await preloadPriority(page), "low", "Home asks for the WASM at low priority");
     const app = await appEntry(page);
-    assert.ok(found[0].startTime <= app.responseEnd, "the WASM starts before app.js finishes");
+    const [session] = await entries(page, "/api/auth/session");
+    assert.ok(found[0].startTime >= session.responseEnd, "the WASM waits for the session");
+    assert.ok(editorStart >= session.responseEnd, "and so does the editor");
     report.timings[`home_${name}`] = {
       app_response_end: round(app.responseEnd),
       editor_chunk_start: round(editorStart),
@@ -147,25 +161,60 @@ try {
     await page.screenshot({ path: path.join(output, `home-${name}.png`) });
     await page.context().close();
   }
-  complete("/ starts the editor at boot, with the WASM preloaded at low priority beside app.js");
+  complete("/ starts the editor for an account, with the WASM preloaded at low priority");
 
   {
-    const page = await fresh(storageState, NARROW);
-    await page.goto(`${origin}/pages`, { waitUntil: "domcontentloaded" });
-    const row = page.locator(".index-row-link").first();
-    await expect(row).toBeVisible({ timeout: 30000 });
+    const page = await fresh(undefined, WIDE);
+    await page.goto(`${origin}/`, { waitUntil: "domcontentloaded" });
+    await expect(page.getByRole("link", { name: "Sign in", exact: true })).toBeVisible({
+      timeout: 30000,
+    });
     await page.waitForTimeout(1000);
-    assert.deepEqual(await entries(page, editorChunk), [], "no editor before an open");
-    assert.deepEqual(await entries(page, wasm), [], "no WASM before an open");
-    await row.click();
-    await expect(page).toHaveURL(/\/p\//, { timeout: 30000 });
-    await expect(page.locator("wg-content").first()).toBeVisible({ timeout: 30000 });
-    await expect(page.locator('style[data-pages-style="wordgard.css"]')).toHaveCount(1);
-    assert.ok((await entries(page, editorChunk)).length > 0);
-    assert.equal((await entries(page, wasm)).length, 1, "the open downloads the WASM once");
+    assert.deepEqual(await entries(page, editorChunk), [], "no editor for a signed-out visitor");
+    assert.deepEqual(await entries(page, wasm), [], "no WASM for a signed-out visitor");
     await page.context().close();
   }
-  complete("/pages loads neither the editor nor the WASM until a row opens a Page");
+  complete("/ loads neither the editor nor the WASM for a signed-out visitor");
+
+  for (const list of ["/pages", "/projects", "/inbox"]) {
+    const page = await fresh(storageState, NARROW);
+    await page.goto(`${origin}${list}`, { waitUntil: "domcontentloaded" });
+    const editorStart = await firstStart(page, editorChunk);
+    const wasmStart = await firstStart(page, wasm);
+    const [session] = await entries(page, "/api/auth/session");
+    assert.ok(editorStart >= session.responseEnd, `${list}: the editor waits for the session`);
+    assert.ok(wasmStart >= session.responseEnd, `${list}: and so does the WASM`);
+    assert.equal(await preloadPriority(page), "low", `${list} asks for the WASM at low priority`);
+    if (list === "/pages") {
+      const row = page.locator(".index-row-link, .index-card-link").first();
+      await row.click();
+      await expect(page).toHaveURL(/\/p\//, { timeout: 30000 });
+      await expect(page.locator("wg-content").first()).toBeVisible({ timeout: 30000 });
+      await expect(page.locator('style[data-pages-style="wordgard.css"]')).toHaveCount(1);
+    }
+    assert.equal((await entries(page, wasm)).length, 1, `${list} downloads the WASM once`);
+    await page.context().close();
+  }
+  complete("/pages, /projects and /inbox start the editor for an account, and a row opens a Page");
+
+  for (const [address, state] of [
+    ["/pages", undefined],
+    ["/projects", undefined],
+    ["/inbox", undefined],
+    ["/trash", storageState],
+  ]) {
+    const page = await fresh(state, NARROW);
+    const session = page.waitForResponse((response) =>
+      response.url().endsWith("/api/auth/session"),
+    );
+    await page.goto(`${origin}${address}`, { waitUntil: "domcontentloaded" });
+    await session;
+    await page.waitForTimeout(1000);
+    assert.deepEqual(await entries(page, editorChunk), [], `${address}: no editor`);
+    assert.deepEqual(await entries(page, wasm), [], `${address}: no WASM`);
+    await page.context().close();
+  }
+  complete("The lists signed out, and /trash signed in, load neither the editor nor the WASM");
 
   {
     const page = await fresh(storageState, WIDE);
@@ -229,8 +278,14 @@ try {
     // requested Page. No account or editor is needed for this recovery.
     await page.route(/\/app-[A-Z2-7]{8}\.js$/, (route) => route.abort());
     await page.goto(address, { waitUntil: "domcontentloaded" });
-    await expect(page.getByRole("status")).toHaveText("Loading Pages…");
-    await expect(page.getByRole("link", { name: "Reload this page" })).toBeVisible();
+    await expect(page.getByRole("status")).toHaveText("Opening…");
+    await expect(page.getByRole("link", { name: "Reload this page" })).toHaveCount(0);
+    const before = await waitingAt(page);
+    // The way out shows once the wait is a long one, and moves nothing.
+    await expect(page.getByRole("link", { name: "Reload this page" })).toBeVisible({
+      timeout: 10_000,
+    });
+    assert.deepEqual(await waitingAt(page), before);
     await page.screenshot({ path: path.join(output, `startup-bundle-failed-${name}.png`) });
     await page.unroute(/\/app-[A-Z2-7]{8}\.js$/);
 
@@ -247,13 +302,52 @@ try {
         await route.fulfill({ json: { identity: null, canWrite: false } });
       }
     });
+    // The app arrives once the HTML's own screen is moving.
+    await page.route(/\/app-[A-Z2-7]{8}\.js$/, async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      await route.continue();
+    });
+    // When the HTML's own screen began to move, before the app replaces it.
+    await page.addInitScript(() => {
+      const look = () => {
+        const html = document.querySelector("[data-startup-reload]")?.closest("main");
+        const began = html?.getAnimations({ subtree: true })[0]?.startTime;
+        if (typeof began === "number") window.__waitBegan = began;
+        else requestAnimationFrame(look);
+      };
+      look();
+    });
     await page.getByRole("link", { name: "Reload this page" }).click();
-    await expect(page.getByRole("status")).toHaveText("Checking your session…");
+    await expect(page.locator(".session-gate-fallback a:not([data-startup-reload])")).toHaveCount(
+      1,
+    );
+    await expect(page.getByRole("status")).toHaveText("Opening…");
+    assert.deepEqual(await waitingAt(page), before, "the app draws the wait in the same place");
+    const moving = await page.evaluate(() => [
+      window.__waitBegan,
+      ...document
+        .querySelector("main.session-gate")
+        .getAnimations({ subtree: true })
+        .map((animation) => animation.startTime),
+    ]);
+    assert.equal(typeof moving[0], "number", "the HTML's screen moved before the app started");
+    assert.deepEqual(moving, Array(5).fill(moving[0]), "and its motion carries on");
     await expect(page).toHaveURL(address);
     await expect(page.getByRole("link", { name: "Sign in", exact: true })).toHaveCount(0);
+    const emblem = page.locator(".session-gate-emblem");
+    const movingCursors = () =>
+      emblem.evaluate((node) =>
+        node.getAnimations({ subtree: true }).map((animation) => animation.effect.target.localName),
+      );
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await expect.poll(movingCursors).toEqual(["path", "path", "path"]);
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await expect.poll(movingCursors).toEqual([]);
     await page.screenshot({ path: path.join(output, `startup-session-pending-${name}.png`) });
+    await page.emulateMedia({ reducedMotion: "no-preference" });
     release();
     await expect(page.getByRole("heading", { name: "Couldn't check your session" })).toBeVisible();
+    await expect.poll(movingCursors).toEqual([]);
     await expect(page.getByRole("link", { name: "Sign in", exact: true })).toHaveCount(0);
     await expect(page.locator(".app-error")).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Reload this page" })).toBeVisible();
@@ -268,6 +362,12 @@ try {
     await page.getByRole("button", { name: "Reload this page" }).click();
     await expect(page.getByRole("heading", { name: "Sign in to open this Page." })).toBeVisible();
     await expect(page).toHaveURL(address);
+    // "No content" leaves the browser on this page, as it is until sign-in answers.
+    await page.route("**/api/auth/login*", (route) => route.fulfill({ status: 204 }));
+    await page.getByRole("link", { name: "Sign in", exact: true }).click();
+    await expect(page.getByRole("status")).toHaveText("Opening…");
+    assert.deepEqual(await waitingAt(page), before, "and so does a click on Sign in");
+    await page.screenshot({ path: path.join(output, `signing-in-${name}.png`) });
     await page.context().close();
   }
   for (const [name, viewport] of [

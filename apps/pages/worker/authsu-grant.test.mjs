@@ -737,3 +737,71 @@ test("adopting a legacy token never replaces a usable grant, and replaces one fo
   await adoptGrant(w.env, w.config, w.principal, person.id, "legacy-3");
   assert.equal(w.rows()[0].generation, 2);
 });
+
+test("grant preserves pages_page_limit across refreshes and updates it when refresh returns an ID token", async (t) => {
+  const w = await world(t);
+  const tokens = await w.signIn();
+  await storeGrant(
+    w.env,
+    w.config,
+    w.principal,
+    person.id,
+    { ...tokens, pageLimit: 25 },
+    w.clock.ms,
+  );
+  assert.equal((await w.access()).pageLimit, 25);
+
+  // Refresh without an ID token preserves the stored limit.
+  w.clock.ms += minutes(20);
+  const renewed = await w.access();
+  assert.equal(renewed.pageLimit, 25);
+
+  // Refresh with an ID token carrying a new pages_page_limit updates the grant.
+  w.clock.ms += minutes(20);
+  const at = Math.floor(Date.now() / 1000);
+  w.authsu.respond((_req, res) =>
+    res.writeHead(200, { "content-type": "application/json" }).end(
+      JSON.stringify({
+        access_token: "susu_at_updated",
+        token_type: "Bearer",
+        expires_in: 900,
+        refresh_token: "susu_rt_updated",
+        id_token: w.authsu.sign({
+          iss: w.authsu.origin,
+          aud: w.config.clientId,
+          sub: person.id,
+          pages_page_limit: 500,
+          iat: at,
+          exp: at + 300,
+        }),
+      }),
+    ),
+  );
+  const raised = await w.access();
+  assert.equal(raised.pageLimit, 500);
+  assert.equal((await w.stored()).pageLimit, 500);
+
+  // Refresh with an ID token omitting pages_page_limit clears it to null.
+  w.clock.ms += minutes(20);
+  const later = Math.floor(Date.now() / 1000);
+  w.authsu.respond((_req, res) =>
+    res.writeHead(200, { "content-type": "application/json" }).end(
+      JSON.stringify({
+        access_token: "susu_at_cleared",
+        token_type: "Bearer",
+        expires_in: 900,
+        refresh_token: "susu_rt_cleared",
+        id_token: w.authsu.sign({
+          iss: w.authsu.origin,
+          aud: w.config.clientId,
+          sub: person.id,
+          iat: later,
+          exp: later + 300,
+        }),
+      }),
+    ),
+  );
+  const cleared = await w.access();
+  assert.equal(cleared.pageLimit, null);
+  assert.equal((await w.stored()).pageLimit, null);
+});

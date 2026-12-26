@@ -1,13 +1,14 @@
 /**
  * Spaces: containers for Pages.
  *
- * A Space has its own prefixed ID (`sp_<uuid>`), title, description, owner,
+ * A Project has its own prefixed ID (`prj_<uuid>`), title, description, owner,
  * a members ACL with a revision, and one content document created with it
  * (`document_id`, an ordinary Page document outside the Page tree). The Space
  * Durable Object is the authority for that record. Members inherit content
  * access to every Page; editors and the owner add Pages, and only the owner
- * manages sharing and moves or trashes Pages. Direct
- * Page grants remain independent and never propagate to descendants.
+ * manages sharing and moves or trashes Pages. Direct Page grants inherit
+ * downward to active descendants (additively with Project grants) and never
+ * reach a Page's Project or siblings.
  *
  * The owner's Catalog records where each Page is (catalog-location.ts), with
  * the nesting limit from model/location.ts. Page records carry no location.
@@ -18,7 +19,16 @@
  * the `Space` class behind the `PROJECTS` binding. Messages and error codes
  * are not stored, so they use the Project name.
  */
-import { HttpError, authenticate, json, readJson, requireWrite, errorResponse } from "./auth.ts";
+import { titleLengthWarning } from "../model/title-length-warning.ts";
+import {
+  HttpError,
+  authenticate,
+  json,
+  readJson,
+  requireSharing,
+  requireWrite,
+  errorResponse,
+} from "./auth.ts";
 import { catalogTitle } from "./catalog.ts";
 import { fingerprint, operationKey } from "./mutations.ts";
 import { projectIdPattern } from "../shared/routes.ts";
@@ -36,6 +46,7 @@ import {
   proposeSharingMutation,
 } from "./sharing.ts";
 import { resolveOrganizationMember } from "./organization-members.ts";
+import { deliverProjectHint, type RecipientEnv } from "./catalog-recipients.ts";
 import { indexProjectInvitations, pruneProjectInvitations } from "./project-invitations.ts";
 import { logAuthEvent } from "./auth-events.ts";
 import {
@@ -146,9 +157,8 @@ const indexedAction = (action: unknown): boolean =>
   action === "invite" || action === "revoke_invite";
 
 /**
- * New Projects get `prj_` IDs. `sp_` IDs were minted before Projects had
- * their name and stay valid. IDs are not storage keys' names, so either shape
- * is stored under `space/<id>`.
+ * Projects use `prj_<uuid>` IDs. IDs are not storage keys' names, so each
+ * Project is stored under `space/<id>`.
  */
 export const validSpaceId = (id: unknown): id is string =>
   typeof id === "string" && projectIdPattern.test(id);
@@ -487,7 +497,6 @@ export class Space {
       // A Project whose deletion has started answers like a missing one on
       // every other route, and its invitations can no longer be claimed.
       if (record?.deletion) record = undefined;
-      const catalogs = this.env.CATALOGS as NamedNamespace;
       const sharingIdentity = identity as unknown as SharingIdentity;
       const inviteEnv = this.env as ProjectInvitationsEnv;
       // A content-selector check (`claim: false`) only asks whether the
@@ -499,13 +508,15 @@ export class Space {
           this.env,
         );
         if (claimed) {
-          const discovered = await catalogs.getByName(identity.principal).fetch(
-            new Request("https://pages.internal/internal/project-discovery", {
-              method: "POST",
-              body: JSON.stringify({ space_id: record.space_id, owner: record.owner }),
-            }),
+          const discovered = await deliverProjectHint(
+            this.env as RecipientEnv,
+            identity.principal,
+            {
+              space_id: record.space_id,
+              owner: record.owner,
+            },
           );
-          if (!discovered.ok) throw new HttpError(503, "Project discovery unavailable; retry");
+          if (!discovered) throw new HttpError(503, "Project discovery unavailable; retry");
           const accepted = addedInvites(claimed, record);
           const updated = { ...record, acl: claimed.acl };
           record = updated;
@@ -547,30 +558,19 @@ export class Space {
           projectDecision(record, identity).basis.via === "organization"
         ) {
           try {
-            const discovered = await catalogs.getByName(identity.principal).fetch(
-              new Request("https://pages.internal/internal/project-discovery", {
-                method: "POST",
-                body: JSON.stringify({
-                  space_id: record.space_id,
-                  owner: record.owner,
-                  opened: true,
-                }),
-              }),
-            );
-            await discovered.body?.cancel();
+            await deliverProjectHint(this.env as RecipientEnv, identity.principal, {
+              space_id: record.space_id,
+              owner: record.owner,
+              opened: true,
+            });
           } catch {}
         }
         return json(publicSpace(record, identity));
       }
       if (path === "/internal/space/access") {
+        requireSharing(identity);
         if (identity.principal !== record.owner)
           throw new HttpError(403, "Only the Project owner can manage access");
-        if (identity.credentialKind === "oauth" && !identity.canShare)
-          throw new HttpError(
-            403,
-            "Pages sharing permission is required",
-            "oauth_insufficient_scope",
-          );
         if (!args.read) {
           requireWrite(identity);
           if (
@@ -689,13 +689,11 @@ export class Space {
                 ? args.principal
                 : null;
           if (granted) {
-            const discovered = await catalogs.getByName(granted).fetch(
-              new Request("https://pages.internal/internal/project-discovery", {
-                method: "POST",
-                body: JSON.stringify({ space_id: record.space_id, owner: record.owner }),
-              }),
-            );
-            if (!discovered.ok) throw new HttpError(503, "Project discovery unavailable; retry");
+            const discovered = await deliverProjectHint(this.env as RecipientEnv, granted, {
+              space_id: record.space_id,
+              owner: record.owner,
+            });
+            if (!discovered) throw new HttpError(503, "Project discovery unavailable; retry");
           }
           await this.ctx.storage.put({
             [RECORD]: next,
@@ -747,22 +745,18 @@ export class Space {
             typeof args.principal === "string"
           ) {
             try {
-              const removed = await catalogs.getByName(args.principal).fetch(
-                new Request("https://pages.internal/internal/project-discovery", {
-                  method: "POST",
-                  body: JSON.stringify(
-                    next.acl?.organizationAccess
-                      ? {
-                          space_id: record.space_id,
-                          owner: record.owner,
-                          remove: true,
-                          opened: true,
-                        }
-                      : { space_id: record.space_id, remove: true },
-                  ),
-                }),
+              await deliverProjectHint(
+                this.env as RecipientEnv,
+                args.principal,
+                next.acl?.organizationAccess
+                  ? {
+                      space_id: record.space_id,
+                      owner: record.owner,
+                      remove: true,
+                      opened: true,
+                    }
+                  : { space_id: record.space_id, remove: true },
               );
-              await removed.body?.cancel?.();
             } catch {}
           }
           try {
@@ -971,15 +965,12 @@ export class Space {
     }
     // Hints and invitation rows go first: once the record is gone, nothing
     // names the members whose hints a retry would still have to remove.
-    const catalogs = this.env.CATALOGS as NamedNamespace;
     for (const principal of Object.keys(record.acl?.members ?? {})) {
-      const removed = await catalogs.getByName(principal).fetch(
-        new Request("https://pages.internal/internal/project-discovery", {
-          method: "POST",
-          body: JSON.stringify({ space_id: record.space_id, remove: true }),
-        }),
-      );
-      if (!removed.ok) throw new HttpError(503, "Project discovery unavailable; retry");
+      const removed = await deliverProjectHint(this.env as RecipientEnv, principal, {
+        space_id: record.space_id,
+        remove: true,
+      });
+      if (!removed) throw new HttpError(503, "Project discovery unavailable; retry");
     }
     if (this.env.DB)
       await pruneProjectInvitations(this.env as ProjectInvitationsEnv, {
@@ -1027,7 +1018,9 @@ export class Space {
       revision: record.revision + 1,
       updated_at: new Date().toISOString(),
     };
-    const receipt = publicSpace(next);
+    const tooLong =
+      next.title !== record.title ? titleLengthWarning(next.title, "project_update") : null;
+    const receipt = { ...publicSpace(next), ...(tooLong && { warnings: [tooLong] }) };
     await this.ctx.storage.put({
       [RECORD]: next,
       [receiptKey(key)]: { fingerprint: digest, receipt, at: Date.now() },

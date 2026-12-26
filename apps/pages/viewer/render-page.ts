@@ -17,9 +17,9 @@
 // - connect: `GET /render/<page_id>/connect`, checked here: it names this
 //   Page, a document and the host, and grants no write.
 // - read: the Page reader's socket half (page-reader.ts `connectPageReader`)
-//   over `/render/<page_id>/sync`, until the Page and its sources
-//   document's answer are read. No Page session, nothing in browser
-//   storage.
+//   over `/render/<page_id>/sync`, until the Page, its sources document, and
+//   any `pages.state` document have answered. No Page session, nothing in
+//   browser storage.
 // - draw: every block, read-only (wordgard-page-config.ts with `card:
 //   false`), views live in their frames, views, dataframes and images at
 //   once, every asset through render-assets.ts. `?view=<view_id>` draws that
@@ -47,6 +47,7 @@ import type { Subscription } from "rxjs";
 import { orderedBlockIds } from "../model/order.ts";
 import { textPath } from "../model/richtext-format.ts";
 import { noteBody, referencedFootnotes } from "../model/footnotes.ts";
+import { isTextColor, textColorAttributes } from "../model/marks.ts";
 import { BUILD_FEATURES } from "../model/schema-features.ts";
 import { VIEW_BLOCK, validViewId } from "../shared/views.ts";
 import {
@@ -233,6 +234,13 @@ function footnoteBody(document: Document, doc: A.Doc<PageDoc>, id: string): Node
     if (span.type !== "text") continue;
     const marks = span.marks ?? {};
     let node: Node = document.createTextNode(String(span.value));
+    if (isTextColor(marks.color)) {
+      const span = document.createElement("span");
+      for (const [key, value] of Object.entries(textColorAttributes(marks.color)))
+        span.setAttribute(key, value);
+      span.append(node);
+      node = span;
+    }
     for (const [mark, tag] of [
       ["code", "code"],
       ["strong", "strong"],
@@ -442,7 +450,7 @@ export function renderPage({
     const draw = () => {
       if (!reader) throw Error("The reader isn't open");
       const doc = reader.doc;
-      const { views, sources, sourcesAnswer$ } = reader;
+      const { views, sources, sourcesAnswer$, stateDoc$ } = reader;
       document.title = doc.title || "Untitled";
       drawn = drawPage(document, mount, doc, {
         viewId,
@@ -457,6 +465,7 @@ export function renderPage({
             assets,
             theme: fixedTheme,
             sourcesAnswer$,
+            stateDoc$,
           }),
       });
       if (drawn?.querySelector(".pages-equation-rendered")) {
@@ -575,6 +584,7 @@ export function renderPage({
               ),
             request: assets.request,
             awaitSources: true,
+            awaitState: true,
             signal: controller.signal,
           }).then(
             (opened) => {

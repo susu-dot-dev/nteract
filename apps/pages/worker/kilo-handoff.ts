@@ -49,6 +49,7 @@ import { isolateSetup } from "./isolate-setup.ts";
 import { kiloExchangeSecret, kiloIdentity, kiloSignIn } from "./kilo-config.ts";
 import {
   organizationDirectory,
+  membershipsReady,
   recordOrganizationMemberships,
 } from "./organization-memberships.ts";
 import {
@@ -60,7 +61,9 @@ import {
   KiloUnavailable,
 } from "./kilo-exchange.ts";
 import { html } from "./oauth.ts";
-import { safeReturnTo } from "./http-safety.ts";
+import { BodyTooLargeError, readBoundedText, safeReturnTo } from "./http-safety.ts";
+import { createTiming, NO_TIMING, serverTimingEnabled, withServerTiming } from "./server-timing.ts";
+import { brokerMintBinding } from "./sts-broker-auth.ts";
 import { canMintServiceTokens } from "./sts-tokens.ts";
 
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
@@ -80,6 +83,7 @@ const INLINE_CLEANUP_LIMIT = 100;
 // How long a session lasts before the browser signs in again.
 const SESSION_SECONDS = 8 * 60 * 60;
 const MAX_CODE_LENGTH = 2048;
+const MAX_CALLBACK_BODY_BYTES = 16 * 1024;
 // The shape `randomSecret` gives a state and a binding.
 const SECRET = /^[A-Za-z0-9_-]{43}$/;
 const SCOPED_STATE_PREFIX = "s1_";
@@ -208,7 +212,7 @@ async function beginHandoff(
       status: 302,
       headers: {
         Location: kiloEnterUrl(config.appUrl, { audience: config.audience, state, challenge }),
-        "Set-Cookie": `${BINDING_COOKIE}=${binding}; Path=/; Max-Age=${HANDOFF_SECONDS}; HttpOnly; Secure; SameSite=Lax`,
+        "Set-Cookie": `${BINDING_COOKIE}=${binding}; Path=/; Max-Age=${HANDOFF_SECONDS}; HttpOnly; Secure; SameSite=None`,
       },
     }),
   );
@@ -263,15 +267,53 @@ function completionFor(
 }
 
 /**
- * `GET` on the callback: finishes the sign-in Kilo sent back.
+ * Reads callback parameters from the query string on `GET`, or from a bounded
+ * `application/x-www-form-urlencoded` body on `POST` after checking `Origin`.
+ */
+async function readCallbackParams(
+  request: Request,
+  config: KiloSignInConfig,
+): Promise<{ ok: true; params: URLSearchParams } | { ok: false; response: Response }> {
+  if (request.method === "GET") {
+    return { ok: true, params: new URL(request.url).searchParams };
+  }
+  const suppliedOrigin = request.headers.get("origin");
+  const appOrigin = new URL(config.appUrl).origin;
+  if (suppliedOrigin !== null && suppliedOrigin !== appOrigin && suppliedOrigin !== config.origin) {
+    return { ok: false, response: signInFailed(403, "callback_origin_mismatch") };
+  }
+  const mediaType = (request.headers.get("content-type") ?? "")
+    .split(";", 1)[0]!
+    .trim()
+    .toLowerCase();
+  if (mediaType !== "application/x-www-form-urlencoded") {
+    return { ok: false, response: signInFailed(400, "callback_malformed") };
+  }
+  let bodyText: string;
+  try {
+    bodyText = await readBoundedText(request.body, MAX_CALLBACK_BODY_BYTES, { fatal: true });
+  } catch (error) {
+    if (error instanceof BodyTooLargeError || error instanceof TypeError) {
+      return { ok: false, response: signInFailed(400, "callback_malformed") };
+    }
+    throw error;
+  }
+  return { ok: true, params: new URLSearchParams(bodyText) };
+}
+
+/**
+ * `GET` or `POST` on the callback: finishes the sign-in Kilo sent back.
  */
 async function completeHandoff(
   request: Request,
   env: PagesEnv,
   config: KiloSignInConfig,
   ctx?: WaitUntilContext | null,
+  onIdentified?: (principal: string) => void,
 ): Promise<Response> {
-  const params = new URL(request.url).searchParams;
+  const parsed = await readCallbackParams(request, config);
+  if (!parsed.ok) return parsed.response;
+  const params = parsed.params;
   const state = params.get("state");
   const code = params.get("code");
   const prefixed = state !== null && SCOPED_STATE.test(state);
@@ -288,17 +330,21 @@ async function completeHandoff(
   const completion = completionFor(env, config, request, prefixed);
   if (completion === null) return signInFailed(400, "callback_malformed");
   const scoped = completion.kind === "scoped";
+  const timing = serverTimingEnabled(env) ? createTiming() : NO_TIMING;
+  const total = timing.start("total");
   const now = Math.floor(Date.now() / 1000);
   const db = env.DB as PagesD1Database;
   const stateHash = await secretHash(state);
-  const row = (await db
-    .prepare(
-      scoped
-        ? "SELECT binding_hash, return_to, expires_at FROM kilo_handoffs WHERE state_hash = ?"
-        : "DELETE FROM kilo_handoffs WHERE state_hash = ? RETURNING binding_hash, return_to, expires_at",
-    )
-    .bind(stateHash)
-    .first()) as KiloHandoffRow | null;
+  const row = (await timing.measure("signin_handoff", () =>
+    db
+      .prepare(
+        scoped
+          ? "SELECT binding_hash, return_to, expires_at FROM kilo_handoffs WHERE state_hash = ?"
+          : "DELETE FROM kilo_handoffs WHERE state_hash = ? RETURNING binding_hash, return_to, expires_at",
+      )
+      .bind(stateHash)
+      .first(),
+  )) as KiloHandoffRow | null;
   if (!row) {
     // A repeated redirect or a restored tab delivers a callback whose sign-in
     // already finished. If this browser has a session, that sign-in worked.
@@ -310,7 +356,13 @@ async function completeHandoff(
         now,
       );
     } catch {}
-    if (session) return noStore(new Response(null, { status: 303, headers: { Location: "/" } }));
+    if (session)
+      return noStore(
+        new Response(null, {
+          status: 303,
+          headers: { Location: "/", "Referrer-Policy": "no-referrer" },
+        }),
+      );
     return signInFailed(400, "handoff_missing");
   }
   if (row.expires_at <= now) return signInFailed(400, "handoff_expired");
@@ -318,23 +370,32 @@ async function completeHandoff(
   if (!binding || (await secretHash(binding)) !== row.binding_hash)
     return signInFailed(400, "binding_mismatch");
   const returnTo = safeReturnTo(row.return_to, config.origin);
+  // The stores written below check their schemas on first use. Those checks
+  // don't depend on Kilo's answer, so they run while it is out. A failed one
+  // is left to its store, which checks again and decides what that means.
+  const schemas = timing.measure("signin_schema", () => Promise.allSettled([membershipsReady(db)]));
   let account;
   const sentAt = Date.now();
   try {
     const input = { appUrl: config.appUrl, code, audience: config.audience, state };
-    account =
+    account = await timing.measure("signin_exchange", async () =>
       completion.kind === "scoped"
-        ? await exchangeScopedKiloCode(fetch, env.STS, {
+        ? await exchangeScopedKiloCode(fetch, brokerMintBinding(env), {
             ...input,
             origin: completion.origin,
             verifier: await codeVerifier(binding, state),
           })
-        : await exchangeKiloCode(fetch, { ...input, secret: completion.secret });
+        : await exchangeKiloCode(fetch, { ...input, secret: completion.secret }),
+    );
   } catch (error) {
     if (error instanceof KiloUnavailable) return signInFailed(503, "kilo_unavailable", returnTo);
     if (error instanceof KiloProtocolError)
       return signInFailed(502, "kilo_protocol_error", returnTo);
     throw error;
+  } finally {
+    // An answer sent over a running check could cancel it. The check would
+    // then hold its place in this isolate until its attempt expires.
+    await schemas;
   }
   if (account.refused === "client") return signInFailed(503, "exchange_refused_client", returnTo);
   if (account.refused === "account") return signInFailed(403, "exchange_refused_account", returnTo);
@@ -342,14 +403,19 @@ async function completeHandoff(
   const identity = kiloIdentity(config, account);
   if (
     scoped &&
-    !(await db
-      .prepare(
-        "DELETE FROM kilo_handoffs WHERE state_hash = ? AND expires_at > ? RETURNING state_hash",
-      )
-      .bind(stateHash, Math.floor(Date.now() / 1000))
-      .first())
+    !(await timing.measure("signin_claim", () =>
+      db
+        .prepare(
+          "DELETE FROM kilo_handoffs WHERE state_hash = ? AND expires_at > ? RETURNING state_hash",
+        )
+        .bind(stateHash, Math.floor(Date.now() / 1000))
+        .first(),
+    ))
   )
     return signInFailed(400, "handoff_missing");
+  // Kilo has named the person and this handoff can't be used again. What is
+  // left writes their account and session.
+  onIdentified?.(identity.principal);
   // A session is created only over a stored answer: a session over a failed
   // write would read an older listing, one this answer may have removed
   // organizations from.
@@ -357,13 +423,15 @@ async function completeHandoff(
     const directory = organizationDirectory(env);
     if (!directory) throw new Error("Kilo organization directory unavailable");
     const { organizations, credential, capabilities } = directory.memberships(account);
-    await recordOrganizationMemberships(
-      env,
-      identity.principal,
-      organizations,
-      sentAt,
-      credential,
-      capabilities,
+    await timing.measure("signin_account", () =>
+      recordOrganizationMemberships(
+        env,
+        identity.principal,
+        organizations,
+        sentAt,
+        credential,
+        capabilities,
+      ),
     );
   } catch {
     return signInFailed(503, "membership_unrecorded", returnTo);
@@ -383,40 +451,59 @@ async function completeHandoff(
       })),
     }),
   );
-  const sessionCookie = await createServerSession(
-    request,
-    env as unknown as ProviderSessionEnvironment,
-    {
-      identity,
-      expiresAt: Math.floor(Date.now() / 1000) + SESSION_SECONDS,
-      bundle: { kind: "kilo-handoff", appUrl: config.appUrl, userId: account.id },
-    },
-    browserSessionOptions(env),
+  const sessionCookie = await timing.measure("signin_session", () =>
+    createServerSession(
+      request,
+      env as unknown as ProviderSessionEnvironment,
+      {
+        identity,
+        expiresAt: Math.floor(Date.now() / 1000) + SESSION_SECONDS,
+        bundle: { kind: "kilo-handoff", appUrl: config.appUrl, userId: account.id },
+      },
+      browserSessionOptions(env),
+    ),
   );
-  return noStore(
-    new Response(null, {
-      status: 303,
-      headers: { Location: returnTo, "Set-Cookie": sessionCookie },
-    }),
+  total();
+  // Only a finished sign-in carries its timings: a refusal says nothing more
+  // to a caller who hasn't proved who they are.
+  return withServerTiming(
+    noStore(
+      new Response(null, {
+        status: 303,
+        headers: {
+          Location: returnTo,
+          "Set-Cookie": sessionCookie,
+          "Referrer-Policy": "no-referrer",
+        },
+      }),
+    ),
+    timing,
   );
 }
 
 /**
  * Kilo sign-in's routes. Returns null for any other path, and for every path
  * when this deployment doesn't use Kilo, so the caller's own routes answer.
+ * `onIdentified` hears who is signing in once Kilo has vouched for them, while
+ * their account and session are still being written.
  */
 export async function handleKiloSignIn(
   request: Request,
   env: PagesEnv,
   ctx?: WaitUntilContext | null,
+  onIdentified?: (principal: string) => void,
 ): Promise<Response | null> {
   const { pathname } = new URL(request.url);
   if (pathname !== LOGIN_PATH && pathname !== KILO_CALLBACK_PATH) return null;
   const config = kiloSignIn(env, request);
   if (!config) return null;
-  if (request.method !== "GET") return noStore(new Response(null, { status: 405 }));
-  await ready(env.DB as PagesD1Database, ctx ?? undefined);
-  return pathname === LOGIN_PATH
-    ? beginHandoff(request, env, config)
-    : completeHandoff(request, env, config, ctx);
+  if (pathname === LOGIN_PATH) {
+    if (request.method !== "GET") return noStore(new Response(null, { status: 405 }));
+    await ready(env.DB as PagesD1Database);
+    return beginHandoff(request, env, config);
+  }
+  if (request.method !== "GET" && request.method !== "POST")
+    return noStore(new Response(null, { status: 405 }));
+  await ready(env.DB as PagesD1Database);
+  return completeHandoff(request, env, config, ctx, onIdentified);
 }

@@ -15,7 +15,7 @@
 // applies it and releases it once the embed shows a chart or a sentence that
 // stays.
 import { watchFigure } from "./capture-figure.ts";
-import { figurePreview } from "./figure-preview.ts";
+import { clearSavedFigure, figureBlocked, showSavedFigure } from "./saved-figure.ts";
 import type { WordgardReplica } from "./WordgardEditor.tsx";
 import { Decoration, Widget } from "wordgard/editor";
 import { Elt } from "wordgard/doc";
@@ -34,6 +34,9 @@ export type ViewProjectionStream = import("rxjs").Observable<
 export type SourcesAnswerStream = import("rxjs").Observable<
   import("./page-source-store.ts").SourcesAnswerState
 >;
+export type StateDocStream = import("rxjs").Observable<
+  import("../shared/view-state.ts").ViewStateDocShape | undefined
+>;
 export type SchedulerLike = import("rxjs").SchedulerLike;
 export type EmbedComments = import("./embed-discussion.ts").EmbedComments;
 export type PageSourceStore = import("./page-source-store.ts").PageSourceStore;
@@ -42,7 +45,7 @@ export type ViewportObserve = import("./wordgard-dataframes.ts").ViewportObserve
 export type DataframeLifecycleHandle = import("./wordgard-dataframes.ts").DataframeLifecycleHandle;
 export type ViewOutputOptions = import("./view-output.ts").ViewOutputOptions;
 export type SnapshotRasterizer = import("./view-output.ts").SnapshotRasterizer;
-/** The theme an executable view's frame follows (anywidget-view.ts `theme`). */
+/** The theme an executable view's frame follows (module-view.ts `theme`). */
 export type ViewTheme = Pick<import("./theme.ts").ThemeStore, "getSnapshot" | "subscribe">;
 export type ViewReplicasLike = {
   hold(viewId: string): { view$: ViewProjectionStream; release(): void };
@@ -61,6 +64,7 @@ export type ViewEmbedValue = {
   views: ViewReplicasLike | null;
   sources: PageSourceStore | null;
   sourcesAnswer$: SourcesAnswerStream | null;
+  stateDoc$: StateDocStream | null;
   eager: boolean;
   card: boolean;
   snapshotRasterizer: SnapshotRasterizer | null;
@@ -102,7 +106,7 @@ export const VIEW_RESERVE_PROPERTY = "--pages-view-reserve";
 export const viewEventReachesEditor = (event: Event): boolean =>
   !closestElement(
     event.target,
-    ".wordgard-diagram-actions, .pages-anywidget-view > p, .pages-anywidget-view > button",
+    ".wordgard-diagram-actions, .pages-view-reset, .pages-anywidget-view > p, .pages-anywidget-view > button",
   );
 
 /**
@@ -157,6 +161,7 @@ export function viewLifecycle({
   views,
   sources,
   sourcesAnswer$ = null,
+  stateDoc$ = null,
   frame,
   load = VIEW_RENDERER,
   onUnavailable = reportRendererUnavailable,
@@ -171,6 +176,7 @@ export function viewLifecycle({
   views: ViewReplicasLike | null | undefined;
   sources: PageSourceStore | null | undefined;
   sourcesAnswer$?: SourcesAnswerStream | null;
+  stateDoc$?: StateDocStream | null;
   frame: ViewFrame;
   load?: () => Promise<ViewRendererModule>;
   onUnavailable?: (() => void) | null;
@@ -189,6 +195,9 @@ export function viewLifecycle({
     if (lifecycle.state === "failed") frame.dom.dataset.embedState = "failed";
     else delete frame.dom.dataset.embedState;
   };
+  // Lazy embeds can display an image before they hold a view. Once
+  // mounted, watchFigure takes over admission and capture together.
+  let openingAccess: import("rxjs").Subscription | undefined;
   const lifecycle = dataframeLifecycle({
     ...frame,
     load: () =>
@@ -214,11 +223,30 @@ export function viewLifecycle({
           try {
             chart = chunk.mount(canvas, {
               view$: held.view$,
+              syncState$: session?.sync$?.state$,
               card,
               ...(snapshotRasterizer && { snapshotRasterizer }),
               ...(theme && { theme }),
               sources,
               ...(sourcesAnswer$ && { sourcesAnswer$ }),
+              // An explicit `stateDoc$` (used on read-only render pages) stays
+              // strictly read-only and never pairs with a session's demand/save.
+              ...(stateDoc$
+                ? { stateDoc$ }
+                : session?.viewState
+                  ? {
+                      stateDoc$: session.viewState.doc$,
+                      demandState: () => session.viewState!.demand(),
+                    }
+                  : {}),
+              ...(!stateDoc$ &&
+                session?.saveViewState &&
+                session.canWrite && {
+                  saveViewState: (
+                    req: import("../shared/view-state.ts").StatePatchRequest,
+                    opts?: { keepalive?: boolean },
+                  ) => session.saveViewState!(req, opts),
+                }),
               ...(comments && {
                 comments: {
                   allowed: comments.allowed,
@@ -233,7 +261,10 @@ export function viewLifecycle({
             throw error;
           }
           const controller = new AbortController();
-          if (session) watchFigure(session, frame.dom, held.view$, sources, controller.signal);
+          if (session) {
+            openingAccess?.unsubscribe();
+            watchFigure(session, frame.dom, held.view$, sources, controller.signal);
+          }
           return {
             destroy() {
               controller.abort();
@@ -260,10 +291,16 @@ export function viewLifecycle({
   });
   return {
     connect() {
+      openingAccess?.unsubscribe();
+      if (session)
+        openingAccess = session.phase$?.state$.subscribe(() => {
+          if (figureBlocked(session)) clearSavedFigure(frame.dom);
+        });
       lifecycle.connect();
       mirror();
     },
     disconnect() {
+      openingAccess?.unsubscribe();
       lifecycle.disconnect();
       mirror();
     },
@@ -355,6 +392,7 @@ const viewEmbed: Widget.Type<ViewEmbedValue> = Widget.define({
     a.views === b.views &&
     a.sources === b.sources &&
     a.sourcesAnswer$ === b.sourcesAnswer$ &&
+    a.stateDoc$ === b.stateDoc$ &&
     a.eager === b.eager &&
     a.heights === b.heights &&
     a.comments === b.comments &&
@@ -367,20 +405,7 @@ const viewEmbed: Widget.Type<ViewEmbedValue> = Widget.define({
     const session = attrs.session;
     if (session) {
       frame.dom.dataset.opening = "";
-      const picture = figurePreview(
-        session.pageId,
-        session.connection?.view_snapshots,
-        attrs.viewId,
-      );
-      if (picture) {
-        const preview = frame.dom.appendChild(document.createElement("div"));
-        preview.className = "preview-view";
-        const img = preview.appendChild(document.createElement("img"));
-        img.onerror = () => preview.remove();
-        const { style, ...attrs } = picture;
-        Object.assign(img, { loading: "lazy", ...attrs });
-        Object.assign(img.style, style);
-      }
+      showSavedFigure(session, frame.dom, attrs.viewId);
     }
     mounted.set(frame.dom, {
       lifecycle: viewLifecycle({
@@ -388,6 +413,7 @@ const viewEmbed: Widget.Type<ViewEmbedValue> = Widget.define({
         views: attrs.views,
         sources: attrs.sources,
         sourcesAnswer$: attrs.sourcesAnswer$,
+        stateDoc$: attrs.stateDoc$,
         comments: attrs.comments,
         card: attrs.card,
         snapshotRasterizer: attrs.snapshotRasterizer,
@@ -430,7 +456,9 @@ const viewEmbed: Widget.Type<ViewEmbedValue> = Widget.define({
  * `sources` its source store; without them every embed says its chart isn't
  * on this Page. `sourcesAnswer$` says what the Page knows about its sources
  * document (page-source-store.ts `sourcesAnswer$`), so a chart waits for a
- * source the store hasn't read yet rather than drawing without it. `eager` draws each chart at once rather than near the
+ * source the store hasn't read yet rather than drawing without it. `stateDoc$`
+ * supplies a read-only `pages.state` stream when no `session` is present,
+ * hydrating persisted view state without enabling writes. `eager` draws each chart at once rather than near the
  * viewport. `card` draws each view for a card picture, where an executable
  * view draws its title, unless `snapshotRasterizer` supplies the frame
  * rasterizer's text for a snapshot of its frame (view-output.ts). `heights`
@@ -444,6 +472,7 @@ export function wordgardViews({
   views = null,
   sources = null,
   sourcesAnswer$ = null,
+  stateDoc$ = null,
   eager = false,
   card = false,
   snapshotRasterizer = null,
@@ -455,6 +484,7 @@ export function wordgardViews({
   views?: ViewReplicasLike | null;
   sources?: PageSourceStore | null;
   sourcesAnswer$?: SourcesAnswerStream | null;
+  stateDoc$?: StateDocStream | null;
   eager?: boolean;
   card?: boolean;
   snapshotRasterizer?: SnapshotRasterizer | null;
@@ -476,6 +506,7 @@ export function wordgardViews({
             views,
             sources,
             sourcesAnswer$,
+            stateDoc$,
             eager,
             card,
             snapshotRasterizer,

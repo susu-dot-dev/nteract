@@ -9,13 +9,13 @@
     }
   },
   "scripts": {
-    "setup": "node setup.mjs",
     "build": "node scripts/build.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "dev": "node scripts/dev.mjs",
     "e2e": "node scripts/e2e.mjs",
     "test": "node scripts/build-output.mjs && tsx --tsconfig tsconfig.runtime.json --test worker/*.test.mjs model/*.test.mjs shared/*.test.mjs viewer/*.test.mjs sync/*.test.mjs test/*.test.mjs scripts/*.test.mjs",
     "test:properties": "tsx --tsconfig tsconfig.runtime.json --test model/structural-roundtrip.test.mjs model/concurrent-edits.test.mjs viewer/wordgard-binding-parity.test.mjs worker/active-nodes.property.test.mjs",
+    "seed": "tsx --tsconfig tsconfig.runtime.json scripts/seed-demo.ts",
     "smoke": "node scripts/smoke.mjs",
     "smoke:editor": "node scripts/wordgard-smoke.mjs",
     "smoke:tables": "node scripts/editable-table-smoke.mjs",
@@ -60,7 +60,7 @@
     "vega-lite": "6.5.0",
     "vega-tooltip": "1.1.0",
     "wavesurfer.js": "8.1.1",
-    "wordgard": "0.7.0"
+    "wordgard": "0.8.0"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "5.20261115.1",
@@ -74,6 +74,7 @@
     "jsdom": "26.1.0",
     "tsx": "4.21.0",
     "typescript": "6.0.3",
+    "workerd": "1.20261217.1",
     "wrangler": "4.151.1"
   }
 }

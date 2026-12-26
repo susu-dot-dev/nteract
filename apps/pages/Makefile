@@ -2,9 +2,9 @@
 #
 # Pages is a package in the root pnpm workspace (`@nteract/pages`): install from
 # the repository root with `pnpm install --filter @nteract/pages...`. It builds
-# with esbuild and runs under `celld`. See README.md ("Run locally") and
-# AGENTS.md. This Makefile is a thin front for the pnpm scripts, plus the
-# sign-in loop against a local authsu and the susu_landing frontend.
+# with esbuild and runs under the pinned `workerd`. See README.md ("Run
+# locally") and AGENTS.md. This Makefile is a thin front for the pnpm scripts,
+# plus the sign-in loop against a local authsu and the susu_landing frontend.
 
 SHELL := /bin/bash
 .DEFAULT_GOAL := help
@@ -54,9 +54,9 @@ check-authsu-secret:
 	  exit 1; \
 	fi
 
-# Local state. celld keeps documents under dist/.celld, and dist/.dev.vars is
-# rewritten by `pnpm run dev` on every start.
-PAGES_STATE := dist/.celld
+# Local state. workerd keeps documents under dist/.cloudflare/state, and
+# dist/.dev.vars is rewritten by `pnpm run dev` on every start.
+PAGES_STATE := dist/.cloudflare/state
 
 .PHONY: help
 help: ## Show this help
@@ -64,24 +64,19 @@ help: ## Show this help
 
 # ---- setup ------------------------------------------------------------------
 
-# The celld release is pinned once, in scripts/celld-release.mjs; read it from
-# there rather than repeating the version here. Node 22.18+ matches the README.
+# Node 22.18+ matches the README. workerd is pinned in package.json.
 .PHONY: check-tools
-check-tools: ## Verify node, pnpm and the pinned celld are installed
+check-tools: ## Verify node and pnpm are installed
 	@fail=0; \
-	for t in node pnpm celld; do \
+	for t in node pnpm; do \
 	  command -v $$t >/dev/null || { echo "missing required tool: $$t"; fail=1; }; done; \
 	[ $$fail -eq 0 ] || exit 1; \
 	node -e 'const [a,b]=process.versions.node.split(".").map(Number); process.exit(a>22||(a===22&&b>=18)?0:1)' \
-	  || { echo "node $$(node -v) is older than 22.18"; exit 1; }; \
-	want="$$(node -e 'import("./scripts/celld-release.mjs").then(m=>console.log(m.CELLD_RELEASE.version))')" \
-	  && have="$$(celld --version 2>/dev/null | grep '^celld ')" \
-	  && [ -n "$$want" ] && [ "$$have" = "$$want" ] \
-	  || { echo "need $$want (scripts/celld-release.mjs); found '$$have'"; exit 1; }
+	  || { echo "node $$(node -v) is older than 22.18"; exit 1; }
 
 .PHONY: setup
-setup: check-tools ## Patch the installed Wordgard (run `pnpm install` from the repository root first)
-	pnpm run setup
+setup: check-tools ## Check local tools (Wordgard patch was removed in #5840 / Wordgard 0.8.0)
+	@echo "No setup script needed; run 'pnpm install' from the repository root and 'make build'."
 
 # ---- build / local dev ------------------------------------------------------
 
@@ -118,7 +113,7 @@ setup-local: setup-authsu-local ## Prepare the full local stack: authsu secrets 
 	@echo "Pages writes dist/.dev.vars itself on 'make dev' (scripts/dev.mjs)."
 
 .PHONY: db-reset
-db-reset: ## Delete local Pages state (documents and sessions under dist/.celld). Local only.
+db-reset: ## Delete local Pages state (documents and sessions under dist/.cloudflare/state). Local only.
 	rm -rf $(PAGES_STATE)
 
 # ---- the other two halves ---------------------------------------------------

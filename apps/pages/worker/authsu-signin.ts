@@ -56,9 +56,11 @@ import { migrateSchema } from "./catalog-index.ts";
 import { isolateSetup } from "./isolate-setup.ts";
 import {
   AUTHSU_CLIENT_PATH,
+  AUTHSU_PAGE_LIMIT_CLAIM,
   AUTHSU_SCOPE,
   authsuClientDocument,
   authsuIdentity,
+  authsuPageLimit,
   authsuPrincipal,
   authsuSignIn,
 } from "./authsu-config.ts";
@@ -109,7 +111,7 @@ export type LoginTransactionRow = {
   expires_at: number;
 };
 
-const LEGACY_BINDING_COOKIE = "__Host-pages_authsu_login";
+const BINDING_COOKIE_PREFIX = "__Host-pages_authsu_login";
 const STATE_BINDING_PREFIX = "state:";
 const LOGIN_PATH = "/api/auth/login";
 const CALLBACK_PATH = "/oidc";
@@ -207,7 +209,7 @@ const hasCookie = (request: Request, name: string): boolean =>
 const bindingCookie = (name: string, value: string, maxAge: number): string =>
   `${name}=${value}; Path=/; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Lax`;
 
-const transactionCookie = (stateHash: string): string => `${LEGACY_BINDING_COOKIE}_${stateHash}`;
+const transactionCookie = (stateHash: string): string => `${BINDING_COOKIE_PREFIX}_${stateHash}`;
 
 /**
  * `GET /api/auth/login`: stores the transaction under a new `state` and sends
@@ -320,7 +322,7 @@ const MAX_PROFILE_LENGTH = 512;
 function profileOf(
   config: Pick<AuthsuSignInConfig, "issuer">,
   claims: Record<string, unknown>,
-): Record<string, string> {
+): Record<string, string | number> {
   const picture = issuerProfilePicture(config.issuer, claims.picture);
 
   const keep = (value: unknown) =>
@@ -328,12 +330,14 @@ function profileOf(
       ? value.trim().slice(0, MAX_PROFILE_LENGTH)
       : undefined;
   const organizationId = authsuOrganizationId(claims);
+  const pageLimit = authsuPageLimit(claims);
   const keptName = keep(claims.name);
   const keptEmail = keep(claims.email);
   return {
     // authsu's organization id for the account. It is fixed for the account's
     // life, so the copy kept at sign-in stays right across renewals.
     ...(organizationId && { [AUTHSU_ORGANIZATION_CLAIM]: organizationId }),
+    ...(pageLimit !== undefined && { [AUTHSU_PAGE_LIMIT_CLAIM]: pageLimit }),
     ...(picture && { picture }),
     ...(keptName && { name: keptName }),
     ...(keptEmail && { email: keptEmail }),
@@ -352,6 +356,7 @@ async function grantFrom(
   if (!tokens.id_token) throw new AuthsuProtocolError("missing ID token");
   const claims = await verifyOidcIdTokenClaims(config, tokens.id_token, {
     extensionClaims: [AUTHSU_ORGANIZATION_CLAIM],
+    numericExtensionClaims: [AUTHSU_PAGE_LIMIT_CLAIM],
     nonce,
   });
   const now = Math.floor(Date.now() / 1000);
@@ -487,20 +492,14 @@ async function completeLogin(
       );
     return clearScoped(signInFailed(400, "transaction_missing"), hadScopedCookie);
   }
-  // Only transactions started by an older Worker have an unprefixed hash.
-  // A new transaction never accepts the shared cookie.
   const scoped = row.binding_hash.startsWith(STATE_BINDING_PREFIX);
-  // Older transactions may still share their binding until its ten-minute expiry.
-
   const finish = (response: Response) => clearScoped(response, scoped || hadScopedCookie);
   let returnTo = "/";
   try {
     if (row.expires_at <= now) return finish(signInFailed(400, "transaction_expired"));
-    const name = scoped && scopedName ? scopedName : LEGACY_BINDING_COOKIE;
-    const expected = scoped
-      ? row.binding_hash.slice(STATE_BINDING_PREFIX.length)
-      : row.binding_hash;
-    const binding = bindingOf(request, name);
+    if (!scoped || !scopedName) return finish(signInFailed(400, "binding_mismatch"));
+    const expected = row.binding_hash.slice(STATE_BINDING_PREFIX.length);
+    const binding = bindingOf(request, scopedName);
     if (!binding || (await secretHash(binding)) !== expected)
       return finish(signInFailed(400, "binding_mismatch"));
 
@@ -592,7 +591,17 @@ async function completeLogin(
     // The person's grant is stored before any session exists for it. If it
     // can't be, the tokens authsu just issued are dropped and nobody signs in.
     try {
-      await storeGrant(env, config, grant.identity.principal, grant.subject, tokens, sentAt);
+      await storeGrant(
+        env,
+        config,
+        grant.identity.principal,
+        grant.subject,
+        {
+          ...tokens,
+          pageLimit: grant.identity.metadata.entitledPageLimit ?? null,
+        },
+        sentAt,
+      );
     } catch {
       return finish(signInFailed(503, "grant_unrecorded", returnTo));
     }
@@ -686,14 +695,20 @@ export function authsuSessionProvider(
           throw new ServerSessionGrantRejected();
         throw error;
       }
-      // authsu issues an ID token only at the code exchange, so a renewal
-      // names the person by the one the session already holds.
+      // authsu issues an ID token only at the code exchange today, so a renewal
+      // reuses the session profile while applying any updated `pages_page_limit`
+      // recorded on the person's grant (from a newer sign-in or refresh ID token).
       const bundleProfile =
         bundle.profile && typeof bundle.profile === "object"
           ? (bundle.profile as Record<string, unknown>)
           : {};
+      const mergedProfile: Record<string, unknown> = { ...profileOf(config, bundleProfile) };
+      if (access.pageLimit !== undefined) {
+        if (access.pageLimit === null) delete mergedProfile[AUTHSU_PAGE_LIMIT_CLAIM];
+        else mergedProfile[AUTHSU_PAGE_LIMIT_CLAIM] = access.pageLimit;
+      }
       const identity = authsuIdentity(config, {
-        ...profileOf(config, bundleProfile),
+        ...mergedProfile,
         sub: bundle.subject,
       });
       // A failed evidence write leaves the previous lease and its expiry in
@@ -709,7 +724,7 @@ export function authsuSessionProvider(
       return {
         identity,
         expiresAt: Math.floor(Date.now() / 1000) + Math.min(secondsLeft, PROOF_CAP_SECONDS),
-        bundle: { ...kept, client: clientBinding(config) },
+        bundle: { ...kept, profile: mergedProfile, client: clientBinding(config) },
       };
     },
   };
