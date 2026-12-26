@@ -250,6 +250,15 @@ test("Page agent profiles require the exact admitted person and canonical actor 
   assert.deepEqual(readerOnly, { users: { alice: user }, agents: {} });
   assert.equal(subjectProfile(readerOnly, "toString"), undefined);
   assert.equal(subjectDisplayName(readerOnly, "toString"), "Collaborator");
+  // A paused Page renders with these: the reader keeps their name, others are neutral.
+  assert.equal(
+    attribution({ principal: "alice", driver: "Browser" }, readerOnly).name,
+    readerOnly.users.alice.displayName,
+  );
+  assert.equal(
+    attribution({ principal: "someone-else", driver: "Browser" }, readerOnly).name,
+    "Collaborator",
+  );
   assert.equal(selfOnlyProfiles(profiles, "unknown"), null);
   assert.equal(selfOnlyProfiles(profiles, "toString"), null);
   assert.equal(selfOnlyProfiles(null, "alice"), null);

@@ -1550,6 +1550,7 @@ function App() {
         ? accountProfiles
         : selfProfiles
       : null;
+  // A Page paused for sign-in has no Page profiles, so only the reader keeps a name.
   const sessionProfiles =
     session &&
     account?.principal &&
@@ -2710,7 +2711,7 @@ function App() {
       <CurrentProject.Provider value={currentProjectId}>
         <ViewerProfile.Provider value={liveMenuAccount}>
           <SubjectProfileScope.Provider value={subjectProfileScope}>
-            <SubjectProfilesContext.Provider value={authorProfiles}>
+            <SubjectProfilesContext.Provider value={sessionProfiles}>
               {body}
             </SubjectProfilesContext.Provider>
           </SubjectProfileScope.Provider>

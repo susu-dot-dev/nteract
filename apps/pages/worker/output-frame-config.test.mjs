@@ -152,8 +152,25 @@ test("a local authsu issuer can serve profile images only under img-src", async 
   const shell = await worker.fetch(new Request(origin + "/pages"), env);
   assert.equal(
     shell.headers.get("content-security-policy"),
-    VIEWER_CSP.replace("https: data:;", `https: data: ${issuer};`),
+    VIEWER_CSP.replace("https: data:;", `https: data: ${issuer} http://localhost:3000;`),
   );
+
+  // Production CSP is unchanged when NOTEBOOK_CLOUD_LOCAL_OIDC is unset.
+  const prod = await worker.fetch(new Request(origin + "/pages"), {
+    NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
+    PAGES_AUTHSU_URL: "https://auth.example.org",
+    ASSETS: { fetch: async () => asset() },
+  });
+  assert.equal(prod.headers.get("content-security-policy"), VIEWER_CSP);
+
+  // Even if NOTEBOOK_CLOUD_LOCAL_OIDC leaks onto a public host, localhost:3000 is not added.
+  const publicHost = await worker.fetch(new Request("https://app.example.org/pages"), {
+    NOTEBOOK_CLOUD_PUBLIC_ORIGIN: "https://app.example.org",
+    NOTEBOOK_CLOUD_LOCAL_OIDC: "true",
+    PAGES_AUTHSU_URL: "https://auth.example.org",
+    ASSETS: { fetch: async () => asset() },
+  });
+  assert.equal(publicHost.headers.get("content-security-policy"), VIEWER_CSP);
 });
 
 test("PAGES_LIBRARY_ORIGIN is a bare HTTPS origin", () => {

@@ -2078,12 +2078,16 @@ const gateway = {
       // (link-previews.ts). Only /p/<id>/{meta,card}.json and
       // /project/<id>/{meta,card}.json; everything else under /p/, /project/
       // and /s/ is the app's.
+      const isLocalDev = env.NOTEBOOK_CLOUD_LOCAL_OIDC === "true" && isLoopbackHost(url.hostname);
       const pictureOrigin = localPictureOrigin(env);
+      const localImgSrc = isLocalDev
+        ? `${pictureOrigin ?? ""} http://localhost:3000`.trim()
+        : pictureOrigin;
       const cloudflareWebAnalytics = env.PAGES_CLOUDFLARE_WEB_ANALYTICS === "1";
       if (
         env.PAGES_OUTPUT_FRAME_URL !== undefined ||
         env.PAGES_LIBRARY_ORIGIN !== undefined ||
-        pictureOrigin ||
+        localImgSrc ||
         cloudflareWebAnalytics
       ) {
         env = Object.create(env, {
@@ -2093,7 +2097,7 @@ const gateway = {
               env.PAGES_OUTPUT_FRAME_URL,
               env.NOTEBOOK_CLOUD_PUBLIC_ORIGIN || url.origin,
               env.PAGES_LIBRARY_ORIGIN,
-              pictureOrigin ?? undefined,
+              localImgSrc ?? undefined,
               cloudflareWebAnalytics,
             ),
           },
