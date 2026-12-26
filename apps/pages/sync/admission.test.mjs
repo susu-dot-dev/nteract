@@ -22,33 +22,27 @@ const changesOf = async (h, id, actor) =>
     .map((c) => A.decodeChange(c))
     .filter((c) => c.actor === actor);
 
-/** A host with the worker's comment wiring: refusals block the principal. */
+/** A host with the worker's comment admission. */
 async function commentsHost(options = {}) {
-  const blocked = new Map();
   const log = [];
-  const admitComments = commentAdmission({
-    isBlocked: (conn) => blocked.has(conn.principal),
-  });
   const h = await host({
     ...options,
     policy: {
       admit: (conn, doc, live, fresh, preview, actorPrincipal) =>
         doc.kind === "comments"
-          ? admitComments(conn, doc, live, fresh, preview, actorPrincipal)
+          ? commentAdmission(conn, doc, live, fresh, preview, actorPrincipal)
           : preview,
       refused(conn, _doc, refusal) {
         log.push({ principal: conn.principal, code: refusal.code });
-        if (refusal.fatal && refusal.code !== "comments_blocked" && refusal.code !== "expired")
-          blocked.set(conn.principal, refusal.code);
       },
       ...options.policy,
     },
   });
-  return { h, blocked, log };
+  return { h, log };
 }
 
-test("a forged edit of another author's message is refused before it's stored, and blocks the forger", async () => {
-  const { h, blocked, log } = await commentsHost();
+test("a forged edit of another author's message is refused before it's stored, and the forger can still comment after reconnecting", async () => {
+  const { h, log } = await commentsHost();
   const id = newId();
   await h.seed(id, "comments", commentsGenesis("0f5db4ee-ab47-48e4-a0e2-facc277a3efe"));
   const alice = await browser(h, { principal: ALICE, role: "editor" });
@@ -103,7 +97,6 @@ test("a forged edit of another author's message is refused before it's stored, a
       code: "not_message_author",
     });
     await until(() => bob.link.client.closed, { label: "Bob disconnected" });
-    assert.equal(blocked.get(BOB), "not_message_author");
     assert.equal(h.store.manifest(id).seq, before, "nothing stored");
     assert.equal((await changesOf(h, id, bobActor)).length, 1, "only Bob's reply is stored");
     await idle();
@@ -112,7 +105,7 @@ test("a forged edit of another author's message is refused before it's stored, a
       "\ufffcAlice opens",
     );
 
-    // A fresh browser (new session, new actor) is still blocked.
+    // A fresh browser (new session, new actor) comments normally.
     bob2 = await browser(h, { principal: BOB, role: "commenter" });
     const hb2 = await bob2.repo.find(urlOf(id));
     hb2.change((d) =>
@@ -121,11 +114,10 @@ test("a forged edit of another author's message is refused before it's stored, a
         role: "commenter",
       }),
     );
-    await until(() => log.filter((e) => e.principal === BOB).length === 2, {
-      label: "second refusal",
+    await until(async () => Object.keys((await h.document(id)).threads).length === 2, {
+      label: "Bob's new thread",
     });
-    assert.equal(log.at(-1).code, "comments_blocked");
-    assert.equal(h.store.manifest(id).seq, before);
+    assert.equal(log.filter((e) => e.principal === BOB).length, 1);
 
     ha.change((d) =>
       A.updateText(
@@ -144,8 +136,8 @@ test("a forged edit of another author's message is refused before it's stored, a
   }
 });
 
-test("a comment out of the editor's form is refused over plain sync without blocking its principal", async () => {
-  const { h, blocked, log } = await commentsHost();
+test("a comment out of the editor's form is refused over plain sync", async () => {
+  const { h, log } = await commentsHost();
   const id = newId();
   await h.seed(id, "comments", commentsGenesis("1a2b3c4d-ab47-48e4-a0e2-facc277a3efe"));
   const alice = await browser(h, { principal: ALICE, role: "editor" });
@@ -180,9 +172,41 @@ test("a comment out of the editor's form is refused over plain sync without bloc
     });
     await until(() => log.some((e) => e.principal === ALICE), { label: "refusal" });
     assert.deepEqual(log.at(-1), { principal: ALICE, code: "outdated_form" });
-    assert.equal(blocked.has(ALICE), false, "the principal isn't blocked");
     assert.equal(h.store.manifest(id).seq, before, "nothing stored");
     assert.equal((await h.document(id)).threads[ids.thread_id].messages.stale, undefined);
+  } finally {
+    await alice.repo.shutdown();
+  }
+});
+
+test("a comment an earlier build wrote with a display name syncs and leaves its author able to comment", async () => {
+  const { h, log } = await commentsHost();
+  const id = newId();
+  await h.seed(id, "comments", commentsGenesis("2b3c4d5e-ab47-48e4-a0e2-facc277a3efe"));
+  const alice = await browser(h, { principal: ALICE, role: "editor" });
+  try {
+    const ha = await alice.repo.find(urlOf(id));
+    const add = (body, displayName) => {
+      let ids;
+      ha.change((d) => {
+        ids = applyComment(d, { block_id: "b1", body }, who(ALICE), null, { page, role: "editor" });
+        // Builds before synced profiles stored the account's name here.
+        if (displayName)
+          d.threads[ids.thread_id].messages[ids.message_id].author.displayName = displayName;
+      });
+      return ids;
+    };
+    const old = add("From an open tab", "Alice Example");
+    await until(async () => (await h.document(id)).threads[old.thread_id], {
+      label: "the earlier build's comment",
+    });
+    const stored = (await h.document(id)).threads[old.thread_id].messages[old.message_id];
+    assert.equal(stored.author.displayName, "Alice Example");
+    const next = add("After reloading");
+    await until(async () => (await h.document(id)).threads[next.thread_id], {
+      label: "the next comment",
+    });
+    assert.deepEqual(log, []);
   } finally {
     await alice.repo.shutdown();
   }

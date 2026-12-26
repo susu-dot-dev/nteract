@@ -1,3 +1,6 @@
+import { ACTOR_ID_LIMIT, normalizeReadAgentId } from "./agent-id.ts";
+
+export { ACTOR_ID_LIMIT };
 export type PagesActor = import("../types/pages.d.ts").PagesActor;
 export type PagesAgentAssertion = import("../types/pages.d.ts").PagesAgentAssertion;
 export type StoredAuthor = {
@@ -16,11 +19,6 @@ export type AuthorIdentity =
     }
   | null
   | undefined;
-
-/** The longest actor id a stored writer keeps, in UTF-16 code units. It is
- * the bound the identity provider's id has where it enters
- * (worker/authsu-resource.ts). */
-export const ACTOR_ID_LIMIT = 256;
 
 /** `{ id }` for a usable actor, or undefined: the shape a stored writer holds.
  * Anything else, including an actor with other members, is not usable. */
@@ -43,12 +41,17 @@ export function actorOf(actor: unknown): PagesActor | undefined {
 export function requireActor(identity: AuthorIdentity): PagesActor | undefined {
   if (!identity || identity.actor === undefined) return undefined;
   const actor = actorOf(identity.actor);
-  if (!actor)
+  if (!actor || (actor.id.includes(":") && !normalizeReadAgentId(actor.id)))
     throw Object.assign(new Error("The credential does not name a usable agent"), {
       status: 401,
       code: "actor_invalid",
     });
   return actor;
+}
+
+/** Normalize a usable actor's id for display/storage while keeping over-limit or unrecognized actors non-empty. */
+export function normalizedActor(actor: PagesActor): PagesActor {
+  return { id: normalizeReadAgentId(actor.id) ?? actor.id };
 }
 
 /**
@@ -66,13 +69,24 @@ export function authorOf(
   identity: AuthorIdentity,
   agent?: PagesAgentAssertion | null | undefined,
 ): StoredAuthor {
-  const actor = requireActor(identity);
+  const raw = requireActor(identity);
+  // Keep an already accepted actor usable when qualification would exceed the
+  // existing wire limit; it remains unresolved rather than becoming a person.
+  const actor = raw && normalizedActor(raw);
   return {
     principal: identity?.principal ?? "",
-    displayName: identity?.displayName ?? "Collaborator",
+    displayName: "",
     driver: identity?.driver ?? "Browser",
     ...(actor ? { actor } : agent && Object.keys(agent).length ? { agent: { ...agent } } : {}),
   };
+}
+
+/** Copy an author for display without changing the stored attribution. */
+export function readAuthor<T extends object>(author: T): T {
+  if (!author || typeof author !== "object" || Array.isArray(author)) return author;
+  const { actor: raw, ...rest } = author as T & { actor?: unknown };
+  const actor = actorOf(raw);
+  return { ...rest, ...(actor && { actor: normalizedActor(actor) }) } as T;
 }
 
 /**

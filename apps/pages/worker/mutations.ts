@@ -288,7 +288,9 @@ const requiredRevision = (args: MutationArgs): unknown => {
  * (plan)` adds fields to a new intent's receipt, computed after the guard
  * and minting through `plan`; they're journaled, so an exact retry returns
  * them unchanged. `onHeads(heads)` receives the document heads the receipt
- * describes. `pageHeads()` returns the live Page heads a revision refusal
+ * describes. `onChangeHashes` receives only this invocation's journaled primary
+ * changes after their persistence and completion barrier, never a replayed
+ * receipt or a no-op. `pageHeads()` returns the live Page heads a revision refusal
  * names; it defaults to `handle`'s heads when `handle` holds the Page.
  *
  * A caller's mutation records its writer (worker/host-writers.ts): the
@@ -321,6 +323,7 @@ export async function documentMutation({
   guard,
   receiptFields,
   onHeads,
+  onChangeHashes,
   pageHeads = () => (doc === PAGE_DOC ? A.getHeads(handle.doc()) : undefined),
   agent,
   writerAgent = agent,
@@ -353,6 +356,7 @@ export async function documentMutation({
     plan: RevisionPlan,
   ) => Promise<Record<string, unknown>> | Record<string, unknown>;
   onHeads?: (heads: string[] | undefined) => void;
+  onChangeHashes?: (hashes: string[]) => void;
   pageHeads?: () => string[] | undefined;
   agent?: PagesAgentAssertion | null;
   writerAgent?: PagesAgentAssertion | null;
@@ -560,6 +564,7 @@ export async function documentMutation({
       A.free(after ?? candidate);
     }
   }
+  let changeHashes: string[] = [];
   if (entry.pending) {
     // The gate would refuse the replay; it stays pending for a build that
     // supports the stamp, and the caller gets the schema refusal.
@@ -578,6 +583,7 @@ export async function documentMutation({
       throw new Error("Companion handle is unavailable for pending mutation");
     if (Array.isArray(entry.changes)) {
       const entryChanges = entry.changes;
+      changeHashes = entryChanges.map((change) => A.decodeChange(change).hash);
       await handle.update((current) => A.applyChanges(current, entryChanges)[0], { internal });
       if (!entry.heads || !A.hasHeads(handle.doc(), entry.heads))
         throw new Error("Recorded edit dependencies are unavailable");
@@ -602,6 +608,7 @@ export async function documentMutation({
     // A prior attempt may have written the receipt before its barrier failed.
     await syncStorage(storage);
   }
+  if (changeHashes.length) onChangeHashes?.(changeHashes);
   onHeads?.(entry.heads);
   if (entry.companion) companion?.onHeads?.(entry.companion.heads);
   return entry.receipt;

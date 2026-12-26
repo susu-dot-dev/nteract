@@ -16,6 +16,7 @@
  * Tailscale's own access rules let the request through: sharing the machine
  * with someone shouldn't also hand them a Pages account. */
 
+import { httpsProfilePicture } from "@nteract/session";
 import { isLoopbackHost } from "./http-safety.ts";
 
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
@@ -26,7 +27,12 @@ export type TailscaleSignInConfig = {
   namespace: string;
 };
 export type TailscaleRefusalReason = "missing" | "malformed" | "not_allowed";
-export type TailscaleAllowedRequester = { login: string; name: string; refused?: undefined };
+export type TailscaleAllowedRequester = {
+  login: string;
+  name: string | null;
+  pictureUrl?: string | null;
+  refused?: undefined;
+};
 export type TailscaleRefusedRequester = { refused: TailscaleRefusalReason };
 export type TailscaleRequester = TailscaleAllowedRequester | TailscaleRefusedRequester;
 
@@ -38,6 +44,7 @@ export const tailscalePrincipalNamespace = (env: PagesEnv | null | undefined): s
 
 export const TAILSCALE_LOGIN_HEADER = "tailscale-user-login";
 export const TAILSCALE_NAME_HEADER = "tailscale-user-name";
+export const TAILSCALE_PICTURE_HEADER = "tailscale-user-profile-pic";
 
 const MAX_LOGINS = 64;
 const MAX_LOGIN_LENGTH = 256;
@@ -169,9 +176,10 @@ export function decodeEncodedWords(value: string): string | null {
 }
 
 /**
- * Who Serve says made `request`: `{ login, name }`, or `{ refused }` with
- * `missing` (no login header: not through Serve, or a tagged device),
+ * Who Serve says made `request`: `{ login, name }`, or `{ refused }`
+ * with `missing` (no login header: not through Serve, or a tagged device),
  * `malformed`, or `not_allowed` (a login this deployment doesn't list).
+ * `name` is null when Serve sends no usable name.
  */
 export function tailscaleRequester(
   config: TailscaleSignInConfig,
@@ -185,7 +193,7 @@ export function tailscaleRequester(
   if (!config.logins.includes(login)) return { refused: "not_allowed" };
   const header = request.headers.get(TAILSCALE_NAME_HEADER);
   const decoded = header ? decodeEncodedWords(header) : null;
-  // A name with control characters falls back to the login. Bidi controls
+  // A name with control characters is unusable. Bidi controls
   // are dropped, so a name can't reorder the text around it; joiners stay,
   // which Persian, Indic and emoji names need. The cut counts code points so
   // it can't split a surrogate pair.
@@ -193,7 +201,8 @@ export function tailscaleRequester(
     decoded && !/\p{Cc}/u.test(decoded)
       ? Array.from(decoded.replace(BIDI_CONTROLS, "").trim()).slice(0, MAX_NAME_LENGTH).join("")
       : "";
-  return { login, name: name || login };
+  const pictureUrl = httpsProfilePicture(request.headers.get(TAILSCALE_PICTURE_HEADER));
+  return { login, name: name || null, ...(pictureUrl && { pictureUrl }) };
 }
 
 /**
@@ -224,7 +233,7 @@ export function tailscaleIdentity(
       provider: "oidc",
       transport: "host-session-cookie",
       principalNamespace: config.namespace,
-      displayName: requester.name,
+      displayName: requester.name ?? requester.login,
       ...(EMAIL.test(requester.login) ? { email: requester.login, emailVerified: true } : {}),
     },
   };

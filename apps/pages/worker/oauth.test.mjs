@@ -20,6 +20,8 @@ import { structuralConfig } from "../scripts/cloudflare-stage.mjs";
 import { metadataFetchTimeouts } from "./oauth-clients.ts";
 import { FAVICON_LINK } from "../shared/brand-mark.ts";
 import { readAccessToken } from "./oauth-store.ts";
+import { getUserProfile } from "./profiles-client.ts";
+import { createProfilesFixture, seedUserProfile } from "./profiles-fixture.mjs";
 
 class SqliteD1 {
   constructor() {
@@ -97,6 +99,7 @@ function serve(t, documents) {
   return calls;
 }
 function fixture(t, extra = {}) {
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
   const env = {
     ...structuralConfig().vars,
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
@@ -106,6 +109,7 @@ function fixture(t, extra = {}) {
     NOTEBOOK_CLOUD_OIDC_PRINCIPAL_NAMESPACE: "user:anaconda",
     NOTEBOOK_CLOUD_APP_SESSION_SECRET: "oauth-fixture-secret-".repeat(3),
     DB: new SqliteD1(),
+    PROFILES: profiles.namespace,
     ...extra,
   };
   t.after(() => env.DB.sqlite.close());
@@ -186,6 +190,9 @@ test("renewing the browser session at OAuth consent keeps its private account-me
   assert.equal(finish.status, 303);
   const cookie = cookieOf(finish);
   const now = Math.floor(Date.now() / 1000);
+  const initial = await readServerAppSession(env, get("/", cookie), now);
+  assert.equal((await getUserProfile(env, initial.principal)).displayName, initial.displayName);
+  await seedUserProfile(env, { principal: initial.principal, displayName: "Old observation" });
   env.DB.sqlite.prepare("UPDATE oidc_server_sessions SET access_expires_at = ?").run(now + 30);
   const screen = await handleOAuth(
     get("/oauth/authorize?" + (await authorization(env)), cookie),
@@ -198,6 +205,11 @@ test("renewing the browser session at OAuth consent keeps its private account-me
   );
   const session = await readServerAppSession(env, get("/", cookie), now);
   assert.equal(await readServerAccountEmail(env, session), "dev@localhost");
+  assert.equal((await getUserProfile(env, session.principal)).displayName, initial.displayName);
+  env.DB.sqlite.prepare("UPDATE oidc_server_sessions SET access_expires_at = ?").run(now + 30);
+  const status = await worker.fetch(get("/api/auth/session", cookie), env);
+  assert.equal(status.status, 200);
+  assert.equal((await getUserProfile(env, session.principal)).displayName, initial.displayName);
 });
 
 test("OAuth consent renews a Tailscale browser session from the request's headers", async (t) => {
@@ -365,10 +377,15 @@ test("cross-site authorization first renders a same-origin sign-in link; no auto
 
 test("explicit consent escapes identity, grants only Pages tokens, rotates, narrows and revokes", async (t) => {
   const env = fixture(t),
-    login = await session(env, { displayName: "<img src=x onerror=alert(1)>" });
+    login = await session(env, { displayName: "Stale Session Name" });
+  await seedUserProfile(env, {
+    principal: "user:anaconda:person",
+    displayName: "<img src=x onerror=alert(1)>",
+  });
   const screen = await consent(env, login);
   assert.match(screen.text, /&lt;img/);
   assert.doesNotMatch(screen.text, /<img/);
+  assert.doesNotMatch(screen.text, /Stale Session Name/);
   assert.match(screen.text, /delete Pages you own/);
   assert.match(screen.text, /Stay connected for up to 30 days/);
   assert.match(screen.text, /<script src="\/theme[.]js"><\/script>/);
@@ -1492,4 +1509,28 @@ test("refresh_token allows omitting resource while still enforcing explicit reso
   );
   assert.equal(narrowed.status, 200);
   assert.equal((await narrowed.json()).scope, "pages:read");
+});
+
+test("OAuth consent renders live Profiles DO display name and never falls back to stale session displayName", async (t) => {
+  const env = fixture(t);
+  const login = await session(env, { displayName: "Stale Session Name" });
+  const withoutProfile = await consent(env, login);
+  assert.match(withoutProfile.text, /Signed in as <strong>your Pages account<\/strong>/);
+  assert.doesNotMatch(withoutProfile.text, /Stale Session Name/);
+
+  await seedUserProfile(env, {
+    principal: "user:anaconda:person",
+    displayName: "Live Profile Name",
+  });
+  const live = await consent(env, login);
+  assert.match(live.text, /Signed in as <strong>Live Profile Name<\/strong>/);
+  assert.doesNotMatch(live.text, /Stale Session Name/);
+
+  await seedUserProfile(env, {
+    principal: "user:anaconda:person",
+    displayName: null,
+  });
+  const cleared = await consent(env, login);
+  assert.match(cleared.text, /Signed in as <strong>your Pages account<\/strong>/);
+  assert.doesNotMatch(cleared.text, /Stale Session Name/);
 });

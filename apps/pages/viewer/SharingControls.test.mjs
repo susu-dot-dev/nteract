@@ -192,14 +192,15 @@ test("temporary preload failure preserves the owner's visible invite draft throu
 test("a write completing while closed updates the cache and keeps busy on reopen", async (t) => {
   const response = deferred();
   let gets = 0,
-    posts = 0;
+    posts = 0,
+    current = ledger();
   const f = await fixture(t, (_url, options) => {
     if (options.method === "POST") {
       posts++;
       return response.promise;
     }
     gets++;
-    return Promise.resolve(json(ledger()));
+    return Promise.resolve(json(current));
   });
   await f.toggle();
   await f.submit();
@@ -211,12 +212,32 @@ test("a write completing while closed updates the cache and keeps busy on reopen
   const updated = ledger(2);
   updated.invites = [{ id: "invite", email: "colleague@example.com", role: "viewer" }];
   await f.toggle();
-  await f.settle(response, json(updated));
+  current = updated;
+  await f.settle(response, json({ revision: 2 }));
+  await flush();
   await f.toggle();
   // Emails stay masked until the row is hovered or focused.
   assert.match(f.container.textContent, /c•••@example\.com/);
   assert.doesNotMatch(f.container.textContent, /colleague@example\.com/);
-  assert.equal(gets, 1);
+  assert.equal(gets, 2, "the change reads the list again");
+});
+
+test("an applied invite clears its draft and says so when the list can't be read again", async (t) => {
+  let applied = false;
+  const f = await fixture(t, async (_url, options) => {
+    if (options.method === "POST") {
+      applied = true;
+      return json({ revision: 2 });
+    }
+    return applied ? json({ error: "Unavailable" }, 503) : json(ledger());
+  });
+  await f.toggle();
+  await f.typeEmail("colleague@example.com");
+  await f.submit();
+  await flush();
+  assert.equal(f.container.querySelector('input[type="email"]').value, "");
+  assert.match(f.container.textContent, /Access updated, but the list could not be refreshed/);
+  assert.match(f.container.textContent, /Retry sharing settings/);
 });
 
 test("account/Page switch never renders the previous private ledger or its delayed response", async (t) => {
@@ -288,8 +309,9 @@ test("an unproven stored company audience shows a note and can be switched to Re
   const f = await fixture(t, async (_url, options) => {
     if (options.method === "POST") {
       posts.push(JSON.parse(options.body));
-      return json({ ...ledger(2), domainOptions: [], domainView: null, receipt: { revision: 2 } });
+      return json({ revision: 2 });
     }
+    if (posts.length) return json({ ...ledger(2), domainOptions: [], domainView: null });
     return json({
       ...ledger(),
       domainOptions: [],
@@ -311,6 +333,7 @@ test("an unproven stored company audience shows a note and can be switched to Re
     select.value = "";
     select.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
   });
+  await flush();
   assert.equal(posts.length, 1);
   assert.equal(posts[0].action, "set_domain_view");
   assert.equal(posts[0].domain, null);
@@ -366,7 +389,8 @@ test("company proof that expires while the panel is open disables the option and
 });
 
 test("company proof that expires before the owner's choice lands shows sign-in instead of a dead-end retry", async (t) => {
-  let proof = "verified";
+  let proof = "verified",
+    shared = false;
   const posts = [];
   const f = await fixture(t, async (_url, options) => {
     if (options.method === "POST") {
@@ -380,14 +404,18 @@ test("company proof that expires before the owner's choice lands shows sign-in i
           },
           403,
         );
-      return json({
-        ...companyLedger("verified", 2),
-        domainView: { domain: "anaconda.com", namespace: "fixture" },
-        domainViewOwnerVerified: true,
-        receipt: { revision: 2 },
-      });
+      shared = true;
+      return json({ revision: 2 });
     }
-    return json(companyLedger(proof));
+    return json(
+      shared
+        ? {
+            ...companyLedger("verified", 2),
+            domainView: { domain: "anaconda.com", namespace: "fixture" },
+            domainViewOwnerVerified: true,
+          }
+        : companyLedger(proof),
+    );
   });
   await f.toggle();
   proof = "expired";
@@ -462,7 +490,7 @@ test("an owner shares with an organization, sets its role, and Restricted withdr
       current = organizationLedger(body.organization_id ? { role: body.role } : null, {
         revision: current.access.revision + 1,
       });
-      return json({ ...current, receipt: { revision: current.access.revision } });
+      return json({ revision: current.access.revision });
     }
     return json(current);
   });
@@ -514,7 +542,7 @@ test("an owner who can't prove a stored company domain may only lower its role o
         domainView: body.domain ? { ...current.domainView, role: body.role } : null,
         ...(!body.domain && { domainViewOwnerVerified: undefined }),
       };
-      return json({ ...current, receipt: { revision: current.access.revision } });
+      return json({ revision: current.access.revision });
     }
     return json(current);
   });
@@ -567,7 +595,7 @@ test("an owner shares with a company domain, sets its role, and Restricted withd
           : null,
         ...(body.domain && { domainViewOwnerVerified: true }),
       };
-      return json({ ...current, receipt: { revision: current.access.revision } });
+      return json({ revision: current.access.revision });
     }
     return json(current);
   });
@@ -705,7 +733,7 @@ test("an owner finds a colleague by name and adds them; the grant names only the
           { principal: "user:kilo:jesse-person", role: body.role, displayName: "Jesse Doe" },
         ],
       };
-      return json({ ...current, receipt: { revision: current.access.revision } });
+      return json({ revision: current.access.revision });
     }
     return json(current);
   });
@@ -899,7 +927,10 @@ test("the picker distinguishes equal names and adds the selected account as view
             ? ids.map((id) => ({ id, name: "River Park", account_id: id }))
             : [],
       });
-    if (options.method === "POST") posts.push(JSON.parse(options.body));
+    if (options.method === "POST") {
+      posts.push(JSON.parse(options.body));
+      return json({ revision: 2 });
+    }
     return json(ledger);
   });
   await f.toggle();

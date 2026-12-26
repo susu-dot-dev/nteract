@@ -26,6 +26,10 @@
 
 import type { IdentityEnvironment } from "@nteract/session";
 import type { PagesEnv } from "./types/pages.d.ts";
+import { IDENTITY_PROVIDER } from "./identity-provider-id.ts";
+
+export { IDENTITY_PROVIDER, isIdentityProviderId } from "./identity-provider-id.ts";
+export type { IdentityProviderId } from "./identity-provider-id.ts";
 
 export type IdentityProviderEnvironment = PagesEnv &
   Pick<
@@ -131,9 +135,11 @@ function reviewedDomains(domains: readonly string[]) {
 const ANACONDA_COMPANY_DOMAINS = reviewedDomains(["anaconda.com"]);
 
 const KILO = Object.freeze({
-  id: "kilo",
+  id: IDENTITY_PROVIDER.KILO,
   /** What people call the provider, in running text. */
   label: "Kilo",
+  /** Whether browser sign-in uses the shared server OIDC flow instead of a dedicated adapter. */
+  serverOidcSignIn: false,
   emailInvitationsClaimable: true,
   /** Email domains an owner may open a Page to. Kilo has none. */
   companyDomains: reviewedDomains([]),
@@ -151,10 +157,11 @@ const KILO = Object.freeze({
 });
 
 const AUTHSU = Object.freeze({
-  id: "authsu",
+  id: IDENTITY_PROVIDER.AUTHSU,
   /** What people call the provider, in running text. */
   label: "authsu",
   accountLabel: "Pages",
+  serverOidcSignIn: false,
   emailInvitationsClaimable: false,
   /** Email domains an owner may open a Page to. authsu has none. */
   companyDomains: reviewedDomains([]),
@@ -169,9 +176,10 @@ const AUTHSU = Object.freeze({
 });
 
 const TAILSCALE = Object.freeze({
-  id: "tailscale",
+  id: IDENTITY_PROVIDER.TAILSCALE,
   /** What people call the provider, in running text. */
   label: "Tailscale",
+  serverOidcSignIn: false,
   emailInvitationsClaimable: true,
   /** Email domains an owner may open a Page to. Tailscale has none. */
   companyDomains: reviewedDomains([]),
@@ -187,9 +195,10 @@ const TAILSCALE = Object.freeze({
 // An OIDC sign-in proves an account. A verified address is optional, and
 // organization membership and API keys need a separate source of evidence.
 const OIDC = Object.freeze({
-  id: "oidc",
+  id: IDENTITY_PROVIDER.OIDC,
   label: "the configured identity provider",
   accountLabel: "Pages",
+  serverOidcSignIn: true,
   emailInvitationsClaimable: true,
   verifiedEmail: false,
   // Existing OIDC deployments can explicitly enable this reviewed domain.
@@ -224,7 +233,7 @@ export function identityProvider(env?: IdentityProviderEnvironment | null): Iden
 export function authsuIssuesAgentOAuth(env: IdentityProviderEnvironment): boolean {
   const mode =
     typeof env.PAGES_AUTHSU_OAUTH_MODE === "string" ? env.PAGES_AUTHSU_OAUTH_MODE.trim() : "";
-  return mode !== "pages" && identityProvider(env).id === "authsu";
+  return mode !== "pages" && identityProvider(env).id === IDENTITY_PROVIDER.AUTHSU;
 }
 
 function anacondaProvider(env: IdentityProviderEnvironment) {
@@ -234,9 +243,10 @@ function anacondaProvider(env: IdentityProviderEnvironment) {
     ? "https://anaconda.com/app/profile/api-keys"
     : null;
   return {
-    id: "anaconda" as const,
+    id: IDENTITY_PROVIDER.ANACONDA,
     /** What people call the provider, in running text. */
     label: "Anaconda",
+    serverOidcSignIn: true,
     emailInvitationsClaimable: true,
     /** Email domains an owner may open a Page to. A deployment turns each on
      * with PAGES_COMPANY_VIEW_DOMAINS; it cannot add others. */

@@ -30,6 +30,7 @@ import { catalogIndexEpoch } from "./catalog-index.ts";
 import { readRegistration, requireRegistrationAccount, validPageId } from "./registration.ts";
 import type { DatasetSummaries } from "./dataset-summary.ts";
 import type { PageActivity } from "./page-activity.ts";
+import type { PageReferenceStore } from "./page-reference-store.ts";
 import {
   checkPurgePreview,
   issuePurgePreview,
@@ -72,6 +73,7 @@ import {
   type PageIdentity,
   type PendingLifecycle,
   type ViewEntry,
+  creationReference,
   loadedPageValue,
   pageArguments,
   trashedMetadata,
@@ -104,6 +106,8 @@ export interface PageLifecycleHost {
   titleProjection: TitleProjectionState | undefined;
   readonly titleStorageTail: Promise<unknown> | undefined;
   pageTitle(): unknown;
+  pageReferences(): PageReferenceStore;
+  closeReferences?(): Promise<void>;
   disclosesDeletion(principal: string | null | undefined, metadata?: PageHostRecord): boolean;
   formatRefusal(metadata?: PageHostRecord): Error | undefined;
   loadComments(): Promise<unknown>;
@@ -546,6 +550,9 @@ async function lifecycleEffect(
       loadedPageValue(host.plain, "sync host").disconnectAll();
       return;
     case "deleteDocument": {
+      // Fence new reference writes and drain accepted ones before removing
+      // the private set. A restarted deletion repeats this terminal barrier.
+      await host.pageReferences().purge();
       await host.forgetContent();
       // Every document goes together: the Page, its comments, its sources
       // and its views. From metadata and the view list, not loaded
@@ -615,6 +622,7 @@ async function lifecycleEffect(
       return;
     case "dropDocument":
       // A tombstone deletes the Page as a purge does.
+      await host.closeReferences?.();
       await host.forgetContent();
       host.handle = undefined;
       host.commentsHandle = undefined;
@@ -629,10 +637,18 @@ async function lifecycleEffect(
       // An intent whose record names formats this build doesn't write
       // imports nothing: its record installs and the host refuses it.
       if (!recordFormatsWritten(intent.metadata)) return;
+      if (intent.creatorReference) {
+        const { principal, agentId } = intent.creatorReference;
+        await host.pageReferences().ensure({
+          people: [principal],
+          ...(agentId && { agents: [{ principal, agentId }] }),
+        });
+      }
       // A replayed creation may find the document stored already.
       loadedPageValue(host.plain, "sync host").serve(intent.metadata.documentId, PAGE_MODULE.kind);
       host.handle = await loadedPageValue(host.repo, "document repository").import(intent.bytes, {
         docId: intent.metadata.documentId,
+        unattributedImport: true,
       });
       await host.loadComments();
       await host.watchContent();
@@ -875,8 +891,9 @@ export async function register(host: PageLifecycleHost, request: Request, identi
             heads: A.getHeads(doc),
           },
         };
-        intent = { metadata, bytes };
-        assertIntentSize("host/creation", [bytes], { metadata });
+        const creatorReference = creationReference(identity);
+        intent = { metadata, bytes, creatorReference };
+        assertIntentSize("host/creation", [bytes], { metadata, creatorReference });
       } finally {
         A.free(doc);
       }

@@ -343,6 +343,7 @@ test("only signed host profile hints name edits, including hints arriving before
   const hint = {
     kind: "tool-edit",
     heads: A.getHeads(later),
+    change_hashes: true,
     identity: { displayName: "Kyle Kelley", driver: "ChatGPT" },
   };
   session.ephemeral({ senderId: "untrusted-client", message: hint });
@@ -352,7 +353,7 @@ test("only signed host profile hints name edits, including hints arriving before
   doc = later;
   session.resolveToolHints();
   assert.equal(session.toolHints.length, 0);
-  assert.equal(session.actorDisplayName(A.getActorId(later)), "Kyle Kelley · ChatGPT");
+  assert.equal(session.actorDisplayName(A.getActorId(later)), "Collaborator");
 });
 test("host tool-edit hints name each change by hash, with the session label", () => {
   let doc = A.from({ text: "one" });
@@ -365,6 +366,7 @@ test("host tool-edit hints name each change by hash, with the session label", ()
     message: {
       kind: "tool-edit",
       heads: A.getHeads(agentChange),
+      change_hashes: true,
       identity: {
         principal: "user:kyle",
         displayName: "Kyle Kelley",
@@ -394,6 +396,53 @@ test("host tool-edit hints name each change by hash, with the session label", ()
   });
   assert.equal(session.changeIdentity(A.getHeads(agentChange)[0]).principal, "user:kyle");
   assert.equal(session.actorIdentity(A.getActorId(agentChange)), null);
+});
+
+test("legacy frontier hints do not attest profile attribution or overwrite marked hashes", () => {
+  const base = A.from({ text: "one" });
+  const first = A.change(A.clone(base), (d) => A.updateText(d, ["text"], "first"));
+  const second = A.change(A.clone(first), (d) => A.updateText(d, ["text"], "second"));
+  const session = new PageSession("fixture");
+  session.handle = { doc: () => second };
+  session.connection = { serverSenderId: "verified-host" };
+  const identity = { principal: "owner", driver: "Agent", actor: { id: "agent-id" } };
+  let notifications = 0;
+  session.watchPresence(() => notifications++);
+  const firstHash = A.getHeads(first)[0];
+  const secondHash = A.getHeads(second)[0];
+  session.ephemeral({
+    senderId: "verified-host",
+    message: {
+      kind: "tool-edit",
+      heads: [firstHash],
+      change_hashes: true,
+      identity,
+    },
+  });
+  const attested = session.changeIdentity(firstHash);
+  assert.equal(notifications, 1);
+  session.ephemeral({
+    senderId: "verified-host",
+    message: {
+      kind: "tool-edit",
+      heads: [firstHash],
+      change_hashes: true,
+      identity,
+    },
+  });
+  assert.equal(notifications, 1, "duplicate hints do not flood observers");
+  session.ephemeral({
+    senderId: "verified-host",
+    message: {
+      kind: "tool-edit",
+      heads: [firstHash, secondHash],
+      identity: { ...identity, principal: "other" },
+    },
+  });
+  assert.deepEqual(session.changeIdentity(firstHash), attested);
+  assert.equal(session.changeIdentity(secondHash), null);
+  assert.equal(notifications, 1, "legacy hints do not notify identity changes");
+  assert.equal(session.actorDisplayName(A.getActorId(second)), "Collaborator");
 });
 
 const ANA = { principal: "user:ana", displayName: "Ana", driver: "Browser" };
@@ -619,14 +668,14 @@ test("presence rejects malformed causal heads and ignores claimed display identi
       value: { block_id: "b", start: "s", end: "e", heads: [] },
     },
   });
-  assert.equal(session.peers.get("peer").displayName, "Kyle Kelley · Mobile");
-  // A person in the browser is shown by name alone; the profile keeps the driver.
+  assert.equal(session.peers.get("peer").displayName, "Collaborator · Mobile");
+  // A person in the browser is shown without a client tag; snapshot names are ignored.
   session.profiles = { peer: { displayName: "Kyle Kelley", driver: "Browser" } };
   session.ephemeral({
     senderId: "peer",
     message: { kind: "selection", value: { block_id: "b", start: "s", end: "e", heads: [] } },
   });
-  assert.equal(session.peers.get("peer").displayName, "Kyle Kelley");
+  assert.equal(session.peers.get("peer").displayName, "Collaborator");
   assert.equal(session.peers.get("peer").profile.driver, "Browser");
 });
 

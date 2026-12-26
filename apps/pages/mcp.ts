@@ -888,6 +888,37 @@ function agentQueue(body: unknown, origin: string): Record<string, unknown> {
   const listed = Array.isArray(answer["threads"]);
   const rows = (listed ? answer["threads"] : []) as Record<string, unknown>[];
   const partial = !listed || answer["partial"] === true;
+  const profileMap = (value: unknown) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+    return Object.fromEntries(
+      Object.entries(value).flatMap(([id, item]) => {
+        if (!item || typeof item !== "object" || Array.isArray(item)) return [];
+        const profile = item as Record<string, unknown>;
+        if (
+          (profile.displayName !== null && typeof profile.displayName !== "string") ||
+          (profile.pictureUrl !== null && typeof profile.pictureUrl !== "string") ||
+          typeof profile.removed !== "boolean"
+        )
+          return [];
+        return [
+          [
+            id,
+            {
+              displayName: profile.displayName,
+              pictureUrl: profile.pictureUrl,
+              removed: profile.removed,
+            },
+          ],
+        ];
+      }),
+    );
+  };
+  const profiles =
+    answer["profiles"] &&
+    typeof answer["profiles"] === "object" &&
+    !Array.isArray(answer["profiles"])
+      ? (answer["profiles"] as Record<string, unknown>)
+      : null;
   // A row whose page_id is not a Page id gets no link. The rest of the queue
   // still reads.
   const threadUrl = (row: Record<string, unknown>) => {
@@ -918,6 +949,17 @@ function agentQueue(body: unknown, origin: string): Record<string, unknown> {
     cursor: partial ? null : answer["cursor"],
     next_before: listed ? (answer["next_before"] ?? null) : null,
     partial,
+    ...(profiles && {
+      profiles: {
+        users: profileMap(profiles.users),
+        agents: profileMap(profiles.agents),
+        ...(profiles.agentPairs &&
+        typeof profiles.agentPairs === "object" &&
+        !Array.isArray(profiles.agentPairs)
+          ? { agentPairs: profileMap(profiles.agentPairs) }
+          : {}),
+      },
+    }),
   };
 }
 

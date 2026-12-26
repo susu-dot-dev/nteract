@@ -10,6 +10,8 @@ import {
 import { authenticate } from "./auth.ts";
 import { browserSessionProvider, handleProviderSignIn } from "./custom-providers.ts";
 import worker from "./index.ts";
+import { getUserProfile, PROFILES_UPSERT_PATH } from "./profiles-client.ts";
+import { createProfilesFixture, seedUserProfile } from "./profiles-fixture.mjs";
 import { decodeEncodedWords, tailscaleSignIn } from "./tailscale-config.ts";
 import { handleTailscaleSignIn, tailscaleSessionProvider } from "./tailscale-signin.ts";
 
@@ -48,8 +50,10 @@ class SqliteD1 {
 }
 
 function fixture(t, extra = {}) {
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
   const env = {
     DB: new SqliteD1(),
+    PROFILES: profiles.namespace,
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
     NOTEBOOK_CLOUD_LOCAL_OIDC: "true",
     NOTEBOOK_CLOUD_OIDC_FLOW: "server",
@@ -63,7 +67,7 @@ function fixture(t, extra = {}) {
     restore.mock.restore();
     env.DB.sqlite.close();
   });
-  return { env, lines };
+  return { env, profiles, lines };
 }
 
 /** A request as Tailscale Serve hands it on: `login` and `name` become the
@@ -114,6 +118,91 @@ test("a request through Serve from a listed login signs in as that login, with i
   const identity = await authenticate(request("/whoami", { cookie }), env);
   assert.equal(identity.principal, session.principal);
   assert.equal(identity.credentialKind, "oidc");
+});
+
+test("Tailscale initializes a profile once and preserves later changes", async (t) => {
+  const { env, profiles } = fixture(t);
+  const principal = "user:tailscale:person%40example.test";
+  await signIn(env, person, { name: "First Name" });
+  assert.deepEqual(await getUserProfile(env, principal), {
+    principal,
+    displayName: "First Name",
+    pictureUrl: null,
+    removed: false,
+  });
+  await seedUserProfile(profiles, {
+    principal,
+    pictureUrl: "https://example.test/photo",
+    removed: true,
+  });
+
+  await tailscaleSessionProvider(env, request("/", { login: person, name: "New Name" })).refresh({
+    kind: "tailscale",
+    login: person,
+  });
+  assert.deepEqual(await getUserProfile(env, principal), {
+    principal,
+    displayName: "First Name",
+    pictureUrl: "https://example.test/photo",
+    removed: true,
+  });
+
+  // A missing or malformed name is not a new profile observation.
+  await signIn(env, person);
+  await tailscaleSessionProvider(
+    env,
+    request("/", { login: person, name: "=?utf-8?q?=C3?=" }),
+  ).refresh({ kind: "tailscale", login: person });
+  assert.equal((await getUserProfile(env, principal)).displayName, "First Name");
+});
+
+test("Tailscale does not store login fallbacks or refused requesters as profile names", async (t) => {
+  const { env } = fixture(t);
+  const principal = "user:tailscale:person%40example.test";
+  await signIn(env, person);
+  assert.equal(await getUserProfile(env, principal), null);
+  await tailscaleSessionProvider(env, request("/", { login: person, name: "Person" })).refresh({
+    kind: "tailscale",
+    login: person,
+  });
+  assert.equal((await getUserProfile(env, principal)).displayName, "Person");
+
+  await handleTailscaleSignIn(
+    request("/api/auth/login", { login: "stranger@example.test", name: "Stranger" }),
+    env,
+  );
+  assert.equal(await getUserProfile(env, "user:tailscale:stranger%40example.test"), null);
+  await assert.rejects(
+    tailscaleSessionProvider(env, request("/", { login: relative, name: "Other" })).refresh({
+      kind: "tailscale",
+      login: person,
+    }),
+    ServerSessionGrantRejected,
+  );
+  assert.equal(await getUserProfile(env, "user:tailscale:relative%40example.test"), null);
+});
+
+test("a profile write failure stops neither Tailscale sign-in nor renewal", async (t) => {
+  const { env, profiles, lines } = fixture(t);
+  t.mock.method(console, "error", () => {});
+  const fetchProfiles = profiles.profiles.fetch.bind(profiles.profiles);
+  t.mock.method(profiles.profiles, "fetch", (req) => {
+    if (new URL(req.url).pathname === PROFILES_UPSERT_PATH)
+      throw new Error("profile store unavailable");
+    return fetchProfiles(req);
+  });
+  const response = await handleTailscaleSignIn(
+    request("/api/auth/login?return_to=%2Fp%2Fabc", { login: person, name: "Person" }),
+    env,
+  );
+  assert.equal(response.status, 303);
+  assert.ok(sessionCookie(response));
+  assert.deepEqual(refusals(lines), []);
+  const renewed = await tailscaleSessionProvider(
+    env,
+    request("/", { login: person, name: "Person" }),
+  ).refresh({ kind: "tailscale", login: person });
+  assert.equal(renewed.bundle.login, person);
 });
 
 test("a name Tailscale sends Q-encoded is decoded, and a login with no address carries no proof", async (t) => {

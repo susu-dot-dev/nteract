@@ -9,6 +9,7 @@ import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import worker, { Catalog, Page, Space } from "./index.ts";
 import { DocumentPolicy } from "./policy.ts";
 import { plainStub } from "./plain-stub.mjs";
+import { createProfilesFixture } from "./profiles-fixture.mjs";
 import { operationKey } from "./mutations.ts";
 import { LOCATION_SHAPE_KEY, shapeState } from "./location-shape.ts";
 import { startLocalKiloHandoff } from "../scripts/fixtures/local-kilo-handoff.mjs";
@@ -145,6 +146,20 @@ export async function world(
     tokens[who] = kiloToken(who, list);
   };
   const db = sqliteD1(t).open();
+  const providerEnv = {
+    ...(authsu ?? auth.env),
+    ...(kilo && {
+      NOTEBOOK_CLOUD_PUBLIC_ORIGIN: "https://pages.invalid",
+      NOTEBOOK_CLOUD_LOCAL_OIDC: "true",
+      PAGES_KILO_APP_URL: kilo.origin,
+      PAGES_KILO_AUDIENCE: KILO_AUDIENCE,
+      PAGES_KILO_EXCHANGE_SECRET: KILO_SECRET,
+    }),
+  };
+  const profiles = createProfilesFixture(t, {
+    env: providerEnv,
+    installWebSocket: false,
+  });
   const pages = new Map();
   const projects = new Map();
   const catalogs = new Map();
@@ -175,15 +190,9 @@ export async function world(
     },
   });
   const env = {
-    ...(authsu ?? auth.env),
-    ...(kilo && {
-      NOTEBOOK_CLOUD_PUBLIC_ORIGIN: "https://pages.invalid",
-      NOTEBOOK_CLOUD_LOCAL_OIDC: "true",
-      PAGES_KILO_APP_URL: kilo.origin,
-      PAGES_KILO_AUDIENCE: KILO_AUDIENCE,
-      PAGES_KILO_EXCHANGE_SECRET: KILO_SECRET,
-    }),
+    ...providerEnv,
     DB: db,
+    PROFILES: profiles.namespace,
     ...(index && { PAGES_CATALOG_INDEX: index }),
     ...(!search && { PAGES_SEARCH_INDEX: "false" }),
     PAGES_COMMENT_INBOX: "false",
@@ -367,6 +376,7 @@ export async function world(
     member,
     env,
     db,
+    profiles,
     pages,
     projects,
     faults,

@@ -82,18 +82,39 @@ test("a row is a thread: its first message, its newest, and who wrote in it", ()
     opening: "Is the date right?",
     message_count: 3,
     actors: [
-      guest,
-      { ...ownersAgent, agent: { name: "Claude", model: "claude-fable-5-2" } },
-      owner,
+      { ...guest, displayName: "" },
+      { ...ownersAgent, displayName: "", agent: { name: "Claude", model: "claude-fable-5-2" } },
+      { ...owner, displayName: "" },
     ],
     last: {
       message_id: last.message_id,
       created_at: "2026-11-30T12:02:00.000Z",
-      author: owner,
+      author: { ...owner, displayName: "" },
       preview: "Yes, the 14th.",
     },
     participants: [GUEST, OWNER].sort(),
   });
+});
+
+test("inbox projection keeps and distinguishes verified agent identities", () => {
+  const c = conversation();
+  const thread = c.start("First", { ...ownersAgent, actor: { id: "one" } });
+  const second = c.reply(thread.thread_id, "Second", {
+    ...ownersAgent,
+    actor: { id: "two" },
+  });
+  // Old comments retain a bare ID; projection fixes it without changing the document.
+  c.change((draft) => {
+    draft.threads[thread.thread_id].messages[thread.message_id].author.actor.id = "one";
+  });
+  const [row] = inboxThreads(c.doc);
+  assert.deepEqual(
+    row.actors.map((author) => author.actor?.id),
+    ["agent:authsu:one", "agent:authsu:two"],
+  );
+  assert.equal(row.last.author.actor.id, "agent:authsu:two");
+  assert.equal(row.last.message_id, second.message_id);
+  assert.equal(c.doc.threads[thread.thread_id].messages[thread.message_id].author.actor.id, "one");
 });
 
 test("a reply is the newest message even when its author's clock runs behind", () => {

@@ -103,8 +103,8 @@ export const REJECTION = Object.freeze({
   INVALID_ID: "invalid_id",
   UNSUPPORTED_FEATURE: "unsupported_feature",
   // Spans out of the editor's form, as an earlier build wrote them. A stale
-  // tab isn't an attack, so this refusal never blocks the key
-  // (sync/comments.ts BLOCKING); the tab must reload (viewer protocol 3).
+  // tab broke no rule, so this refusal leaves its socket open
+  // (sync/comments.ts FORBIDDEN); the tab must reload (viewer protocol 3).
   OUTDATED_FORM: "outdated_form",
 });
 
@@ -263,11 +263,19 @@ function validateAuthor(
   }
   if (scalar(author.principal) !== principal)
     reject(REJECTION.AUTHOR_MISMATCH, "A new entry's author must be the acting principal", where);
-  for (const key of ["displayName", "driver"])
-    if (own(author, key) && scalar(author[key]) === undefined)
-      reject(REJECTION.INVALID_VALUE, `author.${key} must be a string`, where);
-  if (!boundedString(author.displayName ?? "-", 256) || !boundedString(author.driver ?? "-", 128))
-    reject(REJECTION.INVALID_VALUE, "author labels are too long", where);
+  // Builds before synced profiles wrote the account's name here. It is accepted
+  // so their open tabs and unsent comments still sync; the viewer never shows it.
+  const name = own(author, "displayName") ? scalar(author.displayName) : "";
+  if (name !== "" && !boundedString(name, 256))
+    reject(
+      REJECTION.INVALID_VALUE,
+      "author.displayName must be a string of at most 256 characters",
+      where,
+    );
+  if (own(author, "driver") && scalar(author.driver) === undefined)
+    reject(REJECTION.INVALID_VALUE, "author.driver must be a string", where);
+  if (!boundedString(author.driver ?? "-", 128))
+    reject(REJECTION.INVALID_VALUE, "author.driver is too long", where);
 }
 
 function validateStatus(status: unknown): boolean {

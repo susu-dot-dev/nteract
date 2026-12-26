@@ -8,6 +8,8 @@ import { nodeAddresses } from "../model/addresses.ts";
 import { stampFeatures } from "../model/schema-features.ts";
 import { commentsDocumentId } from "./comments-store.ts";
 import { imageAssetKey } from "./image-assets.ts";
+import { identityProvider } from "../identity-provider.ts";
+import { seedOrganizationProfile, seedUserProfile } from "./profiles-fixture.mjs";
 import { world } from "./projects-fixture.mjs";
 
 /** Private asset storage that lists and deletes like R2. */
@@ -769,4 +771,145 @@ test("delete_project keeps its receipt under the caller's account", async (t) =>
   });
   assert.equal(malformed.status, 400, JSON.stringify(malformed.body));
   assert.equal(malformed.body.code, "invalid_nonce");
+});
+
+test("delete_project preview enriches collaborator display names from Profiles DO", async (t) => {
+  const { w, project } = await sharedProject(t);
+  const spaceStorage = w.projects.get(project.project_id).ctx.storage;
+  const record = await spaceStorage.get("space/record");
+  record.acl.members[w.member] = {
+    ...record.acl.members[w.member],
+    displayName: "Stale ACL Name",
+    email: "member@example.test",
+  };
+  await spaceStorage.put("space/record", record);
+  await seedUserProfile(w.env, { principal: w.member, displayName: "Live Profile Name" });
+
+  const previewed = await preview(w, project.project_id);
+  assert.equal(previewed.status, 200, JSON.stringify(previewed.body));
+  assert.deepEqual(previewed.body.collaborators, [
+    {
+      principal: w.member,
+      role: "editor",
+      email: "member@example.test",
+      display_name: "Live Profile Name",
+    },
+  ]);
+
+  // Clearing the profile in Profiles DO removes display_name rather than falling back to ACL.
+  await seedUserProfile(w.env, { principal: w.member, displayName: null });
+  const cleared = await preview(w, project.project_id);
+  assert.equal(cleared.status, 200, JSON.stringify(cleared.body));
+  assert.deepEqual(cleared.body.collaborators, [
+    { principal: w.member, role: "editor", email: "member@example.test" },
+  ]);
+});
+
+test("purge_page preview enriches collaborator display names from Profiles DO", async (t) => {
+  const w = await world(t);
+  const created = await w.call("owner", "create_page", { title: "Standalone", nonce: "p-create" });
+  assert.equal(created.status, 200, JSON.stringify(created.body));
+  const pageId = created.body.page_id;
+  const grant = await w.call("owner", "manage_page_access", {
+    page_id: pageId,
+    action: "set_role",
+    principal: w.member,
+    role: "editor",
+    expected_revision: 0,
+    nonce: "p-grant",
+  });
+  assert.equal(grant.status, 200, JSON.stringify(grant.body));
+  const pageHost = w.pages.get(pageId);
+  pageHost.metadata.acl.members[w.member] = {
+    ...pageHost.metadata.acl.members[w.member],
+    displayName: "Stale Page ACL Name",
+    email: "member@example.test",
+  };
+  await pageHost.ctx.storage.put("page/record", pageHost.metadata);
+  const trashed = await w.call("owner", "delete_page", { page_id: pageId, nonce: "p-trash" });
+  assert.equal(trashed.status, 200, JSON.stringify(trashed.body));
+
+  await seedUserProfile(w.env, { principal: w.member, displayName: "Live Page Profile" });
+  const previewed = await w.call("owner", "purge_page", { page_id: pageId, action: "preview" });
+  assert.equal(previewed.status, 200, JSON.stringify(previewed.body));
+  assert.deepEqual(previewed.body.collaborators, [
+    {
+      principal: w.member,
+      role: "editor",
+      email: "member@example.test",
+      display_name: "Live Page Profile",
+    },
+  ]);
+
+  await seedUserProfile(w.env, { principal: w.member, displayName: null });
+  const cleared = await w.call("owner", "purge_page", { page_id: pageId, action: "preview" });
+  assert.equal(cleared.status, 200, JSON.stringify(cleared.body));
+  assert.deepEqual(cleared.body.collaborators, [
+    { principal: w.member, role: "editor", email: "member@example.test" },
+  ]);
+});
+
+test("purge_page preview enriches organization_access.name from Profiles DO and fails closed on outage", async (t) => {
+  const w = await world(t);
+  const created = await w.call("owner", "create_page", {
+    title: "Org Shared",
+    nonce: "org-p-create",
+  });
+  assert.equal(created.status, 200, JSON.stringify(created.body));
+  const pageId = created.body.page_id;
+  const pageHost = w.pages.get(pageId);
+  pageHost.metadata.acl = {
+    ...(pageHost.metadata.acl ?? { revision: 0, members: {}, invites: {} }),
+    organizationAccess: {
+      id: "org-42",
+      name: "Stale ACL Org",
+      namespace: "user:anaconda-fixture",
+      role: "editor",
+    },
+  };
+  await pageHost.ctx.storage.put("host/document", pageHost.metadata);
+  const trashed = await w.call("owner", "delete_page", { page_id: pageId, nonce: "org-p-trash" });
+  assert.equal(trashed.status, 200, JSON.stringify(trashed.body));
+
+  const provider = identityProvider(w.env).id;
+  await seedOrganizationProfile(w.env, {
+    provider,
+    organizationId: "org-42",
+    displayName: "Live Org Name",
+  });
+  const previewed = await w.call("owner", "purge_page", { page_id: pageId, action: "preview" });
+  assert.equal(previewed.status, 200, JSON.stringify(previewed.body));
+  assert.deepEqual(previewed.body.organization_access, {
+    id: "org-42",
+    name: "Live Org Name",
+    role: "editor",
+  });
+
+  await seedOrganizationProfile(w.env, {
+    provider,
+    organizationId: "org-42",
+    displayName: null,
+  });
+  const fallback = await w.call("owner", "purge_page", { page_id: pageId, action: "preview" });
+  assert.equal(fallback.status, 200, JSON.stringify(fallback.body));
+  assert.deepEqual(fallback.body.organization_access, {
+    id: "org-42",
+    name: "Organization",
+    role: "editor",
+  });
+
+  t.mock.method(console, "error", () => {});
+  const prevProfiles = w.env.PROFILES;
+  w.env.PROFILES = {
+    getByName: () => ({
+      fetch: async () => new Response(JSON.stringify({ error: "outage" }), { status: 500 }),
+    }),
+  };
+  try {
+    const outage = await w.call("owner", "purge_page", { page_id: pageId, action: "preview" });
+    assert.equal(outage.status, 503, JSON.stringify(outage.body));
+    assert.equal(outage.body.code, "profile_unavailable");
+  } finally {
+    w.env.PROFILES = prevProfiles;
+  }
 });

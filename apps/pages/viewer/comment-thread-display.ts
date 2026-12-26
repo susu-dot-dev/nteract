@@ -1,12 +1,12 @@
 // Display-only readings of a comment thread for the comments UI: a title, who
-// wrote each message, when, and where the thread points in the Page. Nothing
-// here writes to a document; stored Markdown stays exactly as written.
-import * as A from "@automerge/automerge/slim";
+// wrote each message, and when. Nothing here writes to a document or imports
+// Automerge; document-anchored location reading lives in
+// comment-thread-location.ts. Stored Markdown stays exactly as written.
 import { isAgentAuthor } from "../model/comment-actor.ts";
-import { orderedBlockIds } from "../model/order.ts";
-import { markerParents } from "../model/richtext-format.ts";
 import { actorIdOf, agentDisplayName } from "./agent-identity.ts";
 import { presenceColor } from "./presence-color.ts";
+import type { SubjectProfiles } from "./comment-author-pictures.ts";
+import { subjectAgentProfile } from "./response-values.ts";
 
 export type CommentAuthor =
   | {
@@ -33,15 +33,6 @@ export type CommentAttribution = {
   foreground: string;
   key: string;
 };
-export type HeadingOutline = { level: number; offset: number; text?: string };
-export type BlockOutline = { kind: string; headings: HeadingOutline[] };
-export type BlockOutlineEntry = {
-  index: number;
-  before: HeadingOutline[];
-  changes: { offset: number; path: HeadingOutline[] }[];
-  kind: string;
-};
-export type DocOutline = { blocks: Map<string, BlockOutlineEntry>; length: number };
 export type SelectionPoint = {
   blockId: string;
   offsetUtf16: number;
@@ -70,17 +61,6 @@ export type CommentDisplayDoc =
     }
   | null
   | undefined;
-export type ThreadAnchorDisplay =
-  | { kind: "selection"; text: string }
-  | { kind: "block"; label: string }
-  | { kind: "detached"; blockSurvives: boolean };
-export type ThreadLocation = {
-  blockId: string | undefined;
-  blockSurvives: boolean;
-  order: [number, number];
-  headings: string[];
-  anchor: ThreadAnchorDisplay;
-};
 
 export const TITLE_MAX = 100;
 
@@ -124,6 +104,8 @@ export function threadTitle(markdown: unknown): { title: string; lead: boolean }
 }
 
 const firstName = (name: string) => name.split(/\s+/)[0] || name;
+const label = (value: unknown): string | null =>
+  typeof value === "string" && value.trim() ? value.trim() : null;
 
 export function initials(name: unknown): string {
   const words = String(name ?? "")
@@ -135,34 +117,26 @@ export function initials(name: unknown): string {
   return (words[0][0] + words[words.length - 1][0]).toUpperCase();
 }
 
-/**
- * A label the client asserted, as text for display, or null. Stored labels
- * are untrusted: only a non-empty string survives, and callers render it as
- * text, never as HTML or a link.
- */
-const label = (value: unknown): string | null =>
-  typeof value === "string" && value.trim() ? value.trim() : null;
-
-/**
- * Who wrote a message. A person writes from the Browser; any other driver is
- * an agent acting for the principal it signed in as. The color matches that
- * participant's live caret.
- *
- * When the agent said its own name (`author.agent.name`), that name leads and
- * the driver follows as `via`, unless the two are the same name: "Kilo via
- * Kilo" says nothing twice. The model is shown as reported by the client.
- */
-export function attribution(author: CommentAuthor): CommentAttribution {
-  const person = author?.displayName?.trim() || "Collaborator";
+/** Render host-accepted identities using only the reader's profile response. */
+export function attribution(
+  author: CommentAuthor,
+  profiles?: SubjectProfiles | null,
+): CommentAttribution {
+  const person =
+    (author?.principal && profiles?.users[author.principal]?.displayName?.trim()) || "Collaborator";
   const actor = actorIdOf(author);
   const driver = actor ? "" : author?.driver?.trim() || "";
   const agent = Boolean(actor) || isAgentAuthor(author);
-  const agentName = actor ? agentDisplayName(actor) : agent ? label(author?.agent?.name) : null;
+  const agentName = actor
+    ? subjectAgentProfile(profiles, author?.principal, actor)?.displayName?.trim() ||
+      agentDisplayName(actor)
+    : agent
+      ? "Agent"
+      : null;
   const model = actor || !agent ? null : label(author?.agent?.model);
-  const icon = actor || !agent ? null : label(author?.agent?.icon);
-  const name = agentName ?? (agent ? driver : person);
-  const via =
-    !actor && agentName && agentName.toLowerCase() !== driver.toLowerCase() ? driver : null;
+  const icon = null;
+  const name = agentName ?? person;
+  const via = null;
   const { background, foreground } = presenceColor(author?.principal, actor ?? driver);
   return {
     agent,
@@ -179,7 +153,7 @@ export function attribution(author: CommentAuthor): CommentAttribution {
     foreground,
     key: actor
       ? `${author?.principal ?? ""}/${actor}`
-      : `${author?.principal ?? ""}/${driver.toLowerCase()}/${agent ? "" : person}${agentName ? `/${agentName}` : ""}`,
+      : `${author?.principal ?? ""}/${driver.toLowerCase()}/${agent ? "" : person}${agent && label(author?.agent?.name) ? `/${label(author?.agent?.name)}` : ""}`,
   };
 }
 
@@ -267,157 +241,6 @@ export function messageRuns<T extends { author?: CommentAuthor; createdAt?: stri
   }
   return runs;
 }
-
-const BLOCK_KINDS: Record<string, string> = {
-  heading: "Section",
-  paragraph: "Paragraph",
-  "code-block": "Code",
-  blockquote: "Quote",
-  image: "Image",
-  dataframe: "Dataframe",
-};
-
-function kindOf(type: string, parents: readonly string[]): string {
-  const all = [...parents, type];
-  if (all.some((t) => t === "table" || t.startsWith("table"))) return "Table";
-  if (all.includes("task-list") || all.includes("task-item") || all.includes("task_list"))
-    return "Checklist";
-  if (all.some((t) => /list|list-item|list_item/.test(t))) return "List";
-  return BLOCK_KINDS[parents[0] ?? type] ?? BLOCK_KINDS[type] ?? "Block";
-}
-
-// One block's first node kind and its headings with text, as
-// `{ level, offset, text }` by text offset. Kept per block object: a change
-// gives new objects only along the paths it touched, so the blocks it left
-// aren't read again.
-
-const blockOutlines: WeakMap<object, BlockOutline> = new WeakMap();
-
-function blockOutline(block: object): BlockOutline {
-  let cached = blockOutlines.get(block);
-  if (cached) return cached;
-  let kind = "Block",
-    offset = 0,
-    first = true;
-
-  let heading: HeadingOutline | null = null;
-
-  const headings: HeadingOutline[] = [];
-  const automergeBlock = block as A.Doc<unknown>;
-  for (const span of A.spans(automergeBlock, ["richText"])) {
-    if (span.type === "block") {
-      const type = String(span.value?.type ?? "");
-      const parents = markerParents(span.value);
-      if (first) kind = kindOf(type, parents);
-      first = false;
-      const attrs = span.value?.attrs as { level?: unknown } | undefined;
-      heading = type === "heading" ? { level: Number(attrs?.level) || 1, offset } : null;
-      offset += 1;
-      continue;
-    }
-    if (span.type === "text") {
-      if (first) kind = "Paragraph";
-      first = false;
-      const text = String(span.value ?? "");
-      if (heading) {
-        heading.text = (heading.text ?? "") + text;
-        if (headings.at(-1) !== heading) headings.push(heading);
-      }
-      offset += text.length;
-    }
-  }
-  cached = { kind, headings };
-  try {
-    blockOutlines.set(block, cached);
-  } catch {
-    // A block that can't be a WeakMap key is read uncached.
-  }
-  return cached;
-}
-
-// The Page in document order: each block's heading path by text offset and
-// its first node's kind. Cached per document version; each block's part is
-// cached per block object.
-
-const outlines: WeakMap<object, DocOutline> = new WeakMap();
-
-function outline(
-  doc: NonNullable<CommentDisplayDoc> & { readonly blocks: Readonly<Record<string, object>> },
-): DocOutline {
-  let cached = outlines.get(doc);
-  if (cached) return cached;
-
-  const blocks: Map<string, BlockOutlineEntry> = new Map();
-
-  const path: HeadingOutline[] = [];
-  const order = orderedBlockIds(doc);
-  order.forEach((blockId, index) => {
-    const { kind, headings } = blockOutline(doc.blocks[blockId]);
-
-    const entry: BlockOutlineEntry = { index, before: [...path], changes: [], kind };
-    for (const heading of headings) {
-      while (path.length && path[path.length - 1].level >= heading.level) path.pop();
-      path.push(heading);
-      entry.changes.push({ offset: heading.offset, path: [...path] });
-    }
-    blocks.set(blockId, entry);
-  });
-  cached = { blocks, length: order.length };
-  outlines.set(doc, cached);
-  return cached;
-}
-
-const texts = (path: readonly HeadingOutline[]): string[] =>
-  path.map((heading) => heading.text?.trim()).filter((value): value is string => Boolean(value));
-
-/**
- * Where a thread points: `order` sorts threads in document order (missing
- * blocks last), `headings` is the heading path at the anchor, and `anchor`
- * is how to show it:
- * - `{ kind: "selection", text }` for an attached passage,
- * - `{ kind: "block", label }` for a whole-block comment ("Table · Parallel
- *   preparation"),
- * - `{ kind: "detached", blockSurvives }` when the passage is gone.
- */
-export function threadLocation(doc: CommentDisplayDoc, thread: ThreadLike): ThreadLocation {
-  const target: ThreadTargetLike = thread?.target ?? {};
-  const blockId = target.kind === "selection" ? target.anchor?.blockId : target.blockId;
-  const blocks = doc?.blocks ?? {};
-  const blockSurvives = Boolean(blockId && Object.hasOwn(blocks, blockId));
-  const map = doc?.blocks
-    ? outline(doc as { readonly blocks: Readonly<Record<string, object>> })
-    : { blocks: new Map() as Map<string, BlockOutlineEntry>, length: 0 };
-  const entry = blockSurvives && blockId ? map.blocks.get(blockId) : undefined;
-  const context = thread?.selectionContext;
-  const offset = context?.status === "attached" ? (context.start?.offsetUtf16 ?? 0) : 0;
-  let path = entry?.before ?? [];
-  for (const change of entry?.changes ?? []) if (change.offset <= offset) path = change.path;
-  const headings = texts(path);
-
-  let anchor: ThreadAnchorDisplay;
-  if (context?.status === "attached" && context.text)
-    anchor = { kind: "selection", text: context.text };
-  else if (target.kind === "block" && blockSurvives && entry) {
-    const within = texts(entry.changes[0]?.path ?? entry.before ?? []);
-    const near = (entry.kind === "Section" ? within : headings).at(-1);
-    anchor = { kind: "block", label: near ? `${entry.kind} · ${near}` : entry.kind };
-  } else anchor = { kind: "detached", blockSurvives };
-  return {
-    blockId,
-    blockSurvives,
-    order: [entry ? entry.index : map.length + 1, offset],
-    headings,
-    anchor,
-  };
-}
-
-/**
- * Compare two locations in document order.
- */
-export const byDocumentOrder = (
-  a: { order: readonly [number, number] },
-  b: { order: readonly [number, number] },
-): number => a.order[0] - b.order[0] || a.order[1] - b.order[1];
 
 /**
  * The text after a thread's title, for a one-line preview under it.

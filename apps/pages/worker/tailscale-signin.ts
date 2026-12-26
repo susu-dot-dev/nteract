@@ -16,19 +16,30 @@
  * retried, so it can't end a session that someone on the tailnet is still
  * using. */
 import { createServerSession, ServerSessionGrantRejected } from "@nteract/session";
-import { browserSessionOptions } from "./browser-account.ts";
+import {
+  browserSessionOptions,
+  settleProfileWrite,
+  upsertSignInProfiles,
+} from "./browser-account.ts";
 import { recordOidcEvent } from "./auth-events.ts";
 import { html } from "./oauth.ts";
 import { safeReturnTo } from "./http-safety.ts";
-import { tailscaleIdentity, tailscaleRequester, tailscaleSignIn } from "./tailscale-config.ts";
+import {
+  tailscaleIdentity,
+  tailscalePrincipal,
+  tailscaleRequester,
+  tailscaleSignIn,
+} from "./tailscale-config.ts";
 
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
+export type PagesD1Database = import("../types/pages.d.ts").PagesD1Database;
 export type ProviderSessionEnvironment = import("@nteract/session").ProviderSessionEnvironment;
 export type ServerSessionGrant = import("@nteract/session").ServerSessionGrant;
 export type ServerSessionProvider = import("@nteract/session").ServerSessionProvider;
 export type TailscaleAllowedRequester = import("./tailscale-config.ts").TailscaleAllowedRequester;
 export type TailscaleRefusalReason = import("./tailscale-config.ts").TailscaleRefusalReason;
 export type TailscaleSignInConfig = import("./tailscale-config.ts").TailscaleSignInConfig;
+type WaitUntilContext = import("./request-hold.ts").WaitUntilContext;
 
 const LOGIN_PATH = "/api/auth/login";
 const CALLBACK_PATH = "/oidc";
@@ -93,6 +104,26 @@ function grantFor(
   };
 }
 
+/** Keep display data separate from the login fallback used by the session. */
+async function syncTailscaleUserProfile(
+  env: PagesEnv,
+  config: TailscaleSignInConfig,
+  requester: TailscaleAllowedRequester,
+  ctx?: WaitUntilContext | null,
+): Promise<void> {
+  if (requester.name === null && !requester.pictureUrl) return;
+  await settleProfileWrite(
+    ctx,
+    upsertSignInProfiles(env, {
+      user: {
+        principal: tailscalePrincipal(config.namespace, requester.login),
+        ...(requester.name !== null && { displayName: requester.name }),
+        ...(requester.pictureUrl && { pictureUrl: requester.pictureUrl }),
+      },
+    }),
+  );
+}
+
 /**
  * `GET /api/auth/login`: starts a session for the login Serve names.
  */
@@ -100,6 +131,7 @@ async function signIn(
   request: Request,
   env: PagesEnv,
   config: TailscaleSignInConfig,
+  ctx?: WaitUntilContext | null,
 ): Promise<Response> {
   const supplied = request.headers.get("origin");
   if (
@@ -110,6 +142,7 @@ async function signIn(
   const returnTo = safeReturnTo(new URL(request.url).searchParams.get("return_to"), config.origin);
   const requester = tailscaleRequester(config, request);
   if (requester.refused) return signInRefused(requester.refused, returnTo);
+  await syncTailscaleUserProfile(env, config, requester, ctx);
   const cookie = await createServerSession(
     request,
     env as unknown as ProviderSessionEnvironment,
@@ -140,6 +173,7 @@ class TailscaleRequesterUnknown extends Error {
 export function tailscaleSessionProvider(
   env: PagesEnv,
   request: Request,
+  ctx?: WaitUntilContext | null,
 ): ServerSessionProvider | undefined {
   const config = tailscaleSignIn(env, request);
   if (!config) return undefined;
@@ -152,6 +186,7 @@ export function tailscaleSessionProvider(
         throw new TailscaleRequesterUnknown();
       if (requester.refused || requester.login !== bundle.login)
         throw new ServerSessionGrantRejected();
+      await syncTailscaleUserProfile(env, config, requester, ctx);
       return grantFor(config, requester);
     },
   };
@@ -165,6 +200,7 @@ export function tailscaleSessionProvider(
 export async function handleTailscaleSignIn(
   request: Request,
   env: PagesEnv,
+  ctx?: WaitUntilContext | null,
 ): Promise<Response | null> {
   const { pathname } = new URL(request.url);
   if (pathname !== LOGIN_PATH && pathname !== CALLBACK_PATH) return null;
@@ -172,5 +208,5 @@ export async function handleTailscaleSignIn(
   if (!config) return null;
   if (pathname === CALLBACK_PATH) return noStore(new Response(null, { status: 404 }));
   if (request.method !== "GET") return noStore(new Response(null, { status: 405 }));
-  return signIn(request, env, config);
+  return signIn(request, env, config, ctx);
 }

@@ -25,7 +25,7 @@
  * number for the Page, so a change to any thread sends each recipient its
  * rows again, changed or not.
  */
-import { WRITER_LIMITS } from "../model/author.ts";
+import { actorOf, normalizedActor, WRITER_LIMITS } from "../model/author.ts";
 import { normalizeIconName } from "../model/icon-catalog.ts";
 import { actorKey } from "../model/comment-actor.ts";
 import { byCreated, createdOrder } from "../model/comment-order.ts";
@@ -51,7 +51,7 @@ export const COMMENT_INBOX_PUSH_KEY = "host/comment-inbox-push";
 
 /** Bumped when inboxThreads changes what a row holds, so every host takes a
  * new push revision and every inbox takes the new rows. */
-export const COMMENT_INBOX_BUILDER_VERSION = 1;
+export const COMMENT_INBOX_BUILDER_VERSION = 2;
 
 /**
  * - `threads`: the most rows one push carries.
@@ -82,6 +82,7 @@ export type InboxAuthor = {
   principal: string;
   displayName: string;
   driver: string;
+  actor?: { id: string };
   agent?: InboxAgent;
 };
 export type InboxLast = {
@@ -143,6 +144,8 @@ function line(value: unknown, max: number) {
  * author has (model/author.ts). Its labels are what the writer supplied.
  */
 function rowAuthor(author: import("../model/comments-doc.ts").CommentAuthor): InboxAuthor {
+  const raw = actorOf(author?.actor);
+  const actor = raw && normalizedActor(raw);
   const name = line(author?.agent?.name, WRITER_LIMITS.agentName);
   const model = line(author?.agent?.model, WRITER_LIMITS.agentModel);
   const rawIcon = author?.agent?.icon;
@@ -152,9 +155,11 @@ function rowAuthor(author: import("../model/comments-doc.ts").CommentAuthor): In
     principal: typeof author?.principal === "string" ? author.principal : "",
     displayName: line(author?.displayName, WRITER_LIMITS.displayName),
     driver: line(author?.driver, WRITER_LIMITS.driver),
-    ...((name || model || icon) && {
-      agent: { ...(name && { name }), ...(model && { model }), ...(icon && { icon }) },
-    }),
+    ...(actor && { actor }),
+    ...(!actor &&
+      (name || model || icon) && {
+        agent: { ...(name && { name }), ...(model && { model }), ...(icon && { icon }) },
+      }),
   };
 }
 

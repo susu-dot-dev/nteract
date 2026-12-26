@@ -1,4 +1,5 @@
 import { requireActor } from "../model/author.ts";
+import { identityProvider } from "../identity-provider.ts";
 import { readAsset } from "./asset-reads.ts";
 import { DOWNLOAD_AUTHORIZE_PATH, downloadRefusal } from "./asset-downloads.ts";
 import { configuredStarters } from "../shared/starter-pages.ts";
@@ -39,11 +40,13 @@ import {
   completeServerOidcLogin,
   deleteServerOidcSession,
   loadServerSession,
-  serverOidcSessionStatus,
 } from "@nteract/session";
 import { sessionKeysFailure } from "./session-keys.ts";
 import { PagesSecretsError, withPagesSecrets } from "./sts-secrets.ts";
 import type { BundleBinding } from "./sts-secrets.ts";
+import { handleLocalAuthsuBackfill } from "./authsu-backfill.ts";
+import { handleAuthsuSyncQueue, handleLocalAuthsuSync } from "./authsu-sync-queue.ts";
+import type { AuthsuQueueBatch } from "./authsu-sync-queue.ts";
 import {
   authsuConfigFailure,
   clientProvenanceDisabled,
@@ -52,11 +55,11 @@ import {
 import { httpsRedirect, withTransportSecurity } from "./transport-security.ts";
 import {
   browserAccountMenu,
-  browserSessionOptions,
+  browserSessionStatus,
   localPictureOrigin,
+  oidcUserProfileInitializer,
 } from "./browser-account.ts";
 import { logAuthEvent, sessionRowPrincipal } from "./auth-events.ts";
-import { authsuProfilePictures } from "./authsu-profile-pictures.ts";
 import { checkInlineBatchSize } from "../model/sources-doc.ts";
 import { handleMcp } from "../mcp.ts";
 import { withMcpAgent } from "./client-provenance.ts";
@@ -143,12 +146,9 @@ import {
 import { setResponseHeaders } from "./response-headers.ts";
 import { pagesPublicOrigin } from "../shared/public-origin.ts";
 import { ORGANIZATION_MEMBERS_PATH, organizationMembersRoute } from "./organization-members.ts";
-import {
-  handleAgentAvatarRead,
-  handleAgentProfileRoutes,
-  lookupAgentAvatars,
-} from "./agent-profiles.ts";
-import { enrichAccessProfilePictures, lookupProfilePictures } from "./profile-pictures.ts";
+import { handleAgentAvatarRead, handleAgentProfileRoutes } from "./agent-profiles.ts";
+import { enrichAccessProfiles, tryReadUserProfile } from "./profile-display.ts";
+import { handleProfileRoutes } from "./profile-routes.ts";
 import {
   PREVIEW_MANAGE,
   publicPreviewResponse,
@@ -188,7 +188,6 @@ import {
   resolveProjectContent,
 } from "./project-content.ts";
 import { resolvePageQuota } from "./page-quota.ts";
-import { holdUntilSettled } from "./request-hold.ts";
 import {
   CARDS_LANE,
   CARDS_LANE_HEADER,
@@ -216,8 +215,7 @@ type Seen = { identity?: Identity };
 type GatewayEnv = import("./project-content.ts").ProjectContentEnv &
   import("./library-catalog.ts").LibraryCatalogEnv &
   Parameters<typeof handleLocalOidcRequest>[1] &
-  Parameters<typeof beginServerOidcLogin>[1] &
-  Parameters<typeof authsuProfilePictures>[0] & {
+  Parameters<typeof beginServerOidcLogin>[1] & {
     DB?: import("../types/pages.d.ts").PagesD1Database;
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: string;
     PAGES_LIBRARY_ORIGIN?: string;
@@ -456,13 +454,13 @@ async function invoke(
       const response = await env.CATALOGS.getByName(identity.principal).fetch(
         forwarded(request, "/internal/catalog", { operation, arguments: { ...args, read } }),
       );
-      return enrichAccessProfilePictures(env.DB, response);
+      return read ? enrichAccessProfiles(env, response) : response;
     }
     const pageId = requirePageIdArgument(args.page_id);
     const response = await env.PAGES.getByName(pageId).fetch(
       forwarded(request, "/internal/access", { ...args, read }),
     );
-    return enrichAccessProfilePictures(env.DB, response);
+    return read ? enrichAccessProfiles(env, response) : response;
   }
   if (!READ_OPERATIONS.includes(operation)) requireWrite(identity);
   if (call) checkArguments(call, identity);
@@ -524,6 +522,11 @@ async function invoke(
         { safe },
       ),
     );
+    if (
+      (operation === "delete_project" || operation === "purge_page") &&
+      catalogArgs.action === "preview"
+    )
+      return enrichAccessProfiles(env, response);
     if (!includeCards || response.status !== 200 || catalogArgs.in_trash === true) return response;
     return await withListedCards(response, env, timing);
   }
@@ -1456,13 +1459,17 @@ export default {
     assertSessionKeyring(secured);
     await runScheduled(controller, secured);
   },
+  async queue(batch: AuthsuQueueBatch, env: GatewayEnv) {
+    const secured = await withPagesSecrets(env);
+    await handleAuthsuSyncQueue(batch, secured);
+  },
 };
 
 // The same home URL can answer with the library shell or a sign-in redirect.
 function privateHome(response: Response): Response {
   const headers = new Headers(response.headers);
-  headers.set("Cache-Control", "private, no-store");
-  headers.append("Vary", "Accept, Cookie, Authorization, Sec-Fetch-Mode");
+  headers.set("cache-control", "private, no-store");
+  headers.set("vary", "Cookie");
   return new Response(response.body, { status: response.status, headers });
 }
 
@@ -1475,6 +1482,10 @@ const gateway = {
       if (env.NOTEBOOK_CLOUD_LOCAL_OIDC === "true" && isLoopbackHost(url.hostname)) {
         const local = await handleLocalOidcRequest(request, env, { store: localOidcStore(env.DB) });
         if (local) return local;
+        const backfill = await handleLocalAuthsuBackfill(request, env);
+        if (backfill) return backfill;
+        const sync = await handleLocalAuthsuSync(request, env);
+        if (sync) return sync;
       }
       if (url.pathname === "/api/starters" && request.method === "GET")
         return Response.json(
@@ -1528,7 +1539,7 @@ const gateway = {
       const providerDocument = handleProviderDocument(request, env);
       if (providerDocument) return providerDocument;
       const oauth = await handleOAuth(request, env, ctx, () =>
-        browserSessionProvider(env, request),
+        browserSessionProvider(env, request, ctx),
       );
       if (oauth) return await decorateHtmlResponse(oauth, env, url, { anyStatus: true });
       if (url.pathname === "/whoami") {
@@ -1538,8 +1549,9 @@ const gateway = {
           return response;
         }
         const identity = await authenticate(request, env);
+        const profile = await tryReadUserProfile(env, identity.principal);
         return json({
-          account: accountIdentity(identity),
+          account: { ...accountIdentity(identity), display_name: profile?.displayName ?? null },
           credential: { kind: identity.credentialKind, can_write: identity.canWrite },
         });
       }
@@ -1548,7 +1560,12 @@ const gateway = {
       if (url.pathname === "/api/auth/login" && request.method === "GET")
         return beginServerOidcLogin(request, env);
       if (url.pathname === "/oidc")
-        return completeServerOidcLogin(request, env, noop, signInCallbackOptions(env));
+        return completeServerOidcLogin(
+          request,
+          env,
+          oidcUserProfileInitializer(env, undefined, ctx),
+          signInCallbackOptions(env),
+        );
       if (url.pathname === "/api/auth/logout" && request.method === "POST") {
         requireSameOrigin(request, env);
         // The audit line names who signed out; a missing or unreadable
@@ -1571,11 +1588,12 @@ const gateway = {
       if (url.pathname === "/api/auth/session" && request.method === "GET") {
         let refreshed;
         if (!request.headers.has("authorization")) {
-          refreshed = await serverOidcSessionStatus(request, env, noop, {
-            ...browserSessionOptions(env),
-            provider: browserSessionProvider(env, request),
-            hold: (work) => holdUntilSettled(ctx, work),
-          });
+          refreshed = await browserSessionStatus(
+            request,
+            env,
+            browserSessionProvider(env, request, ctx),
+            ctx,
+          );
           // A renewal may have changed or ended the session; the expiry
           // below comes from the row as it is now.
           await forgetServerAppSession(env, request);
@@ -1587,11 +1605,27 @@ const gateway = {
         } catch (error) {
           if (!isMap(error) || error.status !== 401) throw error;
         }
+        const profile = identity ? await tryReadUserProfile(env, identity.principal) : null;
+        const organizationRefs =
+          identity?.credentialKind === "oidc" && identity.organizations?.length
+            ? identity.organizations
+                .filter((org) => typeof org?.id === "string" && org.id.length > 0)
+                .map((org) => ({
+                  provider: identityProvider(env).id,
+                  id: org.id,
+                  ...(typeof org.expiresAt === "number" &&
+                    Number.isFinite(org.expiresAt) && { expiresAt: org.expiresAt }),
+                }))
+            : [];
         const response = json(
           identity
             ? {
-                identity: publicIdentity(identity),
-                ...(await browserAccountMenu(request, env, identity)),
+                identity: {
+                  ...publicIdentity(identity),
+                  displayName: profile?.displayName || "Collaborator",
+                },
+                ...(await browserAccountMenu(request, env, identity, profile)),
+                ...(organizationRefs.length > 0 && { organizationRefs }),
                 canWrite: identity.canWrite,
                 expiresAt: identity.expiresAt,
                 // This host serves account-auth.ts, which only a browser
@@ -1911,81 +1945,8 @@ const gateway = {
           }),
         );
       }
-      const picturesRoute = url.pathname.match(/^\/api\/pages\/([^/]+)\/comment-author-pictures$/);
-      if (picturesRoute) {
-        if (request.method !== "POST") throw new HttpError(405, "Use POST");
-        const identity = await authenticate(request, env);
-        if (identity.credentialKind !== "oidc")
-          throw new HttpError(403, "A signed-in browser session is required");
-        const pageId = picturesRoute[1];
-        if (!validPageId(pageId)) throw new HttpError(400, "Invalid page_id");
-        const body = await readJson(request);
-        const rawPrincipals = isMap(body) ? body.principals : undefined;
-        const rawAgents = isMap(body) ? body.agents : undefined;
-        const hasPrincipals = rawPrincipals !== undefined;
-        const hasAgents = rawAgents !== undefined;
-        if (
-          !isMap(body) ||
-          (!hasPrincipals && !hasAgents) ||
-          (hasPrincipals &&
-            (!Array.isArray(rawPrincipals) ||
-              rawPrincipals.length > 50 ||
-              rawPrincipals.some((p) => typeof p !== "string" || !p.length || p.length > 512))) ||
-          (hasAgents &&
-            (!Array.isArray(rawAgents) ||
-              rawAgents.length > 50 ||
-              rawAgents.some(
-                (entry) =>
-                  !isMap(entry) ||
-                  typeof entry.principal !== "string" ||
-                  !entry.principal.length ||
-                  entry.principal.length > 512 ||
-                  typeof entry.agent !== "string" ||
-                  !entry.agent.length ||
-                  entry.agent.length > 64,
-              )))
-        )
-          throw new HttpError(
-            400,
-            "Provide up to 50 author principals or agent entries",
-            "invalid_arguments",
-          );
-        const admitted = await env.PAGES.getByName(pageId).fetch(
-          forwarded(request, "/internal/comment-authors", {
-            principals: hasPrincipals ? rawPrincipals : [],
-            ...(hasAgents && { agents: rawAgents }),
-          }),
-        );
-        if (!admitted.ok) return admitted;
-        const admittedBody = responseRecord(await admitted.json());
-        const principals = admittedBody.principals;
-        const admittedAgents = admittedBody.agents;
-        if (
-          !Array.isArray(principals) ||
-          !principals.every((id): id is string => typeof id === "string") ||
-          (admittedAgents !== undefined &&
-            (!Array.isArray(admittedAgents) ||
-              !admittedAgents.every(
-                (entry): entry is { principal: string; agent: string } =>
-                  isMap(entry) &&
-                  typeof entry.principal === "string" &&
-                  typeof entry.agent === "string",
-              )))
-        )
-          throw new HttpError(502, "Invalid author list from the Page host");
-        const pictures = env.PAGES_AUTHSU_URL
-          ? await authsuProfilePictures(env, principals)
-          : env.PAGES_KILO_APP_URL
-            ? await lookupProfilePictures(env.DB, principals)
-            : new Map<string, string>();
-        const agentPictures = admittedAgents?.length
-          ? await lookupAgentAvatars(env.DB, admittedAgents)
-          : new Map<string, string>();
-        return json({
-          pictures: Object.fromEntries(pictures),
-          ...(agentPictures.size && { agentPictures: Object.fromEntries(agentPictures) }),
-        });
-      }
+      const profileRoute = await handleProfileRoutes(request, env, url);
+      if (profileRoute) return profileRoute;
       const previewRoute = url.pathname.match(/^\/api\/pages\/([^/]+)\/open-preview$/);
       if (previewRoute && request.method === "POST") {
         const pageId = previewRoute[1];
@@ -2086,7 +2047,8 @@ const gateway = {
             new URL(env.NOTEBOOK_CLOUD_PUBLIC_ORIGIN || request.url).origin,
           );
         const response = await env.PAGES.getByName(pageId).fetch(internal);
-        return enrichAccessProfilePictures(env.DB, response);
+        // A change answers with its receipt, which names nobody.
+        return request.method === "GET" ? enrichAccessProfiles(env, response) : response;
       }
       if (ADMISSION_ROUTES.includes(url.pathname)) {
         let identity;
@@ -2116,12 +2078,16 @@ const gateway = {
       // (link-previews.ts). Only /p/<id>/{meta,card}.json and
       // /project/<id>/{meta,card}.json; everything else under /p/, /project/
       // and /s/ is the app's.
+      const isLocalDev = env.NOTEBOOK_CLOUD_LOCAL_OIDC === "true" && isLoopbackHost(url.hostname);
       const pictureOrigin = localPictureOrigin(env);
+      const localImgSrc = isLocalDev
+        ? `${pictureOrigin ?? ""} http://localhost:3000`.trim()
+        : pictureOrigin;
       const cloudflareWebAnalytics = env.PAGES_CLOUDFLARE_WEB_ANALYTICS === "1";
       if (
         env.PAGES_OUTPUT_FRAME_URL !== undefined ||
         env.PAGES_LIBRARY_ORIGIN !== undefined ||
-        pictureOrigin ||
+        localImgSrc ||
         cloudflareWebAnalytics
       ) {
         env = Object.create(env, {
@@ -2131,7 +2097,7 @@ const gateway = {
               env.PAGES_OUTPUT_FRAME_URL,
               env.NOTEBOOK_CLOUD_PUBLIC_ORIGIN || url.origin,
               env.PAGES_LIBRARY_ORIGIN,
-              pictureOrigin ?? undefined,
+              localImgSrc ?? undefined,
               cloudflareWebAnalytics,
             ),
           },

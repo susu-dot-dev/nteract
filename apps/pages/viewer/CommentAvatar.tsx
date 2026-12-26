@@ -2,21 +2,34 @@
 // and the inbox's. It imports no editor code, so the inbox chunk, which
 // /inbox loads from the shell, stays free of it.
 import { useContext, useEffect, useState } from "react";
+import { AgentMark, modelMarkFor } from "./AgentMark.tsx";
 import {
   agentPictureKey,
   agentProfileLabel,
   normalizeAgentAvatarPath,
 } from "../shared/agent-avatars.ts";
-import {
-  AgentIcon,
-  AgentMark,
-  agentIconFor,
-  agentMarkFor,
-  markHasTile,
-  modelMarkFor,
-} from "./AgentMark.tsx";
-import { CommentAuthorPictures, ProfilePicture, ViewerProfile } from "./ProfilePicture.tsx";
+import { ProfilePicture, SubjectProfilesContext } from "./ProfilePicture.tsx";
+import { subjectAgentProfile, type SubjectProfiles } from "./response-values.ts";
 import { attribution, modelNote } from "./comment-thread-display.ts";
+
+export function subjectUnverifiedAgentAvatar(
+  profiles: SubjectProfiles | null | undefined,
+  author:
+    | {
+        principal?: string;
+        driver?: string;
+        actor?: { id?: unknown } | null;
+        agent?: { name?: unknown } | null;
+      }
+    | null
+    | undefined,
+): string | null {
+  if (!profiles?.agentAvatars || !author?.principal || author.actor?.id) return null;
+  const label = agentProfileLabel({ agentName: author.agent?.name, driver: author.driver });
+  const key = label ? agentPictureKey(author.principal, label) : null;
+  return key ? normalizeAgentAvatarPath(profiles.agentAvatars[key]) : null;
+}
+import { actorIdOf } from "./agent-identity.ts";
 
 export type CommentAuthor = {
   principal?: string;
@@ -87,63 +100,26 @@ function AvatarBadge({
 }
 
 export function Avatar({ author, size = 24 }: { author?: CommentAuthor | null; size?: number }) {
-  const viewer = useContext(ViewerProfile);
-  const pictures = useContext(CommentAuthorPictures);
-  const picture =
-    author?.principal === viewer?.principal
-      ? viewer?.picture
-      : author?.principal
-        ? pictures?.get(author.principal)
-        : undefined;
+  const profiles = useContext(SubjectProfilesContext);
+  const picture = author?.principal ? profiles?.users[author.principal]?.pictureUrl : null;
 
   const [failedAgentAvatar, setFailedAgentAvatar] = useState<string | null>(null);
-  const who: CommentAttribution = attribution(author);
-  const agentLookupLabel =
-    who.agent && !author?.actor?.id && author?.principal
-      ? agentProfileLabel({ agentName: author.agent?.name, driver: author.driver })
+  const who: CommentAttribution = attribution(author, profiles);
+  const actor = actorIdOf(author);
+  const rawAgentAvatar = actor
+    ? subjectAgentProfile(profiles, author?.principal, actor)?.pictureUrl
+    : who.agent
+      ? subjectUnverifiedAgentAvatar(profiles, author)
       : null;
-  const agentKey =
-    agentLookupLabel && author?.principal
-      ? agentPictureKey(author.principal, agentLookupLabel)
-      : null;
-  const rawAgentAvatar = agentKey ? normalizeAgentAvatarPath(pictures?.get(agentKey)) : null;
   const agentAvatar =
     rawAgentAvatar && rawAgentAvatar !== failedAgentAvatar ? rawAgentAvatar : null;
-  const fallbackIcon = who.agent ? agentIconFor(who.icon) : null;
-  const driverMark = who.agent ? agentMarkFor(author?.driver) : null;
-  const icon = agentAvatar ? null : fallbackIcon;
-  const mark = agentAvatar || icon ? null : driverMark;
   const title = [who.label, modelNote(who)].filter(Boolean).join("\n");
-  if (mark) {
-    const style: AvatarStyle = { "--avatar-size": `${size}px` };
-    return (
-      <span
-        className={
-          "comment-avatar comment-avatar-agent comment-avatar-mark" +
-          (markHasTile(mark) ? " comment-avatar-own-tile" : "")
-        }
-        style={style}
-        title={title}
-        aria-hidden="true"
-      >
-        <AgentMark mark={mark} size={Math.round(size * (markHasTile(mark) ? 1 : 0.62))} />
-        <AvatarBadge who={who} mark={mark} />
-      </span>
-    );
-  }
-
   const style: AvatarStyle = {
     "--avatar-size": `${size}px`,
     "--avatar-color": who.color,
     "--avatar-foreground": who.foreground,
   };
-  const agentAvatarFallback = fallbackIcon ? (
-    <AgentIcon icon={fallbackIcon} size={Math.round(size * 0.6)} />
-  ) : driverMark ? (
-    <AgentMark mark={driverMark} size={Math.round(size * (markHasTile(driverMark) ? 1 : 0.62))} />
-  ) : (
-    who.initials
-  );
+  const agentAvatarFallback = who.initials;
   return (
     <span
       className={
@@ -162,8 +138,6 @@ export function Avatar({ author, size = 24 }: { author?: CommentAuthor | null; s
           fallback={agentAvatarFallback}
           onError={() => setFailedAgentAvatar(agentAvatar)}
         />
-      ) : icon ? (
-        <AgentIcon icon={icon} size={Math.round(size * 0.6)} />
       ) : !who.agent && author?.principal && picture ? (
         <ProfilePicture
           imageUrl={picture}
@@ -173,9 +147,7 @@ export function Avatar({ author, size = 24 }: { author?: CommentAuthor | null; s
       ) : (
         who.initials
       )}
-      {who.agent && (
-        <AvatarBadge who={who} mark={null} driverMark={agentAvatar || icon ? driverMark : null} />
-      )}
+      {who.agent && <AvatarBadge who={who} mark={null} />}
     </span>
   );
 }

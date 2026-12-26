@@ -25,10 +25,11 @@ export type ServerSessionProvider = import("@nteract/session").ServerSessionProv
 export function browserSessionProvider(
   env: PagesEnv,
   request: Request,
+  ctx?: import("./request-hold.ts").WaitUntilContext | null,
 ): ServerSessionProvider | undefined {
   return (
     (authsuSessionProvider(env, request) as ServerSessionProvider | undefined) ??
-    tailscaleSessionProvider(env, request) ??
+    tailscaleSessionProvider(env, request, ctx) ??
     kiloSessionProvider(env, request)
   );
 }
@@ -44,8 +45,8 @@ export async function handleProviderSignIn(
 ): Promise<Response | null> {
   return (
     (await handleAuthsuSignIn(request, env, fetch, ctx)) ??
-    (await handleTailscaleSignIn(request, env)) ??
-    (await handleKiloSignIn(request, env))
+    (await handleTailscaleSignIn(request, env, ctx)) ??
+    (await handleKiloSignIn(request, env, ctx))
   );
 }
 

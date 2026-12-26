@@ -25,8 +25,10 @@ import {
   recordOrganizationMemberships,
   resetMembershipCache,
 } from "./organization-memberships.ts";
+import { resolveOrganizationMember } from "./organization-members.ts";
 import { world } from "./projects-fixture.mjs";
-import { lookupProfilePictures, recordProfilePicture } from "./profile-pictures.ts";
+import { PROFILES_READ_PATH, getUserProfile } from "./profiles-client.ts";
+import { createProfilesFixture, seedUserProfile } from "./profiles-fixture.mjs";
 
 const acme = Object.freeze({ id: "org-acme-5d1e", name: "Acme Research" });
 const other = Object.freeze({ id: "org-other-8b20", name: "Other Guild" });
@@ -236,7 +238,7 @@ test("the exchange reads the capabilities Kilo advertises and ignores names it d
   );
 });
 
-test("members Pages can't show, or that could show an address, are dropped", () => {
+test("members without usable ids or names are dropped", () => {
   const many = Array.from({ length: 14 }, (_, index) => ({
     id: `m-${index}`,
     name: `Member ${index}`,
@@ -260,6 +262,8 @@ test("members Pages can't show, or that could show an address, are dropped", () 
     ]),
     [
       { id: "a", name: "Ada Lovelace", imageUrl: null },
+      { id: "d", name: "someone@example.test", imageUrl: null },
+      { id: "e", name: "someone\uFF20example.test", imageUrl: null },
       { id: "f", name: "Grace Hopper", imageUrl: null },
       { id: "g", name: "Alan Turing", imageUrl: null },
       { id: "h", name: "Edsger Dijkstra", imageUrl: null },
@@ -438,8 +442,10 @@ async function signedIn(t, { memberSearch = true, capabilities } = {}) {
   });
   t.after(() => kilo.close());
   resetMembershipCache();
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
   const env = {
     DB: sqliteD1(t).open(),
+    PROFILES: profiles.namespace,
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
     NOTEBOOK_CLOUD_LOCAL_OIDC: "true",
     NOTEBOOK_CLOUD_OIDC_FLOW: "server",
@@ -497,28 +503,52 @@ async function signedIn(t, { memberSearch = true, capabilities } = {}) {
     );
     return { status: response.status, body: await response.json() };
   };
-  return { kilo, env, cookie, search, lines };
+  return { kilo, env, profiles, cookie, search, lines };
 }
 
-test("a signed-in person finds colleagues by name in their organization, with names and avatars only", async (t) => {
-  const { kilo, search, lines } = await signedIn(t);
+test("a signed-in person finds colleagues by directory name and sees Pages profiles", async (t) => {
+  const { kilo, profiles, search, lines } = await signedIn(t);
+  await seedUserProfile(profiles, {
+    principal: "user:kilo:jesse-person",
+    displayName: "Jesse Current",
+    pictureUrl: "https://profiles.example/jesse-current.png",
+  });
+  await seedUserProfile(profiles, {
+    principal: "user:kilo:jesper-person",
+    displayName: "Jesper Other Profile",
+  });
+  const reads = [];
+  const originalFetch = profiles.profiles.fetch.bind(profiles.profiles);
+  t.mock.method(profiles.profiles, "fetch", async (request) => {
+    if (new URL(request.url).pathname === PROFILES_READ_PATH) {
+      const payload = await request.clone().json();
+      if (Array.isArray(payload.principals)) reads.push(payload.principals);
+    }
+    return originalFetch(request);
+  });
   const found = await search({ organization_id: acme.id, query: "  jes " });
   assert.equal(found.status, 200, JSON.stringify(found.body));
   assert.deepEqual(found.body, {
     members: [
-      { id: "jesse-person", name: "Jesse Doe", image_url: "https://avatars.example/jesse.png" },
+      {
+        id: "jesse-person",
+        name: "Jesse Current",
+        image_url: "https://profiles.example/jesse-current.png",
+      },
       { id: "jessica-person", name: "Jessica Roe", image_url: null },
     ],
   });
+  assert.deepEqual(reads, [["user:kilo:jesse-person", "user:kilo:jessica-person"]]);
   // The person searching never finds themself.
   const self = await search({ organization_id: acme.id, query: "Searcher" });
   assert.deepEqual(self.body, { members: [] });
+  assert.equal(reads.length, 1, "the caller's own profile is not read as a candidate");
   // Another of their organizations is searched only when named.
   const elsewhere = await search({ organization_id: other.id, query: "jes" });
-  assert.deepEqual(
-    elsewhere.body.members.map(({ id }) => id),
-    ["jesper-person"],
-  );
+  assert.deepEqual(elsewhere.body, {
+    members: [{ id: "jesper-person", name: "Jesper Other Profile", image_url: null }],
+  });
+  assert.deepEqual(reads[1], ["user:kilo:jesper-person"]);
   const calls = kilo.memberCalls();
   assert.equal(calls.length, 3);
   assert.deepEqual(calls[0].fields, [
@@ -536,6 +566,59 @@ test("a signed-in person finds colleagues by name in their organization, with na
   assert.ok(proof);
   assert.equal(lines.join("\n").includes(proof), false);
   assert.equal(JSON.stringify([found, self, elsewhere]).includes(proof), false);
+});
+
+test("refused searches never read candidate profiles", async (t) => {
+  const { kilo, profiles, search } = await signedIn(t);
+  const originalFetch = profiles.profiles.fetch.bind(profiles.profiles);
+  let reads = 0;
+  t.mock.method(profiles.profiles, "fetch", (request) => {
+    if (new URL(request.url).pathname === PROFILES_READ_PATH) reads++;
+    return originalFetch(request);
+  });
+  assert.equal((await search({ organization_id: "org-not-mine", query: "jes" })).status, 403);
+  kilo.respondMembers((req, res) =>
+    res
+      .writeHead(403, { "content-type": "application/json" })
+      .end(JSON.stringify({ error: "not_a_member" })),
+  );
+  assert.equal((await search({ organization_id: acme.id, query: "jes" })).status, 403);
+  assert.equal(reads, 0);
+});
+
+test("a failed profile read falls back to live directory member info", async (t) => {
+  const { profiles, search } = await signedIn(t);
+  const originalFetch = profiles.profiles.fetch.bind(profiles.profiles);
+  t.mock.method(profiles.profiles, "fetch", (request) => {
+    if (new URL(request.url).pathname === PROFILES_READ_PATH) throw new Error("profile outage");
+    return originalFetch(request);
+  });
+  const found = await search({ organization_id: acme.id, query: "jes" });
+  assert.equal(found.status, 200);
+  assert.deepEqual(found.body, {
+    members: [
+      { id: "jesse-person", name: "Jesse Doe", image_url: "https://avatars.example/jesse.png" },
+      { id: "jessica-person", name: "Jessica Roe", image_url: null },
+    ],
+  });
+});
+
+test("selecting a search result rechecks membership with the directory", async (t) => {
+  const { kilo, env, search } = await signedIn(t);
+  const found = await search({ organization_id: acme.id, query: "jes" });
+  assert.equal(found.status, 200);
+  assert.equal(found.body.members[0].id, "jesse-person");
+  kilo.respondMembers((req, res) =>
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ members: [] })),
+  );
+  await assert.rejects(
+    resolveOrganizationMember(env, kiloIdentity("user:kilo:searcher-person", Date.now()), {
+      organization_id: acme.id,
+      member_id: "jesse-person",
+    }),
+    (error) => error.status === 404 && error.code === "member_not_found",
+  );
+  assert.equal(kilo.memberCalls().at(-1).member_id, "jesse-person");
 });
 
 test("a search Pages can refuse never reaches Kilo", async (t) => {
@@ -685,8 +768,10 @@ test("an owner grants a Page to a colleague Kilo confirms, under the name Kilo s
   };
   const granted = await hostAccess(w, "owner", pageAccess(w, page_id), args);
   assert.equal(granted.status, 200, JSON.stringify(granted.body));
+  const roster = async () =>
+    (await hostAccess(w, "owner", pageAccess(w, page_id), { read: true })).body.members;
   assert.deepEqual(
-    granted.body.members.map(({ principal, role, displayName }) => ({
+    (await roster()).map(({ principal, role, displayName }) => ({
       principal,
       role,
       displayName,
@@ -700,18 +785,19 @@ test("an owner grants a Page to a colleague Kilo confirms, under the name Kilo s
   // A retry replays the receipt without asking Kilo again.
   const replay = await hostAccess(w, "owner", pageAccess(w, page_id), args);
   assert.equal(replay.status, 200, JSON.stringify(replay.body));
-  assert.deepEqual(replay.body.receipt, granted.body.receipt);
+  assert.deepEqual(granted.body, { revision: 1 });
+  assert.deepEqual(replay.body, granted.body);
   assert.equal(w.kilo.memberCalls().length, 1);
   // The grant is a plain member row: removing it is set_role.
   const removed = await hostAccess(w, "owner", pageAccess(w, page_id), {
     action: "set_role",
     principal: "user:kilo:jesse-person",
     role: null,
-    expected_revision: granted.body.access.revision,
+    expected_revision: granted.body.revision,
     nonce: w.key(),
   });
   assert.equal(removed.status, 200, JSON.stringify(removed.body));
-  assert.deepEqual(removed.body.members, []);
+  assert.deepEqual(await roster(), []);
 });
 
 test("a pick Kilo doesn't confirm grants nothing", async (t) => {
@@ -847,10 +933,12 @@ test("an owner grants a Project to a colleague Kilo confirms, and it reaches the
   };
   const granted = await hostAccess(w, "owner", project, args);
   assert.equal(granted.status, 200, JSON.stringify(granted.body));
-  assert.deepEqual(granted.body.members["user:kilo:member-person"].role, "editor");
-  assert.equal(granted.body.members["user:kilo:member-person"].displayName, "Member Person");
+  const { members } = (await hostAccess(w, "owner", project, { space_id: project_id, read: true }))
+    .body;
+  assert.equal(members["user:kilo:member-person"].role, "editor");
+  assert.equal(members["user:kilo:member-person"].displayName, "Member Person");
   const replay = await hostAccess(w, "owner", project, args);
-  assert.deepEqual(replay.body.members, granted.body.members);
+  assert.deepEqual(replay.body, granted.body);
   assert.equal(w.kilo.memberCalls().length, 1, "a retry doesn't ask Kilo again");
   const listed = await w.call("member", "list_projects", {});
   assert.equal(listed.status, 200, JSON.stringify(listed.body));
@@ -893,7 +981,7 @@ test("only the owner picks: an editor's pick is refused before the directory is 
     organization_id: acme.id,
     member_id: "jesse-person",
     role: "viewer",
-    expected_revision: shared.body.access.revision,
+    expected_revision: shared.body.revision,
     nonce: w.key(),
   });
   assert.equal(refused.status, 403);
@@ -1013,7 +1101,8 @@ test("a pick Kilo is slow to confirm holds no other request on the Project", asy
   held.release();
   const granted = await grant;
   assert.equal(granted.status, 200, JSON.stringify(granted.body));
-  assert.equal(granted.body.members["user:kilo:jesse-person"].displayName, "Jesse Doe");
+  const after = await hostAccess(w, "owner", project, { space_id: project_id, read: true });
+  assert.equal(after.body.members["user:kilo:jesse-person"].displayName, "Jesse Doe");
 });
 
 test("granting a Kilo colleague captures their image_url and enriches Page and Project access reads", async (t) => {
@@ -1021,9 +1110,13 @@ test("granting a Kilo colleague captures their image_url and enriches Page and P
   const jessePhoto = "https://avatars.example/jesse.png";
   const ownerPhoto = "https://avatars.example/owner.png";
   w.kilo.members(acme.id, [{ id: "jesse-person", name: "Jesse Doe", image_url: jessePhoto }]);
-  await recordProfilePicture(w.env.DB, "user:kilo:owner-person", ownerPhoto);
+  await seedUserProfile(w.profiles, {
+    principal: "user:kilo:owner-person",
+    displayName: "Owner",
+    pictureUrl: ownerPhoto,
+  });
 
-  // Page grant captures Jesse's picture into D1, and gateway access read enriches owner + member.
+  // Page grant initializes Jesse's profile, and gateway access read enriches owner + member.
   const { page_id } = (await w.createPage({ title: "Team Plan" })).body;
   const pageGranted = await hostAccess(w, "owner", pageAccess(w, page_id), {
     action: "grant_organization_member",
@@ -1034,19 +1127,19 @@ test("granting a Kilo colleague captures their image_url and enriches Page and P
     nonce: w.key(),
   });
   assert.equal(pageGranted.status, 200, JSON.stringify(pageGranted.body));
-  assert.equal(
-    (await lookupProfilePictures(w.env.DB, ["user:kilo:jesse-person"])).get(
-      "user:kilo:jesse-person",
-    ),
-    jessePhoto,
-  );
+  assert.deepEqual(await getUserProfile(w.env, "user:kilo:jesse-person"), {
+    principal: "user:kilo:jesse-person",
+    displayName: "Jesse Doe",
+    pictureUrl: jessePhoto,
+    removed: false,
+  });
 
   const pageRead = await w.call("owner", "get_page_access", { page_id });
   assert.equal(pageRead.status, 200, JSON.stringify(pageRead.body));
   assert.equal(pageRead.body.owner.imageUrl, ownerPhoto);
   assert.equal(pageRead.body.members[0].imageUrl, jessePhoto);
 
-  // Project grant captures Jesse's picture into D1, and gateway access read enriches confirmed members without synthesizing owner.
+  // Project access reads enrich confirmed members without synthesizing an owner.
   const { project_id } = await w.createProject("Avatar Project");
   const projectGranted = await hostAccess(w, "owner", projectAccess(w, project_id), {
     space_id: project_id,
@@ -1065,10 +1158,14 @@ test("granting a Kilo colleague captures their image_url and enriches Page and P
   assert.equal(projectRead.body.members["user:kilo:jesse-person"].imageUrl, jessePhoto);
 });
 
-test("granting a Kilo colleague whose directory record has image_url: null leaves their cached sign-in picture intact", async (t) => {
+test("granting a Kilo colleague whose directory record has image_url: null leaves their existing profile intact", async (t) => {
   const w = await pickWorld(t);
   const existingSignInPhoto = "https://avatars.example/jesse-signin.png";
-  await recordProfilePicture(w.env.DB, "user:kilo:jesse-person", existingSignInPhoto);
+  await seedUserProfile(w.profiles, {
+    principal: "user:kilo:jesse-person",
+    displayName: "Jesse Existing",
+    pictureUrl: existingSignInPhoto,
+  });
   w.kilo.members(acme.id, [{ id: "jesse-person", name: "Jesse Doe", image_url: null }]);
 
   const { page_id } = (await w.createPage({ title: "Team Plan" })).body;
@@ -1081,10 +1178,14 @@ test("granting a Kilo colleague whose directory record has image_url: null leave
     nonce: w.key(),
   });
   assert.equal(pageGranted.status, 200, JSON.stringify(pageGranted.body));
-  assert.equal(
-    (await lookupProfilePictures(w.env.DB, ["user:kilo:jesse-person"])).get(
-      "user:kilo:jesse-person",
-    ),
-    existingSignInPhoto,
-  );
+  assert.deepEqual(await getUserProfile(w.env, "user:kilo:jesse-person"), {
+    principal: "user:kilo:jesse-person",
+    displayName: "Jesse Existing",
+    pictureUrl: existingSignInPhoto,
+    removed: false,
+  });
+  const pageRead = await w.call("owner", "get_page_access", { page_id });
+  assert.equal(pageRead.status, 200, JSON.stringify(pageRead.body));
+  assert.equal(pageRead.body.members[0].displayName, "Jesse Existing");
+  assert.equal(pageRead.body.members[0].imageUrl, existingSignInPhoto);
 });

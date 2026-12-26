@@ -101,6 +101,21 @@ test("setView writes the view, mints revisions and replaces the spec as text", (
   assert.ok(!patches.some((patch) => patch.action === "put" && patch.path[0] === "spec"));
 });
 
+test("view reads normalize a copied producer actor without changing the stored view", () => {
+  const legacy = { ...by, actor: { id: "legacy" } };
+  const doc = A.change(viewGenesis(uuid), (draft) =>
+    setView(draft, op(), { sourcesDoc: sources(), by: legacy }),
+  );
+  const heads = A.getHeads(doc);
+  assert.equal(readView(doc, "daily").producer.by.actor.id, "agent:authsu:legacy");
+  assert.equal(doc.producer.by.actor.id, "legacy");
+  assert.deepEqual(A.getHeads(doc), heads);
+  const malformed = A.change(A.clone(doc), (draft) => {
+    draft.producer.by.actor.id = "agent:unknown:x";
+  });
+  assert.equal(readView(malformed, "daily").producer.by.actor.id, "agent:unknown:x");
+});
+
 test("a padded title is stored and read trimmed, and a stored title is bounded before any trim", () => {
   const sourcesDoc = sources();
   const doc = A.change(viewGenesis(uuid), (draft) =>

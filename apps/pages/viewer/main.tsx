@@ -1,7 +1,17 @@
 import { onListingReturn } from "./listing-return.ts";
 import { browserSessionResponse, sharingAccessResponse } from "./response-values.ts";
 import "./tailwind.css";
-import React, { Suspense, lazy, useEffect, useReducer, useRef, useState } from "react";
+import React, {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+} from "react";
 import { Notice } from "@/components/ui/notice";
 import { createRoot } from "react-dom/client";
 import {
@@ -17,9 +27,18 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useCommentAuthorPictures } from "./comment-author-pictures.ts";
+import { SubjectProfilesBridge, type ProfileGrantScope } from "./comment-author-pictures.ts";
+import {
+  liveAccountMenu,
+  resolveProfileBridgeScope,
+  selfOnlyProfiles,
+  subjectTargets,
+  type SubjectAuthor,
+} from "./subject-profile-display.ts";
+import type { SubjectProfiles } from "./response-values.ts";
+import { clearProfileLocalCache } from "./profile-local-clear.ts";
 import { sharingAvailable } from "./sharing-access.ts";
-import { CommentAuthorPictures, ViewerProfile } from "./ProfilePicture.tsx";
+import { SubjectProfilesContext, SubjectProfileScope, ViewerProfile } from "./ProfilePicture.tsx";
 import { isUnansweredFailure, observeSignedOut, request, tool } from "./request.ts";
 import {
   PAGE_RECONNECTING,
@@ -304,8 +323,18 @@ const inboxMarks = new InboxMarks({
  * another one signed in. The Browse picker closes and drops its walk; nothing
  * here starts a request. With `device`, the library's device cache goes too
  * (every account's); resolves once that removal settles. */
-function forgetAccountData({ device = true } = {}) {
-  const cleared = device ? listingCache.clearDevice() : (listingCache.clear(), Promise.resolve());
+function forgetAccountData({
+  device = true,
+  previousPrincipal = null,
+}: { device?: boolean; previousPrincipal?: string | null } = {}) {
+  const cleared = device
+    ? Promise.all([
+        listingCache.clearDevice(),
+        clearProfileLocalCache(
+          previousPrincipal ? { readerPrincipal: previousPrincipal } : undefined,
+        ),
+      ])
+    : (listingCache.clear(), Promise.resolve());
   projectList.reset();
   picker.forget();
   pageRefs.clear(null);
@@ -419,6 +448,10 @@ function App() {
   const page = session?.snapshot(),
     threads: CommentThread[] = page?.comments ?? [];
   const statusStack = useRef<HTMLDivElement>(null);
+  const selfProfilesRef = useRef<{
+    reader: string | null;
+    selfProfiles: SubjectProfiles | null;
+  }>({ reader: null, selfProfiles: null });
   const preview = useStore(previews);
   const bootPreviewState = useStore(preview.store);
   const prepared = useStore(preview.prepared);
@@ -674,6 +707,13 @@ function App() {
           if (host.current === next) setLocalRecoveries(records);
         })
         .catch(() => {});
+    // Seed the session with the signed-in reader's own synced profile before
+    // the Page-scoped profile effect fires; never carry another Page's profiles.
+    const initialProfiles =
+      next.identity?.principal && selfProfilesRef.current.reader === next.identity.principal
+        ? selfProfilesRef.current.selfProfiles
+        : null;
+    next.setSubjectProfiles?.(initialProfiles);
     // The inline composer's draft lives only here. A refusal reads it into
     // the recovery archive before the UI resets.
     next.watchCommentDrafts(() => {
@@ -736,9 +776,8 @@ function App() {
   ) {
     let draft;
     try {
-      draft = bundle
-        ? host.current?.exportRecoveries(localRecoveries)
-        : host.current?.exportRecovery(record);
+      const current = host.current;
+      draft = bundle ? current?.exportRecoveries(localRecoveries) : current?.exportRecovery(record);
     } catch (error) {
       showError(error);
       return;
@@ -1182,7 +1221,7 @@ function App() {
     const maintenance = maintainBrowserSession({
       // The first refresh takes the request theme.js started (early-session.ts).
       request: () => requestSession(request).then(browserSessionResponse),
-      onSession: ({ accountMenu, ...result }, { refusal }) => {
+      onSession: ({ accountMenu, organizationRefs, ...result }, { refusal }) => {
         if (!alive) return;
         // A refusal keeps the sign-out below and says why it happened.
         setSessionNotice(
@@ -1206,7 +1245,14 @@ function App() {
           // Rows and Projects remembered for one account never show another.
           // The tab's first answer isn't a change of account: the device
           // cache stays, keyed by principal, for the account it names.
-          void forgetAccountData({ device: authentication.current !== null });
+          const previousPrincipal = authentication.current?.identity?.principal ?? null;
+          const nextPrincipal = result.identity?.principal ?? null;
+          void forgetAccountData({
+            device: authentication.current !== null,
+            // Account switch clears only the outgoing principal's profile cache so
+            // it cannot race and wipe the incoming principal's namespace.
+            previousPrincipal: nextPrincipal ? previousPrincipal : null,
+          });
           setLocalListing(null);
           setQuota(null);
           setOpening(false);
@@ -1226,7 +1272,13 @@ function App() {
         // screen shows, so the inbox screen and the mark sender can report
         // to it before the library ever mounts.
         inboxCount.bind(result.identity?.principal ?? null);
-        setMenuAccount(result.identity && { ...result.identity, ...accountMenu });
+        setMenuAccount(
+          result.identity && {
+            ...result.identity,
+            ...accountMenu,
+            ...(organizationRefs?.length ? { organizationRefs } : {}),
+          },
+        );
         const live = host.current;
         if (!live) {
           setAccount(result.identity);
@@ -1416,12 +1468,114 @@ function App() {
       });
     }
   }
-  const authorPictures = useCommentAuthorPictures(
-    session && sharingAvailable(session) && session.identity?.principal === account?.principal
-      ? session.pageId
-      : undefined,
-    account?.principal,
-    threads,
+  const {
+    reader: profileReader,
+    pageId: profilePageId,
+    organizations: profileOrganizations,
+  } = resolveProfileBridgeScope({
+    accountPrincipal: account?.principal,
+    menuAccount,
+    sessionPageId: session?.pageId,
+    sessionPrincipal: session?.identity?.principal,
+    sessionSharingAvailable: !!session && sharingAvailable(session),
+  });
+  const refreshProfileSession = useCallback(async () => auth.current?.refresh(), []);
+  const [extraProfileAuthors, setExtraProfileAuthors] = useState<{
+    pageId: string | undefined;
+    authors: readonly (SubjectAuthor | null | undefined)[];
+  }>({ pageId: undefined, authors: [] });
+  const updateExtraProfileAuthors = useCallback(
+    (pageId: string | undefined, next: readonly (SubjectAuthor | null | undefined)[]) => {
+      setExtraProfileAuthors((prev) => {
+        if (next.length === 0 && prev.pageId !== pageId) return prev;
+        if (prev.pageId === pageId && subjectTargets(prev.authors) === subjectTargets(next))
+          return prev;
+        return { pageId, authors: next };
+      });
+    },
+    [],
+  );
+  const [inboxProfileAuthors, setInboxProfileAuthors] = useState<{
+    principal: string | null;
+    authors: readonly (SubjectAuthor | null | undefined)[];
+  }>({ principal: null, authors: [] });
+  const updateInboxProfileAuthors = useCallback(
+    (principal: string | null, next: readonly (SubjectAuthor | null | undefined)[]) => {
+      setInboxProfileAuthors((prev) => {
+        if (next.length === 0 && prev.principal !== principal) return prev;
+        if (prev.principal === principal && subjectTargets(prev.authors) === subjectTargets(next))
+          return prev;
+        return { principal, authors: next };
+      });
+    },
+    [],
+  );
+  const inboxPrincipal = index?.kind === "inbox" ? index.principal : null;
+  const handleInboxProfileAuthors = useCallback(
+    (next: readonly (SubjectAuthor | null | undefined)[]) => {
+      updateInboxProfileAuthors(inboxPrincipal, next);
+    },
+    [inboxPrincipal, updateInboxProfileAuthors],
+  );
+  const inboxActive =
+    !profilePageId &&
+    index?.kind === "inbox" &&
+    Boolean(profileReader) &&
+    index.principal === profileReader;
+  const [authorProfilesState, setAuthorProfilesState] = useState<{
+    pageId: string | undefined;
+    scope?: ProfileGrantScope | null;
+    reader: string;
+    session: object | null;
+    profiles: SubjectProfiles;
+  } | null>(null);
+  const accountProfiles =
+    profileReader && authorProfilesState?.reader === profileReader
+      ? authorProfilesState.profiles
+      : null;
+  const authorProfiles =
+    profilePageId &&
+    accountProfiles &&
+    authorProfilesState?.pageId === profilePageId &&
+    authorProfilesState.session === session
+      ? accountProfiles
+      : null;
+  const selfProfiles = useMemo(
+    () => selfOnlyProfiles(accountProfiles, profileReader),
+    [accountProfiles, profileReader],
+  );
+  const inboxProfiles =
+    inboxActive && profileReader
+      ? authorProfilesState?.scope?.kind === "inbox" && accountProfiles
+        ? accountProfiles
+        : selfProfiles
+      : null;
+  // A Page paused for sign-in has no Page profiles, so only the reader keeps a name.
+  const sessionProfiles =
+    session &&
+    account?.principal &&
+    profileReader === account.principal &&
+    session.identity?.principal === account.principal
+      ? (authorProfiles ?? selfProfiles)
+      : null;
+  useLayoutEffect(() => {
+    selfProfilesRef.current = {
+      reader: profileReader,
+      selfProfiles,
+    };
+    session?.setSubjectProfiles?.(sessionProfiles);
+  }, [profileReader, selfProfiles, session, sessionProfiles]);
+  const subjectProfileScope = useMemo(
+    () =>
+      profilePageId && profileReader
+        ? {
+            pageId: profilePageId,
+            reader: profileReader,
+            setExtraAuthors: (next: readonly (SubjectAuthor | null | undefined)[]) =>
+              updateExtraProfileAuthors(profilePageId, next),
+          }
+        : null,
+    [profilePageId, profileReader, updateExtraProfileAuthors],
   );
   // The Project whose content is open. A link to it there is no Project link
   // (current-page.ts); in an ordinary Page of the Project it still is.
@@ -1804,10 +1958,13 @@ function App() {
   }
   /** The host has ended this browser's session: forget the account here. */
   async function leaveSignedOut() {
-    // The device cache's removal lands before the page goes (bounded).
+    // Start the removal before the Page closes: the close can be slow, and the
+    // tab may go first. Profile sync may still be running; the removal itself
+    // ends its cache writes (profile-local-clear.ts).
     const cleared = forgetAccountData();
     let failed;
     await host.close(host.current, { onError: (error) => (failed = error) });
+    // The device cache's removal lands before the page goes (bounded).
     await cleared;
     if (failed) throw failed;
     location.href = "/pages";
@@ -1887,7 +2044,8 @@ function App() {
     projectPagesShown && projectPages
       ? projectPages.pages.filter((item) => item.project_id === placement.project_id).map(ownTitle)
       : [];
-  const shownAccountName = displayAccountName(menuAccount);
+  const liveMenuAccount = liveAccountMenu(menuAccount, accountProfiles);
+  const shownAccountName = displayAccountName(liveMenuAccount);
   const usage = quotaNotice(quota);
   const openComments = threads.filter((thread) => thread.state === "open").length;
   // The page menu: Document actions on desktop, the ⋯ menu on phones.
@@ -2160,9 +2318,10 @@ function App() {
             </div>
           )}
           <AccountMenu
-            account={menuAccount}
+            account={liveMenuAccount}
             signedIn={!!account}
             controls={authentication.current?.accountControls === true}
+            onOpen={() => void auth.current?.refresh().catch(() => {})}
             onSignOut={signout}
             onSignedOut={() => void leaveSignedOut().catch(showError)}
           />
@@ -2407,6 +2566,8 @@ function App() {
                 view={index.inbox}
                 count={inboxCount}
                 marks={inboxMarks}
+                liveProfiles={inboxProfiles}
+                onProfileAuthors={handleInboxProfileAuthors}
                 onNavigate={navigateIndex}
                 onViewChange={followInbox(index.visit)}
                 onOpen={(id, link) =>
@@ -2520,16 +2681,40 @@ function App() {
           onOpenRoute={openRoute}
         />
       )}
+      {profileReader && (
+        <SubjectProfilesBridge
+          pageId={profilePageId}
+          inbox={inboxActive}
+          reader={profileReader}
+          session={profilePageId ? session : null}
+          threads={threads}
+          extraAuthors={
+            profilePageId && extraProfileAuthors.pageId === profilePageId
+              ? extraProfileAuthors.authors
+              : undefined
+          }
+          inboxAuthors={
+            inboxActive && inboxProfileAuthors.principal === profileReader
+              ? inboxProfileAuthors.authors
+              : undefined
+          }
+          organizations={profileOrganizations}
+          refreshSession={refreshProfileSession}
+          onProfiles={setAuthorProfilesState}
+        />
+      )}
     </div>
   );
   // Page blocks and comments read what's open, whose own links get no glyph.
   return (
     <CurrentPage.Provider value={session?.pageId ?? null}>
       <CurrentProject.Provider value={currentProjectId}>
-        <ViewerProfile.Provider value={menuAccount}>
-          <CommentAuthorPictures.Provider value={authorPictures}>
-            {body}
-          </CommentAuthorPictures.Provider>
+        <ViewerProfile.Provider value={liveMenuAccount}>
+          <SubjectProfileScope.Provider value={subjectProfileScope}>
+            <SubjectProfilesContext.Provider value={sessionProfiles}>
+              {body}
+            </SubjectProfilesContext.Provider>
+          </SubjectProfileScope.Provider>
         </ViewerProfile.Provider>
       </CurrentProject.Provider>
     </CurrentPage.Provider>

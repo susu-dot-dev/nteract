@@ -1,5 +1,5 @@
 import * as A from "@automerge/automerge/slim";
-import { ACTOR_ID_LIMIT, WRITER_LIMITS, boundedWriter } from "./author.ts";
+import { ACTOR_ID_LIMIT, WRITER_LIMITS, boundedWriter, readAuthor } from "./author.ts";
 import { validAssetId } from "../shared/image-assets.ts";
 import { isPageId, isProjectId } from "../shared/routes.ts";
 import {
@@ -431,8 +431,8 @@ function project(id: string, entry: unknown): SourceRecord {
     asset_id: current.asset_id,
     media_type: current.media_type,
     ...(upstream && { upstream }),
-    producer: { kind: producer.kind, at: producer.at, by },
-    history,
+    producer: { kind: producer.kind, at: producer.at, by: readAuthor(by) },
+    history: history.map((state) => ({ ...state, by: readAuthor(state.by) })),
     // Each write raises the revision by one and appends one state, so a list
     // that kept every state holds exactly `revision` of them. Fewer means the
     // cap dropped older ones from the front.
@@ -470,7 +470,7 @@ export function deletedSource(
   const entry = sources[sourceId];
   if (entry?.deleted !== true) return null;
   return validTime(entry.at) && validWriter(entry.by)
-    ? { source_id: sourceId, at: entry.at, by: writerCopy(entry.by) }
+    ? { source_id: sourceId, at: entry.at, by: readAuthor(writerCopy(entry.by)) }
     : { source_id: sourceId, at: null, by: null };
 }
 

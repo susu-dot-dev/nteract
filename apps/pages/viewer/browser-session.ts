@@ -18,6 +18,11 @@ export type BrowserSessionValue = {
         Record<string, unknown>)
     | null;
   accountMenu?: import("../worker/browser-account.ts").BrowserAccountMenuResult["accountMenu"];
+  organizationRefs?: Array<{
+    provider: import("../identity-provider-id.ts").IdentityProviderId;
+    id: string;
+    expiresAt?: number;
+  }>;
   canWrite?: boolean;
   [key: string]: unknown;
 };

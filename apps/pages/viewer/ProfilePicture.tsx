@@ -13,7 +13,18 @@ export type ProfilePictureProps = {
   onError?: () => void;
 };
 
-export const CommentAuthorPictures = createContext(null as ReadonlyMap<string, string> | null);
+export const SubjectProfilesContext = createContext(
+  null as import("./comment-author-pictures.ts").SubjectProfiles | null,
+);
+export const SubjectProfileScope = createContext(
+  null as {
+    pageId: string;
+    reader: string;
+    setExtraAuthors?: (
+      authors: readonly (import("./comment-author-pictures.ts").SubjectAuthor | null | undefined)[],
+    ) => void;
+  } | null,
+);
 export const ViewerProfile = createContext(null as ViewerProfileValue | null);
 
 /**

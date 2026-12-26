@@ -1,5 +1,5 @@
 import { cbor } from "../shared/cbor.ts";
-import { authorOf, boundedWriter } from "../model/author.ts";
+import { authorOf, boundedWriter, readAuthor } from "../model/author.ts";
 
 export type PagesDurableObjectStorage = import("../types/pages.d.ts").PagesDurableObjectStorage;
 export type PagesAgentAssertion = import("../types/pages.d.ts").PagesAgentAssertion;
@@ -125,7 +125,7 @@ export async function resolveWriters(
       bytes === undefined
         ? null
         : {
-            ...(cbor.decode(new Uint8Array(bytes)) as StoredAuthor),
+            ...readAuthor(cbor.decode(new Uint8Array(bytes)) as StoredAuthor),
             via: "tool",
           },
     );

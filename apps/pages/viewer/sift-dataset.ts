@@ -1,4 +1,4 @@
-import { TABLE_PROSE_WIDTH_PX } from "../model/table-layout.ts";
+import { TABLE_PROSE_WIDTH_PX } from "../shared/table-prose-width.ts";
 import { DATASET_MAX_BYTES, PARQUET_MEDIA_TYPE, parseAssetPath } from "../shared/dataset-assets.ts";
 import { updateWideDefault } from "./wide-blocks.ts";
 
@@ -154,4 +154,26 @@ export function applyDataframeWide(
 ): void {
   const frame = container.closest?.(".wordgard-dataframe-table") ?? null;
   updateWideDefault(frame, dataframePrefersWide(columns));
+}
+
+type SiftWasm = typeof import("@nteract/sift/wasm");
+let siftWasm: Promise<SiftWasm> | null = null;
+
+/**
+ * Sift's WASM, started once for every table and chart on the Page. Its
+ * generated loader replaces the live instance when two starts overlap, which
+ * invalidates open table handles, so each path awaits this before it decodes.
+ * A failed start can be tried again.
+ */
+export function startSiftWasm(url: string | undefined): Promise<SiftWasm> {
+  siftWasm ??= (async () => {
+    const wasm = await import("@nteract/sift/wasm");
+    const input = url?.startsWith("data:") ? await (await fetch(url)).arrayBuffer() : url;
+    await wasm.default({ module_or_path: input });
+    return wasm;
+  })().catch((error: unknown) => {
+    siftWasm = null;
+    throw error;
+  });
+  return siftWasm;
 }

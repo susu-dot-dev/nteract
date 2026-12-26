@@ -246,14 +246,14 @@ test("one Link access control lists Restricted, organizations, then domains, one
   );
 });
 
-test("blank legacy names fall back to an account reference and named rows stay bounded", () => {
+test("missing profile names are neutral and explicit names are trusted", () => {
   const principal = "user:authsu:cccccccc-0000-4000-8000-000000000009";
   assert.deepEqual(directMemberLabel(principal, { displayName: "  " }), {
     label: "Account cccccccc-0000-4000-8000-000000000009",
     detail: "",
   });
   assert.deepEqual(directMemberLabel(principal, { displayName: principal }), {
-    label: "Account cccccccc-0000-4000-8000-000000000009",
+    label: principal,
     detail: "",
   });
   assert.equal(directMemberLabel(principal, { displayName: "n".repeat(200) }).label.length, 128);
@@ -318,7 +318,7 @@ test("duplicateDirectMemberNames detects case-insensitive collisions including t
     { principal: "user:authsu:8", displayName: `${longPrefix}1` },
     { principal: "user:authsu:9", displayName: `${longPrefix}2` },
   ]);
-  assert.deepEqual([...duplicates].sort(), [longPrefix, "alex", "kyle kelley"]);
+  assert.deepEqual([...duplicates].sort(), [longPrefix, "alex", "kyle kelley", "user:authsu:7"]);
 
   const principal = "user:authsu:4dfe774d-a9a5-4bb0-a280-f2a64964f6c5";
   assert.deepEqual(

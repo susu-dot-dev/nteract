@@ -1772,6 +1772,25 @@ test("list_page_comments without a Page reads the agents queue, with links and n
       partial: false,
       unread: { total: 1, shared: 0, waiting: 0, pages: { [pageId]: 1 } },
       principal: "person",
+      profiles: {
+        users: {
+          person: {
+            displayName: "Current",
+            pictureUrl: null,
+            removed: false,
+            privateField: "hidden",
+          },
+        },
+        agents: {},
+        agentPairs: {
+          [JSON.stringify(["person", "agent:authsu:a1"])]: {
+            displayName: "Reviewer",
+            pictureUrl: null,
+            removed: false,
+            privateField: "hidden",
+          },
+        },
+      },
     });
   };
   const call = async (args) =>
@@ -1807,6 +1826,17 @@ test("list_page_comments without a Page reads the agents queue, with links and n
     cursor: 7,
     next_before: null,
     partial: false,
+    profiles: {
+      users: { person: { displayName: "Current", pictureUrl: null, removed: false } },
+      agents: {},
+      agentPairs: {
+        [JSON.stringify(["person", "agent:authsu:a1"])]: {
+          displayName: "Reviewer",
+          pictureUrl: null,
+          removed: false,
+        },
+      },
+    },
   });
   // No arguments is the cold read a new session makes.
   seen.length = 0;

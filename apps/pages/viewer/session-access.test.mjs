@@ -125,14 +125,48 @@ test("the recovery Markdown lists comments and replies the host never acknowledg
   session.savedCommentHeads = A.getHeads(comments);
   comment({ action: "reply", thread_id: sent.thread_id, body: "Reply typed offline" });
   comment({ block_id: blockId, body: "New thread typed offline" });
-  const { markdown, heads } = session.exportRecovery();
-  assert.deepEqual(heads, A.getHeads(doc));
-  const [body, unsent] = markdown.split("\n---\n");
+  // Without synced profiles, Automerge's author.displayName is never used.
+  const withoutProfiles = session.exportRecovery();
+  assert.deepEqual(withoutProfiles.heads, A.getHeads(doc));
+  const [body, unsent] = withoutProfiles.markdown.split("\n---\n");
   assert.match(body, /^# Unsynced local draft/);
   assert.match(unsent, /## Unsent comments/);
-  assert.match(unsent, /\*\*Writer\*\* · reply · .*\n\n> Reply typed offline/);
-  assert.match(unsent, /\*\*Writer\*\* · comment · .*\n\n> New thread typed offline/);
+  assert.match(unsent, /\*\*Collaborator\*\* · reply · .*\n\n> Reply typed offline/);
+  assert.match(unsent, /\*\*Collaborator\*\* · comment · .*\n\n> New thread typed offline/);
   assert.doesNotMatch(unsent, /Already on the server/, "acknowledged comments are not repeated");
+
+  // With synced SubjectProfiles on the session, unsent comments export live names.
+  session.setSubjectProfiles({
+    users: {
+      [session.identity.principal]: {
+        displayName: "Ada Lovelace",
+        pictureUrl: null,
+        removed: false,
+      },
+    },
+    agents: {},
+  });
+  const withSynced = session.exportRecovery().markdown.split("\n---\n")[1];
+  assert.match(withSynced, /\*\*Ada Lovelace\*\* · reply · .*\n\n> Reply typed offline/);
+  assert.match(withSynced, /\*\*Ada Lovelace\*\* · comment · .*\n\n> New thread typed offline/);
+
+  // Explicit profiles override session.subjectProfiles when passed to exportRecovery.
+  const overridden = session
+    .exportRecovery(undefined, {
+      profiles: {
+        users: {
+          [session.identity.principal]: {
+            displayName: "Renamed Ada",
+            pictureUrl: null,
+            removed: false,
+          },
+        },
+        agents: {},
+      },
+    })
+    .markdown.split("\n---\n")[1];
+  assert.match(overridden, /\*\*Renamed Ada\*\* · reply · .*\n\n> Reply typed offline/);
+
   // Once the host acknowledges everything, the section disappears.
   session.savedCommentHeads = A.getHeads(comments);
   assert.doesNotMatch(session.exportRecovery().markdown, /Unsent comments/);

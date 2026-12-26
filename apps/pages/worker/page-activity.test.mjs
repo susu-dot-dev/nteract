@@ -567,9 +567,25 @@ test("comment activity supports structured states, short messages, stale/expiry,
     principal: "user:commenter",
     displayName: "Pat",
     driver: "Chalkie",
+    actor: { id: "agent:authsu:chalkie" },
+    expiresAt: 600_000,
+  });
+  const malformedCommenter = identity({
+    principal: "user:commenter",
+    displayName: "Pat",
+    driver: "Chalkie",
     actor: { id: "agent:chalkie" },
     expiresAt: 600_000,
   });
+  assert.throws(
+    () =>
+      activity.reportCommentActivity(commentsDoc, malformedCommenter, {
+        page_id: pageId,
+        thread_id: "thread-1",
+        state: "thinking",
+      }),
+    { status: 401, code: "actor_invalid" },
+  );
   const viewer = identity({
     principal: "user:viewer",
     displayName: "Val",
@@ -626,7 +642,7 @@ test("comment activity supports structured states, short messages, stale/expiry,
   });
   assert.equal(reported.state, "searching");
   assert.equal(reported.message, "querying scc-rpttf-panel");
-  assert.equal(reported.actor.id, "agent:chalkie");
+  assert.equal(reported.actor.id, "agent:authsu:chalkie");
   assert.equal(Date.parse(reported.stale_at) - Date.parse(reported.updated_at), 45_000);
   assert.equal(Date.parse(reported.expires_at) - Date.parse(reported.updated_at), 300_000);
   assert.equal(f.broadcasts.at(-1).thread_activity.length, 1);
@@ -722,7 +738,9 @@ test("agent presence, progress, and comment activity publish canonical icons and
     credentialKind: "oauth",
   });
   assert.equal(activity.agentEvent(verified, "read", [{ kind: "block", block_id: "b1" }]), true);
-  const verifiedEntry = activity.snapshot().agents.find((a) => a.actor?.id === "agent-7");
+  const verifiedEntry = activity
+    .snapshot()
+    .agents.find((a) => a.actor?.id === "agent:authsu:agent-7");
   assert.equal("icon" in verifiedEntry, false);
 
   // Browser OIDC sessions never publish an asserted agent icon.

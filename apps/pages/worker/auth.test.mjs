@@ -11,6 +11,8 @@ import {
   logFailure,
 } from "./auth.ts";
 import worker from "./index.ts";
+import { getUserProfile, PROFILES_READ_PATH } from "./profiles-client.ts";
+import { createProfilesFixture, seedUserProfile } from "./profiles-fixture.mjs";
 
 test("whoami returns only verified self-account data and credential capability", async (t) => {
   const fixture = await createAuthFixture();
@@ -34,7 +36,7 @@ test("whoami returns only verified self-account data and credential capability",
     assert.deepEqual(await response.json(), {
       account: {
         principal: `user:anaconda-fixture:${fixture.subject}`,
-        display_name: "Fixture Person",
+        display_name: null,
         email: "fixture@example.invalid",
       },
       credential: { kind: "api-key", can_write: canWrite },
@@ -121,6 +123,52 @@ test("API keys use production scope checks and ignore claimed account/operator h
     authenticate(request(fixture.apiKey({ scopes: [] })), fixture.env),
     /scopes do not allow/,
   );
+});
+
+test("Anaconda API keys do not create or update profiles", async (t) => {
+  const fixture = await createAuthFixture();
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
+  const env = { ...fixture.env, PROFILES: profiles.namespace };
+  const principal = `user:anaconda-fixture:${fixture.subject}`;
+  t.mock.method(globalThis, "fetch", fixture.fetch);
+  await seedUserProfile(profiles, {
+    principal,
+    displayName: "Existing profile",
+    pictureUrl: "https://example.test/photo",
+  });
+  const fetchProfiles = profiles.profiles.fetch.bind(profiles.profiles);
+  let profileWrites = 0;
+  t.mock.method(profiles.profiles, "fetch", (request) => {
+    if (new URL(request.url).pathname !== PROFILES_READ_PATH) profileWrites++;
+    return fetchProfiles(request);
+  });
+  const auth = (token) =>
+    authenticate(
+      new Request("https://pages.invalid/api/connect", {
+        headers: { authorization: `Bearer ${token}` },
+      }),
+      env,
+    );
+  const firstKey = fixture.apiKey();
+  assert.equal((await auth(firstKey)).principal, principal);
+  await auth(firstKey);
+  await auth(fixture.apiKey({ profile: { first_name: "Updated", last_name: "Person" } }));
+  const viewerKey = fixture.apiKey({
+    scopes: ["cloud:read"],
+    profile: { first_name: "Viewer", last_name: "Only" },
+  });
+  const viewer = await auth(viewerKey);
+  assert.equal(viewer.canWrite, false);
+  const newPrincipal = "user:anaconda-fixture:new-user";
+  assert.equal((await auth(fixture.apiKey({ userId: "new-user" }))).principal, newPrincipal);
+  assert.equal(profileWrites, 0);
+  assert.deepEqual(await getUserProfile(env, principal), {
+    principal,
+    displayName: "Existing profile",
+    pictureUrl: "https://example.test/photo",
+    removed: false,
+  });
+  assert.equal(await getUserProfile(env, newPrincipal), null);
 });
 
 test("an API key can't present itself as a person in the browser", async (t) => {
@@ -244,8 +292,8 @@ test("API-key invitation identity comes from provider whoami and configured name
   const projection = await response.json();
   assert.deepEqual(projection.identity, {
     principal: identity.principal,
-    displayName: identity.displayName,
-    driver: "ChatGPT",
+    displayName: "Collaborator",
+    driver: identity.driver,
   });
   for (const privateField of [
     "verifiedEmail",
@@ -651,6 +699,18 @@ test("retryable server failures tell the caller to repeat the same request", asy
   assert.equal(body.code, "request_timeout");
   assert.equal(body.retryable, true);
   assert.match(body.error, /retry it/);
+  const profiles = errorResponse(
+    Object.assign(Error("Profile lookup is temporarily unavailable"), {
+      status: 503,
+      code: "profile_unavailable",
+    }),
+  );
+  assert.equal(profiles.status, 503);
+  assert.deepEqual(await profiles.json(), {
+    error: "Profile lookup is temporarily unavailable",
+    code: "profile_unavailable",
+    retryable: true,
+  });
   // Other server failures keep the generic message.
   const hidden = errorResponse(Object.assign(Error("private"), { status: 503, code: "x" }));
   assert.deepEqual(await hidden.json(), { error: "Pages request failed" });

@@ -60,7 +60,7 @@
  * shows one confirms the account's access with the Page host first, as
  * search does for a shared hit. This module confirms nothing.
  */
-import { WRITER_LIMITS } from "../model/author.ts";
+import { actorOf, normalizedActor, WRITER_LIMITS } from "../model/author.ts";
 import { isAgentAuthor } from "../model/comment-actor.ts";
 import { normalizeIconName } from "../model/icon-catalog.ts";
 import { MAX_PAGE_TITLE } from "../shared/page-title.ts";
@@ -285,11 +285,14 @@ function validateRevisions(value: unknown): Revisions {
  */
 function validAuthor(author: unknown): InboxAuthor {
   const agent = isRecord(author) ? author.agent : undefined;
+  const raw = isRecord(author) && author.actor !== undefined ? actorOf(author.actor) : undefined;
+  const actor = raw && normalizedActor(raw);
   if (
     !isRecord(author) ||
     !isText(author.principal, PRINCIPAL_MAX) ||
     !isText(author.displayName, WRITER_LIMITS.displayName) ||
     !isText(author.driver, WRITER_LIMITS.driver) ||
+    (author.actor !== undefined && !raw) ||
     (agent !== undefined &&
       (!isRecord(agent) ||
         (agent.name !== undefined && !isText(agent.name, WRITER_LIMITS.agentName)) ||
@@ -303,13 +306,15 @@ function validAuthor(author: unknown): InboxAuthor {
     principal: author.principal,
     displayName: author.displayName,
     driver: author.driver,
-    ...(agent && {
-      agent: {
-        ...(typeof agent.name === "string" && { name: agent.name }),
-        ...(typeof agent.model === "string" && { model: agent.model }),
-        ...(typeof agent.icon === "string" && { icon: agent.icon }),
-      },
-    }),
+    ...(actor && { actor }),
+    ...(!actor &&
+      agent && {
+        agent: {
+          ...(typeof agent.name === "string" && { name: agent.name }),
+          ...(typeof agent.model === "string" && { model: agent.model }),
+          ...(typeof agent.icon === "string" && { icon: agent.icon }),
+        },
+      }),
   };
 }
 
@@ -916,4 +921,31 @@ export function inboxUnread(
       rows.map((row) => [row.page_id, { source: row.source, unread: Number(row.unread) }]),
     ),
   };
+}
+
+/**
+ * Every author held in this account's inbox, grouped with its Page and source.
+ * Callers must confirm read access for `shared` Pages before disclosing or
+ * admitting subjects from their rows.
+ */
+export function listInboxAuthors(storage: InboxStorage): Array<{
+  page_id: string;
+  source: InboxSource;
+  authors: InboxAuthor[];
+}> {
+  const rows = storage.sql
+    .exec<{ page_id: string; source: InboxSource; actors: string; last_author: string }>(
+      `SELECT t.page_id, p.source, t.actors, t.last_author
+      FROM comment_inbox_threads t JOIN comment_inbox_pages p ON p.page_id = t.page_id
+      WHERE p.removed = 0`,
+    )
+    .toArray();
+  return rows.map((row) => ({
+    page_id: row.page_id,
+    source: row.source,
+    authors: [
+      ...(JSON.parse(row.actors) as unknown[]).map(validAuthor),
+      validAuthor(JSON.parse(row.last_author)),
+    ],
+  }));
 }

@@ -9,6 +9,7 @@ import { sqliteObject } from "../test/sqlite-object.mjs";
 import { Catalog, Page } from "./index.ts";
 import { DocumentPolicy } from "./policy.ts";
 import { plainStub } from "./plain-stub.mjs";
+import { createProfilesFixture } from "./profiles-fixture.mjs";
 import { Storage } from "./projects-fixture.mjs";
 
 export const namespace = "user:anaconda-fixture";
@@ -54,12 +55,14 @@ export async function catalogFixture(t, { index = "1", sql = false } = {}) {
   const auth = await createAuthFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   const db = sqliteD1(t).open();
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
   const pages = new Map();
   const catalogs = new Map();
   const jobs = [];
   const env = {
     ...auth.env,
     DB: db,
+    PROFILES: profiles.namespace,
     ...(index && { PAGES_CATALOG_INDEX: index }),
     PAGES: {
       getByName: (pageId) =>
@@ -159,5 +162,18 @@ export async function catalogFixture(t, { index = "1", sql = false } = {}) {
     }
     throw new Error("the walk did not end");
   };
-  return { auth, db, env, pages, catalog, list, listRaw, addPage, settle, untilReady, walk };
+  return {
+    auth,
+    db,
+    profiles,
+    env,
+    pages,
+    catalog,
+    list,
+    listRaw,
+    addPage,
+    settle,
+    untilReady,
+    walk,
+  };
 }

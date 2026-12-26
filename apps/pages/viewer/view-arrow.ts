@@ -1,8 +1,26 @@
 // A view embed's decoder for a Parquet or CSV source: Sift's WASM turns the
 // Parquet bytes into one Arrow IPC stream, and a CSV source arrives as Arrow
-// IPC already. The bytes may back several views on a Page; a view never
-// transfers or changes them, and nothing stays in Sift's WASM store.
-import { parquetToArrowStream } from "@nteract/sift";
+// IPC already. Uses @nteract/sift/wasm (startSiftWasm) rather than the full UI
+// barrel so headless decoding loads no table UI, pretext, or popover code.
+// The bytes may back several views on a Page; a view never transfers or
+// changes them, and nothing stays in Sift's WASM store.
+import { startSiftWasm } from "./sift-dataset.ts";
+
+let configuredWasmUrl: string | undefined;
+/**
+ * Configure the URL of Sift's WASM binary for headless Parquet decoding.
+ */
+export function setParquetWasmUrl(url: string): void {
+  configuredWasmUrl = url;
+}
+
+function limit(value: number | undefined, fallback: number, name: string): number {
+  const result = value ?? fallback;
+  if (!Number.isInteger(result) || result <= 0 || result > 0xffff_ffff) {
+    throw new Error(`${name} must be a positive integer no greater than 4294967295`);
+  }
+  return result;
+}
 
 /**
  * Whether `bytes` start with Parquet's magic, as Sift's loadTableFile tells
@@ -27,5 +45,22 @@ export async function decodeArrow(
   }: { maxBytes?: number; maxRows?: number; maxColumns?: number; maxDecodedBytes?: number } = {},
 ): Promise<Uint8Array> {
   if (!isParquet(bytes)) return bytes;
-  return parquetToArrowStream(bytes, { maxBytes, maxRows, maxColumns, maxDecodedBytes });
+  const maxBytesLimit = limit(maxBytes, 16 * 1024 * 1024, "maxBytes");
+  const maxRowsLimit = limit(maxRows, 100_000, "maxRows");
+  const maxColumnsLimit = limit(maxColumns, 256, "maxColumns");
+  const maxDecodedLimit = limit(maxDecodedBytes, 128 * 1024 * 1024, "maxDecodedBytes");
+  if (bytes.byteLength > maxBytesLimit) {
+    throw new Error(
+      `Table file exceeds input bytes limit (${bytes.byteLength} > ${maxBytesLimit})`,
+    );
+  }
+  if (bytes.byteLength === 0) throw new Error("Table file is empty");
+  // Own a snapshot before the first await, matching Sift's parquetToArrowStream.
+  const snapshot = new Uint8Array(bytes);
+  const { parquet_to_ipc_bounded } = await startSiftWasm(configuredWasmUrl);
+  try {
+    return parquet_to_ipc_bounded(snapshot, maxRowsLimit, maxColumnsLimit, maxDecodedLimit);
+  } catch (error) {
+    throw error instanceof Error ? error : new Error(String(error));
+  }
 }

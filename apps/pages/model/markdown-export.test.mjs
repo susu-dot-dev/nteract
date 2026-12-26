@@ -98,7 +98,7 @@ test("unsent comments quote their passage and list only what the saved state lac
     id,
     body,
     createdAt,
-    author: { displayName: "Ada" },
+    author: { principal: "user:ada", displayName: "", driver: "Browser" },
     deletedAt: null,
     ...extra,
   });
@@ -108,6 +108,10 @@ test("unsent comments quote their passage and list only what the saved state lac
     selectionContext,
     messages,
   });
+  const profiles = {
+    users: { "user:ada": { displayName: "Ada" } },
+    agents: {},
+  };
   const saved = {
     blocks: [{ id: "b1", markdown: "Block text" }],
     comments: [thread("t1", [message("m1", "Sent", "1"), message("m2", "Before edit", "2")])],
@@ -124,7 +128,7 @@ test("unsent comments quote their passage and list only what the saved state lac
       thread("t2", [message("m5", "Fresh", "6")], { status: "attached", text: "picked words" }),
     ],
   };
-  const section = unsentCommentsMarkdown(current, saved);
+  const section = unsentCommentsMarkdown(current, saved, profiles);
   assert.match(section, /^\n---\n\n## Unsent comments\n\nThese comments and replies never reached/);
   assert.match(
     section,
@@ -136,8 +140,117 @@ test("unsent comments quote their passage and list only what the saved state lac
     /### On “picked words”\n\nThread t2\n\n\*\*Ada\*\* · comment · 6\n\n> Fresh/,
   );
   assert.doesNotMatch(section, /> Sent|Gone/);
-  assert.equal(unsentCommentsMarkdown(saved, saved), "");
-  assert.match(unsentCommentsMarkdown(saved, null), /may not have reached the server[\s\S]*> Sent/);
+  assert.equal(unsentCommentsMarkdown(saved, saved, profiles), "");
+  assert.match(
+    unsentCommentsMarkdown(saved, null, profiles),
+    /may not have reached the server[\s\S]*\*\*Ada\*\* · comment · 1\n\n> Sent/,
+  );
+});
+
+test("unsent comments resolve authors from synced profiles only and handle agents safely", () => {
+  const mkPage = (messages) => ({
+    blocks: [{ id: "b1", markdown: "Block text" }],
+    comments: [{ id: "t1", target: { kind: "block", blockId: "b1" }, messages }],
+  });
+  const profiles = {
+    users: {
+      "user:ada": { displayName: "Ada\nLovelace" },
+    },
+    agents: {
+      "agent:authsu:bot-1": { displayName: "Unpaired Bot" },
+    },
+    agentPairs: {
+      [JSON.stringify(["user:ada", "agent:authsu:bot-1"])]: { displayName: "Reviewer" },
+    },
+  };
+  const pageWithAuthors = mkPage([
+    {
+      id: "m1",
+      body: "Legacy displayName ignored without profiles",
+      createdAt: "1",
+      author: { principal: "user:ada", displayName: "Stale Snapshot Name", driver: "Browser" },
+    },
+    {
+      id: "m2",
+      body: "Verified agent with exact admitted pair",
+      createdAt: "2",
+      author: {
+        principal: "user:ada",
+        displayName: "",
+        driver: "API",
+        actor: { id: "bot-1" },
+      },
+    },
+    {
+      id: "m3",
+      body: "Verified agent with wrong owner rejected by agentPairs",
+      createdAt: "3",
+      author: {
+        principal: "user:bob",
+        displayName: "",
+        driver: "API",
+        actor: { id: "agent:authsu:bot-1" },
+      },
+    },
+    {
+      id: "m4",
+      body: "Unverified agent never trusts client-asserted name",
+      createdAt: "4",
+      author: {
+        principal: "user:ada",
+        displayName: "",
+        driver: "Kilo",
+        agent: { name: "Untrusted Label" },
+      },
+    },
+    {
+      id: "m5",
+      body: "Malformed actor stays an agent, never degrades to person",
+      createdAt: "5",
+      author: {
+        principal: "user:ada",
+        displayName: "",
+        driver: "Browser",
+        actor: { id: "agent:unknown:bad" },
+      },
+    },
+    {
+      id: "m6",
+      body: "Prototype property principal falls back safely",
+      createdAt: "6",
+      author: { principal: "toString", displayName: "Forged", driver: "Browser" },
+    },
+  ]);
+
+  const withProfiles = unsentCommentsMarkdown(pageWithAuthors, null, profiles);
+  assert.match(withProfiles, /\*\*Ada Lovelace\*\* · comment · 1/);
+  assert.match(withProfiles, /\*\*Reviewer for Ada Lovelace\*\* · reply · 2/);
+  assert.match(withProfiles, /\*\*Agent\*\* · reply · 3/);
+  assert.match(withProfiles, /\*\*Agent for Ada Lovelace\*\* · reply · 4/);
+  assert.match(withProfiles, /\*\*Agent for Ada Lovelace\*\* · reply · 5/);
+  assert.match(withProfiles, /\*\*Collaborator\*\* · reply · 6/);
+  assert.doesNotMatch(withProfiles, /Stale Snapshot Name|Unpaired Bot|Untrusted Label|Forged/);
+
+  // Without synced profiles, snapshot displayName is never used.
+  const withoutProfiles = unsentCommentsMarkdown(pageWithAuthors, null);
+  assert.match(withoutProfiles, /\*\*Collaborator\*\* · comment · 1/);
+  assert.match(withoutProfiles, /\*\*Agent\*\* · reply · 2/);
+  assert.doesNotMatch(withoutProfiles, /Stale Snapshot Name|Ada/);
+
+  // Without agentPairs (e.g. direct agent profile map), profiles.agents is used.
+  const directAgents = unsentCommentsMarkdown(
+    mkPage([
+      {
+        id: "m1",
+        body: "Direct agent map",
+        createdAt: "1",
+        author: { principal: "user:missing", driver: "API", actor: { id: "agent:authsu:bot-1" } },
+      },
+    ]),
+    null,
+    { users: {}, agents: { "agent:authsu:bot-1": { displayName: "Direct Bot" } } },
+  );
+  assert.match(directAgents, /\*\*Direct Bot\*\* · comment · 1/);
 });
 
 test("a comment draft archived with its spans exports their formatting and images", () => {

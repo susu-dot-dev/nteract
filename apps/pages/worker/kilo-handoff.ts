@@ -37,7 +37,12 @@ import {
   secretHash,
   ServerSessionGrantRejected,
 } from "@nteract/session";
-import { browserSessionOptions } from "./browser-account.ts";
+import { IDENTITY_PROVIDER } from "../identity-provider.ts";
+import {
+  browserSessionOptions,
+  settleProfileWrite,
+  upsertSignInProfiles,
+} from "./browser-account.ts";
 import { recordOidcEvent } from "./auth-events.ts";
 import { migrateSchema } from "./catalog-index.ts";
 import { isolateSetup } from "./isolate-setup.ts";
@@ -56,7 +61,6 @@ import {
 } from "./kilo-exchange.ts";
 import { html } from "./oauth.ts";
 import { safeReturnTo } from "./http-safety.ts";
-import { recordProfilePicture } from "./profile-pictures.ts";
 import { canMintServiceTokens } from "./sts-tokens.ts";
 
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
@@ -65,6 +69,7 @@ export type ProviderSessionEnvironment = import("@nteract/session").ProviderSess
 export type ServerSessionEnvironment = import("@nteract/session").ServerSessionEnvironment;
 export type ServerSessionProvider = import("@nteract/session").ServerSessionProvider;
 export type KiloSignInConfig = import("./kilo-config.ts").KiloSignInConfig;
+type WaitUntilContext = import("./request-hold.ts").WaitUntilContext;
 export type KiloHandoffRow = { binding_hash: string; return_to: string; expires_at: number };
 
 const BINDING_COOKIE = "__Host-pages_kilo_handoff";
@@ -264,6 +269,7 @@ async function completeHandoff(
   request: Request,
   env: PagesEnv,
   config: KiloSignInConfig,
+  ctx?: WaitUntilContext | null,
 ): Promise<Response> {
   const params = new URL(request.url).searchParams;
   const state = params.get("state");
@@ -362,7 +368,21 @@ async function completeHandoff(
   } catch {
     return signInFailed(503, "membership_unrecorded", returnTo);
   }
-  await recordProfilePicture(db, identity.principal, account.imageUrl, sentAt);
+  await settleProfileWrite(
+    ctx,
+    upsertSignInProfiles(env, {
+      user: {
+        principal: identity.principal,
+        displayName: account.name,
+        pictureUrl: account.imageUrl,
+      },
+      organizations: account.organizations.map((organization) => ({
+        provider: IDENTITY_PROVIDER.KILO,
+        organizationId: organization.id,
+        displayName: organization.name,
+      })),
+    }),
+  );
   const sessionCookie = await createServerSession(
     request,
     env as unknown as ProviderSessionEnvironment,
@@ -385,14 +405,18 @@ async function completeHandoff(
  * Kilo sign-in's routes. Returns null for any other path, and for every path
  * when this deployment doesn't use Kilo, so the caller's own routes answer.
  */
-export async function handleKiloSignIn(request: Request, env: PagesEnv): Promise<Response | null> {
+export async function handleKiloSignIn(
+  request: Request,
+  env: PagesEnv,
+  ctx?: WaitUntilContext | null,
+): Promise<Response | null> {
   const { pathname } = new URL(request.url);
   if (pathname !== LOGIN_PATH && pathname !== KILO_CALLBACK_PATH) return null;
   const config = kiloSignIn(env, request);
   if (!config) return null;
   if (request.method !== "GET") return noStore(new Response(null, { status: 405 }));
-  await ready(env.DB as PagesD1Database);
+  await ready(env.DB as PagesD1Database, ctx ?? undefined);
   return pathname === LOGIN_PATH
     ? beginHandoff(request, env, config)
-    : completeHandoff(request, env, config);
+    : completeHandoff(request, env, config, ctx);
 }

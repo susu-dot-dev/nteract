@@ -14,6 +14,7 @@ import {
 import { HttpError } from "./auth.ts";
 import { nodeAt } from "../model/addresses.ts";
 import { AGENT_PRESENCE, expiry, idleAt, markedNode, transition } from "../model/agent-presence.ts";
+import { normalizeReadAgentId } from "../model/agent-id.ts";
 import { requireActor } from "../model/author.ts";
 import { normalizeIconName } from "../model/icon-catalog.ts";
 import { normalizeAgentAvatarPath } from "../shared/agent-avatars.ts";
@@ -138,9 +139,22 @@ const identityView = ({ principal, displayName, driver }: PeerProfile) => ({
   driver,
 });
 
+/** Normalize an actor's id to its canonical agent ID for keys and snapshots. */
+const normalizedActorId = (identity: ActivityIdentity | null | undefined): string | undefined => {
+  const id = identity?.actor?.id;
+  return typeof id === "string" && id ? (normalizeReadAgentId(id) ?? id) : undefined;
+};
+
+const normalizedIdentity = (identity: ActivityIdentity): ActivityIdentity => {
+  const id = normalizedActorId(identity);
+  return id ? { ...identity, actor: { id } } : { ...identity };
+};
+
 /** The host-verified agent acting for the person, as `{ actor: { id } }`, or nothing. */
-const actorView = (identity: ActivityIdentity) =>
-  identity.actor?.id ? { actor: { id: identity.actor.id } } : {};
+const actorView = (identity: ActivityIdentity) => {
+  const id = normalizedActorId(identity);
+  return id ? { actor: { id } } : {};
+};
 
 const AGENT_CREDENTIAL_KINDS = new Set(["oauth", "api-key", "kilo-token"]);
 
@@ -248,7 +262,7 @@ const commentActivityKey = (identity: ActivityIdentity, threadId: string): strin
   [
     identity.principal,
     identity.driver ?? "",
-    identity.actor?.id ?? identity.agent ?? "",
+    normalizedActorId(identity) ?? identity.agent ?? "",
     identity.session ?? "",
     threadId,
   ].join("\u0000");
@@ -277,7 +291,7 @@ const agentKey = (identity: ActivityIdentity | null | undefined): string | null 
     ? [
         identity.principal,
         identity.driver,
-        identity.actor?.id ?? identity.agent ?? "",
+        normalizedActorId(identity) ?? identity.agent ?? "",
         identity.session ?? "",
       ].join("\u0000")
     : null;
@@ -475,7 +489,7 @@ export class PageActivity {
     const candidate = new Map(this.agents);
     candidate.set(key, {
       agent_id: previous?.agent_id ?? crypto.randomUUID(),
-      identity: { ...identity },
+      identity: normalizedIdentity(identity),
       generation,
       record,
     });
@@ -572,6 +586,7 @@ export class PageActivity {
     args: unknown,
     revisionHeads?: string[] | null | undefined,
   ) {
+    if (identity && identity.actor !== undefined) requireActor(identity);
     const input = (
       args && typeof args === "object" && !Array.isArray(args) ? args : null
     ) as Record<string, unknown> | null;
@@ -668,7 +683,7 @@ export class PageActivity {
     const record: ProgressRecord = {
       progress_id: previous?.progress_id ?? crypto.randomUUID(),
       lease: previous?.lease ?? crypto.randomUUID(),
-      identity: { ...identity },
+      identity: normalizedIdentity(identity),
       generation: access.generation,
       message,
       targets,
@@ -791,7 +806,7 @@ export class PageActivity {
     const record: CommentActivityRecord = {
       activity_id: previous?.activity_id ?? crypto.randomUUID(),
       thread_id: threadId,
-      identity: { ...identity },
+      identity: normalizedIdentity(identity),
       generation: access.generation,
       state: input.state,
       message,

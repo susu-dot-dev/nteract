@@ -76,14 +76,19 @@ export class HostRepo {
     });
   }
 
-  import(bytes: Uint8Array, { docId }: { docId: string }): Promise<HostHandle> {
+  import(
+    bytes: Uint8Array,
+    { docId, unattributedImport }: { docId: string; unattributedImport?: true },
+  ): Promise<HostHandle> {
     const handle = this.#handle(docId);
     // Own the input before it waits behind another write.
     const saved = bytes.slice();
     return handle.run(async () => {
       const imported = A.load(saved);
       try {
-        await this.host.applyChanges(handle.tree, A.getAllChanges(imported));
+        await this.host.applyChanges(handle.tree, A.getAllChanges(imported), {
+          ...(unattributedImport === true && { unattributedImport: true }),
+        });
         return handle;
       } finally {
         A.free(imported);

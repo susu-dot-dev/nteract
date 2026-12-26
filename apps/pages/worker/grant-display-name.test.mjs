@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { world } from "./projects-fixture.mjs";
+import { seedUserProfile } from "./profiles-fixture.mjs";
 import { observeDirectMemberName, rememberDirectMemberName } from "./sharing.ts";
 
 test("only a recipient's provider name fills a bare active grant", () => {
@@ -107,6 +108,7 @@ test("a name write is optional and repeated reads of a named grant need no stora
 for (const resource of ["page", "project"]) {
   test(`an explicit ${resource} open labels only its direct grant and leaves its revision and role intact`, async (t) => {
     const w = await world(t);
+    await seedUserProfile(w.profiles, { principal: w.member, displayName: "Fixture Person" });
     const id =
       resource === "page"
         ? (await w.createPage({ title: "Shared" })).body.page_id
@@ -133,7 +135,7 @@ for (const resource of ["page", "project"]) {
       (await w.call("member", resource === "page" ? "list_pages" : "list_projects")).status,
       200,
     );
-    assert.equal(memberOf(await roster()).displayName, undefined);
+    assert.equal(memberOf(await roster()).displayName, null);
     assert.equal((await open()).status, 200);
     const named = await roster();
     assert.equal(memberOf(named).displayName, "Fixture Person");

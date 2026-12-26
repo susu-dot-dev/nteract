@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { catalogFixture, id, owner } from "./catalog-fixture.mjs";
 import { commentInboxExists, listInbox } from "./user-comment-inbox.ts";
+import { IDENTITY_PROVIDER } from "../identity-provider.ts";
+import { formatAgentId } from "../model/agent-id.ts";
+import { seedUserProfile, seedVerifiedAgentProfile } from "./profiles-fixture.mjs";
 
 // The comment inbox routes on a real Catalog object with SQLite storage.
 
@@ -52,6 +55,43 @@ const push = (n, { revision = 1 } = {}) => ({
       },
     },
   ],
+});
+
+test("inbox profile data covers admitted authors, not rejected shared Pages", async (t) => {
+  const w = await inboxWorld(t);
+  const agentId = formatAgentId(IDENTITY_PROVIDER.AUTHSU, "legacy-agent");
+  await seedUserProfile(w.profiles, { principal: author.principal, displayName: "Current guest" });
+  await seedVerifiedAgentProfile(w.profiles, {
+    agentId,
+    ownerPrincipal: author.principal,
+    displayName: "Current agent",
+  });
+  await seedUserProfile(w.profiles, { principal: "secret", displayName: "Private" });
+
+  const visible = push(1);
+  const agent = { ...author, actor: { id: "legacy-agent" } };
+  visible.threads[0].actors = [agent];
+  visible.threads[0].last.author = agent;
+  await w.host(owner, "/internal/comment-inbox-push", { source: "owned", push: visible });
+  const hidden = push(2);
+  hidden.threads[0].actors = [{ ...author, principal: "secret" }];
+  hidden.threads[0].last.author = hidden.threads[0].actors[0];
+  await w.host(owner, "/internal/comment-inbox-push", { source: "shared", push: hidden });
+
+  const response = await w
+    .catalog(owner)
+    .commentInboxCall(
+      new Request("https://pages.invalid/internal/catalog"),
+      { principal: owner },
+      "list_comment_inbox",
+      { view: "open" },
+    );
+  const body = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(body.profiles.users[author.principal].displayName, "Current guest");
+  assert.equal(body.profiles.agents[agentId].displayName, "Current agent");
+  assert.equal(body.profiles.users.secret, undefined);
+  assert.deepEqual(body.threads[0].last.author.actor, { id: agentId });
 });
 
 test("with the gate off the inbox routes are unknown and no SQL runs", async (t) => {

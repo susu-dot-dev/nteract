@@ -36,8 +36,10 @@ state, find out which kind it is.
 | Projection, in a Catalog object's SQLite | `comment_inbox_threads` | Each account's comment inbox rows, one per thread, built from each Page's comments document. Written while the inbox is on, the default | Rebuild: a Page host pushes its rows again on its next comment change. Arrival order follows the rebuild |
 | Normative, in a Durable Object | `comment_inbox_pages`, `comment_inbox_reads` and `comment_inbox_state` in a Catalog object's SQLite; `host/comment-inbox-push` in a Page host | The revisions and tombstones each inbox fences on, the read marks, the arrival counter, and each Page host's push revision and record of whose inbox holds its threads. Written while the inbox is on, the default | Backup only. Read marks have no other copy, and an inbox refuses a lower revision |
 | Normative, in a Durable Object | `host/render-link/<jti>` in a Page host | The render links spent on the Page that have not expired, so each opens once. Written only while `PAGES_RENDER_LINKS` is `true` | Backup only. Losing a record lets its link open again until it expires, ten minutes at most |
+| Normative, in a Durable Object | `Profiles` object (`PROFILES` binding, `v4` migration `new_sqlite_classes: ["Profiles"]`): `users`, `agents`, `organizations`, `profiles_meta`, and `profile_subscriptions` SQLite tables (versioned in `profiles_schema`) | Versioned per-subject profile rows ([profile-subject.ts](model/profile-subject.ts)) holding display name, picture URL, removal state, verified-agent owner, monotonic `version`, and `store_epoch` for batched HTTP/MCP reads and in-band JSON WebSocket delta sync; ephemeral per-socket subscriptions | Backup only for profile rows (providers without a push feed also upsert on sign-in); `profile_subscriptions` rows are ephemeral per open WebSocket. After restoring a backup/rollback, rotate `profiles_meta.store_epoch` (delete or replace the `store_epoch` row) so cached browser profiles refresh cleanly |
 | Normative, in D1 only | `pages_quota_rules`, `pages_organization_memberships`, `pages_project_invitations`, and the session and `pages_oauth_*` tables | Quota overrides, organization evidence, invitations, sign-in sessions and OAuth grants | Backup. Sessions, grants and memberships also renew when the person signs in again; deleting session or grant rows signs people out or revokes agents |
 | Normative, in D1 only | `authsu_user_grants` | Each authsu person's one grant: the sealed refresh and access tokens, a generation counter, the refresh lease and the cached authsu API token. Only on authsu deployments | Backup. Nothing can rebuild a row. Deleting one ends that person's sessions at their next renewal and member search until they sign in again |
+| Normative, in D1 only | `pages_authsu_backfill` | The one-time authsu profile scan's progress, pending IDs, and completion per issuer and principal namespace | Backup. Losing it starts the scan again and loses any unprocessed IDs held only by the pending page |
 
 For the first two rows the Durable Object is the source of truth and D1 is kept
 in sync with it as a projection; D1 chooses listing candidates and never grants
@@ -157,6 +159,21 @@ The comment inbox push is on by default
   answers a push with 404. Rows and records stay where they
   are; comments, revocations and moves to Trash in that time reach no inbox
   until the inbox is on again and the Page's host loads.
+
+The `Profiles` Durable Object (`PROFILES` binding, `v4` migration
+`new_sqlite_classes: ["Profiles"]`) is the single normative home for user,
+verified-agent, and organization profiles
+([Subject profiles](REFERENCE.md#authentication-and-sharing)). Each subject is
+stored as one versioned SQLite row ([profile-subject.ts](model/profile-subject.ts))
+in `users`, `agents`, or `organizations` (versioned in `profiles_schema`, alongside
+`profiles_meta` holding `store_epoch` and ephemeral `profile_subscriptions` for
+Hibernatable WebSocket fan-out). On Cloudflare, removing a Durable Object class
+takes a `deleted_classes` migration that erases its storage, so rollbacks must
+keep exporting `Profiles` and its `v4` migration. After restoring or rolling back
+`Profiles` SQLite storage from a backup, rotate `profiles_meta` (`DELETE FROM
+profiles_meta WHERE key = 'store_epoch'` or update it to a fresh UUID) so
+browsers whose IndexedDB cache holds records from before the restore receive a
+full snapshot even when rolled-back and newly written rows share a version number.
 
 ## Recent edit activity
 
@@ -596,7 +613,8 @@ and a Durable Object that stores one value showed:
   rename, delete, transfer, and non-SQLite migration semantics need an explicit
   persisted-state contract before deployment.`` The old build then started again
   with its value intact.
-- A new `Project` class beside `Space` (`new_sqlite_classes` in `v4`) starts
+- A new `Project` class beside `Space` (adding `new_sqlite_classes` in a next
+  migration tag, tested as `v4` before `v4` was assigned to `Profiles`) starts
   empty. celld keys Durable Object storage by `Class:ID`.
 - Renaming only the binding (`SPACES` to `PROJECTS`, `class_name: "Space"`)
   reads the existing value back.
@@ -938,13 +956,21 @@ different issuer needs a distinct principal namespace.
 
 Authsu can supply an optional issuer-hosted `picture` URL in a profile-scoped
 ID token and in organization directory entries. Pages uses the sign-in picture
-on the account button and the directory picture in member search. Signing in
-again reads a new picture claim. Pages records the last verified picture URL
-for each issuer and principal in its D1 database. Readers of a Page can see
-that picture on the author's browser comments, including comments written
-before upload. An author with an existing session can sign in again to make
-their picture available after upgrading. If the issuer removes a picture or
-the image fails to load, the comment shows the author's initials.
+to initialize a missing user profile, and the directory picture in member
+search. Existing profiles are updated by the authsu profile-change queue, not
+by later sign-ins. Without a working queue, existing profile pictures and names
+can become stale. Readers see profiles for subjects admitted by the Page host;
+if an image is unavailable, the viewer uses a fallback.
+
+User, verified-agent, and organization profiles live normatively in the
+`Profiles` Durable Object (`PROFILES` binding, `v4` SQLite migration
+`new_sqlite_classes: ["Profiles"]`), not in D1. Earlier builds stored profile
+observations in D1 (`authsu_profile_pictures`), which is no longer read or
+written; observations not already in `Profiles` become available once sign-in
+initializes a missing profile or a profile-change notification is processed.
+Use a single Worker cutover: an older Worker running alongside the new version
+writes to the retired D1 tables, and older browser builds cannot use the new
+profile-sync routes.
 
 When upgrading from the initial authsu adapter, switch traffic to the new
 version in one cutover. Users sign in once after the cutover. During a
@@ -1036,6 +1062,49 @@ claiming email invitations. Tokens authsu issues are bound to the audience
 they were issued for (the Pages app, or authsu's own API) and are not accepted
 by the Pages MCP endpoint. Agents connect with the OAuth credentials Pages
 issues.
+
+#### authsu profile sync
+
+The Pages Worker can consume authsu's profile-change queue and write updates
+into the `Profiles` Durable Object (`PROFILES` binding), storing subject rows
+in SQLite and fanning changes out to subscribed browsers over
+`GET /api/profiles/sync`. Set the Worker secret `PAGES_AUTHSU_ADMIN_API_KEY` to
+an unsandboxed platform administrator key with `user:read`, `agent:read`, and
+`org:read` scopes. This is separate from the client secret used for directory
+token exchange. Pages uses it to read the current subject after receiving a
+signed change notification.
+
+The consumer accepts signed version 2 `authsu.change` messages, checking
+`iss` against `PAGES_AUTHSU_URL` and `aud` against
+`NOTEBOOK_CLOUD_PUBLIC_ORIGIN`. The public origin must be configured for queue
+consumption because a queue invocation has no request origin to fall back to.
+Verified obsolete version 1 messages are acknowledged without a refresh. The
+one-time backfill reads current subjects and reconciles existing Pages profiles.
+
+Setting `PAGES_AUTHSU_URL` also opts into a one-time automatic profile backfill
+using that admin credential and the existing hourly scheduled trigger. Each run
+processes one page of up to 10 subjects: first scanning authsu users, agents,
+and standard organizations, then reconciling the Pages profile inventory and
+tombstoning subjects authsu reports missing. Sandbox expiry is still not
+signalled. Pages persists progress and completion per issuer and principal
+namespace in D1's `pages_authsu_backfill`; errors are retried, and after
+completion the backfill stops making authsu requests. Monitor
+`pages.authsu_backfill` logs for progress and completion; the scan can take
+hours or weeks for a large population. See [authsu-backfill.ts](worker/authsu-backfill.ts) for the exact
+semantics. Profile IDs are not scoped by issuer: a deployment with backfill
+state for one issuer refuses to start a scan for another. Changing issuers
+requires a separate profile migration, not clearing the backfill state.
+
+The operator must create the `authsu-sync` queue (and a dead-letter queue such
+as `authsu-sync-dlq` when configuring `dead_letter_queue` on the consumer) and
+attach the `authsu-sync` consumer in the deployment's Wrangler file. The live
+queue must work during and after the backfill to keep profiles current. Set
+`PAGES_AUTHSU_ADMIN_API_KEY` before live traffic arrives on the queue: failed
+messages are retried after 30 seconds, doubling to an hour, and, without a
+dead-letter queue, Cloudflare discards them after the retry limit. Set
+`max_retries` to 24 on the consumer so retries span about 18 hours; the default
+of 3 spans under 4 minutes. Nothing replays the dead-letter queue: a subject
+whose message lands there stays stale until authsu next reports a change to it. The Worker does not create the key or the queues.
 
 #### authsu directory token exchange
 
@@ -1188,6 +1257,12 @@ reveals the address. The invitation proof is good for 6 hours from sign-in
 (`NOTEBOOK_CLOUD_IDENTITY_PROOF_MAX_AGE_SECONDS`), so a Kilo session claims
 invitations for the first 6 of its 8 hours; after that the person signs in
 again.
+
+Kilo sign-in and member resolution initialize missing Pages profiles in the
+`Profiles` Durable Object (`PROFILES` binding); they do not replace an existing
+profile. Earlier builds cached pictures in D1 (`pages_profile_pictures`), which
+is no longer read or written; use a single Worker cutover so older Workers do
+not continue reading or writing the retired table.
 
 Claiming an invitation keeps the invitation's address with the claimant. The
 member entry stores the principal, the display name and that address, and
@@ -2047,8 +2122,10 @@ removes both for the output deploy only.
 
 One-off setup, once per deployment and outside the deploy:
 
-1. **Resources.** Create the two D1 databases and the R2 bucket the file names
-   (`wrangler d1 create`, `wrangler r2 bucket create`).
+1. **Resources.** Create the two D1 databases, the R2 bucket, and the
+   `authsu-sync` and `authsu-sync-dlq` queues that the file names
+   (`wrangler d1 create`, `wrangler r2 bucket create`, `wrangler queues create
+   authsu-sync`, `wrangler queues create authsu-sync-dlq`).
 2. **First deploy.** Let the build run. The Pages Worker answers `500
    server_misconfigured` until the keyring is set.
 3. **Domains.** Attach each Worker's domain as a custom domain in the
@@ -2066,7 +2143,13 @@ One-off setup, once per deployment and outside the deploy:
    ([authsu directory token exchange](#authsu-directory-token-exchange)). Pages
    introspects every MCP and REST bearer token as that client; without the
    secret each one is answered `503 sign_in_unavailable`.
-6. **Check.** `node scripts/deploy-cloudflare.mjs deploy/susu-prod --verify`
+6. **authsu admin API key.** `wrangler secret put PAGES_AUTHSU_ADMIN_API_KEY
+   --name pages` with an unsandboxed platform administrator key holding
+   `user:read`, `agent:read`, and `org:read` scopes
+   ([authsu profile sync](#authsu-profile-sync)). Pages uses it to read current
+   subjects from authsu for the `authsu-sync` queue consumer and the hourly
+   backfill; set it before authsu publishes to `authsu-sync`.
+7. **Check.** `node scripts/deploy-cloudflare.mjs deploy/susu-prod --verify`
    checks the live frame shell (`/health` build id and bootstrap hash) and the
    app (`/health`, and a home page that names the frame URL).
 

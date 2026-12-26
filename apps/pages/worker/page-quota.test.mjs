@@ -5,6 +5,7 @@ import { createAuthFixture } from "../auth-fixtures.mjs";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import worker, { Catalog } from "./index.ts";
 import { migrateSchema } from "./d1-schema.ts";
+import { createProfilesFixture, seedUserProfile } from "./profiles-fixture.mjs";
 import { listAll } from "./catalog.ts";
 import {
   QUOTA_MIGRATIONS,
@@ -441,11 +442,13 @@ async function gateway(t, { rules = [], env: extra = {} } = {}) {
   const auth = await createAuthFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   const db = await rulesDb(t, rules);
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
   const storage = new Storage();
   const forwarded = [];
   const env = {
     ...auth.env,
     DB: db,
+    PROFILES: profiles.namespace,
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: "https://pages.invalid",
     ...extra,
     PAGES: {
@@ -505,7 +508,7 @@ async function gateway(t, { rules = [], env: extra = {} } = {}) {
   let keys = 0;
   const create = (args = {}) =>
     call("create_page", { title: "Quota", nonce: `quota-key-${++keys}`, ...args });
-  return { auth, db, env, storage, catalog, forwarded, call, mcp, create };
+  return { auth, db, profiles, env, storage, catalog, forwarded, call, mcp, create };
 }
 
 test("the gateway forwards the resolved limit beside the caller's arguments", async (t) => {
@@ -537,7 +540,13 @@ test("the gateway forwards the resolved limit beside the caller's arguments", as
 
 test("list_pages reports the caller's own quota", async (t) => {
   const g = await gateway(t, { env: { PAGES_DEFAULT_PAGE_QUOTA: "10" } });
-  assert.deepEqual((await g.call("list_pages")).body.quota, {
+  const initial = (await g.call("list_pages")).body;
+  assert.equal(initial.account.display_name, null);
+  await seedUserProfile(g.profiles, {
+    principal: initial.principal,
+    displayName: "Directory Name",
+  });
+  assert.deepEqual(initial.quota, {
     limit: 10,
     count: 0,
     trash_count: 0,
@@ -548,7 +557,7 @@ test("list_pages reports the caller's own quota", async (t) => {
   assert.equal(listed.status, 200);
   assert.deepEqual(listed.body.account, {
     principal: listed.body.principal,
-    display_name: "Fixture Person",
+    display_name: "Directory Name",
     email: "fixture@example.invalid",
   });
   assert.deepEqual(

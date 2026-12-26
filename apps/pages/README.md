@@ -39,13 +39,14 @@ before changing the document model, sync, or agent tools.
 | Wordgard tree | Memory only | `decode(spans)` of one block; the editor renders it, readers and export walk it |
 | Page host | celld Durable Object | Admission, authorization, persistence, durable receipts, plain Automerge sync |
 | Catalog | celld Durable Object (source of truth) + D1 projection | Per-account Page and Project entries, Trash, quotas. The D1 `pages_catalog_*` tables are a rebuildable index of them for listing and search |
+| Profiles | celld Durable Object (`PROFILES` binding, `v4` migration) | Normative versioned SQLite rows for user, verified-agent, and organization profiles, plus live WebSocket delta sync over `GET /api/profiles/sync` |
 | Page tags | D1 table `page_tags` (source of truth, no Durable Object) | Each Page's tags. Not a projection and not in the document; searched with `list_pages tags` |
 | Agent edge | `/api/tools`, `/mcp` | Markdown and outline reads, node operations, idempotent receipts |
 
-Each fact has one normative home: a Durable Object, or, for Page tags, quotas
-and sign-in state, a D1 table. D1 also holds projections of the Durable Objects,
-which can be rebuilt; see [Where state
-lives](DEPLOYMENT.md#where-state-lives).
+Each fact has one normative home: a Durable Object, or, for Page tags, quotas,
+sign-in state, and authsu backfill checkpoints (`pages_authsu_backfill`), a D1
+table. D1 also holds projections of the Durable Objects, which can be rebuilt;
+see [Where state lives](DEPLOYMENT.md#where-state-lives).
 
 Browser replicas and UI state never confer access or prove durability. The host
 decides both. Pages has its own documents; notebook `NotebookDoc`,
@@ -158,6 +159,11 @@ bearer tokens with authsu's `APP_CLIENT_SECRET`; the targets read it from
 `$AUTHSU_DIR/.dev.vars` (default `~/code/authsu`) or from an exported
 `PAGES_AUTHSU_CLIENT_SECRET`, and stop early when neither has it. Without it
 Pages answers 503 "Susu sign-in is unavailable" after the OAuth flow returns.
+In deployments with authsu profile sync and the hourly backfill, Pages also uses
+a separate Worker secret, `PAGES_AUTHSU_ADMIN_API_KEY` (an unsandboxed platform
+administrator key with `user:read`, `agent:read`, and `org:read` scopes), to
+read current subjects from authsu into the `Profiles` Durable Object; see
+[authsu profile sync](DEPLOYMENT.md#authsu-profile-sync).
 
 For a deployment with a passkey issuer, see [authsu passkey sign-in](DEPLOYMENT.md#authsu-passkey-sign-in).
 It covers the Pages and issuer settings, the optional sign-in redirect on the

@@ -1,5 +1,5 @@
 import * as A from "@automerge/automerge/slim";
-import { authorOf } from "./author.ts";
+import { authorOf, readAuthor } from "./author.ts";
 import { commentBodyProjection, setCommentContent } from "./comment-content.ts";
 import {
   COMMENTS_FEATURE,
@@ -154,6 +154,7 @@ export function threadsOf(
 export function projectComments(page: CommentPageDoc, commentsDoc: unknown) {
   return Object.entries(threadsOf(page, commentsDoc)).map(([id, t]) => ({
     ...t,
+    ...(t.author && { author: readAuthor(t.author) }),
     id,
     state: t.status?.value,
     selectionContext: selectionContext(page, t.target),
@@ -163,6 +164,7 @@ export function projectComments(page: CommentPageDoc, commentsDoc: unknown) {
         const { body: _body, richText: _richText, bodyFormat: _bodyFormat, ...rest } = record;
         return {
           ...rest,
+          ...(m.author && { author: readAuthor(m.author) }),
           id: msgId,
           ...(!m.deletedAt &&
             commentBodyProjection(

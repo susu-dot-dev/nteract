@@ -33,9 +33,9 @@
  * The module holds no state and logs nothing. Error messages are fixed text,
  * so a code, a secret, an address or a response body can't reach a log
  * through them. */
+import { httpsProfilePicture } from "@nteract/session";
 import { inviteEmail } from "./invite-email.ts";
 import { BodyTooLargeError, readBoundedBytes } from "./http-safety.ts";
-import { validProfilePictureUrl } from "./profile-pictures.ts";
 import { DEFAULT_MINT_TIMEOUT_MS, KiloUnavailable, mintServiceToken } from "./sts-tokens.ts";
 
 export { DEFAULT_MINT_TIMEOUT_MS, KiloUnavailable } from "./sts-tokens.ts";
@@ -313,7 +313,7 @@ async function tokenRefusal(response: Response): Promise<KiloTokenRefusal> {
  * The organizations Kilo lists for the account, as `[{ id, name }]` in
  * Kilo's order and at most `MAX_ORGANIZATIONS` of them. An id is a non-empty
  * string of at most 255 characters with no surrounding space; a name is
- * trimmed to at most 200 and is the id when empty. An entry without a usable
+ * trimmed to at most 200 and left empty when unset. An entry without a usable
  * id, and a repeat of an id, is dropped, and anything but an array is no
  * organizations: dropping can only remove access, so nothing here fails a
  * sign-in. Kilo's `role` is not read.
@@ -336,7 +336,7 @@ export function kiloOrganizations(value: unknown): KiloOrganization[] {
       continue;
     const name =
       typeof record?.name === "string" ? record.name.trim().slice(0, MAX_NAME_LENGTH) : "";
-    organizations.set(id, { id, name: name || id });
+    organizations.set(id, { id, name });
   }
   return [...organizations.values()];
 }
@@ -436,7 +436,7 @@ async function exchange(
   // Optional: a value that isn't a usable invitation address reads as no
   // address, never as a malformed answer.
   const verifiedEmail = inviteEmail(user?.verified_email);
-  const validImageUrl = validProfilePictureUrl(user?.image_url);
+  const validImageUrl = httpsProfilePicture(user?.image_url);
   const imageUrl = validImageUrl ?? (user?.image_url === null ? null : undefined);
   const proof = answer?.member_search_proof;
   const memberSearchProof =

@@ -1,5 +1,7 @@
 // Values received over HTTP retain their additional fields for consumers that
 // interpret them. Check the fields used by each route before exposing its type.
+import type { IdentityProviderId } from "../identity-provider-id.ts";
+import { actorPairKey } from "../model/agent-id.ts";
 import type { BrowserSessionValue } from "./browser-session.ts";
 import type { SharingAccessValue } from "./sharing-access.ts";
 
@@ -31,11 +33,31 @@ export function publicIdentity(
   );
 }
 export const browserSessionResponse = checked(isBrowserSession);
+export type OrganizationProfileRef = {
+  provider: IdentityProviderId;
+  id: string;
+  /** Membership lease expiry in epoch ms, when carried by `/api/auth/session`. */
+  expiresAt?: number;
+};
+
+const AGENT_AVATAR_PATH = /^\/api\/agent-avatars\/av_[A-Za-z0-9_-]{22}$/;
+
 function isBrowserSession(value: unknown): value is BrowserSessionValue {
   if (
     !isResponseObject(value) ||
     !(value.identity === null || publicIdentity(value.identity)) ||
-    !optionalFlag(value.canWrite)
+    !optionalFlag(value.canWrite) ||
+    !optionalArray(
+      value.organizationRefs,
+      (o) =>
+        isResponseObject(o) &&
+        typeof o.provider === "string" &&
+        o.provider.length > 0 &&
+        typeof o.id === "string" &&
+        o.id.length > 0 &&
+        (o.expiresAt === undefined ||
+          (typeof o.expiresAt === "number" && Number.isFinite(o.expiresAt))),
+    )
   )
     return false;
   const menu = value.accountMenu;
@@ -58,3 +80,86 @@ function isSharingAccess(value: unknown): value is SharingAccessValue {
   );
 }
 export const sharingAccessResponse = checked(isSharingAccess);
+/** What a sharing change answers: the access revision it left. */
+export type SharingReceipt = { revision: number };
+export const sharingReceiptResponse = checked(
+  (value: unknown): value is SharingReceipt =>
+    isResponseObject(value) && Number.isSafeInteger(value.revision),
+);
+
+export type SubjectProfile = {
+  displayName: string | null;
+  pictureUrl: string | null;
+  removed: boolean;
+  /** Present on Page subject-profile responses, not the inbox response. */
+  revision?: number;
+};
+export type SubjectProfiles = {
+  users: Record<string, SubjectProfile>;
+  agents: Record<string, SubjectProfile>;
+  /** Page lookups carry exact host-admitted pairs; inbox responses do not. */
+  agentPairs?: Record<string, SubjectProfile>;
+  /** Registered custom avatar paths (`/api/agent-avatars/av_…`) for unverified agents, keyed by `agentPictureKey`. */
+  agentAvatars?: Record<string, string>;
+  /** Live synced organization profiles for the signed-in reader, keyed by organization id. */
+  organizations?: Record<string, SubjectProfile>;
+};
+
+export const ownProfileEntry = <T>(
+  map: Readonly<Record<string, T>> | null | undefined,
+  key: string | null | undefined,
+): T | undefined => (map && key && Object.hasOwn(map, key) ? map[key] : undefined);
+
+export function subjectAgentProfile(
+  profiles: SubjectProfiles | null | undefined,
+  principal: string | null | undefined,
+  actorId: string | null | undefined,
+): SubjectProfile | undefined {
+  if (!principal || !actorId || !profiles) return undefined;
+  return profiles.agentPairs
+    ? ownProfileEntry(profiles.agentPairs, actorPairKey(principal, actorId))
+    : ownProfileEntry(profiles.agents, actorId);
+}
+
+export function readProfiles(value: unknown): SubjectProfiles {
+  const users: Record<string, SubjectProfile> = Object.create(null);
+  const agents: Record<string, SubjectProfile> = Object.create(null);
+  if (!isResponseObject(value)) return { users, agents };
+  const readRecord = (source: unknown, target: Record<string, SubjectProfile>) => {
+    if (!isResponseObject(source)) return;
+    for (const [key, profile] of Object.entries(source)) {
+      if (!isResponseObject(profile) || typeof profile.removed !== "boolean") continue;
+      if (!(profile.displayName === null || typeof profile.displayName === "string")) continue;
+      if (!(profile.pictureUrl === null || typeof profile.pictureUrl === "string")) continue;
+      target[key] = {
+        displayName: profile.displayName,
+        pictureUrl: profile.pictureUrl,
+        removed: profile.removed,
+        ...(Number.isSafeInteger(profile.revision) && (profile.revision as number) > 0
+          ? { revision: profile.revision as number }
+          : {}),
+      };
+    }
+  };
+  readRecord(value.users, users);
+  readRecord(value.agents, agents);
+  const result: SubjectProfiles = { users, agents };
+  if (isResponseObject(value.agentPairs)) {
+    const agentPairs: Record<string, SubjectProfile> = Object.create(null);
+    readRecord(value.agentPairs, agentPairs);
+    result.agentPairs = agentPairs;
+  }
+  if (isResponseObject(value.agentAvatars)) {
+    const agentAvatars: Record<string, string> = Object.create(null);
+    for (const [key, url] of Object.entries(value.agentAvatars)) {
+      if (typeof url === "string" && AGENT_AVATAR_PATH.test(url)) agentAvatars[key] = url;
+    }
+    if (Object.keys(agentAvatars).length > 0) result.agentAvatars = agentAvatars;
+  }
+  if (isResponseObject(value.organizations)) {
+    const organizations: Record<string, SubjectProfile> = Object.create(null);
+    readRecord(value.organizations, organizations);
+    if (Object.keys(organizations).length > 0) result.organizations = organizations;
+  }
+  return result;
+}

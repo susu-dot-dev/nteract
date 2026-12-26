@@ -5,7 +5,8 @@ import type { HostEnv } from "./host-env.ts";
 import type { ActiveNodes } from "./active-nodes.ts";
 import { withPagesSecrets } from "./sts-secrets.ts";
 import { pageDocument, commentsDocument } from "./page-document.ts";
-import { isMap } from "../model/view-record.ts";
+import { isMap, readView, type ViewRecordDoc } from "../model/view-record.ts";
+import { normalizeReadAgentId, type AgentId } from "../model/agent-id.ts";
 import { validateCreateInput } from "./page-request.ts";
 import { standardImports } from "../shared/widget-imports.ts";
 import { generateAutomergeUrl, interpretAsDocumentId } from "../shared/automerge-url.ts";
@@ -67,6 +68,7 @@ import {
 } from "./sharing.ts";
 import { resolveOrganizationMember } from "./organization-members.ts";
 import { pageRelation, pageState } from "./access.ts";
+import { memberRow } from "./authz.ts";
 import { PREVIEW_READ, PREVIEW_MANAGE, publicationHost } from "./published-preview.ts";
 import type { ContentActivity } from "./content-activity.ts";
 import type { PageCardWriter } from "./page-card-writer.ts";
@@ -96,8 +98,18 @@ import { BLOCK_STATS_ROUTE, blockStatsEnabled } from "./block-stats.ts";
 import { readTool } from "./tool-reads.ts";
 import type { RoomReadProjection } from "../model/room-read-projection.ts";
 import { readChangesTool } from "./tool-changes.ts";
+import { changeHistory } from "../model/read-changes.ts";
 import { resolveWriters } from "./host-writers.ts";
-import type { PageActivity } from "./page-activity.ts";
+import { ACTIVITY_LIMITS, type PageActivity } from "./page-activity.ts";
+import type { PageReferenceStore } from "./page-reference-store.ts";
+import { attachToolAuthorProfiles } from "./tool-author-display.ts";
+import {
+  actorPairKey,
+  memberProfileDisclosed,
+  parseSubjectProfileRequest,
+  tryReadUserProfile,
+} from "./profile-display.ts";
+import type { UserProfile } from "../model/profile-subject.ts";
 import { discussionOf, publicTrash } from "./trash.ts";
 import {
   type LifecycleResponse,
@@ -127,12 +139,23 @@ import {
   type PendingLifecycle,
   type PreparedAccess,
   type SocketTerms,
+  creationReference,
   loadedPageValue,
   pageArguments,
   trashedMetadata,
 } from "./page-host-types.ts";
 
 type CompactIdentity = import("../types/pages.d.ts").PagesCompactIdentity;
+
+function withLiveDisplayName<T extends { displayName?: string }>(
+  identity: T,
+  profile: UserProfile | null,
+): T {
+  if (!profile) return identity;
+  const liveName = profile.displayName?.trim();
+  const displayName = liveName ? liveName.slice(0, 256) : "Collaborator";
+  return displayName === identity.displayName ? identity : { ...identity, displayName };
+}
 
 async function pageToolCall(request: Request): Promise<PageToolCall> {
   const input = await pageArguments(request);
@@ -260,8 +283,10 @@ export interface PageRouterHost {
   ): Promise<Record<string, unknown> | undefined>;
   cacheTitle(identity?: Partial<CompactIdentity> | null): void;
   projectAccessForCaller(identity?: object | null): ProjectAccessSnapshot | null;
+  projectAccessResolutionUnavailable?(identity?: object | null): boolean;
   refreshProjectAccessFor(identity: object, metadata: PageHostRecord): Promise<void>;
   pageTitle(): unknown;
+  pageReferences(): PageReferenceStore;
   catalogContentTime(): string | null;
   enqueue(request: Request, prepared?: PreparedAccess): Promise<Response>;
   observeMemberName(identity: PageIdentity): Promise<void>;
@@ -312,6 +337,294 @@ function firstPreviewView(nodes: unknown[]): string | undefined {
     if (nested) return nested;
   }
   return undefined;
+}
+
+const compareStrings = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+
+const hasActiveProjectAccess = (
+  project: ProjectAccessSnapshot | null | undefined,
+  now: number = Date.now(),
+): project is ProjectAccessSnapshot =>
+  Boolean(project && project.lifecycle === "active" && project.valid_until > now);
+
+/**
+ * Admit only principals, verified `(principal, actorId)` pairs, and unverified
+ * `(principal, agent)` pairs that are the caller, the Page or Project owner, or
+ * have live presence/activity, historical references, comments, sources, views,
+ * or document history here. Membership alone is evidence only for a caller who
+ * can see the member list, and only for rows that list discloses: a grant must
+ * not reveal more than the sharing response (profile-display.ts).
+ */
+async function admitSubjectProfiles(
+  host: PageRouterHost,
+  request: Request,
+  identity: PageIdentity,
+): Promise<{
+  principals: string[];
+  actors: Array<{ principal: string; actorId: string }>;
+  agents?: Array<{ principal: string; agent: string }>;
+}> {
+  const { principals, actors, agents } = parseSubjectProfileRequest(await pageArguments(request));
+  const wanted = new Set<string>(principals);
+  const pairs = new Map<string, { principal: string; actorId: AgentId }>();
+  for (const pair of actors) {
+    const actorId = normalizeReadAgentId(pair.actorId);
+    if (actorId)
+      pairs.set(actorPairKey(pair.principal, actorId), { principal: pair.principal, actorId });
+  }
+  const wantedAgents = new Map<string, { principal: string; agent: string }>();
+  for (const pair of agents) {
+    const slug = agentProfileSlug(pair.agent);
+    const key = slug ? agentPictureKey(pair.principal, slug) : null;
+    if (slug && key && !wantedAgents.has(key))
+      wantedAgents.set(key, { principal: pair.principal, agent: slug });
+  }
+  const admittedUsers = new Set<string>();
+  const admittedActors = new Map<string, { principal: string; actorId: string }>();
+  const admittedAgents = new Map<string, { principal: string; agent: string }>();
+  const admitPrincipal = (principal: unknown) => {
+    if (typeof principal === "string" && wanted.has(principal)) admittedUsers.add(principal);
+  };
+  const canSeeMembers =
+    loadedPageValue(host.policy, "access policy").account(identity).canManageAccess === true;
+  const admitAclMembers = (members: Record<string, unknown> | null | undefined) => {
+    if (!canSeeMembers || !isMap(members)) return;
+    for (const principal of Object.keys(members)) {
+      if (!wanted.has(principal) || admittedUsers.has(principal)) continue;
+      const row = memberRow(members, principal);
+      if (row && row.role !== "none" && memberProfileDisclosed(members[principal]))
+        admittedUsers.add(principal);
+    }
+  };
+  const admitProjectAccess = (project: ProjectAccessSnapshot | null | undefined): boolean => {
+    if (!hasActiveProjectAccess(project)) return false;
+    admitAclMembers(project.members);
+    for (const subject of project.relations?.owner ?? []) {
+      if (subject.type === "user") admitPrincipal(subject.id);
+    }
+    return true;
+  };
+  const admit = (value: unknown) => {
+    if (!isMap(value) || typeof value.principal !== "string") return;
+    if (wanted.has(value.principal)) admittedUsers.add(value.principal);
+    const actorId = isMap(value.actor) ? normalizeReadAgentId(value.actor.id) : null;
+    const key = actorId && actorPairKey(value.principal, actorId);
+    if (actorId && key && pairs.has(key)) {
+      admittedActors.set(key, { principal: value.principal, actorId });
+    }
+    if (!actorId && wantedAgents.size > 0 && isAgentAuthor(value)) {
+      const agentName =
+        typeof value.agent === "string"
+          ? value.agent
+          : isMap(value.agent)
+            ? value.agent.name
+            : undefined;
+      const label = agentProfileLabel({ agentName, driver: value.driver });
+      const agentKey = label ? agentPictureKey(value.principal, label) : null;
+      const target = agentKey ? wantedAgents.get(agentKey) : undefined;
+      if (agentKey && target) admittedAgents.set(agentKey, target);
+    }
+  };
+  const complete = () =>
+    wanted.size === admittedUsers.size &&
+    pairs.size === admittedActors.size &&
+    wantedAgents.size === admittedAgents.size;
+  const result = () => {
+    const agentsList = [...admittedAgents.values()].sort(
+      (a, b) => compareStrings(a.principal, b.principal) || compareStrings(a.agent, b.agent),
+    );
+    return {
+      principals: [...admittedUsers].sort(),
+      actors: [...admittedActors.values()].sort(
+        (a, b) => compareStrings(a.principal, b.principal) || compareStrings(a.actorId, b.actorId),
+      ),
+      ...(agentsList.length > 0 && { agents: agentsList }),
+    };
+  };
+  if (complete()) return result();
+
+  admitPrincipal(identity.principal);
+  admitPrincipal(host.metadata?.owner);
+  admitAclMembers(host.metadata?.acl?.members);
+  if (complete()) return result();
+
+  let unavailable = false;
+  try {
+    for (const profile of Object.values(host.profiles())) admit(profile);
+  } catch {
+    unavailable = true;
+  }
+  try {
+    const activity = host.activityState().snapshot();
+    for (const entry of [...activity.agents, ...activity.progress, ...activity.thread_activity]) {
+      admit(entry);
+    }
+  } catch {
+    unavailable = true;
+  }
+  let hasFreshProjectAccess = false;
+  if (wanted.size > admittedUsers.size) {
+    try {
+      hasFreshProjectAccess = admitProjectAccess(host.projectAccessForCaller?.(identity));
+      if (host.projectAccessResolutionUnavailable?.(identity)) unavailable = true;
+    } catch {
+      unavailable = true;
+    }
+  }
+  if (complete()) return result();
+
+  // This private historical set is evidence for a requested lookup, not an
+  // access grant. Page access was checked before entering this function.
+  try {
+    const historical = await host.pageReferences().intersect({
+      people: [...wanted].filter((principal) => !admittedUsers.has(principal)),
+      agents: [...pairs.entries()]
+        .filter(([key]) => !admittedActors.has(key))
+        .map(([, { principal, actorId }]) => ({ principal, agentId: actorId })),
+    });
+    for (const principal of historical.people) admittedUsers.add(principal);
+    for (const { principal, agentId } of historical.agents)
+      admittedActors.set(actorPairKey(principal, agentId), { principal, actorId: agentId });
+  } catch {
+    unavailable = true;
+  }
+  if (complete()) return result();
+
+  // For the Page owner, identify() skips refreshing Project access because
+  // ownership grants access unconditionally. Refresh lazily when no fresh
+  // Project snapshot was already consulted and principals remain unadmitted.
+  if (
+    wanted.size > admittedUsers.size &&
+    !hasFreshProjectAccess &&
+    host.metadata &&
+    identity.principal === host.metadata.owner &&
+    typeof host.refreshProjectAccessFor === "function"
+  ) {
+    try {
+      await host.refreshProjectAccessFor(identity, host.metadata);
+      admitProjectAccess(host.projectAccessForCaller?.(identity));
+      if (host.projectAccessResolutionUnavailable?.(identity)) unavailable = true;
+    } catch {
+      unavailable = true;
+    }
+    if (complete()) return result();
+  }
+
+  try {
+    await host.loadComments();
+    const comments = host.commentsView();
+    if (!comments && host.commentsUuid) unavailable = true;
+    for (const thread of Object.values(commentThreads(comments))) {
+      for (const message of Object.values(thread.messages)) {
+        if (!message.deletedAt) admit(message.author);
+      }
+    }
+  } catch {
+    unavailable = true;
+  }
+  if (complete()) return result();
+
+  try {
+    const sources = host.sourcesView();
+    if (
+      !sources &&
+      Object.hasOwn(recordDocumentFormats(host.metadata ?? {}) ?? {}, "pages.sources")
+    )
+      unavailable = true;
+    if (sources?.sources !== undefined && !isMap(sources.sources)) unavailable = true;
+    const entries = isMap(sources?.sources) ? sources.sources : {};
+    for (const [sourceId, entry] of Object.entries(entries)) {
+      if (isMap(entry) && entry.deleted === true) continue;
+      try {
+        const source = readSource(sources, sourceId);
+        admit(source.producer.by);
+        for (const state of source.history) admit(state.by);
+      } catch {
+        unavailable = true;
+      }
+    }
+  } catch {
+    unavailable = true;
+  }
+  if (complete()) return result();
+
+  let viewIds: string[] = [];
+  try {
+    viewIds = Object.keys(host.viewDocumentIds());
+  } catch {
+    unavailable = true;
+  }
+  for (const viewId of viewIds) {
+    try {
+      const doc = host.viewDoc(viewId) as unknown as ViewRecordDoc | undefined;
+      if (!doc) unavailable = true;
+      else {
+        const view = readView(doc, viewId);
+        if (view) admit(view.producer.by);
+        else unavailable = true;
+      }
+    } catch {
+      unavailable = true;
+    }
+  }
+  if (complete()) return result();
+
+  // A stored writer or actor claim alone is not evidence of a Page edit.
+  // Resolve only changes present in the loaded document, within the same
+  // bound used for change attribution. Missing legacy writer records are not
+  // evidence, but a failed or skipped scan cannot establish absence.
+  if (host.handle && host.plain) {
+    try {
+      const history = changeHistory(pageDocument(host.handle.doc()), []);
+      if (history?.changes) {
+        const plain = host.plain;
+        const changes = history.changes;
+        // Resolve distinct writers in batches starting with the newest, and
+        // stop once every requested reference is admitted. A failed batch is
+        // retried individually so another writer can still establish a match.
+        const candidates = new Map<string, (typeof changes)[number]>();
+        for (let index = changes.length - 1; index >= 0; index--) {
+          const change = changes[index];
+          const hosted = plain.hostActorPrefix && change.actor.startsWith(plain.hostActorPrefix);
+          const key = hosted ? `host:${change.author ?? ""}` : `sync:${change.actor}`;
+          if (!candidates.has(key)) candidates.set(key, change);
+        }
+        const distinct = [...candidates.values()];
+        const writerContext = {
+          storage: host.ctx.storage,
+          prefix: plain.hostActorPrefix,
+          claim: (actor: string) => plain.claim(actor),
+        };
+        for (let offset = 0; offset < distinct.length; offset += 16) {
+          const batch = distinct.slice(offset, offset + 16);
+          try {
+            const writerOf = await resolveWriters(writerContext, batch);
+            for (const change of batch) admit(writerOf(change));
+          } catch {
+            for (const change of batch) {
+              try {
+                const writerOf = await resolveWriters(writerContext, [change]);
+                admit(writerOf(change));
+              } catch {
+                unavailable = true;
+              }
+              if (complete()) break;
+            }
+          }
+          if (complete()) break;
+        }
+      } else unavailable = true;
+    } catch {
+      unavailable = true;
+    }
+  } else unavailable = true;
+  if (!complete() && unavailable)
+    throw new HttpError(
+      503,
+      "Page profile evidence is temporarily unavailable",
+      "profile_unavailable",
+    );
+  return result();
 }
 
 export async function run(
@@ -581,8 +894,9 @@ export async function run(
           const clock = await revisionClock(host.ctx.storage);
           created = revisionPlan(host.ctx.storage, clock.at, clock.horizon);
           metadata.createdReceipt.revision = await created.handle(PAGE_DOC, A.getHeads(doc));
-          intent = { metadata, bytes: A.save(doc) };
-          assertIntentSize("host/creation", [intent.bytes], { metadata });
+          const creatorReference = creationReference(identity);
+          intent = { metadata, bytes: A.save(doc), creatorReference };
+          assertIntentSize("host/creation", [intent.bytes], { metadata, creatorReference });
         } catch (error) {
           if (isMap(error) && error.code === "unsupported_markdown") {
             const response = errorResponse(error, "page-create");
@@ -717,7 +1031,7 @@ export async function run(
     // stands for a minter, never a person accepting an invitation. An
     // index report still owed waits for the next request of another kind.
     if (
-      !["/api/sync", "/api/saved"].includes(url.pathname) &&
+      !["/api/sync", "/api/saved", "/internal/subject-profiles"].includes(url.pathname) &&
       !RENDER_HOST_PATHS.includes(url.pathname)
     ) {
       await host.repairIndex();
@@ -751,65 +1065,12 @@ export async function run(
     if (unopened && !RECORD_ROUTES.includes(url.pathname)) throw unopened;
     if (!unqueued && host.metadata?.memberListing === 1 && host.hasTitleDrift())
       await host.withdrawListing();
-    if (url.pathname === "/internal/comment-authors") {
-      const { principals = [], agents = [] } = await pageArguments(request);
-      if (
-        !Array.isArray(principals) ||
-        !principals.every((value: unknown) => typeof value === "string") ||
-        !Array.isArray(agents) ||
-        !agents.every(
-          (value: unknown) =>
-            isMap(value) && typeof value.principal === "string" && typeof value.agent === "string",
-        )
-      )
-        throw new HttpError(400, "Invalid principals");
-      const wantedPrincipals = new Set(principals);
-      const wantedAgents = new Map<string, { principal: string; agent: string }>();
-      for (const pair of agents as Array<{ principal: string; agent: string }>) {
-        const slug = agentProfileSlug(pair.agent);
-        const key = slug ? agentPictureKey(pair.principal, slug) : null;
-        if (slug && key && !wantedAgents.has(key))
-          wantedAgents.set(key, { principal: pair.principal, agent: slug });
-      }
-      const authors: string[] = [];
-      const agentAuthors: Array<{ principal: string; agent: string }> = [];
-      const needHumans =
-        wantedPrincipals.size > 0 &&
-        Boolean(host.env.PAGES_AUTHSU_URL || host.env.PAGES_KILO_APP_URL);
-      const needAgents = wantedAgents.size > 0;
-      if (needHumans || needAgents) {
-        await host.loadComments();
-        // The caller can name any account or agent. Only visible messages in
-        // this Page's persisted discussion admit a picture lookup.
-        threads: for (const thread of Object.values(commentThreads(host.commentsView()))) {
-          for (const message of Object.values(thread.messages)) {
-            if (message.deletedAt) continue;
-            const author = message.author;
-            if (typeof author.principal !== "string") continue;
-            if (!isAgentAuthor(author)) {
-              if (needHumans && wantedPrincipals.delete(author.principal))
-                authors.push(author.principal);
-            } else if (needAgents && !author.actor?.id) {
-              const label = agentProfileLabel({
-                agentName: author.agent?.name,
-                driver: author.driver,
-              });
-              const slug = agentProfileSlug(label);
-              const key = slug ? agentPictureKey(author.principal, slug) : null;
-              if (key && wantedAgents.has(key)) {
-                agentAuthors.push(wantedAgents.get(key)!);
-                wantedAgents.delete(key);
-              }
-            }
-            if ((!needHumans || !wantedPrincipals.size) && (!needAgents || !wantedAgents.size))
-              break threads;
-          }
-        }
-      }
-      return json({
-        principals: authors,
-        ...(agentAuthors.length && { agents: agentAuthors }),
-      });
+    if (url.pathname === "/internal/subject-profiles") {
+      if (request.method !== "POST" || identity.credentialKind !== "oidc")
+        throw new HttpError(403, "A signed-in browser session is required");
+      if (!loadedPageValue(host.policy, "access policy").account(identity).canRead)
+        throw new HttpError(403, "Document access denied");
+      return json(await admitSubjectProfiles(host, request, identity));
     }
     if (url.pathname === DOWNLOAD_AUTHORIZE_PATH) {
       if (pageState(host.metadata) !== "active")
@@ -984,26 +1245,23 @@ export async function run(
       // Replays repeat persistence: an earlier barrier may have failed after
       // installing the in-memory ACL and receipt.
       await host.installAccess(result.metadata);
-      return json({
-        ...(await sharingProjection(
-          loadedPageValue(host.metadata, "metadata"),
-          identity,
-          host.env,
-        )),
-        receipt: result.receipt,
-      });
+      // Only the receipt: nothing after the commit can fail the change. The
+      // caller reads the access list again when it needs it.
+      return json({ revision: result.receipt.revision });
     }
     if (url.pathname === "/api/connect" && request.method === "GET") {
       if (state === "active") await host.observeMemberName(identity);
       host.cacheTitle(identity);
       const doc = pageDocument(loadedPageValue(host.handle, "document handle").doc());
       const viewIds = host.viewDocumentIds();
-      const pictures =
+      const [pictures, profile] = await Promise.all([
         state === "active" &&
         !host.recoveryBlocked &&
         loadedPageValue(host.policy, "access policy").account(identity).canRead
-          ? await currentSnapshots(host, Object.keys(viewIds)).catch(() => undefined)
-          : undefined;
+          ? currentSnapshots(host, Object.keys(viewIds)).catch(() => undefined)
+          : undefined,
+        tryReadUserProfile(host.env, identity.principal),
+      ]);
       const commentsId = host.commentsHandle
         ? commentsDocumentId(loadedPageValue(host.commentsUuid, "comments UUID"))
         : undefined;
@@ -1029,7 +1287,7 @@ export async function run(
         view_snapshots: pictures,
         recordStorage: "automerge",
         serverSenderId: host.serverSenderId,
-        identity: publicIdentity(identity),
+        identity: publicIdentity(withLiveDisplayName(identity, profile)),
         canWrite:
           !host.recoveryBlocked &&
           loadedPageValue(host.policy, "access policy").account(identity).canWrite,
@@ -1134,11 +1392,12 @@ export async function run(
           throw new HttpError(400, "Invalid presence arguments");
         // Who is on the Page, resolved against it now. It names no revision
         // and writes nothing; read_page names the revision an edit uses.
-        return json(
-          host
-            .activityState()
-            .read(pageDocument(loadedPageValue(host.handle, "document handle").doc())),
-        );
+        const presence = host
+          .activityState()
+          .read(pageDocument(loadedPageValue(host.handle, "document handle").doc()));
+        const projected = await attachToolAuthorProfiles(presence, "read_page_presence", host.env);
+        const bytes = new TextEncoder().encode(JSON.stringify(projected)).byteLength;
+        return json(bytes <= ACTIVITY_LIMITS.readBytes ? projected : presence);
       }
       if (
         body.operation === "read_page" &&
@@ -1167,6 +1426,7 @@ export async function run(
           sourcesDoc: host.sourcesView(),
           datasetSummary: (assetId) => host.datasetSummary(assetId),
           sourceText: (assetId, maxBytes) => host.sourceText(assetId, maxBytes),
+          profileEnv: host.env,
           views: host.viewReads(),
           revisions: host.revisionTable(),
           writers: (changes) =>
@@ -1236,7 +1496,11 @@ export async function run(
       if (body.operation === "report_comment_activity") {
         loadedPageValue(host.policy, "access policy").account(identity, "comment");
         const commentsDoc = host.commentsView();
-        const presenceIdentity = await withRegisteredAgentProfile(identity, host.env.DB);
+        const [registered, profile] = await Promise.all([
+          withRegisteredAgentProfile(identity, host.env.DB),
+          tryReadUserProfile(host.env, identity.principal),
+        ]);
+        const presenceIdentity = withLiveDisplayName(registered, profile);
         return json(
           host
             .activityState()
@@ -1273,7 +1537,11 @@ export async function run(
         // The targets' revision resolves before the snapshot it is checked in.
         const heads =
           revision === undefined ? undefined : await headsFor(host.ctx.storage, PAGE_DOC, revision);
-        const presenceIdentity = await withRegisteredAgentProfile(identity, host.env.DB);
+        const [registered, profile] = await Promise.all([
+          withRegisteredAgentProfile(identity, host.env.DB),
+          tryReadUserProfile(host.env, identity.principal),
+        ]);
+        const presenceIdentity = withLiveDisplayName(registered, profile);
         return json(
           host
             .activityState()
@@ -1342,6 +1610,7 @@ export async function run(
       const presence: {
         caret?: ReturnType<typeof writeTargets>;
         heads?: string[];
+        changeHashes?: string[];
         commentHeads?: string[];
       } = {};
 
@@ -1511,17 +1780,20 @@ export async function run(
         }),
         flush: () => host.flush(),
         onHeads: (heads) => (presence.heads = heads),
+        onChangeHashes: (hashes) => (presence.changeHashes = hashes),
       });
       host.cacheTitle();
-      loadedPageValue(host.handle, "document handle").broadcast({
-        kind: "tool-edit",
-        identity: {
-          ...publicIdentity(identity),
-          ...("agent" in identity && identity.agent && { agent: identity.agent }),
-          ...("session" in identity && identity.session && { session: identity.session }),
-        },
-        heads: presence.heads,
-      });
+      if (presence.changeHashes?.length)
+        loadedPageValue(host.handle, "document handle").broadcast({
+          kind: "tool-edit",
+          identity: {
+            ...publicIdentity(identity),
+            ...("agent" in identity && identity.agent && { agent: identity.agent }),
+            ...("session" in identity && identity.session && { session: identity.session }),
+          },
+          heads: presence.changeHashes,
+          change_hashes: true,
+        });
       const caret = presence.caret;
       if (caret) {
         const presenceIdentity = await withRegisteredAgentProfile(identity, host.env.DB);

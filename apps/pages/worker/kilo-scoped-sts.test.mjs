@@ -7,12 +7,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { SERVER_SESSION_COOKIE } from "@nteract/session";
+import { IDENTITY_PROVIDER } from "../identity-provider.ts";
 import { startLocalKiloHandoff } from "../scripts/fixtures/local-kilo-handoff.mjs";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import { authenticate } from "./auth.ts";
 import worker from "./index.ts";
 import { kiloClient } from "./kilo-config.ts";
 import { withPagesSecrets } from "./sts-secrets.ts";
+import { getOrganizationProfiles, getUserProfile } from "./profiles-client.ts";
+import { createProfilesFixture, seedUserProfile } from "./profiles-fixture.mjs";
 
 const origin = "http://127.0.0.1:9481";
 const audience = "pages-scoped-test";
@@ -78,8 +81,10 @@ async function deployment(t, { secrets, env = {} }) {
   kilo.signIn(person);
   kilo.members(org.id, [{ id: "teammate-1", name: "Tess Teammate" }]);
   const sts = broker({ NOTEBOOK_CLOUD_APP_SESSION_KEYS: KEYRING, ...secrets });
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
   const configured = {
     DB: sqliteD1(t).open(),
+    PROFILES: profiles.namespace,
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
     NOTEBOOK_CLOUD_LOCAL_OIDC: "true",
     NOTEBOOK_CLOUD_OIDC_FLOW: "server",
@@ -144,6 +149,11 @@ test("a deployment without the Kilo exchange secret serves health, signs in, exc
   assert.match(signedIn.enter.searchParams.get("state"), /^s1_[A-Za-z0-9_-]{43}$/);
   assert.ok(signedIn.enter.searchParams.get("challenge"));
   assert.equal(kilo.exchanges()[0].authorization, `Bearer ${SERVICE_TOKENS[EXCHANGE_SCOPE]}`);
+  assert.equal((await getUserProfile(env, "user:kilo:scoped-person")).displayName, person.name);
+  assert.equal(
+    (await getOrganizationProfiles(env, IDENTITY_PROVIDER.KILO, [org.id]))[0].displayName,
+    org.name,
+  );
 
   const found = await call("/api/organization-members", {
     method: "POST",
@@ -157,7 +167,12 @@ test("a deployment without the Kilo exchange secret serves health, signs in, exc
     ["Tess Teammate"],
   );
   assert.equal(kilo.memberCalls().at(-1).authorization, `Bearer ${SERVICE_TOKENS[MEMBERS_SCOPE]}`);
+  assert.equal(await getUserProfile(env, "user:kilo:teammate-1"), null);
 
+  await seedUserProfile(env, {
+    principal: "user:kilo:scoped-person",
+    displayName: "Before token exchange",
+  });
   const token = kilo.mintToken(person, { audience });
   const agent = await authenticate(
     at("/mcp", { method: "POST", headers: { authorization: `Bearer ${token}` } }),
@@ -165,6 +180,7 @@ test("a deployment without the Kilo exchange secret serves health, signs in, exc
   );
   assert.equal(agent.principal, "user:kilo:scoped-person");
   assert.equal(agent.credentialKind, "kilo-token");
+  assert.equal((await getUserProfile(env, agent.principal)).displayName, "Before token exchange");
 
   // Each call named the deployment with the one scope Kilo admits for it, and
   // none carried the retired secret.

@@ -21,6 +21,12 @@ import { celldCborPlugin } from "./celld-cbor.mjs";
 import { releaseFilesOf } from "./stage-artifacts.mjs";
 import { USAGE_D1 } from "./d1-databases.mjs";
 import { AUTH_CRON, USAGE_CRON } from "../shared/schedule.ts";
+import {
+  browserLucidePlugin,
+  findShellIconFiles,
+  loadLucideIconMap,
+  rewriteLucideImports,
+} from "./browser-lucide.mjs";
 import { browserMermaidPlugin } from "./browser-mermaid.mjs";
 import {
   CRITICAL_PATH_CEILING,
@@ -173,6 +179,7 @@ for (const fails of [true, false])
         );
         for (const name of [
           "browser-lazy-styles.mjs",
+          "browser-lucide.mjs",
           "browser-tailwind.mjs",
           "browser-wasm.mjs",
           "browser-sift.mjs",
@@ -398,6 +405,53 @@ for (const fails of [true, false])
       }
     },
   );
+
+test("browser-lucide splits shell and deferred icon imports and preserves types", () => {
+  const require = createRequire(path.join(app, "package.json"));
+  const lucideEntry = path.join(
+    path.dirname(require.resolve("lucide-react/package.json")),
+    "dist/esm/lucide-react.mjs",
+  );
+  const iconMap = loadLucideIconMap(lucideEntry);
+  const shellIconFiles = findShellIconFiles(app, iconMap);
+  assert.ok(iconMap.get("AlertTriangle")?.endsWith(path.join("icons", "triangle-alert.mjs")));
+  assert.ok(shellIconFiles.has(iconMap.get("Plus") ?? ""));
+  assert.equal(shellIconFiles.has(iconMap.get("Strikethrough") ?? ""), false);
+  assert.equal(
+    rewriteLucideImports(
+      'import type { LucideIcon } from "lucide-react";',
+      iconMap,
+      shellIconFiles,
+    ),
+    null,
+  );
+  assert.equal(
+    rewriteLucideImports(
+      'import { type LucideIcon } from "lucide-react";',
+      iconMap,
+      shellIconFiles,
+    ),
+    null,
+  );
+  const rewritten = rewriteLucideImports(
+    [
+      "import {",
+      "  AlertTriangle as Warn, // alias + rename",
+      "  Plus,",
+      "  Strikethrough,",
+      "  type LucideIcon,",
+      "  createLucideIcon,",
+      '} from "lucide-react";',
+    ].join("\n"),
+    iconMap,
+    shellIconFiles,
+  );
+  assert.ok(rewritten);
+  assert.match(rewritten, /import \{ AlertTriangle as Warn, Plus \} from "pages-lucide:shell";/);
+  assert.match(rewritten, /import \{ Strikethrough \} from "pages-lucide:deferred";/);
+  assert.match(rewritten, /import \{ type LucideIcon, createLucideIcon \} from "lucide-react";/);
+  assert.equal(typeof browserLucidePlugin(app).setup, "function");
+});
 
 test("browser bundles keep Mermaid as a separate dynamic local module", async () => {
   const result = await build({
@@ -727,7 +781,52 @@ test("app.js renders the shell without a static path to the WASM runtimes", asyn
   const inboxLoads = [...staticClosure(inbox)];
   assert.equal(inboxLoads.includes(editor), false, "the inbox chunk doesn't load the editor");
   for (const input of inputsOf(inboxLoads))
-    assert.doesNotMatch(input, /wordgard|CommentRichText/, `the inbox chunk loads ${input}`);
+    assert.doesNotMatch(
+      input,
+      /wordgard|CommentRichText|@automerge\/automerge|automerge_wasm|wasm-ready|icon-catalog/i,
+      `the inbox chunk loads ${input}`,
+    );
+  // Headless CSV and Parquet decoders stay free of Wordgard, Automerge, Sift UI, and Sift CSS.
+  const [moduleCsv] = chunks.filter(
+    (file) => local(outputs[file].entryPoint ?? "") === "viewer/module-csv.ts",
+  );
+  assert.ok(moduleCsv, "module-csv.ts is its own chunk");
+  for (const input of inputsOf([...staticClosure(moduleCsv)]))
+    assert.doesNotMatch(
+      input,
+      /wordgard|@automerge\/automerge|automerge_wasm|icon-catalog/i,
+      `the CSV decoder chunk loads ${input}`,
+    );
+  const [moduleParquet] = chunks.filter(
+    (file) => local(outputs[file].entryPoint ?? "") === "viewer/module-parquet.ts",
+  );
+  assert.ok(moduleParquet, "module-parquet.ts is its own chunk");
+  for (const input of inputsOf([...staticClosure(moduleParquet)]))
+    assert.doesNotMatch(
+      input,
+      /pretext|@radix-ui|@floating-ui|tailwind-merge|sift-assets:pages-sift-assets$/i,
+      `the Parquet decoder chunk loads ${input}`,
+    );
+  // Only one tailwind-merge copy is bundled across the viewer.
+  const twMergeVersions = new Set(
+    Object.keys(result.metafile.inputs)
+      .filter((input) => input.includes("tailwind-merge@"))
+      .map((input) => input.match(/tailwind-merge@[^/]+/)?.[0]),
+  );
+  assert.equal(
+    twMergeVersions.size,
+    1,
+    `expected one tailwind-merge copy, got ${[...twMergeVersions].join(", ")}`,
+  );
+  // The shell uses RxJS's ES2015 entry and excludes editor-only Lucide icons.
+  for (const input of shell) {
+    assert.doesNotMatch(input, /rxjs\/dist\/esm5\//, `the shell bundles ES5 RxJS: ${input}`);
+    assert.doesNotMatch(
+      input,
+      /lucide-react\/dist\/esm\/icons\/(?:strikethrough|highlighter|eraser|undo-2|redo-2|server-cog|table-2|columns-3|rows-3)\.mjs$/,
+      `the shell bundles editor-only icon: ${input}`,
+    );
+  }
   // The Comments panel's Next waiting thread control loads when the panel
   // shows a thread while threads wait, and brings nothing of the editor.
   const [nextWaiting] = chunks.filter(

@@ -279,8 +279,8 @@ test("the row budget bounds each run and the next run resumes where it stopped",
     oidc_server_sessions: 2,
     pages_project_invitations: 1,
   });
-  // It stopped in the invitation phase; the next turn belongs to profile pictures.
-  assert.equal(logs[0].next_phase, "pages_profile_pictures");
+  // It stopped in the last phase, so the next turn wraps to logins.
+  assert.equal(logs[0].next_phase, "oidc_login_transactions");
   assert.equal(db.count("oidc_login_transactions"), 0);
   assert.equal(db.count("oidc_server_sessions"), 0);
   assert.equal(db.count("pages_project_invitations"), 0);
@@ -289,6 +289,39 @@ test("the row budget bounds each run and the next run resumes where it stopped",
     14,
   );
   assert.ok(logs.every((log) => log.cursor === "written"));
+});
+
+test("a persisted profile picture cursor falls back to the first phase", async () => {
+  const { db, env } = await fixture();
+  db.exec(
+    "UPDATE pages_auth_maintenance SET next_phase = ?, generation = ?",
+    "pages_profile_pictures",
+    42,
+  );
+  login(db, "expired", NOW);
+
+  const state = await runAuthMaintenance(env, {
+    now: NOW_MS,
+    rowBudget: 1,
+    batchLimit: 1,
+    log: quiet,
+  });
+
+  assert.equal(state.outcome, "row_budget");
+  assert.deepEqual(state.counts, { oidc_login_transactions: 1 });
+  assert.equal(state.nextPhase, "oidc_server_sessions");
+  assert.equal(state.cursor, "written");
+  const cursor = db.sqlite
+    .prepare("SELECT next_phase, generation FROM pages_auth_maintenance")
+    .get();
+  assert.equal(cursor.next_phase, "oidc_server_sessions");
+  assert.equal(cursor.generation, 43);
+  assert.equal(
+    db.sqlite
+      .prepare("SELECT name FROM sqlite_master WHERE name = ?")
+      .get("pages_profile_pictures"),
+    undefined,
+  );
 });
 
 test("a table with a standing backlog does not starve the phases after it", async () => {
@@ -563,9 +596,44 @@ test("scheduled tasks run independently and the handler still reports failure", 
 });
 
 test("cron selection keeps the daily usage rollup on any non-auth trigger", () => {
-  assert.deepEqual(scheduledTasks(USAGE_CRON), { usage: true, auth: true, blockStats: false });
-  assert.deepEqual(scheduledTasks(AUTH_CRON), { usage: false, auth: true, blockStats: true });
-  assert.deepEqual(scheduledTasks(undefined), { usage: true, auth: true, blockStats: false });
+  const daily = { usage: true, auth: true, authsuBackfill: false, blockStats: false };
+  assert.deepEqual(scheduledTasks(USAGE_CRON), daily);
+  assert.deepEqual(scheduledTasks(AUTH_CRON), {
+    usage: false,
+    auth: true,
+    authsuBackfill: true,
+    blockStats: true,
+  });
+  assert.deepEqual(scheduledTasks(undefined), daily);
+  assert.deepEqual(scheduledTasks("unknown"), daily);
+});
+
+test("authsu backfill runs only hourly and its failure does not stop other tasks", async (t) => {
+  const warnings = [];
+  t.mock.method(console, "warn", (line) => warnings.push(JSON.parse(line)));
+  const env = {};
+  const ran = [];
+  const tasks = {
+    auth: async () => ran.push("auth"),
+    authsuBackfill: async (receivedEnv) => {
+      assert.equal(receivedEnv, env);
+      ran.push("authsuBackfill");
+      throw new Error("backfill failed");
+    },
+    blockStats: async () => ran.push("blockStats"),
+  };
+
+  await assert.rejects(runScheduled({ cron: AUTH_CRON }, env, tasks), /failed: authsuBackfill/);
+  assert.deepEqual(ran, ["auth", "authsuBackfill", "blockStats"]);
+  assert.deepEqual(warnings, [
+    { event: "pages.scheduled_task_failed", task: "authsuBackfill", error: "Error" },
+  ]);
+
+  for (const controller of [{ cron: USAGE_CRON }, {}, null, { cron: "unknown" }]) {
+    ran.length = 0;
+    await runScheduled(controller, env, tasks);
+    assert.deepEqual(ran, ["auth"]);
+  }
 });
 
 test("a Worker without the auth database skips the sweep", async () => {

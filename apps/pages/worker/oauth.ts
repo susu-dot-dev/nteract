@@ -2,7 +2,7 @@ import { pagesPublicOrigin } from "../shared/public-origin.ts";
 import { FAVICON_LINK } from "../shared/brand-mark.ts";
 import { PRODUCT_NAME, tabTitle } from "../shared/product.ts";
 import { STYLESHEET, THEME_SCRIPT } from "../shared/shell-assets.ts";
-import { loadServerSession, readServerAppSession, serverOidcSessionStatus } from "@nteract/session";
+import { loadServerSession, readServerAppSession } from "@nteract/session";
 import {
   issueConsent,
   consumeConsent,
@@ -12,11 +12,11 @@ import {
   revokeOAuthToken,
   OAuthStoreError,
 } from "./oauth-store.ts";
-import { browserSessionOptions } from "./browser-account.ts";
+import { browserSessionStatus } from "./browser-account.ts";
+import { tryReadUserProfile } from "./profile-display.ts";
 import { authsuLegacyGrantsEnabled } from "./authsu-config.ts";
 import { AUTHSU_APP_SCOPES, authsuResource } from "./authsu-resource.ts";
 import { logAuthEvent } from "./auth-events.ts";
-import { holdUntilSettled } from "./request-hold.ts";
 import { forgetServerAppSession } from "./session-memo.ts";
 import {
   OAuthError,
@@ -444,13 +444,8 @@ async function currentSession(
   ctx: WaitUntilContext | null | undefined,
   sessionProvider: (() => ServerSessionProvider | undefined) | undefined,
 ): Promise<CurrentSessionResult> {
-  const oidcEnv = env as unknown as ServerOidcEnvironment;
   const sessionEnv = env as unknown as ServerSessionEnvironment;
-  const refreshed = await serverOidcSessionStatus(request, oidcEnv, async () => {}, {
-    ...browserSessionOptions(env),
-    provider: sessionProvider?.(),
-    hold: (work) => holdUntilSettled(ctx, work),
-  });
+  const refreshed = await browserSessionStatus(request, env, sessionProvider?.(), ctx);
   await forgetServerAppSession(env, request);
   if (!refreshed.ok) return { response: refreshed };
   const now = Math.floor(Date.now() / 1000);
@@ -586,9 +581,11 @@ async function authorize(
     if (scopes.has(WRITE))
       permissions.push("Create Pages, edit or comment where allowed, and delete Pages you own.");
     permissions.push("Stay connected for up to 30 days. Disconnect anytime from Connected agents.");
+    const liveProfile = await tryReadUserProfile(env, current.session.principal);
+    const consentDisplayName = liveProfile?.displayName?.trim() || "your Pages account";
     return html(
       `Connect ${resolvedAuth.client.name} to Pages`,
-      `${consentParties(resolvedAuth.client, resolvedAuth.request.redirectUri, origin)}<p>Signed in as <strong>${escape(current.session.displayName || "your Pages account")}</strong>.</p><ul>${permissions.map((permission) => `<li>${escape(permission)}</li>`).join("")}</ul><form method="post" action="/oauth/authorize"><input type="hidden" name="consent_id" value="${escape(consent.consentId)}"><input type="hidden" name="csrf_token" value="${escape(consent.csrfToken)}"><button class="primary setup-action" name="decision" value="approve" type="submit">Allow access</button> <button name="decision" value="cancel" type="submit">Cancel</button></form>`,
+      `${consentParties(resolvedAuth.client, resolvedAuth.request.redirectUri, origin)}<p>Signed in as <strong>${escape(consentDisplayName)}</strong>.</p><ul>${permissions.map((permission) => `<li>${escape(permission)}</li>`).join("")}</ul><form method="post" action="/oauth/authorize"><input type="hidden" name="consent_id" value="${escape(consent.consentId)}"><input type="hidden" name="csrf_token" value="${escape(consent.csrfToken)}"><button class="primary setup-action" name="decision" value="approve" type="submit">Allow access</button> <button name="decision" value="cancel" type="submit">Cancel</button></form>`,
     );
   }
   const params = await form(request);

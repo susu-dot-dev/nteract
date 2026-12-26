@@ -178,6 +178,7 @@ import { markCopiedHTML } from "./copy-registry.ts";
 import { caretGlideFor, createGlideRunner, mediaMatches$ } from "./caret-glide.ts";
 import { glideSettings } from "./feature-flags.ts";
 import { passageReveal } from "./comment-reveal.ts";
+import { SubjectProfilesContext } from "./ProfilePicture.tsx";
 
 export type ToolbarControl = [string, string, import("lucide-react").LucideIcon];
 export type CustomStyle = import("react").CSSProperties &
@@ -381,6 +382,9 @@ export function WordgardEditor(props: WordgardEditorProps) {
   const toolbarUsable = editable || commentable;
   const latest = useRef(props);
   latest.current = props;
+  const profiles = useContext(SubjectProfilesContext);
+  const latestProfiles = useRef(profiles);
+  latestProfiles.current = profiles;
   // The Project whose content this is, if it is one (current-page.ts).
 
   const currentProject: import("react").RefObject<string | null> = useRef(null);
@@ -437,6 +441,7 @@ export function WordgardEditor(props: WordgardEditorProps) {
 
   const pendingLink: import("react").RefObject<PendingLinkState | null> = useRef(null);
   const refresh = useRef(() => {});
+  const repaintCollaboration = useRef(() => {});
   const positionToolbar = useRef(() => {});
 
   const report = (error: unknown) => latest.current.onError(exceptionMessage(error));
@@ -636,6 +641,7 @@ export function WordgardEditor(props: WordgardEditorProps) {
       getThreads: () => latest.current.threads ?? [],
       getTarget: () => latest.current.commentTarget,
       getDraft: () => latest.current.commentDraft,
+      getProfiles: () => latestProfiles.current,
     });
     collaboration.current = collab;
 
@@ -1213,6 +1219,7 @@ export function WordgardEditor(props: WordgardEditorProps) {
       if (alive && !editor.composing) editor.dispatch({ annotations: remoteAnnotations() });
       measureCarets();
     };
+    repaintCollaboration.current = repaint;
     const stop = bound.observe((event: WordgardBindingEvent) => {
       if (writing || !alive) return;
       try {
@@ -1511,8 +1518,10 @@ export function WordgardEditor(props: WordgardEditorProps) {
       binding.current = null;
       collaboration.current = null;
       refresh.current = () => {};
+      repaintCollaboration.current = () => {};
     };
   }, [replica, id]);
+  useEffect(() => repaintCollaboration.current(), [profiles]);
   useLayoutEffect(() => flushGlide.current(), [remoteCarets]);
   useEffect(() => {
     const editor = view.current;

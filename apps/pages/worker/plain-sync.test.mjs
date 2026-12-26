@@ -1086,7 +1086,7 @@ test("a second browser learns who wrote the first browser's change", async (t) =
     await until(() => seen.some((e) => e.message?.attestedChanges?.[hash]));
     const delta = seen.find((e) => e.message?.attestedChanges?.[hash]);
     assert.equal(delta.senderId, HOST_SENDER_ID);
-    assert.equal(delta.message.actorProfiles[A.getActorId(ha.doc())].displayName, "Fixture");
+    assert.equal(delta.message.actorProfiles[A.getActorId(ha.doc())].displayName, "");
   } finally {
     await a.repo.shutdown();
     await b.repo.shutdown();

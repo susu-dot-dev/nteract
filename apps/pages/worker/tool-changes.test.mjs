@@ -5,6 +5,8 @@ import { createPageData, initializePage, applyPageOperation } from "../model/pag
 import { readChangesTool } from "./tool-changes.ts";
 import { nodeAddresses } from "../model/addresses.ts";
 import { revisionTable } from "./revisions-fixture.mjs";
+import { createProfilesFixture, seedUserProfile } from "./profiles-fixture.mjs";
+import { comment, newCommentsDoc } from "../model/comments-test-support.mjs";
 
 const read = (f, args, revisions = f.revisions, doc = f.doc) =>
   readChangesTool(doc, args, { revisions });
@@ -32,6 +34,53 @@ async function fixture(t) {
   t.after(() => A.free(doc));
   return { doc, base, id, revisions };
 }
+
+test("change reads project writer and comment names without changing stored attribution", async (t) => {
+  const f = await fixture(t);
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
+  await seedUserProfile(profiles, { principal: "user:one", displayName: "Current" });
+  const { comments } = comment(
+    f.doc,
+    newCommentsDoc(),
+    { action: "add", block_id: f.id, body: "A comment" },
+    { principal: "user:one", displayName: "Snapshot", driver: "Test" },
+  );
+  const writer = {
+    principal: "user:one",
+    displayName: "Old writer",
+    driver: "Agent",
+    actor: { id: "legacy" },
+    via: "tool",
+  };
+  const options = {
+    revisions: f.revisions,
+    commentsDoc: comments,
+    profileEnv: profiles.env,
+    writers: async () => () => writer,
+  };
+  const result = await readChangesTool(f.doc, { since_revision: f.base, comments: "all" }, options);
+  assert.equal(result.status, 200);
+  assert.equal(result.body.writers[0].displayName, "Old writer");
+  assert.equal(result.body.writers[0].actor.id, "agent:authsu:legacy");
+  assert.equal(result.body.comments[0].messages[0].author.displayName, "");
+  assert.equal(result.body.profiles.users["user:one"].displayName, "Current");
+  assert.equal(writer.displayName, "Old writer");
+  assert.equal(writer.actor.id, "legacy");
+  assert.equal(
+    Object.values(Object.values(comments.threads)[0].messages)[0].author.displayName,
+    "",
+  );
+  await seedUserProfile(profiles, { principal: "user:one", displayName: "x".repeat(6000) });
+  const oversized = await readChangesTool(
+    f.doc,
+    { since_revision: f.base, comments: "all", max_bytes: 4096 },
+    options,
+  );
+  assert.equal(oversized.status, 413);
+  assert.equal(oversized.body.code, "changes_budget_exceeded");
+  assert.equal(oversized.body.writers, undefined);
+  assert.ok(Buffer.byteLength(JSON.stringify(oversized.body)) + 512 <= 4096);
+});
 
 test("active nodes survive an empty delta but never bypass max_bytes or appear on refusals", async (t) => {
   const f = await fixture(t);

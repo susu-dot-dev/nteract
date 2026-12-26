@@ -15,6 +15,7 @@ import { createAuthFixture } from "../auth-fixtures.mjs";
 import { Page } from "./index.ts";
 import { DocumentPolicy } from "./policy.ts";
 import { plainStub } from "./plain-stub.mjs";
+import { createProfilesFixture } from "./profiles-fixture.mjs";
 
 export const pageId = "33333333-3333-4333-8333-333333333333";
 export const publicOrigin = "https://page10.runtimed.run";
@@ -25,10 +26,12 @@ export async function gatewayFixture(t) {
   t.mock.method(globalThis, "fetch", auth.fetch);
   const sqlite = new DatabaseSync(":memory:");
   t.after(() => sqlite.close());
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
   const env = {
     ...auth.env,
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: publicOrigin,
     NOTEBOOK_CLOUD_APP_SESSION_SECRET: "fixture-only-session-secret-".repeat(2),
+    PROFILES: profiles.namespace,
     DB: {
       prepare(sql) {
         const statement = sqlite.prepare(sql);
@@ -108,6 +111,7 @@ export async function gatewayFixture(t) {
   return {
     env,
     page,
+    profiles,
     forwarded,
     cookie: `${SERVER_SESSION_COOKIE}=${token}`,
     bearer: `Bearer ${auth.apiKey()}`,

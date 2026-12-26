@@ -53,6 +53,7 @@ test("complete worker and viewer dependency graphs contain no ProseMirror", asyn
       "node:*",
       "*.wasm",
       "pages-sift-assets",
+      "pages-sift-wasm-url",
       "pages-sift-csv-assets",
       // The build writes these; the graph check needs no frame text.
       "../.output-dist/*",

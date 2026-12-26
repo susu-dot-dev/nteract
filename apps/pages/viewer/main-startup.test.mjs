@@ -2269,8 +2269,29 @@ test("the account menu shows memberships and keeps a personal email in the name'
   identity.displayName = accountMenu.email;
   accountMenu = undefined;
   await sessionCheck();
-  assert.equal(name().textContent, "Your account");
+  assert.equal(name().textContent, "person@example.test");
   assert.equal(name().hasAttribute("title"), false);
+
+  identity.displayName = "user%40example.test";
+  await sessionCheck();
+  assert.equal(name().textContent, "user%40example.test");
+  identity.displayName = "";
+  accountMenu = { email: "person@example.test" };
+  await sessionCheck();
+  assert.equal(name().textContent, "Your account", "email is not a fallback name");
+
+  // Opening the AccountMenu disclosure triggers a fresh /api/auth/session check
+  // so profile updates appear on Home routes without reloading.
+  identity = { principal: "work", displayName: "Updated On Open" };
+  accountMenu = { organizations: ["Fresh Org"], picture: "https://auth.example/fresh.jpg" };
+  const details = document.querySelector(".account-actions");
+  await act(async () => {
+    details.open = true;
+    details.dispatchEvent(new window.Event("toggle"));
+  });
+  await settle();
+  assert.equal(name().querySelector(".account-organizations").textContent, "Fresh Org");
+  assert.equal(document.querySelector(".account-actions summary img").src, accountMenu.picture);
 });
 
 test("a host that doesn't advertise account controls offers no Connected agents", async (t) => {

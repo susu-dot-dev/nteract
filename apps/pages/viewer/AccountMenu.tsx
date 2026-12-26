@@ -4,6 +4,7 @@ import { accountLinks, type AccountLink } from "../shared/account-links.ts";
 import { AppearanceControls } from "./AppearanceControls.tsx";
 import { LazyDialogBoundary } from "./LazyDialogBoundary.tsx";
 import { ProfilePicture } from "./ProfilePicture.tsx";
+import type { OrganizationProfileRef } from "./response-values.ts";
 import { lazyDialog } from "./ShellDialogs.tsx";
 import { useDismissibleDisclosure } from "./use-dismissible-disclosure.ts";
 
@@ -16,6 +17,7 @@ export type Owner = {
 
 export type MenuAccount = Owner & {
   organizations?: string[];
+  organizationRefs?: OrganizationProfileRef[];
   picture?: string;
   links?: AccountLink[];
 };
@@ -25,17 +27,14 @@ const LazyConnectedAgents = lazyDialog((module) => module.ConnectedAgents);
 /** The account's name as its menu shows it, or null when it has none to
  * show and the menu reads "Your account". */
 export function displayAccountName(menuAccount: MenuAccount | null): string | null {
-  return menuAccount?.displayName &&
-    menuAccount.displayName !== menuAccount.principal &&
-    !/@|%40/i.test(menuAccount.displayName)
-    ? menuAccount.displayName
-    : null;
+  return menuAccount?.displayName || null;
 }
 
 export type AccountMenuProps = {
   account: MenuAccount | null;
   signedIn: boolean;
   controls: boolean;
+  onOpen?: () => void;
   onSignOut: () => void;
   onSignedOut: () => void;
 };
@@ -44,6 +43,7 @@ export function AccountMenu({
   account,
   signedIn,
   controls,
+  onOpen,
   onSignOut,
   onSignedOut,
 }: AccountMenuProps) {
@@ -64,7 +64,13 @@ export function AccountMenu({
   return (
     <>
       {account && (
-        <details className="account-actions" ref={accountDisclosure}>
+        <details
+          className="account-actions"
+          ref={accountDisclosure}
+          onToggle={(event) => {
+            if (event.currentTarget.open) onOpen?.();
+          }}
+        >
           <summary className="icon-button" aria-label="Account" title="Account">
             <ProfilePicture
               imageUrl={account.picture}

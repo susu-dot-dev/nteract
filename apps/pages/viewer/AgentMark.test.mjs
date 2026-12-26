@@ -6,9 +6,13 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const require = createRequire(import.meta.url);
 const bundled = await build({
-  entryPoints: [fileURLToPath(new URL("./AgentMark.tsx", import.meta.url))],
+  entryPoints: [
+    fileURLToPath(new URL("./AgentMark.tsx", import.meta.url)),
+    fileURLToPath(new URL("./AgentIcon.tsx", import.meta.url)),
+  ],
   bundle: true,
   write: false,
+  outdir: "unused",
   platform: "node",
   format: "esm",
   jsx: "automatic",
@@ -24,8 +28,11 @@ const bundled = await build({
     },
   ],
 });
-const { AgentIcon, AgentMark, agentIconFor, agentMarkFor, modelMarkFor } = await import(
+const { AgentMark, agentMarkFor, modelMarkFor } = await import(
   `data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].contents).toString("base64")}`
+);
+const { AgentIcon, agentIconFor } = await import(
+  `data:text/javascript;base64,${Buffer.from(bundled.outputFiles[1].contents).toString("base64")}`
 );
 const { createElement } = await import("react");
 const { renderToStaticMarkup } = await import("react-dom/server");

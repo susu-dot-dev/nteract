@@ -70,6 +70,9 @@ export const INBOX_OPERATIONS = Object.freeze(["list_comment_inbox", "mark_comme
 /** Host-only routes of the `search` lane. */
 const SEARCH_PATHS = new Set(["/internal/search-push", "/internal/search-remove"]);
 
+/** Authenticated browser-forwarded inbox subject-admission route in the `inbox` lane. */
+export const INBOX_SUBJECT_PROFILES_PATH = "/internal/inbox-subject-profiles";
+
 /** Host-only routes of the `inbox` lane. */
 const INBOX_PATHS = new Set(["/internal/comment-inbox-push", "/internal/comment-inbox-remove"]);
 
@@ -93,7 +96,7 @@ export function catalogLane(request: Request): CatalogLane {
   if (pathname === "/internal/project-discovery" || pathname === "/internal/space/access-changed")
     return "discovery";
   if (SEARCH_PATHS.has(pathname)) return "search";
-  if (INBOX_PATHS.has(pathname)) return "inbox";
+  if (INBOX_PATHS.has(pathname) || pathname === INBOX_SUBJECT_PROFILES_PATH) return "inbox";
   if (pathname === "/internal/catalog") {
     const lane = request.headers.get(CATALOG_LANE_HEADER);
     if (lane === CARDS_LANE) return "cards";

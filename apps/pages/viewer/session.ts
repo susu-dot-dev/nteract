@@ -1,5 +1,6 @@
 import type { BootPreview } from "./boot-preview.ts";
-import { browserSessionResponse, publicIdentity } from "./response-values.ts";
+import { browserSessionResponse, publicIdentity, type SubjectProfiles } from "./response-values.ts";
+import { selfOnlyProfiles } from "./subject-profile-display.ts";
 import { exceptionMessage } from "./error-message.ts";
 import * as A from "@automerge/automerge";
 import {
@@ -57,6 +58,7 @@ import { isTransientFailure, isUnansweredFailure, request } from "./request.ts";
 import { connectUrl, requestConnect } from "./early-session.ts";
 import { PAGE_RECONNECTING, SAVE_UNCONFIRMED } from "./alerts.ts";
 import { monotonicNow } from "./monotonic.ts";
+import { normalizeReadAgentId } from "../model/agent-id.ts";
 import { activitySnapshot, actorIdOf, agentDisplayName, presenceLabel } from "./activity.ts";
 import { COMMENT_ACTIVITY, validatePeerCommentTyping } from "../model/comment-activity.ts";
 import { Store } from "./store.ts";
@@ -180,6 +182,7 @@ type Recovery = {
   comment_heads?: string[];
   comment_drafts?: unknown[];
   unarchived?: boolean;
+  markdown_unavailable?: boolean;
 };
 type ActorProfile = { principal: string; displayName: string; driver: string };
 type ToolIdentity = Partial<ActorProfile> & {
@@ -202,7 +205,7 @@ function profileFields(value: unknown): value is ToolIdentity {
       plainObject(value.actor))
   );
 }
-type ToolHint = { heads: string[]; identity?: ToolIdentity };
+type ToolHint = { heads: string[]; identity?: ToolIdentity; changeHashes: boolean };
 type Authentication = Pick<
   import("./browser-session.ts").BrowserSessionValue,
   "identity" | "canWrite"
@@ -428,7 +431,19 @@ const headsOf = (doc: ClientDoc) => {
   }
 };
 /** A recovery record's raw copy, as it was archived. */
-const recordBytes = (record: LocalCatalogRecord) => ({
+const recordBytes = (
+  record: Partial<
+    Pick<
+      Recovery,
+      | "document_id"
+      | "heads"
+      | "comment_heads"
+      | "snapshot"
+      | "comments_snapshot"
+      | "comments_document_id"
+    >
+  >,
+) => ({
   document_id: record.document_id,
   heads: record.heads,
   comment_heads: record.comment_heads,
@@ -651,6 +666,9 @@ export class PageSession {
   activityFadedAt = -Infinity;
   presencePaused = false;
   profiles: Record<string, Partial<ActorProfile>> = {};
+  /** Synced subject profiles (from ProfileSyncClient) used when exporting recovery Markdown. */
+  subjectProfiles: SubjectProfiles | null = null;
+  #closedRecoveryProfiles: SubjectProfiles | null = null;
   actorNames = new Map<string, string>();
   // Who made a change, by hash, from the host's tool-edit hints. The host
   // writes every API agent's edits, so a change hash, not an actor, names the
@@ -1291,6 +1309,7 @@ export class PageSession {
         revisionedAccess(this.access),
         replicaKey(this.access, this.credentialCanWrite),
       );
+      this.#closedRecoveryProfiles = this.#scopedProfiles();
       this.closedRecovery = this.exportRecovery();
     } catch (error) {
       const info = failureInfo(error);
@@ -1301,12 +1320,33 @@ export class PageSession {
     if (!archiving()) throw Error("Page closed");
     return this.dispatch({ type: "checkpointOk" }).done;
   }
+  #scopedProfiles(profiles?: SubjectProfiles | null): SubjectProfiles | null {
+    const candidate = profiles !== undefined ? profiles : this.subjectProfiles;
+    if (!candidate) return null;
+    const phase = this.phase$.snapshot().name;
+    if (phase === "closed") return null;
+    if (this.hidden || phase === "retiring" || phase === "retired" || phase === "retireFailed")
+      return selfOnlyProfiles(candidate, this.identity?.principal);
+    return candidate;
+  }
   #release() {
     this.#stop();
+    // Drop Page collaborator profiles on close; on retirement keep only the
+    // reader's own synced profile so archived recovery downloads stay consistent
+    // with `closedRecovery`.
+    const phase = this.phase$.snapshot().name;
+    this.subjectProfiles =
+      phase === "retiring" || phase === "retired" || phase === "retireFailed"
+        ? selfOnlyProfiles(this.subjectProfiles, this.identity?.principal)
+        : null;
     this.sourceStore?.destroy();
     this.checkpointSnapshot = this.checkpointHeads = this.writtenCheckpoint = undefined;
     this.commentsCheckpointSnapshot = this.commentsCheckpointHeads = undefined;
     return this.releaseLocal();
+  }
+  /** Provide the latest synced `SubjectProfiles` for Markdown recovery export. */
+  setSubjectProfiles(profiles: SubjectProfiles | null) {
+    this.subjectProfiles = this.#scopedProfiles(profiles);
   }
   /** Register a source of unsent comment drafts, which live only in the UI.
    * `read()` returns `{ kind, body, quote?, thread_id? }` entries; a
@@ -1372,6 +1412,8 @@ export class PageSession {
     // database, as the Page's and comments' do.
     this.sources.retire();
     this.views.retire();
+    // Hide revoked/deleted Page collaborators' profiles while keeping the reader's own synced profile.
+    this.subjectProfiles = selfOnlyProfiles(this.subjectProfiles, this.identity?.principal);
     let live = this.closedRecovery;
     if (!live) {
       try {
@@ -1379,7 +1421,10 @@ export class PageSession {
       } catch (error) {
         return this.#captureFailed(error, released);
       }
-      if (live) this.closedRecovery = live;
+      if (live) {
+        this.#closedRecoveryProfiles = this.subjectProfiles;
+        this.closedRecovery = live;
+      }
     }
     this.unarchivedCopy = undefined;
     // Both documents are captured. A comments lookup still running would
@@ -1440,12 +1485,13 @@ export class PageSession {
   }
   /** A best-effort copy of a replica that couldn't be serialized: its
    * Markdown projection and drafts, without snapshots. Never throws. */
-  #unarchivedCopy() {
+  #unarchivedCopy(profiles?: SubjectProfiles | null) {
     const drafts = this.#retirementDrafts();
+    const resolvedProfiles = this.#scopedProfiles(profiles);
     const projected = this.doc
       ? this.#projectCopy(
           this.#liveCommentsDoc() ? {} : { comments_snapshot: this.localPage?.comments_snapshot },
-          { commentDrafts: drafts, allComments: true },
+          { commentDrafts: drafts, allComments: true, profiles: resolvedProfiles },
         )
       : { title: "", markdown: commentDraftsMarkdown(drafts), heads: [] };
     return {
@@ -2008,19 +2054,24 @@ export class PageSession {
    * recovery record, plus this tab's own export while the archive doesn't
    * hold it (it is still writing, or failed). Records are never merged: two
    * with the same snapshot can carry different comment drafts. */
-  exportRecoveries(records: LocalCatalogRecord[] = []) {
+  exportRecoveries(
+    records: LocalCatalogRecord[] = [],
+    { profiles }: { profiles?: SubjectProfiles | null } = {},
+  ) {
     const copies = [];
-    if (this.closedRecovery && !this.recoveryArchived) copies.push(this.exportRecovery());
+    if (this.closedRecovery && !this.recoveryArchived)
+      copies.push(this.exportRecovery(undefined, { profiles }));
     else if (this.unarchivedCopy && !this.recoveryArchived) {
       // A failed capture holds the replica. Drafts the UI changed since then
       // join the retained copy the reload gate keeps, whatever happens next.
-      this.unarchivedCopy = this.#unarchivedCopy();
+      this.unarchivedCopy = this.#unarchivedCopy(profiles);
       // Try its snapshots again, or fall back to the Markdown it projects.
       try {
         copies.push(
           this.exportRecovery(undefined, {
             drafts: this.retiredDrafts,
             allComments: true,
+            profiles,
           }),
         );
       } catch {
@@ -2029,7 +2080,7 @@ export class PageSession {
     }
     for (const record of records)
       copies.push({
-        ...this.exportRecovery(record),
+        ...this.exportRecovery(record, { profiles }),
         archived_at: record.archived_at,
       });
     return { page_id: this.pageId, copies };
@@ -2045,9 +2096,34 @@ export class PageSession {
    * still carries its snapshots and a note says the Markdown is missing. */
   exportRecovery(
     record?: LocalCatalogRecord,
-    { drafts, allComments = false }: { drafts?: Draft[]; allComments?: boolean } = {},
+    {
+      drafts,
+      allComments = false,
+      profiles,
+    }: { drafts?: Draft[]; allComments?: boolean; profiles?: SubjectProfiles | null } = {},
   ): Recovery {
-    if (!record && this.closedRecovery) return { ...this.closedRecovery };
+    const resolvedProfiles = this.#scopedProfiles(profiles);
+    if (!record && this.closedRecovery) {
+      if (
+        !this.hidden ||
+        !this.closedRecovery.snapshot ||
+        resolvedProfiles === this.#closedRecoveryProfiles
+      )
+        return { ...this.closedRecovery };
+      const projected = this.#projectCopy(recordBytes(this.closedRecovery), {
+        record: this.closedRecovery,
+        commentDrafts: this.closedRecovery.comment_drafts?.filter(draftRecord),
+        allComments: true,
+        profiles: resolvedProfiles,
+      });
+      const { markdown_unavailable: _oldUnavailable, ...rest } = this.closedRecovery;
+      return {
+        ...rest,
+        title: projected.title,
+        markdown: projected.markdown,
+        ...(projected.degraded && { markdown_unavailable: true }),
+      };
+    }
     const commentDrafts = record ? record.comment_drafts?.filter(draftRecord) : drafts;
     if (record && !record.snapshot)
       return {
@@ -2062,6 +2138,7 @@ export class PageSession {
       record,
       commentDrafts,
       allComments,
+      profiles: resolvedProfiles,
     });
     return {
       title: projected.title,
@@ -2129,7 +2206,13 @@ export class PageSession {
       record,
       commentDrafts,
       allComments,
-    }: { record?: LocalCatalogRecord; commentDrafts?: readonly ReadDraft[]; allComments: boolean },
+      profiles,
+    }: {
+      record?: { title?: string };
+      commentDrafts?: readonly ReadDraft[];
+      allComments: boolean;
+      profiles?: SubjectProfiles | null;
+    },
   ): CopyProjection {
     let doc, loadedComments;
     try {
@@ -2161,7 +2244,7 @@ export class PageSession {
         } catch {}
       return {
         title: page.title ?? "",
-        markdown: `# ${page.title}\n\n${page.blocks.map((block) => block.markdown).join("\n\n")}\n${unsentCommentsMarkdown(page, saved)}${commentDraftsMarkdown(commentDrafts)}`,
+        markdown: `# ${page.title}\n\n${page.blocks.map((block) => block.markdown).join("\n\n")}\n${unsentCommentsMarkdown(page, saved, profiles)}${commentDraftsMarkdown(commentDrafts)}`,
         heads: headsOf(doc),
         ...(commentsSource && { comment_heads: headsOf(commentsSource) }),
       };
@@ -3654,6 +3737,7 @@ export class PageSession {
         this.toolHints.push({
           heads: message.heads,
           identity: profileFields(message.identity) ? message.identity : undefined,
+          changeHashes: message.change_hashes === true,
         });
         this.toolHints = this.toolHints.slice(-64);
         this.resolveToolHints();
@@ -3716,19 +3800,19 @@ export class PageSession {
     this.notify(this.presenceObservers);
   }
   resolveToolHints() {
+    let changed = false;
     this.toolHints = this.toolHints.filter((message) => {
       let pending = false;
       const actor =
         typeof message.identity?.actor === "string"
-          ? message.identity.actor || null
+          ? (normalizeReadAgentId(message.identity.actor) ?? (message.identity.actor || null))
           : actorIdOf(message.identity);
-      const display = actor
-        ? `${agentDisplayName(actor)} · ${message.identity?.displayName || "Collaborator"}`
-        : [message.identity?.displayName, message.identity?.driver].filter(Boolean).join(" · ");
+      const display = actor ? agentDisplayName(actor) : "Collaborator";
       for (const head of message.heads) {
         try {
           const meta = A.inspectChange(present(this.doc, "Page document"), head);
           if (meta && display) {
+            if (!message.changeHashes) continue;
             this.actorNames.set(meta.actor, display);
             const who = {
               principal: message.identity?.principal,
@@ -3742,7 +3826,11 @@ export class PageSession {
                   ? message.identity.session
                   : null,
             };
-            this.changeIdentities.set(head, who);
+            const previous = this.changeIdentities.get(head);
+            if (JSON.stringify(previous) !== JSON.stringify(who)) {
+              this.changeIdentities.set(head, who);
+              changed = true;
+            }
             if (this.changeIdentities.size > 512)
               this.changeIdentities.delete(
                 present(this.changeIdentities.keys().next().value, "oldest identity"),
@@ -3754,6 +3842,7 @@ export class PageSession {
       }
       return pending;
     });
+    if (changed) this.notify(this.presenceObservers);
   }
   /** Start a receipt for the current heads. `edit` when a local edit moved
    * them; remote changes, reconnects and retries only sync. */

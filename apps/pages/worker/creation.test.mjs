@@ -7,6 +7,12 @@ import { nodeAddresses } from "../model/addresses.ts";
 import { Page } from "./index.ts";
 import { plainStub } from "./plain-stub.mjs";
 import { headsFor } from "./revisions.ts";
+import { applyLifecycle } from "./page-lifecycle-host.ts";
+import { MEMBER_FORMATS } from "../model/document-types.ts";
+import { PageReferenceStore } from "./page-reference-store.ts";
+import { formatAgentId } from "../model/agent-id.ts";
+import { IDENTITY_PROVIDER } from "../identity-provider.ts";
+import { run } from "./page-router.ts";
 
 class Storage {
   values = new Map();
@@ -24,6 +30,10 @@ class Storage {
     this.values.set(key, structuredClone(value));
   }
   async delete(key) {
+    if (Array.isArray(key)) {
+      for (const name of key) this.values.delete(name);
+      return;
+    }
     this.values.delete(key);
   }
   async list({ prefix = "" } = {}) {
@@ -50,6 +60,7 @@ for (const fault of ["metadata", "flush", "final-sync"]) {
       env: auth.env,
       ctx: { id: { name: pageId }, storage },
       policy: { account() {} },
+      pageReferences: () => ({ ensure: async () => {} }),
       repo: {
         async import(bytes) {
           const imported = A.load(bytes);
@@ -93,6 +104,10 @@ for (const fault of ["metadata", "flush", "final-sync"]) {
     assert.equal(receipt.nodes.length, 3);
     assert.equal(receipt.warnings[0].node_id, receipt.nodes[0]);
     const recordedCreation = await storage.get("host/creation");
+    if (recordedCreation)
+      assert.deepEqual(recordedCreation.creatorReference, {
+        principal: `user:anaconda-fixture:${auth.subject}`,
+      });
     assert.deepEqual(
       recordedCreation?.metadata.createdReceipt ??
         (await storage.get("host/document")).createdReceipt,
@@ -145,4 +160,182 @@ test("restart does not replay an old creation over a persisted deletion", async 
   await page.ready;
   assert.equal(replays, 0);
   assert.equal(page.metadata.deleted, true);
+});
+
+test("creation replay fences import behind the original verified creator reference", async () => {
+  const storage = new Storage();
+  const references = new PageReferenceStore(storage);
+  const agentId = formatAgentId(IDENTITY_PROVIDER.AUTHSU, "creator-agent");
+  const intent = {
+    metadata: { pageId, documentId: "initial-doc", documentFormats: { ...MEMBER_FORMATS } },
+    bytes: new Uint8Array([1, 2, 3]),
+    creatorReference: { principal: "creator", agentId },
+  };
+  const calls = [];
+  let failure = true;
+  const host = {
+    pageReferences: () => ({
+      ensure: async (input) => {
+        calls.push(["ensure", input]);
+        if (failure) throw Error("reference failed");
+        await references.ensure(input);
+      },
+    }),
+    plain: { serve: (...args) => calls.push(["serve", ...args]) },
+    repo: {
+      import: async (bytes, options) => {
+        calls.push(["import", bytes, options]);
+        return {};
+      },
+    },
+    loadComments: async () => {},
+    watchContent: async () => {},
+  };
+  await assert.rejects(
+    applyLifecycle(host, [{ type: "importDocument" }], { intent }),
+    /reference failed/,
+  );
+  assert.equal(
+    calls.some(([kind]) => kind === "import" || kind === "serve"),
+    false,
+  );
+  failure = false;
+  await applyLifecycle(host, [{ type: "importDocument" }], { intent });
+  assert.deepEqual(calls[1], [
+    "ensure",
+    { people: ["creator"], agents: [{ principal: "creator", agentId }] },
+  ]);
+  assert.deepEqual(
+    calls.find(([kind]) => kind === "import"),
+    ["import", intent.bytes, { docId: "initial-doc", unattributedImport: true }],
+  );
+  assert.deepEqual(
+    await new PageReferenceStore(storage).intersect({
+      people: ["creator", "retry-caller"],
+      agents: [
+        { principal: "creator", agentId },
+        { principal: "retry-caller", agentId },
+      ],
+    }),
+    { people: ["creator"], agents: [{ principal: "creator", agentId }] },
+  );
+});
+
+test("old creation intents do not invent a creator or actor on replay", async () => {
+  let imported = false;
+  const host = {
+    pageReferences: () => {
+      throw Error("old intent has no verified reference");
+    },
+    plain: { serve: () => {} },
+    repo: {
+      import: async (_bytes, options) => {
+        assert.deepEqual(options, { docId: "old-doc", unattributedImport: true });
+        imported = true;
+        return {};
+      },
+    },
+    loadComments: async () => {},
+    watchContent: async () => {},
+  };
+  await applyLifecycle(host, [{ type: "importDocument" }], {
+    intent: {
+      metadata: {
+        pageId,
+        documentId: "old-doc",
+        owner: "owner",
+        documentFormats: { ...MEMBER_FORMATS },
+      },
+      bytes: new Uint8Array([1]),
+    },
+  });
+  assert.equal(imported, true);
+});
+
+test("delegated creation pins the actual verified creator rather than the owner", async () => {
+  const storage = new Storage();
+  const agentId = formatAgentId(IDENTITY_PROVIDER.AUTHSU, "creator-agent");
+  const identity = { principal: "creator", canWrite: true, actor: { id: agentId } };
+  let intent;
+  const host = {
+    env: {},
+    ready: Promise.resolve(),
+    ctx: { id: { name: pageId }, storage },
+    documentReady: async () => {},
+    ensureRehydrated: async () => {},
+    requireDelegatedCreation: async () => ({ owner_name: "Owner" }),
+    initializeRepo: async () => {},
+    finishCreation: async (value) => {
+      intent = value;
+    },
+    createdReply: async (receipt) => receipt,
+    armCardDue: async () => {},
+    agentRefusal: async (error) => error,
+  };
+  const response = await run(
+    host,
+    new Request("https://pages.invalid/internal/create", {
+      method: "POST",
+      body: JSON.stringify({ page_id: pageId, owner: "owner", title: "Test" }),
+    }),
+    { identity },
+    async () => ({}),
+  );
+  assert.equal(response.status, 201);
+  assert.equal(intent.metadata.owner, "owner");
+  assert.deepEqual(intent.creatorReference, { principal: "creator", agentId });
+  assert.deepEqual((await storage.get("host/creation")).creatorReference, intent.creatorReference);
+});
+
+test("creationReference canonicalizes legacy bare agent ids and rejects un-canonicalizable actor ids", async () => {
+  const { creationReference } = await import("./page-host-types.ts");
+  assert.deepEqual(creationReference({ principal: "creator", actor: { id: "agent/1" } }), {
+    principal: "creator",
+    agentId: formatAgentId(IDENTITY_PROVIDER.AUTHSU, "agent/1"),
+  });
+  assert.throws(
+    () => creationReference({ principal: "creator", actor: { id: "agent:unknown:1" } }),
+    (error) => error?.status === 401 && error?.code === "actor_invalid",
+  );
+});
+
+test("Page deletion retries private reference purge after a restart", async () => {
+  const storage = new Storage();
+  let references = new PageReferenceStore(storage);
+  await references.ensure({ people: ["alice"] });
+  const calls = [];
+  const host = {
+    ctx: { storage },
+    metadata: { pageId, documentId: "page-doc" },
+    pageReferences: () => references,
+    forgetContent: async () => {},
+    storedViewIds: async () => [],
+    servedViews: () => [],
+    repo: { delete: async (id) => calls.push(id) },
+    dropSources: () => {},
+    dropViews: () => {},
+    deleteAssets: async () => {},
+    plain: { forget: async () => {} },
+  };
+  const sync = storage.sync.bind(storage);
+  storage.sync = async () => {
+    storage.sync = sync;
+    throw Error("purge barrier failed");
+  };
+  await assert.rejects(applyLifecycle(host, [{ type: "deleteDocument" }]), /purge barrier failed/);
+  assert.deepEqual(calls, []);
+  references = new PageReferenceStore(storage);
+  await applyLifecycle(host, [{ type: "deleteDocument" }]);
+  assert.deepEqual(calls, ["page-doc"]);
+  assert.equal(
+    [...storage.values.keys()].some((key) => key.startsWith("plain/page-references/")),
+    false,
+  );
+  assert.throws(() => references.ensure({ people: ["late"] }), /not open/);
+  references = new PageReferenceStore(storage);
+  await applyLifecycle(host, [{ type: "deleteDocument" }]);
+  assert.equal(
+    [...storage.values.keys()].some((key) => key.startsWith("plain/page-references/")),
+    false,
+  );
 });

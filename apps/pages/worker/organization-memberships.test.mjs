@@ -18,6 +18,7 @@ import {
   resetMembershipCache,
 } from "./organization-memberships.ts";
 import { exchangeAuthorizationCode, issueAuthorizationCode } from "./oauth-store.ts";
+import { createProfilesFixture } from "./profiles-fixture.mjs";
 import { invitationMatches } from "./sharing.ts";
 
 const origin = "http://127.0.0.1:9477";
@@ -36,8 +37,10 @@ const principalOf = (account) => `user:kilo:${encodeURIComponent(account.id)}`;
 
 async function fixture(t) {
   const kilo = await startLocalKiloHandoff({ deployments: { [audience]: origin }, secret });
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
   const env = {
     DB: sqliteD1(t).open(),
+    PROFILES: profiles.namespace,
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
     NOTEBOOK_CLOUD_LOCAL_OIDC: "true",
     NOTEBOOK_CLOUD_OIDC_FLOW: "server",
@@ -57,7 +60,7 @@ async function fixture(t) {
     );
   t.after(() => kilo.close());
   resetMembershipCache();
-  return { env, kilo, lines };
+  return { env, kilo, lines, profiles };
 }
 
 const request = (path, headers = {}) => new Request(new URL(path, origin), { headers });
@@ -130,8 +133,8 @@ test("Kilo's organizations are kept by id and name, in order, and never fail a s
     ]),
     [
       { id: "a", name: "Alpha" },
-      { id: "b", name: "b" },
-      { id: "c", name: "c" },
+      { id: "b", name: "" },
+      { id: "c", name: "" },
       { id: "x".repeat(255), name: "n".repeat(200) },
     ],
   );
@@ -905,13 +908,18 @@ test("only the browser session reads the account menu: a bearer credential gets 
   for (const account of [member, personal]) {
     const cookie = await browserSignIn(env, kilo, account);
     const browser = await authenticate(request("/api/auth/session", { cookie }), env);
-    const shown = await browserAccountMenu(request("/", { cookie }), env, browser);
+    const shown = await browserAccountMenu(request("/", { cookie }), env, browser, null);
     assert.ok(shown.accountMenu.organizations || shown.accountMenu.email);
     // The same person's identity under any other credential, beside the same
     // cookie: the menu answers the credential kind, not the principal.
     for (const credentialKind of ["oauth", "kilo-token", "api-key"])
       assert.deepEqual(
-        await browserAccountMenu(request("/", { cookie }), env, { ...browser, credentialKind }),
+        await browserAccountMenu(
+          request("/", { cookie }),
+          env,
+          { ...browser, credentialKind },
+          null,
+        ),
         {},
       );
     // Tokens scoped to the agent routes are refused before the session answer.

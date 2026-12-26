@@ -18,6 +18,7 @@ import { revisionTable } from "./revisions-fixture.mjs";
 import { setSources, sourcesGenesis } from "../model/sources-doc.ts";
 import { ANYWIDGET_MEDIA_TYPE } from "../shared/anywidget-view.ts";
 import { authorOf } from "../model/author.ts";
+import { createProfilesFixture, seedUserProfile } from "./profiles-fixture.mjs";
 function fixture(t, markdown = "# First\n\nKeep this passage.\n\n# Second\n\nOther content.") {
   let doc = A.from(createPageData({ pageId: "read-fixture", title: "Read fixture" }));
   // The heads before the content: a revision the fixture Page has moved past.
@@ -393,6 +394,7 @@ test("a read with only page_id returns every block and thread by id; explicit bo
     })),
     outline: legacy.body.outline,
     comments: projectReadComments(doc, { state: "all" }, commentsOf.get(doc)),
+    profiles: { users: {}, agents: {} },
     revision,
     comment_revision: await revisions.handle("comments", A.getHeads(commentsOf.get(doc))),
     schema_features: ["comments-doc"],
@@ -408,6 +410,110 @@ test("a read with only page_id returns every block and thread by id; explicit bo
   assert.equal(body.body.revision, revision);
   assert.deepEqual(body.body.schema_features, ["comments-doc"]);
   assert.deepEqual(A.getHeads(doc), before);
+});
+
+test("Page and comment reads project current profiles before enforcing their budgets", async (t) => {
+  const { doc, comments, revisions } = fixture(t);
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
+  await seedUserProfile(profiles, { principal: "user:one", displayName: "Current person" });
+  const stored = A.change(comments, (draft) => {
+    const thread = Object.values(draft.threads)[0];
+    const message = Object.values(thread.messages)[0];
+    message.author.displayName = "Stored snapshot";
+    message.author.actor = { id: "legacy-agent" };
+  });
+  const before = A.getHeads(stored);
+  const options = { revisions, commentsDoc: stored, profileEnv: profiles.env };
+  for (const [operation, args] of [
+    ["read_page", {}],
+    ["read_page", { comments: "all" }],
+    ["list_page_comments", {}],
+  ]) {
+    const result = await readTool(doc, operation, args, options);
+    assert.equal(result.status, 200);
+    assert.equal(result.body.comments[0].messages[0].author.displayName, "Stored snapshot");
+    assert.equal(result.body.profiles.users["user:one"].displayName, "Current person");
+    assert.equal(result.body.comments[0].messages[0].author.actor.id, "agent:authsu:legacy-agent");
+  }
+  assert.deepEqual(A.getHeads(stored), before);
+  assert.equal(
+    Object.values(Object.values(stored.threads)[0].messages)[0].author.displayName,
+    "Stored snapshot",
+  );
+  const fetchSpy = t.mock.method(profiles.profiles, "fetch");
+  const calls = fetchSpy.mock.callCount();
+  await readTool(doc, "list_page_comments", { include_messages: false }, options);
+  await readTool(doc, "read_page", { unknown: true }, options);
+  assert.equal(
+    fetchSpy.mock.callCount(),
+    calls,
+    "summaries and refused reads do not query authors",
+  );
+  await seedUserProfile(profiles, { principal: "user:one", displayName: "x".repeat(6000) });
+  const oversized = await readTool(doc, "list_page_comments", { max_bytes: 4096 }, options);
+  assert.equal(oversized.status, 413);
+  assert.equal(oversized.body.comments, undefined);
+  assert.ok(Buffer.byteLength(JSON.stringify(oversized.body)) + 512 <= 4096);
+});
+
+test("source history and view producers use current profiles without changing their records", async (t) => {
+  const { doc, revisions } = fixture(t);
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
+  await seedUserProfile(profiles, { principal: "user:one", displayName: "Current person" });
+  const assetId = "d".repeat(64);
+  const by = {
+    principal: "user:one",
+    displayName: "Old snapshot",
+    driver: "Test",
+    actor: { id: "legacy" },
+  };
+  const sourcesDoc = A.change(
+    A.clone(sourcesGenesis("5e0c1a4e-7d2b-4c1e-9f3a-0b1c2d3e4f54")),
+    (draft) =>
+      setSources(
+        draft,
+        [
+          {
+            op: "set_source",
+            source_id: "data",
+            name: "Data",
+            asset_id: assetId,
+            source_revision: null,
+          },
+        ],
+        { mediaTypes: new Map([[assetId, "text/csv"]]), by },
+      ),
+  );
+  t.after(() => A.free(sourcesDoc));
+  const sourceHeads = A.getHeads(sourcesDoc);
+  const view = {
+    title: "View",
+    media_type: ANYWIDGET_MEDIA_TYPE,
+    revision: "1",
+    data: {},
+    spec: "{}",
+    producer: { kind: "edit_page", at: "2026-11-15T00:00:00.000Z", by },
+  };
+  const result = await readTool(
+    doc,
+    "read_page",
+    { source_id: "data", view_id: "widget" },
+    {
+      revisions,
+      sourcesDoc,
+      profileEnv: profiles.env,
+      views: { ids: () => ["widget"], doc: () => view },
+    },
+  );
+  assert.equal(result.status, 200);
+  assert.equal(result.body.source.producer.by.displayName, "Old snapshot");
+  assert.equal(result.body.source.history[0].by.displayName, "Old snapshot");
+  assert.equal(result.body.view.producer.by.displayName, "Old snapshot");
+  assert.equal(result.body.profiles.users["user:one"].displayName, "Current person");
+  assert.equal(result.body.source.producer.by.actor.id, "agent:authsu:legacy");
+  assert.deepEqual(A.getHeads(sourcesDoc), sourceHeads);
+  assert.equal(by.displayName, "Old snapshot");
+  assert.equal(by.actor.id, "legacy");
 });
 
 test("outline-only and selected reads name the revision and use compact comments", async (t) => {

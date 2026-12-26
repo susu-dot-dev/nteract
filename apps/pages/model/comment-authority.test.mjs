@@ -15,13 +15,13 @@ import {
   proseNewlineSpans,
 } from "./richtext-test-support.mjs";
 import { decode } from "./wordgard-doc.ts";
-import { BLOCKING } from "../sync/comments.ts";
+import { FORBIDDEN } from "../sync/comments.ts";
 
 const ALICE = "account:alice";
 const BOB = "account:bob";
 const UUID = "0f5db4ee-ab47-48e4-a0e2-facc277a3efe";
 const actor = () => Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("hex");
-const who = (principal) => ({ principal, displayName: principal.slice(8), driver: "Browser" });
+const who = (principal) => ({ principal, displayName: "", driver: "Browser" });
 const page = A.from({
   blocks: { b1: { position: "a0", richText: "One" }, b2: { position: "a1", richText: "Two" } },
 });
@@ -200,6 +200,78 @@ test("a forged author on a new thread or reply is refused", () => {
     admit(doc, BOB, "editor", (d) => RAW.reply(d, { thread: ids.aliceThread })).reason.code,
     REJECTION.AUTHOR_MISMATCH,
   );
+});
+
+test("peer admission accepts an empty, omitted or earlier build's display name and rejects malformed names, forged actors, and forged authors", () => {
+  const { doc } = seed();
+  const emptyAuthor = (principal) => ({ principal, displayName: "", driver: "Browser" });
+  const add = (d, overrides = {}) => {
+    d.threads.newthread = {
+      target: { kind: "block", blockId: "b1" },
+      author: { ...emptyAuthor(BOB), ...overrides.threadAuthor },
+      createdAt: now(),
+      status: { value: "open", at: now() },
+      messages: {
+        m1: {
+          richText: "hello",
+          author: { ...emptyAuthor(BOB), ...overrides.messageAuthor },
+          createdAt: now(),
+          deletedAt: null,
+        },
+      },
+    };
+  };
+  assert.equal(admit(doc, BOB, "editor", (d) => add(d)).ok, true);
+  assert.equal(
+    admit(doc, BOB, "editor", (d) => {
+      d.threads.newthread = {
+        target: { kind: "block", blockId: "b1" },
+        author: { principal: BOB, driver: "Browser" },
+        createdAt: now(),
+        status: { value: "open", at: now() },
+        messages: {
+          m1: {
+            richText: "hello",
+            author: { principal: BOB, driver: "Browser" },
+            createdAt: now(),
+            deletedAt: null,
+          },
+        },
+      };
+    }).ok,
+    true,
+  );
+  assert.equal(
+    admit(doc, BOB, "editor", (d) =>
+      applyComment(d, { block_id: "b1", body: "via helper" }, who(BOB), null, {
+        page,
+        role: "editor",
+      }),
+    ).ok,
+    true,
+  );
+  const legacy = { displayName: "B".repeat(256) };
+  assert.equal(
+    admit(doc, BOB, "editor", (d) => add(d, { threadAuthor: legacy, messageAuthor: legacy })).ok,
+    true,
+  );
+  const longName = admit(doc, BOB, "editor", (d) =>
+    add(d, { messageAuthor: { displayName: "B".repeat(257) } }),
+  );
+  assert.equal(longName.reason.code, REJECTION.INVALID_VALUE);
+  const nonStringName = admit(doc, BOB, "editor", (d) =>
+    add(d, { messageAuthor: { displayName: null } }),
+  );
+  assert.equal(nonStringName.ok, false);
+  assert.equal(nonStringName.reason.code, REJECTION.INVALID_VALUE);
+  const forgedActor = admit(doc, BOB, "editor", (d) =>
+    add(d, { threadAuthor: { actor: { id: "agent:authsu:x" } } }),
+  );
+  assert.equal(forgedActor.reason.code, REJECTION.INVALID_VALUE);
+  const forgedAuthor = admit(doc, BOB, "editor", (d) =>
+    add(d, { messageAuthor: { principal: ALICE } }),
+  );
+  assert.equal(forgedAuthor.reason.code, REJECTION.AUTHOR_MISMATCH);
 });
 
 test("author and createdAt are immutable, even for the author", () => {
@@ -581,10 +653,10 @@ test("two edits of one message that merge into a container with no marker are bo
   }
 });
 
-test("an old form is refused without blocking the key: a stale tab isn't an attack", () => {
+test("an old form is refused without counting as a forbidden change", () => {
   assert.equal(REJECTION.OUTDATED_FORM, "outdated_form");
-  assert.equal(BLOCKING.has(REJECTION.OUTDATED_FORM), false);
-  assert.equal(BLOCKING.has(REJECTION.INVALID_VALUE), true);
+  assert.equal(FORBIDDEN.has(REJECTION.OUTDATED_FORM), false);
+  assert.equal(FORBIDDEN.has(REJECTION.INVALID_VALUE), true);
 });
 
 test("a soft delete never checks the span form; a content write still does", () => {

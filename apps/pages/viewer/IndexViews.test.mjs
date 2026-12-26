@@ -2893,11 +2893,12 @@ test("a library without an InboxCount shows no Inbox and asks nothing of it", as
   }
 });
 
-const inboxAuthor = (name, driver = "browser", agent) => ({
+const inboxAuthor = (name, driver = "browser", agent, actor) => ({
   principal: "user:" + name.toLowerCase(),
   displayName: name,
   driver,
   ...(agent && { agent }),
+  ...(actor && { actor }),
 });
 const inboxThread = (page, thread, fields = {}) => ({
   page_id: id(page),
@@ -2967,20 +2968,34 @@ test("every completed empty Inbox tab pairs its caption with the tray", async ()
 });
 
 test("the inbox groups threads by Page in the server's order and draws each as the panel's row", async () => {
-  const listed = inboxAnswer([
-    inboxThread(1, "t1", {
-      quote: "the launch date",
-      last: {
-        message_id: "t1-m3",
-        created_at: ago(HOUR),
-        author: inboxAuthor("Alice", "kilo", { name: "Reviewer" }),
-        preview: "**Done**, moved to Friday.",
+  const reviewerId = "agent:authsu:reviewer";
+  const listed = inboxAnswer(
+    [
+      inboxThread(1, "t1", {
+        quote: "the launch date",
+        last: {
+          message_id: "t1-m3",
+          created_at: ago(HOUR),
+          author: inboxAuthor("Alice", "kilo", { name: "Reviewer" }, { id: reviewerId }),
+          preview: "**Done**, moved to Friday.",
+        },
+        message_count: 3,
+      }),
+      inboxThread(2, "t2", { page_truncated: true, unread: false }),
+      inboxThread(1, "t3", { status: "resolved", unread: false, message_count: 1 }),
+    ],
+    {
+      profiles: {
+        users: {
+          "user:alice": { displayName: "Alice", pictureUrl: null, removed: false },
+          "user:ada": { displayName: "Ada", pictureUrl: null, removed: false },
+        },
+        agents: {
+          [reviewerId]: { displayName: "Reviewer", pictureUrl: null, removed: false },
+        },
       },
-      message_count: 3,
-    }),
-    inboxThread(2, "t2", { page_truncated: true, unread: false }),
-    inboxThread(1, "t3", { status: "resolved", unread: false, message_count: 1 }),
-  ]);
+    },
+  );
   const calls = [];
   const tool = async (name, args) => {
     calls.push([name, args]);
@@ -3024,7 +3039,7 @@ test("the inbox groups threads by Page in the server's order and draws each as t
     // The panel's byline words for the same author (bylineText).
     assert.equal(
       first.querySelector(".thread-row-preview").textContent,
-      "Reviewer via kilo for Alice: Done, moved to Friday.",
+      "Reviewer for Alice: Done, moved to Friday.",
     );
     assert.ok(first.querySelector(".comment-avatar-agent"), "an agent's avatar carries its badge");
     assert.equal(first.querySelector(".thread-row-chip-selection").textContent, "the launch date");

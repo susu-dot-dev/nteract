@@ -19,7 +19,12 @@ import {
   saveKeyCommand,
   setupPrompt,
 } from "../agent-client-setup.ts";
-import { companyDomainValid, identityProvider } from "../identity-provider.ts";
+import {
+  companyDomainValid,
+  IDENTITY_PROVIDER,
+  identityProvider,
+  isIdentityProviderId,
+} from "../identity-provider.ts";
 import { credentialRequired } from "../worker/auth.ts";
 import { authsuSignIn } from "../worker/authsu-config.ts";
 import { companyViewDomains } from "../worker/domain-access.ts";
@@ -36,6 +41,23 @@ const staging = {
   NOTEBOOK_CLOUD_ANACONDA_API_KEY_USERINFO_URL:
     "https://auth.stage.anaconda.com/api/auth/sessions/whoami",
 };
+
+test("provider IDs are shared with deployment selection and reject namespace strings", () => {
+  const cases = [
+    [{ PAGES_AUTHSU_URL: "https://auth.example" }, IDENTITY_PROVIDER.AUTHSU],
+    [kilo, IDENTITY_PROVIDER.KILO],
+    [{ PAGES_TAILSCALE_LOGINS: "person@example.com" }, IDENTITY_PROVIDER.TAILSCALE],
+    [{ NOTEBOOK_CLOUD_OIDC_ISSUER: "https://oidc.example" }, IDENTITY_PROVIDER.OIDC],
+    [production, IDENTITY_PROVIDER.ANACONDA],
+  ];
+  for (const [env, id] of cases) {
+    assert.equal(identityProvider(env).id, id);
+    assert.equal(isIdentityProviderId(id), true);
+  }
+  for (const value of ["user:authsu", "unknown", "", null, undefined]) {
+    assert.equal(isIdentityProviderId(value), false);
+  }
+});
 
 test("the authsu resource is the Pages origin, and no other value is accepted", () => {
   const config = (resource) =>
@@ -194,6 +216,7 @@ test("PAGES_KILO_APP_URL selects Kilo, which has no API key and vouches for some
   assert.deepEqual(identityProvider(kilo), {
     id: "kilo",
     label: "Kilo",
+    serverOidcSignIn: false,
     emailInvitationsClaimable: true,
     companyDomains: [],
     organizations: true,
@@ -204,6 +227,7 @@ test("PAGES_KILO_APP_URL selects Kilo, which has no API key and vouches for some
   assert.equal(identityProvider({ PAGES_KILO_APP_URL: "not a url" }).id, "kilo");
   for (const env of [undefined, {}, production, { PAGES_KILO_APP_URL: "" }]) {
     assert.equal(identityProvider(env).id, "anaconda");
+    assert.equal(identityProvider(env).serverOidcSignIn, true);
     assert.equal(identityProvider(env).verifiedEmail, true);
     assert.equal(identityProvider(env).organizations, false);
   }
@@ -214,6 +238,7 @@ test("PAGES_TAILSCALE_LOGINS selects Tailscale, which has no API key, ahead of K
   assert.deepEqual(identityProvider(tailscale), {
     id: "tailscale",
     label: "Tailscale",
+    serverOidcSignIn: false,
     emailInvitationsClaimable: true,
     companyDomains: [],
     organizations: false,
@@ -456,6 +481,7 @@ function shippedFiles(root = app) {
 }
 // Each entry says why the file names the provider and what would remove it.
 const NAMES_THE_PROVIDER = new Map([
+  ["identity-provider-id.ts", "the provider id enum"],
   ["identity-provider.ts", "the description itself"],
   [
     "auth-fixtures.mjs",

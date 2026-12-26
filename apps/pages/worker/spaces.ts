@@ -573,22 +573,6 @@ export class Space {
             "Pages sharing permission is required",
             "oauth_insufficient_scope",
           );
-        // Every answer carries the owner's organization choices for `holder`,
-        // the record `value` describes. They follow the owner's leases now;
-        // the roster, revision and grant are `value`'s, so a replay answers
-        // as its receipt did.
-
-        const answer = async (
-          value: Parameters<typeof publicProjectAccess>[0],
-          holder: SpaceRecord,
-        ) => {
-          const roster = publicProjectAccess(value);
-          return json({
-            ...roster,
-            ...(await organizationSharing(holder, sharingIdentity, this.env)),
-            organizationAccess: roster.organizationAccess,
-          });
-        };
         if (!args.read) {
           requireWrite(identity);
           if (
@@ -674,7 +658,8 @@ export class Space {
             await this.ctx.storage.sync();
             // Repeats a hint removal that failed after the ACL committed.
             if (indexedAction(args.action)) await pruneProjectInvitations(inviteEnv, record);
-            return answer(previous.receipt, record);
+            // An earlier build's receipt also held the roster.
+            return json({ revision: previous.receipt.revision ?? 0 });
           }
           const proposed = await proposeSharingMutation(
             { ...record, pageId: record.space_id },
@@ -685,7 +670,9 @@ export class Space {
             { picked },
           );
           const next = { ...record, acl: proposed.metadata.acl };
-          const receipt = publicProjectAccess(next);
+          // Only the receipt: nothing about the roster can fail a committed
+          // change. The caller reads the access again when it needs it.
+          const receipt = { revision: proposed.receipt.revision };
           // Discovery is only a candidate hint. Publish before the atomic ACL
           // and receipt; a failed grant may leave a hint but never access.
           if (args.action === "invite") await indexProjectInvitations(inviteEnv, next);
@@ -779,9 +766,15 @@ export class Space {
           } catch {
             /* bounded on next mutation */
           }
-          return answer(receipt, next);
+          return json(receipt);
         }
-        return answer(record, record);
+        const roster = publicProjectAccess(record);
+        // The organization choices follow the owner's leases now.
+        return json({
+          ...roster,
+          ...(await organizationSharing(record, sharingIdentity, this.env)),
+          organizationAccess: roster.organizationAccess,
+        });
       }
       if (path === "/internal/space/update") return await this.update(identity, args, record);
       throw new HttpError(404, "Not found");

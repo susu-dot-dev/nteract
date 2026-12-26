@@ -49,8 +49,8 @@ import {
   sealServerSecret,
   secretHash,
 } from "@nteract/session";
-import { recordAuthsuProfilePicture } from "./authsu-profile-pictures.ts";
-import { browserSessionOptions } from "./browser-account.ts";
+import { browserSessionOptions, settleProfileWrite } from "./browser-account.ts";
+import { initializeProfiles } from "./profiles-client.ts";
 import { recordOidcEvent } from "./auth-events.ts";
 import { migrateSchema } from "./catalog-index.ts";
 import { isolateSetup } from "./isolate-setup.ts";
@@ -87,7 +87,6 @@ import {
 
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
 export type PagesD1Database = import("../types/pages.d.ts").PagesD1Database;
-export type AuthenticatedConnection = import("@nteract/identity").AuthenticatedConnection;
 export type ProviderSessionEnvironment = import("@nteract/session").ProviderSessionEnvironment;
 export type ServerSessionEnvironment = import("@nteract/session").ServerSessionEnvironment;
 export type SessionKeyringEnvironment = import("@nteract/session").SessionKeyringEnvironment;
@@ -361,34 +360,9 @@ async function grantFrom(
     identity: authsuIdentity(config, claimRecord),
     subject: claims.sub,
     profile: profileOf(config, claimRecord),
-    issuedAt: claims.iat,
     organizationId: authsuOrganizationId(claimRecord),
     expiresAt: now + Math.min(tokens.expires_in, expiresInCap),
   };
-}
-
-// Profile decoration is optional. A storage failure must not interrupt sign-in
-// or discard a rotated refresh token. Only verified ID-token observations enter D1.
-
-async function rememberPicture(
-  db: import("./catalog-index.ts").D1Database,
-  issuer: string,
-  identity: AuthenticatedConnection,
-  issuedAt: number,
-  sentAt: number,
-) {
-  try {
-    await recordAuthsuProfilePicture(
-      db,
-      issuer,
-      identity.principal,
-      identity.metadata.avatarUrl,
-      issuedAt,
-      sentAt,
-    );
-  } catch {
-    console.warn("Authsu profile picture could not be recorded");
-  }
 }
 
 /**
@@ -450,6 +424,7 @@ async function completeLogin(
   env: PagesEnv,
   config: AuthsuSignInConfig,
   fetcher: typeof fetch,
+  ctx?: import("./request-hold.ts").WaitUntilContext,
 ): Promise<Response> {
   const params = new URL(request.url).searchParams;
   const state = params.get("state");
@@ -621,8 +596,18 @@ async function completeLogin(
     } catch {
       return finish(signInFailed(503, "grant_unrecorded", returnTo));
     }
-    const pictureDb = db as unknown as import("./catalog-index.ts").D1Database;
-    await rememberPicture(pictureDb, config.issuer, grant.identity, grant.issuedAt, sentAt);
+    // A verified sign-in initializes a missing profile, but never replaces a
+    // profile already recorded by the provider's change feed.
+    const displayName = grant.identity.metadata.displayName?.trim() || null;
+    const pictureUrl = grant.identity.metadata.avatarUrl || null;
+    if (displayName || pictureUrl) {
+      await settleProfileWrite(
+        ctx,
+        initializeProfiles(env, {
+          users: [{ principal: grant.identity.principal, displayName, pictureUrl }],
+        }),
+      );
+    }
     let sessionCookie;
     try {
       sessionCookie = await createServerSession(
@@ -750,7 +735,7 @@ export async function handleAuthsuSignIn(
   await ready(db, ctx);
   return pathname === LOGIN_PATH
     ? beginLogin(request, env, config, fetcher)
-    : completeLogin(request, env, config, fetcher);
+    : completeLogin(request, env, config, fetcher, ctx);
 }
 
 /**

@@ -152,6 +152,7 @@ test("presenceParticipants projects caretOffset for peers and agents", () => {
         profile: {
           principal: "user:kilo:martin",
           displayName: "Martin Chilvers",
+          profileDisplayName: "Martin Chilvers",
           driver: "Browser",
         },
         selection: { status: "attached", kind: "caret", block_id: "b1", caret_utf16: 420 },
@@ -162,8 +163,10 @@ test("presenceParticipants projects caretOffset for peers and agents", () => {
         key: "k1",
         principal: "user:kilo:kyle",
         displayName: "Kyle Kelley",
+        profileDisplayName: "Kyle Kelley",
         driver: "Kilo",
-        agent: "Voice Scribe",
+        actor: "agent:authsu:voice-scribe",
+        profileAgentName: "Voice Scribe",
         presence: {
           state: "active",
           targets: [{ kind: "text", block_id: "b3", start_utf16: 88 }],
@@ -175,8 +178,34 @@ test("presenceParticipants projects caretOffset for peers and agents", () => {
 
   assert.equal(list.length, 2);
   assert.equal(list[0].caretOffset, 420);
+  assert.equal(list[0].name, "Martin Chilvers");
   assert.equal(list[1].caretOffset, 88);
-  assert.equal(list[1].name, "Kilo · Voice Scribe");
+  assert.equal(list[1].name, "Voice Scribe");
+  assert.equal(list[1].subtitle, "on behalf of Kyle Kelley");
+});
+
+test("presenceParticipants does not use snapshot names without profiles", () => {
+  const list = presenceParticipants({
+    peers: [
+      {
+        id: "p1",
+        displayName: "Snapshot Person",
+        profile: { displayName: "Snapshot Person", driver: "Browser" },
+      },
+    ],
+    agents: [
+      {
+        key: "a1",
+        displayName: "Snapshot Owner",
+        driver: "Agent",
+        actor: "agent:authsu:one",
+        progress: [],
+      },
+    ],
+  });
+  assert.equal(list[0].name, "Collaborator");
+  assert.equal(list[1].name, "Agent");
+  assert.equal(list[1].subtitle, "on behalf of Collaborator");
 });
 
 test("presenceParticipants resolves live Automerge cursor text targets without a progress report", () => {
@@ -257,7 +286,7 @@ test("presenceParticipants uses brand primary colors for single-session agents a
   assert.notEqual(dupes[0].color.background, dupes[1].color.background);
 });
 
-test("presenceParticipants carries custom agent icon and avatar and suppresses them for peers and verified actors", () => {
+test("presenceParticipants carries custom agent icon and avatar and suppresses icons for peers and verified actors", () => {
   const validAvatar = `/api/agent-avatars/av_${"A".repeat(22)}`;
   const participants = presenceParticipants({
     peers: [{ id: "p1", displayName: "Kyle" }],
@@ -285,5 +314,5 @@ test("presenceParticipants carries custom agent icon and avatar and suppresses t
   assert.equal(participants.find((p) => p.key === "agent:a1").icon, "mic");
   assert.equal(participants.find((p) => p.key === "agent:a1").avatar, validAvatar);
   assert.equal(participants.find((p) => p.key === "agent:a2").icon, null);
-  assert.equal(participants.find((p) => p.key === "agent:a2").avatar, null);
+  assert.equal(participants.find((p) => p.key === "agent:a2").avatar, validAvatar);
 });
