@@ -36,7 +36,7 @@ type BackfillState =
   | { name: "persisting-progress"; next: DurableBackfillState };
 type BackfillEvent = { type: "listed"; page: Page } | { type: "refreshed" } | { type: "persisted" };
 
-const PAGE_SIZE = 10;
+const PAGE_SIZE = 100;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 const PHASES: readonly Phase[] = ["user", "agent", "org", "inventory"];
 

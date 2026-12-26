@@ -1452,7 +1452,7 @@ this one stopped. It logs counts and phase names only. Request paths keep their
 opportunistic cleanup. Deleted rows remain in celld's storage history and
 bucket versions until those expire. The same hourly trigger also runs
 `runAuthsuBackfill` ([worker/authsu-backfill.ts](worker/authsu-backfill.ts),
-one bounded pass of up to 10 subjects into the `Profiles` Durable Object when
+one bounded pass of up to 100 subjects into the `Profiles` Durable Object when
 `PAGES_AUTHSU_URL` is configured, persisted in D1 `pages_authsu_backfill`) and
 `runBlockStatsBackfill` ([worker/block-stats.ts](worker/block-stats.ts),
 backfilling `pages_catalog_page_blocks` census rows for up to 24 Pages per run).
