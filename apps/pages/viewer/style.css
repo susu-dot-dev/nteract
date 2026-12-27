@@ -1753,7 +1753,9 @@ dialog::backdrop {
 .page-domain-sharing select {
   min-width: 0;
   width: 100%;
-  padding: 8px 10px;
+  appearance: none;
+  -webkit-appearance: none;
+  padding: 8px 34px 8px 10px;
   border: 1px solid var(--border);
   border-radius: 7px;
   background: var(--background);
@@ -3228,7 +3230,7 @@ p.library-state {
   font-size: 0.875rem;
   font-weight: 500;
 }
-.container-field select {
+.container-field > select {
   width: 100%;
   min-height: 40px;
   padding: 0.55rem 0.7rem;

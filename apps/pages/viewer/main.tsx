@@ -3038,6 +3038,10 @@ function App() {
                 key={index.visit}
                 tool={tool}
                 principal={index.principal}
+                defaultProjectVisibility={
+                  menuAccount?.defaultProjectVisibility ??
+                  (menuAccount?.organizations?.length ? "private" : undefined)
+                }
                 requestProjects={() => projectList.request(index.principal)}
                 onNavigate={navigateIndex}
                 onOpenProject={(id) => openProject(id)}

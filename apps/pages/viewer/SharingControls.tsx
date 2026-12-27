@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { ArrowLeft, ChevronRight, Link2, Share2, Users } from "lucide-react";
+import { ArrowLeft, ChevronDown, ChevronRight, Link2, Share2, Users } from "lucide-react";
 import { CurrentAccess } from "@nteract/sharing-panel";
 import { AddPerson } from "./AddPerson.tsx";
 import { request } from "./request.ts";
@@ -615,13 +615,26 @@ function PageSharing({
                     ? PAGE_AGENT_ROLE_LABELS[value.agentDefaultRole]
                     : "Custom");
                 return (
-                  <div className="page-sharing-note flex items-center justify-between gap-2">
-                    <label htmlFor="page-agent-role">Agents</label>
-                    <div className="flex items-center gap-1.5">
+                  <section className="page-domain-sharing" aria-label="Agents">
+                    <div className="flex items-center justify-between gap-2">
+                      <label htmlFor="page-agent-role">Agents</label>
+                      {value.agentRoleOverride && (
+                        <button
+                          type="button"
+                          className="subtle-button"
+                          disabled={Boolean(busy)}
+                          onClick={() =>
+                            mutate({ action: "set_agent_role_override", role: null }, "link")
+                          }
+                        >
+                          Reset
+                        </button>
+                      )}
+                    </div>
+                    <div className="relative">
                       <select
                         id="page-agent-role"
                         aria-label="Agents role on this Page"
-                        className="rounded-md border border-[var(--border)] bg-[var(--background)] px-2 py-1 text-sm"
                         value={value.agentRoleOverride ?? ""}
                         disabled={Boolean(busy)}
                         onChange={(event) => {
@@ -644,20 +657,12 @@ function PageSharing({
                         <option value="commenter">Read + Comment</option>
                         <option value="editor">Edit</option>
                       </select>
-                      {value.agentRoleOverride && (
-                        <button
-                          type="button"
-                          className="subtle-button"
-                          disabled={Boolean(busy)}
-                          onClick={() =>
-                            mutate({ action: "set_agent_role_override", role: null }, "link")
-                          }
-                        >
-                          Reset
-                        </button>
-                      )}
+                      <ChevronDown
+                        className="pointer-events-none absolute right-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"
+                        aria-hidden="true"
+                      />
                     </div>
-                  </div>
+                  </section>
                 );
               })()}
             {active === "share" && feedback}

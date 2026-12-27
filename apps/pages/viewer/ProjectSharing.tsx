@@ -1,7 +1,7 @@
 import { exceptionMessage } from "./error-message.ts";
 import { useContext, useEffect, useEffectEvent, useId, useReducer, useRef, useState } from "react";
 import { defer } from "rxjs";
-import { Share2 } from "lucide-react";
+import { ChevronDown, Share2 } from "lucide-react";
 import { SharingPanel, nativePrimitives } from "@nteract/sharing-panel";
 import { copyLinkPath } from "../shared/routes.ts";
 import {
@@ -589,12 +589,12 @@ export function ProjectSharing({
                     null;
                   const activePreset = agentPolicyPreset(activePresetId);
                   return (
-                    <div className="page-sharing-note space-y-1">
-                      <label className="flex items-center justify-between gap-2">
-                        <span>Agents</span>
+                    <section className="page-domain-sharing" aria-label="Agents">
+                      <label htmlFor="project-agent-policy">Agents</label>
+                      <div className="relative">
                         <select
+                          id="project-agent-policy"
                           aria-label="Agents"
-                          className="rounded-md border border-[var(--border)] bg-[var(--background)] px-2 py-1 text-sm"
                           value={activePresetId ?? ""}
                           disabled={state.name !== "ready"}
                           onChange={(event) => {
@@ -613,9 +613,13 @@ export function ProjectSharing({
                             </option>
                           ))}
                         </select>
-                      </label>
-                      {activePreset && <p className="m-0 text-xs">{activePreset.description}</p>}
-                    </div>
+                        <ChevronDown
+                          className="pointer-events-none absolute right-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"
+                          aria-hidden="true"
+                        />
+                      </div>
+                      {activePreset && <p>{activePreset.description}</p>}
+                    </section>
                   );
                 })()}
               {previewPageId && (

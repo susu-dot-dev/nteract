@@ -120,6 +120,7 @@ function IndexCover({
 export function ProjectsIndex({
   tool,
   principal = null,
+  defaultProjectVisibility,
   requestProjects,
   onNavigate,
   onOpenProject,
@@ -133,6 +134,7 @@ export function ProjectsIndex({
     options?: { signal?: AbortSignal },
   ) => Promise<unknown>;
   principal?: string | null;
+  defaultProjectVisibility?: "private" | "organization";
   requestProjects?: () => Promise<unknown>;
   onNavigate: (kind: IndexKind) => void;
   onOpenProject: (projectId: string) => void;
@@ -279,7 +281,12 @@ export function ProjectsIndex({
       <ListingFooter view={view} listing={listing} label="Projects" onRetry={onRetry} />
       {creating && (
         <LazyDialogBoundary label="the New Project dialog" onClose={() => setCreating(false)}>
-          <ProjectCreator tool={tool} onClose={() => setCreating(false)} onCreated={onCreated} />
+          <ProjectCreator
+            tool={tool}
+            defaultVisibility={defaultProjectVisibility}
+            onClose={() => setCreating(false)}
+            onCreated={onCreated}
+          />
         </LazyDialogBoundary>
       )}
     </main>
