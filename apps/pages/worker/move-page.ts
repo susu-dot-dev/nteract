@@ -77,6 +77,8 @@ export const MOVE_STATUS = Object.freeze({
   not_page_owner: 403,
   oauth_insufficient_scope: 403,
   sharing_not_allowed: 403,
+  page_access_denied: 403,
+  project_create_forbidden: 403,
   project_content_protected: 409,
   page_trashed: 409,
   parent_unavailable: 409,

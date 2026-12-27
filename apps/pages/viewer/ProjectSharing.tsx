@@ -4,6 +4,13 @@ import { defer } from "rxjs";
 import { Share2 } from "lucide-react";
 import { SharingPanel, nativePrimitives } from "@nteract/sharing-panel";
 import { copyLinkPath } from "../shared/routes.ts";
+import {
+  AGENT_POLICY_PRESETS,
+  agentPolicyPreset,
+  agentPolicyToPreset,
+  type AgentPolicy,
+  type AgentPolicyPresetId,
+} from "../shared/agent-policy.ts";
 import { sessionTitle, type TitleSessionLike } from "./address-slug.ts";
 import type { SharingReceipt } from "./response-values.ts";
 import { ROLE_LABELS } from "./sharing-roles.ts";
@@ -45,6 +52,11 @@ export type ProjectAccessValue = {
   invites?: readonly ProjectAccessInvite[];
   memberSearch?: boolean;
   emailInvitationsClaimable?: boolean;
+  individualSharing?: boolean;
+  standaloneSharing?: boolean;
+  agentPolicy?: AgentPolicy | null;
+  agentPolicyPreset?: AgentPolicyPresetId | null;
+  agentDefaultRole?: "viewer" | "commenter" | "editor" | null;
   organizationOptions?: { id: string; name: string }[];
   organizationProof?: Record<string, unknown> | null;
   organizationAccess?: { id: string; name: string; role: string } | null;
@@ -65,6 +77,8 @@ export type ProjectSharingRequest = {
   organization_id?: string | null;
   member_id?: string;
   domain?: string | null;
+  preset?: AgentPolicyPresetId;
+  policy?: AgentPolicy;
 };
 export type ProjectSharingState =
   | { name: "idle"; value: null }
@@ -493,7 +507,7 @@ export function ProjectSharing({
                 description={description(project, owner)}
                 sections={{
                   publicAccess: false,
-                  invites: owner && !failed,
+                  invites: owner && !failed && state.value?.individualSharing !== false,
                   accessRequests: false,
                   runtimeAccess: false,
                 }}
@@ -537,8 +551,11 @@ export function ProjectSharing({
                   )
                 }
                 roleOptions={ROLE_OPTIONS}
-                onChangeAccessRowRole={(accessRow, nextRole) =>
-                  save({ action: "set_role", principal: accessRow.principal, role: nextRole })
+                onChangeAccessRowRole={
+                  state.value?.individualSharing === false
+                    ? undefined
+                    : (accessRow, nextRole) =>
+                        save({ action: "set_role", principal: accessRow.principal, role: nextRole })
                 }
                 onResolveAccessRequest={() => {}}
                 onTogglePublicAccess={() => {}}
@@ -550,14 +567,57 @@ export function ProjectSharing({
                 primitives={primitives}
                 concealEmails
               />
-              {owner && !failed && state.value?.memberSearch && organizations.length > 0 && (
-                <MemberPicker
-                  organizations={organizations}
-                  preferred={state.value.organizationAccess?.id}
-                  busy={state.name !== "ready"}
-                  onGrant={pick}
-                />
-              )}
+              {owner &&
+                !failed &&
+                state.value?.individualSharing !== false &&
+                state.value?.memberSearch &&
+                organizations.length > 0 && (
+                  <MemberPicker
+                    organizations={organizations}
+                    preferred={state.value.organizationAccess?.id}
+                    busy={state.name !== "ready"}
+                    onGrant={pick}
+                  />
+                )}
+              {owner &&
+                !failed &&
+                (state.value?.agentPolicy || state.value?.agentPolicyPreset) &&
+                (() => {
+                  const activePresetId =
+                    state.value.agentPolicyPreset ??
+                    agentPolicyToPreset(state.value.agentPolicy) ??
+                    null;
+                  const activePreset = agentPolicyPreset(activePresetId);
+                  return (
+                    <div className="page-sharing-note space-y-1">
+                      <label className="flex items-center justify-between gap-2">
+                        <span>Agents</span>
+                        <select
+                          aria-label="Agents"
+                          className="rounded-md border border-[var(--border)] bg-[var(--background)] px-2 py-1 text-sm"
+                          value={activePresetId ?? ""}
+                          disabled={state.name !== "ready"}
+                          onChange={(event) => {
+                            const next = event.target.value as AgentPolicyPresetId;
+                            if (next) save({ action: "set_agent_policy", preset: next });
+                          }}
+                        >
+                          {!activePresetId && (
+                            <option value="" disabled>
+                              Custom
+                            </option>
+                          )}
+                          {AGENT_POLICY_PRESETS.map((preset) => (
+                            <option key={preset.id} value={preset.id}>
+                              {preset.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      {activePreset && <p className="m-0 text-xs">{activePreset.description}</p>}
+                    </div>
+                  );
+                })()}
               {previewPageId && (
                 <PreviewEntry
                   pageId={previewPageId}
@@ -586,9 +646,11 @@ export function ProjectSharing({
               )}
               {owner && !failed && (
                 <p className="page-sharing-note">
-                  {emailInvitationNote(state.value) ??
-                    "No email is sent. Share the Project link yourself; access stays pending until they open it signed in with that verified email."}{" "}
-                  Changes reach open Pages within 15 seconds.
+                  {state.value?.individualSharing === false
+                    ? "Share with your organization above. Per-user and email sharing are disabled."
+                    : (emailInvitationNote(state.value) ??
+                      "No email is sent. Share the Project link yourself; access stays pending until they open it signed in with that verified email.")}{" "}
+                  Changes reach open Pages within 60 seconds.
                 </p>
               )}
             </>

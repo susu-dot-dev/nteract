@@ -7,6 +7,7 @@ import {
   NO_ACTOR_CHAIN,
   decide,
   domainViewRole,
+  effectiveAgentCap,
   heldRelation,
   holdsOrganizationGrant,
   memberRow,
@@ -53,6 +54,9 @@ export type PageAcl = {
   invites?: Record<string, StoredInvite>;
   domainView?: DomainViewRecord | null;
   organizationAccess?: (OrganizationAccessRecord & { name?: string }) | null;
+  agentPolicy?: import("../shared/agent-policy.ts").AgentPolicy | null;
+  agentDefaultRole?: LinkRole | null;
+  agentRoleOverride?: LinkRole | null;
   receipts?: Record<string, SharingReceiptRecord>;
 };
 export type AccessMetadata = PageMetadataRecord & {
@@ -260,10 +264,27 @@ export function pageAccess(
   options?: { now?: number },
 ): PageAccessProjection {
   const grant = pageGrant(metadata, identity?.principal, options?.now);
-  const decision = pageDecision(metadata, identity, options);
+  const object = pageObject(metadata, identity?.principal);
+  const principal = principalOf(identity);
+  const decision = decide(principal, NO_ACTOR_CHAIN, object, options?.now ?? Date.now());
 
   const can = (capability: Capability) => decision.capabilities.includes(capability);
-  const role = decision.basis.relation ?? "none";
+  let role: PageGrant["role"] = decision.basis.relation ?? "none";
+  // An agent never acts as the human owner; when an agent policy or per-Page
+  // override applies, clamp the reported role to the agent's effective cap so
+  // downstream checks (such as comment thread resolution) and listings reflect
+  // the agent's actual authority rather than its user's pre-cap relation.
+  const agentCap = effectiveAgentCap(principal, object);
+  if (agentCap !== null && role !== "none") {
+    const rank: Record<PageGrant["role"], number> = {
+      none: 0,
+      viewer: 1,
+      commenter: 2,
+      editor: 3,
+      owner: 4,
+    };
+    if (rank[agentCap.role] < rank[role]) role = agentCap.role;
+  }
   if (pageState(metadata) === "trashed") {
     // Only someone who may restore a trashed Page sees it, read-only. Members
     // keep their grant generation for restore, but have no current role.
@@ -439,8 +460,34 @@ export function restrictAccessDuringCommit<T extends AccessMetadata>(
           },
         ),
       }),
+      ...((acl.agentRoleOverride || proposed.acl?.agentRoleOverride) && {
+        agentRoleOverride: stricterAgentOverride(
+          acl.agentRoleOverride,
+          proposed.acl?.agentRoleOverride,
+        ),
+      }),
     },
   };
+}
+
+/** Tighter of two per-Page agentRoleOverrides during the commit barrier. */
+function stricterAgentOverride(
+  before: LinkRole | null | undefined,
+  after: LinkRole | null | undefined,
+): LinkRole | null {
+  const validBefore =
+    typeof before === "string" && MEMBER_ROLES.includes(before as LinkRole)
+      ? (before as LinkRole)
+      : null;
+  const validAfter =
+    typeof after === "string" && MEMBER_ROLES.includes(after as LinkRole)
+      ? (after as LinkRole)
+      : null;
+  if (!validBefore) return validAfter;
+  if (!validAfter) return validBefore;
+  return MEMBER_ROLES.indexOf(validAfter) < MEMBER_ROLES.indexOf(validBefore)
+    ? validAfter
+    : validBefore;
 }
 
 /**

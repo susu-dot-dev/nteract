@@ -472,6 +472,8 @@ export type ListingProject = {
   revision: number;
   member: ReturnType<typeof memberRow>;
   organizationAccess?: OrganizationAccessRecord | null;
+  agentPolicy?: import("../shared/agent-policy.ts").AgentPolicy | null;
+  agentDefaultRole?: "viewer" | "commenter" | "editor" | null;
   parents?: ListingAncestor[];
   valid_until: number;
 };
@@ -507,6 +509,8 @@ export function listingProject(
     revision: snapshot?.revision ?? 0,
     member: snapshot ? memberRow(snapshot.members, principal) : null,
     ...(snapshot && { organizationAccess: snapshot.organizationAccess }),
+    ...(snapshot?.agent_policy && { agentPolicy: snapshot.agent_policy }),
+    ...(snapshot?.agent_default_role && { agentDefaultRole: snapshot.agent_default_role }),
     ...(options?.parents !== undefined && { parents: [...options.parents] }),
     valid_until: validUntil,
   };
@@ -628,6 +632,15 @@ export function listingSnapshot(
           revision: project.revision,
           members,
           organizationAccess: isMap(project.organizationAccess) ? project.organizationAccess : null,
+          ...(isMap(project.agentPolicy)
+            ? {
+                agentPolicy:
+                  project.agentPolicy as unknown as import("../shared/agent-policy.ts").AgentPolicy,
+              }
+            : {}),
+          ...(typeof project.agentDefaultRole === "string"
+            ? { agentDefaultRole: project.agentDefaultRole as import("./authz.ts").LinkRole }
+            : {}),
         },
       }),
       members,

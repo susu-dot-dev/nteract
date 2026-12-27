@@ -1,5 +1,12 @@
 import { appSessionHasFreshVerifiedEmail } from "@nteract/session";
 import { identityProvider } from "../identity-provider.ts";
+import {
+  agentPolicyToPreset,
+  isAgentPolicy,
+  isAgentPolicyPresetId,
+  presetToAgentPolicy,
+  resolveAgentPolicy,
+} from "../shared/agent-policy.ts";
 import { MEMBER_ROLES, pageAccess, proposeAccessUpdate } from "./access.ts";
 import { HttpError } from "./auth.ts";
 import { domainViewRole } from "./authz.ts";
@@ -72,12 +79,18 @@ const stronger = (a: LinkRole, b: LinkRole): LinkRole =>
 export async function organizationSharing(
   metadata: AccessMetadata,
   identity: SharingIdentity,
-  env: PagesEnv,
+  env: PagesEnv = {},
   now: number = Date.now(),
+  { isProject = false }: { isProject?: boolean } = {},
 ) {
-  const organizationOptions = (await organizationLeases(env, identity, now)).map(
+  const provider = identityProvider(env);
+  const allOrganizationOptions = (await organizationLeases(env, identity, now)).map(
     ({ id, name }: { id: string; name: string }) => ({ id, name }),
   );
+  // When standalone Page sharing is disabled, Pages never offer new org
+  // grants; keep any legacy configured `organizationAccess` so it can be cleared.
+  const organizationOptions =
+    !provider.standaloneSharing && !isProject ? [] : allOrganizationOptions;
   const organization = configuredOrganizationAccess(metadata, env);
   const proof = (await organizationProof(
     env,
@@ -90,14 +103,38 @@ export async function organizationSharing(
     ],
     now,
   )) as Record<string, "verified" | "expired" | "missing">;
+  // Standalone Pages have no Project agent policy (agents are uncapped unless
+  // an explicit per-Page override is set). Pages inside a Project inherit the
+  // Project's policy; Projects fall back to the provider's default preset.
+  const projectAgentPolicy = isProject
+    ? (resolveAgentPolicy(metadata.acl?.agentPolicy, metadata.acl?.agentDefaultRole) ??
+      (provider.defaultAgentPolicyPreset
+        ? presetToAgentPolicy(provider.defaultAgentPolicyPreset)
+        : null))
+    : metadata.projectAccess
+      ? resolveAgentPolicy(
+          metadata.projectAccess.agent_policy,
+          metadata.projectAccess.agent_default_role,
+        )
+      : null;
+  const presetId = projectAgentPolicy ? agentPolicyToPreset(projectAgentPolicy) : null;
   return {
-    ...(!identityProvider(env).emailInvitationsClaimable && { emailInvitationsClaimable: false }),
+    ...(!provider.emailInvitationsClaimable && { emailInvitationsClaimable: false }),
+    ...(!provider.individualSharing && { individualSharing: false }),
+    ...(!provider.standaloneSharing && { standaloneSharing: false }),
+    ...(projectAgentPolicy ? { agentPolicy: projectAgentPolicy } : {}),
+    ...(presetId ? { agentPolicyPreset: presetId } : {}),
+    ...(metadata.acl?.agentRoleOverride
+      ? { agentRoleOverride: metadata.acl.agentRoleOverride }
+      : {}),
     organizationOptions,
     organizationProof: proof,
     // Whether the owner can pick a member of one of organizationOptions by
     // name now. False when the directory sent no credential.
     memberSearch:
-      organizationOptions.length > 0 && (await memberSearchAvailable(env, identity, now)),
+      provider.individualSharing &&
+      organizationOptions.length > 0 &&
+      (await memberSearchAvailable(env, identity, now)),
     organizationAccess: organization
       ? { id: organization.id, name: organization.name, role: organization.role }
       : null,
@@ -472,7 +509,7 @@ export async function proposeSharingMutation<T extends AccessMetadata>(
   args: SharingMutationArgs,
   now: number = Date.now(),
   env: PagesEnv = {},
-  { picked }: { picked?: PickedOrganizationMember } = {},
+  { picked, isProject = false }: { picked?: PickedOrganizationMember; isProject?: boolean } = {},
 ): Promise<{
   metadata: T;
   receipt: { revision: number; [key: string]: unknown };
@@ -487,6 +524,32 @@ export async function proposeSharingMutation<T extends AccessMetadata>(
     if (previous.fingerprint !== digest)
       throw new HttpError(409, "This nonce was used for a different request", "nonce_conflict");
     return { metadata, receipt: previous.receipt, replay: true };
+  }
+  const provider = identityProvider(env);
+  if (!provider.individualSharing) {
+    const blockedIndividual =
+      args.action === "invite" ||
+      args.action === GRANT_ORGANIZATION_MEMBER ||
+      (args.action === "set_domain_view" && args.domain !== null) ||
+      (args.action === "set_role" && args.role !== null);
+    if (blockedIndividual)
+      throw new HttpError(
+        403,
+        "Per-user and email sharing is disabled for this deployment",
+        "individual_sharing_disabled",
+      );
+  }
+  if (
+    !provider.standaloneSharing &&
+    !isProject &&
+    args.action === "set_organization_access" &&
+    args.organization_id !== null
+  ) {
+    throw new HttpError(
+      403,
+      "Standalone Pages are private; move this Page into a Project to share it",
+      "standalone_sharing_disabled",
+    );
   }
   if (
     typeof args.expected_revision !== "number" ||
@@ -513,6 +576,34 @@ export async function proposeSharingMutation<T extends AccessMetadata>(
     acl.revision++;
   } else if (args.action === "set_organization_access") {
     acl.organizationAccess = await organizationGrant(acl, identity, args, env, now);
+    acl.revision++;
+  } else if (args.action === "set_agent_policy") {
+    if (!isProject) throw new HttpError(400, "Agent policy can only be set on a Project");
+    const rawPreset = args.preset;
+    const rawPolicy = args.policy;
+    if (isAgentPolicyPresetId(rawPreset)) {
+      acl.agentPolicy = presetToAgentPolicy(rawPreset);
+    } else if (isAgentPolicy(rawPolicy)) {
+      acl.agentPolicy = { ...rawPolicy };
+    } else {
+      throw new HttpError(400, "Choose a valid agent policy preset or policy object");
+    }
+    delete acl.agentDefaultRole;
+    acl.revision++;
+  } else if (args.action === "set_agent_default_role") {
+    if (!isProject) throw new HttpError(400, "Agent default role can only be set on a Project");
+    if (!roleValid(args.role)) throw new HttpError(400, "Choose Read, Read + Comment or Edit");
+    const mapped = resolveAgentPolicy(null, args.role);
+    if (!mapped) throw new HttpError(400, "Choose Read, Read + Comment or Edit");
+    acl.agentPolicy = mapped;
+    delete acl.agentDefaultRole;
+    acl.revision++;
+  } else if (args.action === "set_agent_role_override") {
+    if (isProject) throw new HttpError(400, "Use set_agent_policy on a Project");
+    if (args.role !== null && !roleValid(args.role))
+      throw new HttpError(400, "Choose Read, Read + Comment, Edit or Project default");
+    if (args.role === null) delete acl.agentRoleOverride;
+    else acl.agentRoleOverride = args.role;
     acl.revision++;
   } else if (args.action === "set_role") {
     const update = proposeAccessUpdate(metadata, identity, args, { now });

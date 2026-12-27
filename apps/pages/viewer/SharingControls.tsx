@@ -4,6 +4,13 @@ import { CurrentAccess } from "@nteract/sharing-panel";
 import { AddPerson } from "./AddPerson.tsx";
 import { request } from "./request.ts";
 import { isResponseObject } from "./response-values.ts";
+import {
+  agentPolicyPreset,
+  agentPolicyToPreset,
+  PAGE_AGENT_ROLE_LABELS,
+  type AgentPolicy,
+  type AgentPolicyPresetId,
+} from "../shared/agent-policy.ts";
 
 /** Grantable Page roles and their labels, weakest first. */
 import { ROLE_LABELS } from "./sharing-roles.ts";
@@ -59,6 +66,12 @@ export type PageSharingAccessValue = {
   inheritedFromUnavailable?: boolean;
   memberSearch?: boolean;
   emailInvitationsClaimable?: boolean;
+  individualSharing?: boolean;
+  standaloneSharing?: boolean;
+  agentPolicy?: AgentPolicy | null;
+  agentPolicyPreset?: AgentPolicyPresetId | null;
+  agentDefaultRole?: "viewer" | "commenter" | "editor" | null;
+  agentRoleOverride?: "viewer" | "commenter" | "editor" | null;
   organizationOptions?: { id: string; name: string }[];
   organizationProof?: Record<string, unknown> | null;
   organizationAccess?: { id: string; name: string; role: string } | null;
@@ -566,7 +579,7 @@ function PageSharing({
               </button>
             </header>
             {available && <AgentHint hint={hint} />}
-            {showInvite && (
+            {showInvite && value?.individualSharing !== false && (
               <AddPerson
                 organizations={
                   manage && value?.memberSearch ? (value.organizationOptions ?? []) : []
@@ -579,6 +592,74 @@ function PageSharing({
                 onAdd={(change) => mutate(change, change.action === "invite" ? "invite" : "pick")}
               />
             )}
+            {manage && value?.standaloneSharing === false && !inheritedProject && (
+              <p className="page-sharing-note">
+                Standalone Pages are private. Move this Page into a Project to share it.
+              </p>
+            )}
+            {manage &&
+              (value?.agentPolicy ||
+                value?.agentPolicyPreset ||
+                value?.agentDefaultRole ||
+                value?.agentRoleOverride) &&
+              (() => {
+                const hasProjectPolicy = Boolean(
+                  value.agentPolicy || value.agentPolicyPreset || value.agentDefaultRole,
+                );
+                const presetId =
+                  value.agentPolicyPreset ?? agentPolicyToPreset(value.agentPolicy) ?? null;
+                const preset = agentPolicyPreset(presetId);
+                const inheritedLabel =
+                  preset?.label ??
+                  (value.agentDefaultRole
+                    ? PAGE_AGENT_ROLE_LABELS[value.agentDefaultRole]
+                    : "Custom");
+                return (
+                  <div className="page-sharing-note flex items-center justify-between gap-2">
+                    <label htmlFor="page-agent-role">Agents</label>
+                    <div className="flex items-center gap-1.5">
+                      <select
+                        id="page-agent-role"
+                        aria-label="Agents role on this Page"
+                        className="rounded-md border border-[var(--border)] bg-[var(--background)] px-2 py-1 text-sm"
+                        value={value.agentRoleOverride ?? ""}
+                        disabled={Boolean(busy)}
+                        onChange={(event) => {
+                          const next = event.target.value;
+                          mutate(
+                            {
+                              action: "set_agent_role_override",
+                              role: next === "" ? null : next,
+                            },
+                            "link",
+                          );
+                        }}
+                      >
+                        <option value="">
+                          {hasProjectPolicy
+                            ? `Project default (${inheritedLabel})`
+                            : "No limit (default)"}
+                        </option>
+                        <option value="viewer">Read</option>
+                        <option value="commenter">Read + Comment</option>
+                        <option value="editor">Edit</option>
+                      </select>
+                      {value.agentRoleOverride && (
+                        <button
+                          type="button"
+                          className="subtle-button"
+                          disabled={Boolean(busy)}
+                          onClick={() =>
+                            mutate({ action: "set_agent_role_override", role: null }, "link")
+                          }
+                        >
+                          Reset
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
             {active === "share" && feedback}
             {loading && (
               <p className="page-sharing-note" role="status">
@@ -664,8 +745,14 @@ function PageSharing({
                       row.id,
                     )
                   }
-                  onChangeAccessRowRole={(row, role) =>
-                    void mutate({ action: "set_role", principal: row.principal, role }, row.id)
+                  onChangeAccessRowRole={
+                    value?.individualSharing === false
+                      ? undefined
+                      : (row, role) =>
+                          void mutate(
+                            { action: "set_role", principal: row.principal, role },
+                            row.id,
+                          )
                   }
                 />
               </div>

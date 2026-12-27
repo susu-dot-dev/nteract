@@ -178,7 +178,7 @@ export type PageHostRecord = AccessMetadata &
     sources_doc?: string;
     documentFormats?: Record<string, number>;
     registration?: string;
-    creator?: { principal: string; displayName?: string };
+    creator?: { principal?: string; displayName?: string; agentId?: string };
     createdReceipt: {
       page_id: string;
       document_id?: string;

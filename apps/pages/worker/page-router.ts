@@ -56,7 +56,8 @@ import { pageCard } from "../model/page-card.ts";
 import { currentSnapshots, saveViewSnapshot } from "./view-snapshots.ts";
 import {
   authenticate,
-  requireSharing,
+  requireAccessActionScope,
+  requireAccessInspection,
   requireWrite,
   HttpError,
   errorResponse,
@@ -892,15 +893,22 @@ export async function run(
             ...mermaidSyntaxWarnings(doc),
           ].filter(Boolean);
           const documentId = interpretAsDocumentId(generateAutomergeUrl());
+          const creatorReference = creationReference(identity);
+          const creatorAgentId = creatorReference.agentId;
           const metadata: PageHostRecord = {
             recordStorage: "automerge",
             ...(memberListingEnabled(host.env) && { memberListing: 1 }),
             pageId: args.page_id,
             owner: delegated ? owner : identity.principal,
-            // Who asked for the Page when that isn't its owner: a Project
-            // member adding a Page the Project owner owns.
-            ...(delegated && {
-              creator: { principal: identity.principal },
+            // Record who asked for the Page: principal when delegated (a
+            // Project member adding a Page the Project owner owns), and the
+            // creating agent id whenever an agent created it so linked-actor
+            // authz lets agents edit their own Pages.
+            ...((delegated || creatorAgentId) && {
+              creator: {
+                ...(delegated && { principal: identity.principal }),
+                ...(creatorAgentId && { agentId: creatorAgentId }),
+              },
             }),
             documentId,
             // The Page's comments document, by its deployment-relative id.
@@ -924,7 +932,6 @@ export async function run(
           const clock = await revisionClock(host.ctx.storage);
           created = revisionPlan(host.ctx.storage, clock.at, clock.horizon);
           metadata.createdReceipt.revision = await created.handle(PAGE_DOC, A.getHeads(doc));
-          const creatorReference = creationReference(identity);
           intent = { metadata, bytes: A.save(doc), creatorReference };
           assertIntentSize("host/creation", [intent.bytes], { metadata, creatorReference });
         } catch (error) {
@@ -1249,8 +1256,9 @@ export async function run(
       return response;
     }
     if (url.pathname === "/internal/access") {
-      requireSharing(identity);
       const args = prepared?.args ?? (await pageArguments(request));
+      if (args.read) requireAccessInspection(identity);
+      else requireAccessActionScope(identity, args.action);
       if (
         identity.principal !== loadedPageValue(host.metadata, "metadata").owner &&
         identity.credentialKind === "oauth"
@@ -1258,17 +1266,19 @@ export async function run(
         throw new HttpError(403, "Only the Page owner can manage sharing");
       if (args.read) {
         const metadata = loadedPageValue(host.metadata, "metadata");
+        const isOwner = identity.principal === metadata.owner;
+        const inherited = isOwner
+          ? await resolveInheritedAccess(host.env as ProjectAccessEnv, metadata).catch(() => null)
+          : null;
         const effective = {
           ...metadata,
-          projectAccess: host.projectAccessForCaller(identity),
+          projectAccess: isOwner
+            ? (inherited?.project ?? host.projectAccessForCaller(identity))
+            : host.projectAccessForCaller(identity),
           parentAccess: host.parentAccessForCaller(identity),
         };
         const projection = await sharingProjection(effective, identity, host.env);
-        if (identity.principal !== metadata.owner) return json(projection);
-        const inherited = await resolveInheritedAccess(
-          host.env as ProjectAccessEnv,
-          metadata,
-        ).catch(() => null);
+        if (!isOwner) return json(projection);
         const inheritedFrom = inheritedFromSources(inherited?.parents ?? []);
         return json({
           ...projection,

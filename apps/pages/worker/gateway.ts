@@ -121,9 +121,11 @@ import {
   accountIdentity,
   authsuScopesNeeded,
   presentsAuthsuToken,
+  mayManagePolicy,
   maySharePages,
+  requireAccessActionScope,
+  requireAccessInspection,
   requireSameOrigin,
-  requireSharing,
   requireWrite,
   HttpError,
   errorResponse,
@@ -514,9 +516,13 @@ async function invoke(
       "manage_page_access",
     ].includes(operation)
   ) {
-    requireSharing(identity);
     const read = operation.startsWith("get_");
-    if (!read) requireWrite(identity);
+    if (read) {
+      requireAccessInspection(identity);
+    } else {
+      requireAccessActionScope(identity, args.action);
+      requireWrite(identity);
+    }
     if (call) checkArguments(call, identity);
     if (operation.endsWith("project_access")) {
       requireSpaceIdArgument(args.space_id);
@@ -1878,6 +1884,7 @@ const gateway = {
           env,
           {
             canShare: maySharePages(identity),
+            canManagePolicy: mayManagePolicy(identity),
             onInitialize: (params) => {
               const declared = declaredLabels(request);
               const mcpClient = mcpClientLabel(params.clientInfo);

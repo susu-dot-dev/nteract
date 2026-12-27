@@ -1682,8 +1682,14 @@ test("authsu comments use verified authors and Page-scoped profiles", async (t) 
   const owner = await signInWithOrg(f);
   const reader = await signInWithOrg(f, second);
   const { call, tool } = browserRoutes(f, w);
+  const createdProject = await tool(owner, "create_project", {
+    title: "Shared Discussion",
+    nonce: w.key(),
+  });
+  assert.equal(createdProject.status, 200, JSON.stringify(createdProject.data));
   const created = await tool(owner, "create_page", {
     title: "Discussion",
+    project_id: createdProject.data.project_id,
     markdown: "Hello",
     nonce: w.key(),
   });
@@ -1704,15 +1710,6 @@ test("authsu comments use verified authors and Page-scoped profiles", async (t) 
     ).status,
     403,
   );
-  const access = `/api/access?page=${page}`;
-  const grant = await call(owner, access, {
-    action: "set_role",
-    principal: principalFor(second),
-    role: "viewer",
-    expected_revision: (await call(owner, access)).data.access.revision,
-    nonce: w.key(),
-  });
-  assert.equal(grant.status, 200, JSON.stringify(grant.data));
   // The Project fixture stubs the transport and opens just the Page document.
   const host = w.page(page);
   host.commentsUuid = crypto.randomUUID();

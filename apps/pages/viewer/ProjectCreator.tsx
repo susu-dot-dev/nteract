@@ -12,11 +12,17 @@ import { createProject } from "./container-actions.ts";
 export type ToolCaller = (name: string, args?: Record<string, unknown>) => Promise<unknown>;
 export type ProjectCreatorProps = {
   tool: ToolCaller;
+  defaultVisibility?: "private" | "organization";
   onClose: () => void;
   onCreated: (result: unknown) => void;
 };
 
-export function ProjectCreator({ tool, onClose, onCreated }: ProjectCreatorProps) {
+export function ProjectCreator({
+  tool,
+  defaultVisibility,
+  onClose,
+  onCreated,
+}: ProjectCreatorProps) {
   const [state, dispatch] = useContainerDialog<
     dialogMachine.CreateDialogState,
     dialogMachine.ContainerDialogEvent,
@@ -78,6 +84,27 @@ export function ProjectCreator({ tool, onClose, onCreated }: ProjectCreatorProps
             }
           />
         </label>
+        {defaultVisibility !== undefined && (
+          <label className="container-field">
+            <span>Sharing</span>
+            <select
+              className="rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 py-1.5 text-base sm:text-sm"
+              value={state.form.visibility ?? defaultVisibility}
+              disabled={submitting}
+              onChange={(event) =>
+                dispatch({
+                  type: "edit",
+                  form: {
+                    visibility: event.target.value === "private" ? "private" : "organization",
+                  },
+                })
+              }
+            >
+              <option value="organization">Shared with your organization</option>
+              <option value="private">Private (only you)</option>
+            </select>
+          </label>
+        )}
         {state.error && (
           <p className="error picker-error" role="alert">
             {state.error}

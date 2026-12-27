@@ -19,16 +19,24 @@
  * the `Space` class behind the `PROJECTS` binding. Messages and error codes
  * are not stored, so they use the Project name.
  */
+import { identityProvider } from "../identity-provider.ts";
+import {
+  agentPolicyToPreset,
+  presetToAgentPolicy,
+  resolveAgentPolicy,
+} from "../shared/agent-policy.ts";
 import { titleLengthWarning } from "../model/title-length-warning.ts";
 import {
   HttpError,
   authenticate,
   json,
   readJson,
-  requireSharing,
+  requireAccessActionScope,
+  requireAccessInspection,
   requireWrite,
   errorResponse,
 } from "./auth.ts";
+import { syncOrgSpaceIndex } from "./org-space-index.ts";
 import { catalogTitle } from "./catalog.ts";
 import { fingerprint, operationKey } from "./mutations.ts";
 import { projectIdPattern } from "../shared/routes.ts";
@@ -45,6 +53,7 @@ import {
   organizationSharing,
   proposeSharingMutation,
 } from "./sharing.ts";
+import { organizationLeases } from "./organization-memberships.ts";
 import { resolveOrganizationMember } from "./organization-members.ts";
 import { deliverProjectHint, type RecipientEnv } from "./catalog-recipients.ts";
 import { indexProjectInvitations, pruneProjectInvitations } from "./project-invitations.ts";
@@ -106,6 +115,9 @@ export type ProjectAccessInput = {
     | Record<string, { id: string; email: string; role: LinkRole; expiresAt: number }>
     | readonly { id: string; email: string; role: LinkRole; expiresAt: number }[];
   organizationAccess?: { id?: string; name?: string; role?: unknown } | null;
+  agentPolicy?: import("../shared/agent-policy.ts").AgentPolicy | null;
+  agentPolicyPreset?: import("../shared/agent-policy.ts").AgentPolicyPresetId | null;
+  agentDefaultRole?: LinkRole | null;
 };
 export type SpaceReceiptEntry = {
   fingerprint: string;
@@ -266,6 +278,27 @@ export function projectContentMarkdown(description: string | undefined): string 
 }
 
 /**
+ * Effective Space record with the provider's default `agentPolicy` applied when
+ * a pre-existing Project record has no explicit `agentPolicy` stored yet.
+ * Non-mutating: existing production Projects immediately inherit the default
+ * policy without requiring an eager DO storage rewrite.
+ */
+function effectiveSpaceRecord(record: SpaceRecord, env: PagesEnv): SpaceRecord {
+  if (record.acl?.agentPolicy || record.acl?.agentDefaultRole) return record;
+  const preset = identityProvider(env).defaultAgentPolicyPreset;
+  if (!preset) return record;
+  return {
+    ...record,
+    acl: {
+      ...(record.acl ?? { revision: 0, members: {} }),
+      agentPolicy: presetToAgentPolicy(preset),
+    },
+  };
+}
+
+const ORG_INDEX_SYNC_KEY = "space/org-index-sync";
+
+/**
  * Public sharing roster, never durable signing identities or ACL bookkeeping.
  * Accept receipts too so older stored replies cannot expose removed members.
  * `organizationAccess` is the organization grant without its namespace.
@@ -280,6 +313,8 @@ export function publicProjectAccess(value: ProjectAccessInput) {
       organization.role === "editor")
       ? (organization.role as LinkRole)
       : null;
+  const resolvedPolicy = resolveAgentPolicy(acl.agentPolicy, acl.agentDefaultRole);
+  const resolvedPreset = resolvedPolicy ? agentPolicyToPreset(resolvedPolicy) : null;
   return {
     space_id: value.space_id,
     revision: acl.revision ?? 0,
@@ -305,6 +340,8 @@ export function publicProjectAccess(value: ProjectAccessInput) {
       organization && orgRole
         ? { id: organization.id, name: organization.name, role: orgRole }
         : null,
+    ...(resolvedPolicy ? { agentPolicy: resolvedPolicy } : {}),
+    ...(resolvedPreset ? { agentPolicyPreset: resolvedPreset } : {}),
   };
 }
 
@@ -454,10 +491,29 @@ export class Space {
           };
           await this.ctx.storage.put(RECORD, next);
           await this.ctx.storage.sync();
+          if (next.acl?.organizationAccess) await this.syncOrgIndex(next);
           return json({ ok: true, title: next.title, updated_at: next.updated_at });
         }
         await this.ctx.storage.sync();
         return json({ ok: true, title: record.title, updated_at: record.updated_at });
+      }
+      if (path === "/internal/space/sync-org-index") {
+        if (request.headers.has("authorization") || request.headers.has("cookie"))
+          throw spaceNotFound();
+        const rawArgs = await readJson(request);
+        const args =
+          rawArgs && typeof rawArgs === "object" ? (rawArgs as Record<string, unknown>) : {};
+        requireSpaceIdArgument(args.space_id);
+        const record = (await this.ctx.storage.get(RECORD)) as SpaceRecord | undefined;
+        await this.ctx.storage.sync();
+        const status = await syncOrgSpaceIndex(this.env, record, args.space_id as string);
+        if (record && !record.deletion && status !== "skipped") {
+          await this.ctx.storage.put(ORG_INDEX_SYNC_KEY, {
+            revision: record.acl?.revision ?? 0,
+            updated_at: record.updated_at,
+          });
+        }
+        return json({ ok: true, space_id: args.space_id, status });
       }
       if (path === "/internal/space/policy") {
         if (request.headers.has("authorization") || request.headers.has("cookie"))
@@ -474,10 +530,12 @@ export class Space {
         )
           throw spaceNotFound();
         await this.ctx.storage.sync();
+        this.scheduleLazyOrgIndexSync(record);
+        const effective = effectiveSpaceRecord(record, this.env);
         return json({
-          space_id: record.space_id,
-          owner: record.owner,
-          acl: record.acl,
+          space_id: effective.space_id,
+          owner: effective.owner,
+          acl: effective.acl,
         });
       }
       const identity = prepared?.identity ?? (await authenticate(request, this.env));
@@ -536,8 +594,10 @@ export class Space {
         }
       }
       // A Space the caller cannot read looks exactly like a missing one.
-      if (!record || !can("read", record, identity)) throw spaceNotFound();
+      if (!record || !can("read", effectiveSpaceRecord(record, this.env), identity))
+        throw spaceNotFound();
       if (path === "/internal/space/read") {
+        this.scheduleLazyOrgIndexSync(record);
         // get_project opens a specific Project. Listing discovery candidates and
         // checking inherited Page access must never disclose a profile name.
         if (args.opened === true)
@@ -568,7 +628,8 @@ export class Space {
         return json(publicSpace(record, identity));
       }
       if (path === "/internal/space/access") {
-        requireSharing(identity);
+        if (args.read) requireAccessInspection(identity);
+        else requireAccessActionScope(identity, args.action);
         if (identity.principal !== record.owner)
           throw new HttpError(403, "Only the Project owner can manage access");
         if (!args.read) {
@@ -580,12 +641,14 @@ export class Space {
               "invite",
               "revoke_invite",
               "set_organization_access",
+              "set_agent_policy",
+              "set_agent_default_role",
               GRANT_ORGANIZATION_MEMBER,
             ].includes(args.action)
           )
             throw new HttpError(
               400,
-              "Choose invite, set_role, revoke_invite, set_organization_access or grant_organization_member",
+              "Choose invite, set_role, revoke_invite, set_organization_access, set_agent_policy, set_agent_default_role or grant_organization_member",
             );
           if (
             Object.keys(args).some(
@@ -600,6 +663,8 @@ export class Space {
                   "organization_id",
                   "member_id",
                   "role",
+                  "preset",
+                  "policy",
                   "expected_revision",
                   "nonce",
                 ].includes(key),
@@ -618,6 +683,8 @@ export class Space {
               organization_id: args.organization_id,
               member_id: args.member_id,
               role: args.role,
+              preset: args.preset,
+              policy: args.policy,
               expected_revision: args.expected_revision,
             },
             identity,
@@ -671,7 +738,7 @@ export class Space {
             args,
             Date.now(),
             this.env,
-            { picked },
+            { picked, isProject: true },
           );
           const next = { ...record, acl: proposed.metadata.acl };
           // Only the receipt: nothing about the roster can fail a committed
@@ -732,8 +799,17 @@ export class Space {
           // The response's status is not read: the Catalog writes the opened
           // hint before it removes the member hint, so a failure leaves at
           // worst the member hint, which the list re-checks.
+          if (args.action === "set_organization_access") {
+            await this.syncOrgIndex(next);
+          }
           if (
-            ["set_role", "set_organization_access", GRANT_ORGANIZATION_MEMBER].includes(args.action)
+            [
+              "set_role",
+              "set_organization_access",
+              "set_agent_policy",
+              "set_agent_default_role",
+              GRANT_ORGANIZATION_MEMBER,
+            ].includes(args.action)
           ) {
             const push = notifyProjectAccessChanged(this.env, next);
             if (typeof this.ctx.waitUntil === "function") this.ctx.waitUntil(push);
@@ -766,11 +842,14 @@ export class Space {
           }
           return json(receipt);
         }
-        const roster = publicProjectAccess(record);
+        const effective = effectiveSpaceRecord(record, this.env);
+        const roster = publicProjectAccess(effective);
         // The organization choices follow the owner's leases now.
         return json({
           ...roster,
-          ...(await organizationSharing(record, sharingIdentity, this.env)),
+          ...(await organizationSharing(effective, sharingIdentity, this.env, Date.now(), {
+            isProject: true,
+          })),
           organizationAccess: roster.organizationAccess,
         });
       }
@@ -809,14 +888,59 @@ export class Space {
       return json(publicSpace(record));
     }
     const now = new Date().toISOString();
+    const provider = identityProvider(this.env);
+    const requestedVisibility = args.visibility;
+    if (
+      requestedVisibility !== undefined &&
+      requestedVisibility !== "private" &&
+      requestedVisibility !== "organization"
+    )
+      throw new HttpError(400, "Choose private or organization visibility");
+    if (requestedVisibility === "organization" && !provider.organizations) {
+      throw new HttpError(
+        400,
+        "This deployment does not support organization sharing",
+        "invalid_arguments",
+      );
+    }
+    const shareWithOrg =
+      requestedVisibility === "organization" ||
+      (requestedVisibility === undefined && provider.defaultOrganizationShare !== null);
+    let organizationAccess: PageAcl["organizationAccess"] = undefined;
+    if (shareWithOrg && provider.organizations) {
+      const leases = await organizationLeases(this.env, identity, Date.now());
+      const lease = leases[0];
+      if (lease) {
+        organizationAccess = {
+          id: lease.id,
+          name: lease.name,
+          namespace: lease.namespace,
+          role: provider.defaultOrganizationShare ?? "editor",
+        };
+      } else if (requestedVisibility === "organization") {
+        throw new HttpError(
+          403,
+          "Sign in again to verify your organization membership before creating an organization-shared Project",
+          "organization_proof_required",
+        );
+      }
+    }
 
     const created: SpaceRecord = {
       space_id: args.space_id as string,
       title: title as string,
       description: description ?? "",
       owner: identity.principal,
-      // Membership starts restricted to the owner.
-      acl: { revision: 0, members: {} },
+      // New Projects start org-shared on providers configured for it (unless
+      // the caller chose private) and otherwise restricted to the owner.
+      acl: {
+        revision: 0,
+        members: {},
+        ...(organizationAccess ? { organizationAccess } : {}),
+        ...(provider.defaultAgentPolicyPreset
+          ? { agentPolicy: presetToAgentPolicy(provider.defaultAgentPolicyPreset) }
+          : {}),
+      },
       document_id: args.document_id,
       revision: 0,
       created_at: now,
@@ -824,6 +948,7 @@ export class Space {
     };
     await this.ctx.storage.put(RECORD, created);
     await this.ctx.storage.sync();
+    if (organizationAccess) await this.syncOrgIndex(created);
     return json(publicSpace(created), 201);
   }
 
@@ -972,10 +1097,12 @@ export class Space {
       });
       if (!removed) throw new HttpError(503, "Project discovery unavailable; retry");
     }
-    if (this.env.DB)
+    if (this.env.DB) {
       await pruneProjectInvitations(this.env as ProjectInvitationsEnv, {
         space_id: record.space_id,
       });
+      await syncOrgSpaceIndex(this.env, null, record.space_id).catch(() => {});
+    }
     for (const key of (await this.ctx.storage.list()).keys())
       if (key !== RECORD) await this.ctx.storage.delete(key);
     await this.ctx.storage.delete(RECORD);
@@ -1026,12 +1153,54 @@ export class Space {
       [receiptKey(key)]: { fingerprint: digest, receipt, at: Date.now() },
     });
     await this.ctx.storage.sync();
+    if (next.acl?.organizationAccess) await this.syncOrgIndex(next);
     try {
       await pruneReceipts(this.ctx.storage);
     } catch {
       /* bounded on next mutation */
     }
     return json(receipt);
+  }
+
+  /** Project this Space's org-sharing state into `pages_org_spaces` (best-effort
+   * so D1 flakiness never breaks an already-committed Space write; lazy sync +
+   * backfill heal any missed projection). */
+  async syncOrgIndex(record: SpaceRecord): Promise<void> {
+    if (!this.env.DB) return;
+    try {
+      const status = await syncOrgSpaceIndex(this.env, record);
+      if (status !== "skipped") {
+        await this.ctx.storage.put(ORG_INDEX_SYNC_KEY, {
+          revision: record.acl?.revision ?? 0,
+          updated_at: record.updated_at,
+        });
+      }
+    } catch {
+      /* lazy sync and backfill heal any missed D1 projection */
+    }
+  }
+
+  /** Lazy self-healing backfill for pre-existing org-shared Projects when read
+   * or resolved for policy. */
+  scheduleLazyOrgIndexSync(record: SpaceRecord): void {
+    if (!this.env.DB || record.deletion || !record.acl?.organizationAccess) return;
+    const task = (async () => {
+      try {
+        const marker = (await this.ctx.storage.get(ORG_INDEX_SYNC_KEY)) as
+          | { revision?: number; updated_at?: string }
+          | undefined;
+        if (
+          marker?.revision === (record.acl?.revision ?? 0) &&
+          marker?.updated_at === record.updated_at
+        )
+          return;
+        await this.syncOrgIndex(record);
+      } catch {
+        /* best-effort lazy backfill */
+      }
+    })();
+    if (typeof this.ctx.waitUntil === "function") this.ctx.waitUntil(task);
+    else void task;
   }
 }
 

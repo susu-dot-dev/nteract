@@ -26,6 +26,7 @@
 
 import type { IdentityEnvironment } from "@nteract/session";
 import type { PagesEnv } from "./types/pages.d.ts";
+import type { AgentPolicyPresetId } from "./shared/agent-policy.ts";
 import { IDENTITY_PROVIDER } from "./identity-provider-id.ts";
 
 export { IDENTITY_PROVIDER, isIdentityProviderId } from "./identity-provider-id.ts";
@@ -154,6 +155,16 @@ const KILO = Object.freeze({
    * proof (kilo-exchange.mjs), so here only those accounts can accept an
    * invitation by email. */
   verifiedEmail: false,
+  /** Whether owners may invite or grant individual users and email domains. */
+  individualSharing: true,
+  /** Whether standalone Pages (outside any Project) may be shared. */
+  standaloneSharing: true,
+  /** Default organization role for newly created Projects (null = private). */
+  defaultOrganizationShare: null as "viewer" | "commenter" | "editor" | null,
+  /** Default Project agent policy preset (null = uncapped). */
+  defaultAgentPolicyPreset: null as AgentPolicyPresetId | null,
+  /** Whether org-shared Projects auto-appear in teammates' `list_projects`. */
+  orgProjectDiscovery: false,
 });
 
 const AUTHSU = Object.freeze({
@@ -173,6 +184,17 @@ const AUTHSU = Object.freeze({
   /** authsu reports an address but doesn't verify it, so no account carries
    * one Pages can trust for an invitation. */
   verifiedEmail: false,
+  /** Per-user sharing, invites, and domain view stay hidden and refused on
+   * authsu because email addresses are never verified. */
+  individualSharing: false,
+  /** Standalone Pages stay private-only for now (scoping gate). */
+  standaloneSharing: false,
+  /** New Projects default to shared with the creator's org as editor. */
+  defaultOrganizationShare: "editor" as "viewer" | "commenter" | "editor" | null,
+  /** Projects default to the own_pages 4-bucket agent policy. */
+  defaultAgentPolicyPreset: "own_pages" as AgentPolicyPresetId | null,
+  /** Org-shared Projects are discoverable in teammates' `list_projects`. */
+  orgProjectDiscovery: true,
 });
 
 const TAILSCALE = Object.freeze({
@@ -190,6 +212,11 @@ const TAILSCALE = Object.freeze({
   /** A login is marked verified only when it is shaped like an address
    * (worker/tailscale-config.ts); GitHub and passkey logins carry none. */
   verifiedEmail: false,
+  individualSharing: true,
+  standaloneSharing: true,
+  defaultOrganizationShare: null as "viewer" | "commenter" | "editor" | null,
+  defaultAgentPolicyPreset: null as AgentPolicyPresetId | null,
+  orgProjectDiscovery: false,
 });
 
 // An OIDC sign-in proves an account. A verified address is optional, and
@@ -206,6 +233,11 @@ const OIDC = Object.freeze({
   companyDomains: ANACONDA_COMPANY_DOMAINS,
   organizations: false,
   apiKey: null,
+  individualSharing: true,
+  standaloneSharing: true,
+  defaultOrganizationShare: null as "viewer" | "commenter" | "editor" | null,
+  defaultAgentPolicyPreset: null as AgentPolicyPresetId | null,
+  orgProjectDiscovery: false,
 });
 
 /** The description of the provider this deployment signs in with. */
@@ -258,6 +290,11 @@ function anacondaProvider(env: IdentityProviderEnvironment) {
      * verified. Where it is false, only the accounts the provider vouches for
      * can accept an invitation by email. */
     verifiedEmail: true,
+    individualSharing: true,
+    standaloneSharing: true,
+    defaultOrganizationShare: null as "viewer" | "commenter" | "editor" | null,
+    defaultAgentPolicyPreset: null as AgentPolicyPresetId | null,
+    orgProjectDiscovery: false,
     /** The long-lived credential coding agents and scripts send as a bearer. */
     apiKey: {
       name: "Anaconda API key",

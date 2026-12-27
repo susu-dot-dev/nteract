@@ -53,6 +53,7 @@ export type ShellDialogsProps = {
   tool: typeof requestTool;
   picker: PagePickerProps;
   dialog: ContainerDialog | null;
+  defaultProjectVisibility?: "private" | "organization";
   returnFocus: () => HTMLElement | null | undefined;
   onCloseDialog: () => void;
   onCreated: (projectId: string, receipt?: unknown) => void;
@@ -64,6 +65,7 @@ export function ShellDialogs({
   tool,
   picker,
   dialog,
+  defaultProjectVisibility,
   returnFocus,
   onCloseDialog,
   onCreated,
@@ -88,6 +90,7 @@ export function ShellDialogs({
         <LazyDialogBoundary label="the New Project dialog" onClose={onCloseDialog}>
           <LazyProjectCreator
             tool={tool}
+            defaultVisibility={defaultProjectVisibility}
             onClose={onCloseDialog}
             onCreated={(receipt) => {
               if (

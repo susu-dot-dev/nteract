@@ -357,16 +357,17 @@ test("revoking on a parent or moving a sub-page out closes live inherited sync s
 /** A world whose owner has one OAuth token that may share and one that may not. */
 async function oauthWorld(t) {
   const origin = "https://pages.invalid";
+  const orgId = "org-1";
   const authsu = await startLocalAuthsu({ appOrigin: origin, appClientSecret: APP_CLIENT_SECRET });
   t.after(() => authsu.close());
-  const ownerPerson = { id: "owner-1", name: "Owner", email: "owner@example.invalid" };
-  const memberPerson = { id: "member-1", name: "Member", email: "member@example.invalid" };
+  const ownerPerson = { id: "owner-1", name: "Owner", email: "owner@example.invalid", orgId };
+  const memberPerson = { id: "member-1", name: "Member", email: "member@example.invalid", orgId };
   const ownerFull = authsu.appToken(ownerPerson, {
-    agentId: "agent-full",
+    agentId: "agent-owner",
     scope: "pages:read pages:write pages:share",
   }).token;
   const ownerWriteOnly = authsu.appToken(ownerPerson, {
-    agentId: "agent-write",
+    agentId: "agent-owner",
     scope: "pages:read pages:write",
   }).token;
   const memberPrincipal = `user:authsu:${memberPerson.id}`;
@@ -394,53 +395,68 @@ async function oauthWorld(t) {
     );
     return { status: response.status, body: await response.json() };
   };
-  return { w, callAs, ownerFull, ownerWriteOnly, memberPerson, memberPrincipal, authsu };
+  return { w, callAs, ownerFull, ownerWriteOnly, memberPerson, memberPrincipal, orgId, authsu };
 }
 
-test("OAuth token without pages:share is blocked from moving a Page into a shared Project or under a shared parent", async (t) => {
-  const { w, callAs, ownerFull, ownerWriteOnly, memberPrincipal } = await oauthWorld(t);
+test("OAuth token without pages:share is blocked from moving a Page into an org-shared Project on authsu", async (t) => {
+  const { w, callAs, ownerFull, ownerWriteOnly, memberPrincipal, orgId } = await oauthWorld(t);
 
   const privateParent = (
     await callAs(ownerFull, "create_page", { title: "Private Parent", nonce: w.key() })
   ).body;
-  const sharedParent = (
-    await callAs(ownerFull, "create_page", { title: "Shared Parent", nonce: w.key() })
+  const standalonePage = (
+    await callAs(ownerFull, "create_page", { title: "Standalone Page", nonce: w.key() })
   ).body;
   const privateProject = (
-    await callAs(ownerFull, "create_project", { title: "Private Project", nonce: w.key() })
+    await callAs(ownerFull, "create_project", {
+      title: "Private Project",
+      visibility: "private",
+      nonce: w.key(),
+    })
   ).body;
   const sharedProject = (
-    await callAs(ownerFull, "create_project", { title: "Shared Project", nonce: w.key() })
+    await callAs(ownerFull, "create_project", {
+      title: "Shared Project",
+      visibility: "organization",
+      nonce: w.key(),
+    })
   ).body;
   const target = (await callAs(ownerFull, "create_page", { title: "Secret Notes", nonce: w.key() }))
     .body;
 
-  assert.equal(
-    (
-      await callAs(ownerFull, "manage_page_access", {
-        page_id: sharedParent.page_id,
-        action: "set_role",
-        principal: memberPrincipal,
-        role: "viewer",
-        expected_revision: 0,
-        nonce: w.key(),
-      })
-    ).status,
-    200,
-  );
-  assert.equal(
-    (
-      await callAs(ownerFull, "manage_project_access", {
-        project_id: sharedProject.project_id,
-        action: "set_role",
-        principal: memberPrincipal,
-        role: "viewer",
-        expected_revision: 0,
-        nonce: w.key(),
-      })
-    ).status,
-    200,
-  );
+  // authsu refuses per-user set_role and standalone Page org sharing.
+  const blockedUserGrant = await callAs(ownerFull, "manage_page_access", {
+    page_id: standalonePage.page_id,
+    action: "set_role",
+    principal: memberPrincipal,
+    role: "viewer",
+    expected_revision: 0,
+    nonce: w.key(),
+  });
+  assert.equal(blockedUserGrant.status, 403);
+  assert.equal(blockedUserGrant.body.code, "individual_sharing_disabled");
+
+  const blockedStandaloneOrg = await callAs(ownerFull, "manage_page_access", {
+    page_id: standalonePage.page_id,
+    action: "set_organization_access",
+    organization_id: orgId,
+    role: "viewer",
+    expected_revision: 0,
+    nonce: w.key(),
+  });
+  assert.equal(blockedStandaloneOrg.status, 403);
+  assert.equal(blockedStandaloneOrg.body.code, "standalone_sharing_disabled");
+
+  const blockedProjectUserGrant = await callAs(ownerFull, "manage_project_access", {
+    project_id: sharedProject.project_id,
+    action: "set_role",
+    principal: memberPrincipal,
+    role: "viewer",
+    expected_revision: 0,
+    nonce: w.key(),
+  });
+  assert.equal(blockedProjectUserGrant.status, 403);
+  assert.equal(blockedProjectUserGrant.body.code, "individual_sharing_disabled");
 
   // Write-only OAuth token CAN move under a private parent and into a private Project.
   assert.equal(
@@ -464,15 +480,7 @@ test("OAuth token without pages:share is blocked from moving a Page into a share
     200,
   );
 
-  // Write-only OAuth token CANNOT move under a shared parent or into a shared Project.
-  const blockedParent = await callAs(ownerWriteOnly, "move_page", {
-    page_id: target.page_id,
-    parent_id: sharedParent.page_id,
-    nonce: w.key(),
-  });
-  assert.equal(blockedParent.status, 403);
-  assert.equal(blockedParent.body.code, "oauth_insufficient_scope");
-
+  // Write-only OAuth token CANNOT move into an org-shared Project.
   const blockedProject = await callAs(ownerWriteOnly, "move_page", {
     page_id: target.page_id,
     project_id: sharedProject.project_id,
@@ -481,39 +489,27 @@ test("OAuth token without pages:share is blocked from moving a Page into a share
   assert.equal(blockedProject.status, 403);
   assert.equal(blockedProject.body.code, "oauth_insufficient_scope");
 
-  // A shared grandparent counts, though the immediate parent holds no grants.
-  const nested = (
-    await callAs(ownerFull, "create_page", {
-      title: "Nested",
-      parent_id: sharedParent.page_id,
-      nonce: w.key(),
-    })
-  ).body;
-  const moveUnderNested = () =>
-    callAs(ownerWriteOnly, "move_page", {
-      page_id: target.page_id,
-      parent_id: nested.page_id,
-      nonce: w.key(),
-    });
-  assert.equal((await moveUnderNested()).body.code, "oauth_insufficient_scope");
-
   // Sharing that can't be read refuses the move, whatever the host answers.
   let outage;
-  failPolicy(w, sharedParent.page_id, () => outage);
+  failPolicy(w, privateParent.page_id, () => outage);
   for (outage of [503, 404]) {
-    const unknown = await moveUnderNested();
+    const unknown = await callAs(ownerWriteOnly, "move_page", {
+      page_id: target.page_id,
+      parent_id: privateParent.page_id,
+      nonce: w.key(),
+    });
     assert.equal(unknown.status, 503, `policy answered ${outage}`);
     assert.equal(unknown.body.code, "move_policy_unavailable");
     assert.equal(unknown.body.retryable, true);
   }
   outage = undefined;
 
-  // Token WITH pages:share CAN move under the shared parent, and write-only CAN move it back out.
+  // Token WITH pages:share CAN move into the org-shared Project, and write-only CAN move it back out.
   assert.equal(
     (
       await callAs(ownerFull, "move_page", {
         page_id: target.page_id,
-        parent_id: sharedParent.page_id,
+        project_id: sharedProject.project_id,
         nonce: w.key(),
       })
     ).status,
@@ -726,9 +722,8 @@ test("a parent's access change reaches sub-pages while the owner's Catalog queue
   await held;
 });
 
-test("OAuth token without pages:share can't restore a Page into a shared location", async (t) => {
-  const { w, callAs, ownerFull, ownerWriteOnly, memberPerson, memberPrincipal, authsu } =
-    await oauthWorld(t);
+test("OAuth token without pages:share can't restore a Page into an org-shared Project on authsu", async (t) => {
+  const { w, callAs, ownerFull, ownerWriteOnly, memberPerson, orgId, authsu } = await oauthWorld(t);
   const member = authsu.appToken(memberPerson, {
     agentId: "agent-member",
     scope: "pages:read pages:write",
@@ -742,24 +737,17 @@ test("OAuth token without pages:share can't restore a Page into a shared locatio
   };
   const restore = (page_id, token = ownerWriteOnly, nonce = w.key()) =>
     callAs(token, "restore_page", { page_id, nonce });
-  const share = async (operation, target) => {
-    const shared = await callAs(ownerFull, operation, {
-      ...target,
-      action: "set_role",
-      principal: memberPrincipal,
-      role: "viewer",
-      expected_revision: 0,
-      nonce: w.key(),
-    });
-    assert.equal(shared.status, 200, JSON.stringify(shared.body));
-  };
   const read = async (page_id) => (await callAs(member, "read_page", { page_id })).status;
 
   const root = await create();
   const parent = await create({ parent_id: root });
   const child = await create({ parent_id: parent });
   const { project_id } = (
-    await callAs(ownerFull, "create_project", { title: "Project", nonce: w.key() })
+    await callAs(ownerFull, "create_project", {
+      title: "Project",
+      visibility: "private",
+      nonce: w.key(),
+    })
   ).body;
   const inProject = await create({ project_id });
 
@@ -771,25 +759,31 @@ test("OAuth token without pages:share can't restore a Page into a shared locatio
     assert.equal((await restore(page, ownerWriteOnly, nonce)).status, 200);
   }
 
-  // Both destinations gain a reader while the Page is in Trash: one through a
-  // grandparent, one through the Project.
-  for (const page of [child, inProject]) await trash(page);
-  await share("manage_page_access", { page_id: root });
-  await share("manage_project_access", { project_id });
-  for (const page of [child, inProject]) {
-    const nonce = w.key();
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const refused = await restore(page, ownerWriteOnly, nonce);
-      assert.equal(refused.status, 403, JSON.stringify(refused.body));
-      assert.equal(refused.body.code, "oauth_insufficient_scope");
-    }
-    await w.settle();
-    assert.notEqual(await read(page), 200);
-    const inTrash = await callAs(ownerFull, "list_pages", { in_trash: true });
-    assert.ok(inTrash.body.pages.some((entry) => entry.page_id === page));
+  // Project gains org access while the Page is in Trash.
+  await trash(inProject);
+  const shared = await callAs(ownerFull, "manage_project_access", {
+    project_id,
+    action: "set_organization_access",
+    organization_id: orgId,
+    role: "viewer",
+    expected_revision: 0,
+    nonce: w.key(),
+  });
+  assert.equal(shared.status, 200, JSON.stringify(shared.body));
+
+  const nonce = w.key();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const refused = await restore(inProject, ownerWriteOnly, nonce);
+    assert.equal(refused.status, 403, JSON.stringify(refused.body));
+    assert.equal(refused.body.code, "oauth_insufficient_scope");
   }
+  await w.settle();
+  assert.notEqual(await read(inProject), 200);
+  const inTrash = await callAs(ownerFull, "list_pages", { in_trash: true });
+  assert.ok(inTrash.body.pages.some((entry) => entry.page_id === inProject));
 
   // Unreadable sharing is not private.
+  await trash(child);
   let outage = 503;
   failPolicy(w, root, () => outage);
   for (outage of [503, 404]) {
@@ -802,12 +796,10 @@ test("OAuth token without pages:share can't restore a Page into a shared locatio
   }
   outage = undefined;
 
-  // A credential that may share restores both, and the reader sees them.
-  for (const page of [child, inProject]) {
-    assert.equal((await restore(page, ownerFull)).status, 200);
-    await w.settle();
-    assert.equal(await read(page), 200);
-  }
+  // A credential that may share restores into the org-shared Project, and the org member sees it.
+  assert.equal((await restore(inProject, ownerFull)).status, 200);
+  await w.settle();
+  assert.equal(await read(inProject), 200);
 });
 
 test("an API key can't share a Page by moving or restoring it into a shared place", async (t) => {

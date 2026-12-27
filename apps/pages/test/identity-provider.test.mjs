@@ -222,6 +222,11 @@ test("PAGES_KILO_APP_URL selects Kilo, which has no API key and vouches for some
     organizations: true,
     apiKey: null,
     verifiedEmail: false,
+    individualSharing: true,
+    standaloneSharing: true,
+    defaultOrganizationShare: null,
+    defaultAgentPolicyPreset: null,
+    orgProjectDiscovery: false,
   });
   // The setting's presence selects the provider; kiloSignIn validates the URL.
   assert.equal(identityProvider({ PAGES_KILO_APP_URL: "not a url" }).id, "kilo");
@@ -244,6 +249,11 @@ test("PAGES_TAILSCALE_LOGINS selects Tailscale, which has no API key, ahead of K
     organizations: false,
     apiKey: null,
     verifiedEmail: false,
+    individualSharing: true,
+    standaloneSharing: true,
+    defaultOrganizationShare: null,
+    defaultAgentPolicyPreset: null,
+    orgProjectDiscovery: false,
   });
   // tailscaleSignIn refuses a deployment that names both.
   assert.equal(identityProvider({ ...kilo, ...tailscale }).id, "tailscale");

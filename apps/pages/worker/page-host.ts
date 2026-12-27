@@ -599,8 +599,9 @@ export class Page {
     )
       return null;
     const identity = await this.identify(request, listing);
+    const hasActor = "actor" in identity && Boolean(identity.actor?.id);
     const projectAccess =
-      identity.principal === metadata?.owner
+      identity.principal === metadata?.owner && !hasActor
         ? null
         : await this.projectAccessFor(identity, metadata);
     const parentAccess =
@@ -677,6 +678,7 @@ export class Page {
       page_id: metadata.pageId,
       owner: metadata.owner,
       ...(typeof title === "string" && { title }),
+      ...(metadata.creator && { creator: metadata.creator }),
       acl: metadata.acl ?? { revision: 0, members: {}, invites: {} },
     });
   }
@@ -749,7 +751,10 @@ export class Page {
               ),
               this.env,
             ));
-    if (identity.principal !== this.metadata?.owner && this.metadata) {
+    // Every non-owner AND every agent (including the owner's own agents) must
+    // resolve Project access so Project `agentPolicy` applies uniformly.
+    const hasActor = "actor" in identity && Boolean(identity.actor?.id);
+    if (this.metadata && (identity.principal !== this.metadata.owner || hasActor)) {
       const metadata = this.metadata;
       const snapshot =
         !!listing &&

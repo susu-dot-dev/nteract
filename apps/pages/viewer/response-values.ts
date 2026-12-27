@@ -68,6 +68,9 @@ function isBrowserSession(value: unknown): value is BrowserSessionValue {
     (isResponseObject(menu) &&
       optionalText(menu.email) &&
       optionalText(menu.picture) &&
+      (menu.defaultProjectVisibility === undefined ||
+        menu.defaultProjectVisibility === "private" ||
+        menu.defaultProjectVisibility === "organization") &&
       optionalArray(menu.organizations, (name) => typeof name === "string"))
   );
 }

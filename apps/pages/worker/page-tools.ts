@@ -280,7 +280,7 @@ export async function writeComment(
     // after the journal inspection awaited storage.
     prepare: async () => {
       loadedPageValue(host.policy, "access policy").account(
-        await authenticate(request, host.env),
+        await host.identify(request),
         "comment",
       );
     },

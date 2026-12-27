@@ -2888,6 +2888,10 @@ function App() {
                   : null,
             }}
             dialog={containerDialog}
+            defaultProjectVisibility={
+              menuAccount?.defaultProjectVisibility ??
+              (menuAccount?.organizations?.length ? "private" : undefined)
+            }
             returnFocus={pageMenuButton}
             onCloseDialog={() => setContainerDialog(null)}
             onCreated={projectCreated}

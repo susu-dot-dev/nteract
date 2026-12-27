@@ -55,6 +55,7 @@ export type CurrentSessionResult =
 const READ = "pages:read";
 const WRITE = "pages:write";
 const SHARE = "pages:share";
+const POLICY = "pages:policy";
 const OFFLINE = "offline_access";
 const GRANT_TYPES = ["authorization_code", "refresh_token"];
 const MAX_INPUT_BYTES = 16_384;
@@ -339,15 +340,15 @@ function single(
 function scopeFor(value: string | undefined): string {
   const requested = new Set(value === undefined ? [READ] : value.split(" "));
   if (
-    [...requested].some((scope) => ![READ, WRITE, SHARE, OFFLINE].includes(scope)) ||
+    [...requested].some((scope) => ![READ, WRITE, SHARE, POLICY, OFFLINE].includes(scope)) ||
     (!requested.has(READ) && !requested.has(WRITE))
   )
     throw new OAuthError(
       "invalid_scope",
-      "Request pages:read, optionally pages:write, pages:share and offline_access.",
+      "Request pages:read, optionally pages:write, pages:share, pages:policy and offline_access.",
     );
   if (requested.has(WRITE)) requested.add(READ);
-  return [READ, WRITE, SHARE, OFFLINE].filter((scope) => requested.has(scope)).join(" ");
+  return [READ, WRITE, SHARE, POLICY, OFFLINE].filter((scope) => requested.has(scope)).join(" ");
 }
 
 /**

@@ -33,6 +33,12 @@
  * role a credential holds even when the ceiling removed every write.
  */
 
+import {
+  classifyPageAuthor,
+  resolveAgentPolicy,
+  type AgentPolicy,
+} from "../shared/agent-policy.ts";
+
 export type Capability =
   | "read"
   | "comment"
@@ -60,6 +66,7 @@ export type AuthzPrincipal = {
   expires_at: number | undefined;
   can_write?: boolean;
   memberships?: readonly Membership[];
+  agent_id?: string | null;
 };
 export type AuthzRelations = {
   owner?: readonly Subject[];
@@ -77,6 +84,8 @@ export type AuthzContainer = {
   relations?: AuthzRelations;
   valid_until?: number;
   members?: Record<string, unknown>;
+  agent_policy?: AgentPolicy | null;
+  agent_default_role?: LinkRole | null;
 };
 export type AuthzAncestor = {
   type: "page";
@@ -98,6 +107,12 @@ export type AuthzObject = {
   relations?: AuthzRelations;
   container?: AuthzContainer | null;
   ancestors?: readonly AuthzAncestor[] | null;
+  owner?: string | null;
+  creator_principal?: string | null;
+  creator_agent_id?: string | null;
+  agent_policy?: AgentPolicy | null;
+  agent_default_role?: LinkRole | null;
+  agent_role_override?: LinkRole | null;
 };
 export type DecisionBasis = { relation: Relation | null; via: Via | null };
 export type AuthzDecision = {
@@ -123,10 +138,14 @@ export type AclRecord = {
   invites?: Record<string, unknown>;
   domainView?: DomainViewRecord | null;
   organizationAccess?: OrganizationAccessRecord | null;
+  agentPolicy?: AgentPolicy | null;
+  agentDefaultRole?: LinkRole | null;
+  agentRoleOverride?: LinkRole | null;
 };
 export type PageMetadataRecord = {
   pageId?: string | null;
   owner?: string;
+  creator?: { principal?: string; agentId?: string | null } | null;
   deleted?: boolean;
   trash?: unknown;
   purged?: unknown;
@@ -394,8 +413,50 @@ function relationPaths(
   return paths;
 }
 
+const AGENT_CAP_KEEP: Readonly<Record<LinkRole, ReadonlySet<Capability>>> = {
+  viewer: new Set(["read"]),
+  commenter: new Set(["read", "comment"]),
+  editor: new Set(CAPABILITIES),
+};
+
 /**
- * Steps 2 and 3 over a set of paths. Returns capabilities and the basis.
+ * Resolve the effective linked-actor agent role cap for `principal` on
+ * `object`, or null when no agent cap applies (human caller or unconfigured
+ * deployment). One-way rule: this only ever narrows capabilities.
+ *
+ * Precedence:
+ *  1. Page override (`agent_role_override`) replaces Project policy bucket.
+ *  2. Project live policy (`agent_policy`, mapped from legacy
+ *     `agent_default_role` when absent) looked up by `classifyPageAuthor`:
+ *     `self` -> `other_agent` -> `own_user` -> `other_user`.
+ */
+export function effectiveAgentCap(
+  principal: AuthzPrincipal,
+  object: AuthzObject,
+): { role: LinkRole; canCreate: boolean } | null {
+  const agentId = typeof principal.agent_id === "string" ? principal.agent_id : "";
+  if (!agentId) return null;
+  const policy = resolveAgentPolicy(object.agent_policy, object.agent_default_role);
+  const override = object.agent_role_override;
+  if (override && LINK_ROLES.has(override)) {
+    return {
+      role: override,
+      canCreate: policy ? policy.create : override === "editor",
+    };
+  }
+  if (!policy) return null;
+  if (object.type === "project") {
+    return {
+      role: policy.create ? "editor" : policy.other_user,
+      canCreate: policy.create,
+    };
+  }
+  const bucket = classifyPageAuthor(principal.id, agentId, object);
+  return { role: policy[bucket], canCreate: policy.create };
+}
+
+/**
+ * Steps 2, 3 and 4 over a set of paths. Returns capabilities and the basis.
  */
 function evaluate(
   paths: readonly RelationPath[],
@@ -423,6 +484,24 @@ function evaluate(
         : best,
     NO_BASIS,
   );
+  const agentCap = effectiveAgentCap(principal, object);
+  if (agentCap !== null) {
+    const keep = AGENT_CAP_KEEP[agentCap.role];
+    // Administrative access/policy mutations are gated separately at the
+    // credential scope layer (`pages:share` for sharing, `pages:policy` for
+    // agent policy), so owner-scoped administrative capabilities remain
+    // reachable for explicitly authorized owner agents while content and
+    // destructive capabilities (`edit`, `comment`, `create_items`, `trash`,
+    // `restore`, `purge`, `move_*`) are strictly capped by `agentCap`.
+    const ownerAdmin =
+      basis.relation === "owner"
+        ? new Set<Capability>(["share", "manage_members", "administer"])
+        : null;
+    capabilities = new Set(
+      [...capabilities].filter((name) => keep.has(name) || ownerAdmin?.has(name)),
+    );
+    if (!agentCap.canCreate) capabilities.delete("create_items");
+  }
   if (principal.can_write !== true)
     capabilities = new Set([...capabilities].filter((name) => name === "read"));
   const order = OBJECT_CAPABILITIES[object.type];
@@ -673,6 +752,23 @@ export function pageObject(
         })
       : null;
   const firstParent = ancestors?.[0]?.id;
+  const agentPolicy = resolveAgentPolicy(
+    metadata?.projectAccess?.agent_policy,
+    metadata?.projectAccess?.agent_default_role,
+  );
+  const rawAgentOverride = metadata?.acl?.agentRoleOverride ?? null;
+  const agentRoleOverride =
+    typeof rawAgentOverride === "string" && LINK_ROLES.has(rawAgentOverride)
+      ? (rawAgentOverride as LinkRole)
+      : null;
+  const creatorPrincipal =
+    typeof metadata?.creator?.principal === "string" && metadata.creator.principal.length > 0
+      ? metadata.creator.principal
+      : null;
+  const creatorAgentId =
+    typeof metadata?.creator?.agentId === "string" && metadata.creator.agentId.length > 0
+      ? metadata.creator.agentId
+      : null;
   return {
     type: "page",
     id: metadata?.pageId ?? null,
@@ -689,6 +785,11 @@ export function pageObject(
     },
     container: container ?? null,
     ...(ancestors ? { ancestors } : {}),
+    ...(metadata?.owner ? { owner: metadata.owner } : {}),
+    ...(creatorPrincipal ? { creator_principal: creatorPrincipal } : {}),
+    ...(creatorAgentId ? { creator_agent_id: creatorAgentId } : {}),
+    ...(agentPolicy ? { agent_policy: agentPolicy } : {}),
+    ...(agentRoleOverride ? { agent_role_override: agentRoleOverride } : {}),
   };
 }
 
@@ -774,6 +875,7 @@ export function projectObject(
   const organization = sharedRole && accountOrganization(shared?.namespace, shared?.id);
   if (organization && sharedRole)
     relations[sharedRole].push({ type: "organization", id: organization });
+  const agentPolicy = resolveAgentPolicy(record?.acl?.agentPolicy, record?.acl?.agentDefaultRole);
   return {
     type: "project",
     id: record?.space_id ?? null,
@@ -781,6 +883,7 @@ export function projectObject(
     lifecycle: record ? "active" : "missing",
     relations,
     container: null,
+    ...(agentPolicy ? { agent_policy: agentPolicy } : {}),
   };
 }
 
@@ -814,11 +917,14 @@ export function principalOf(
     if (organization && typeof leaseExpiresAt === "number")
       memberships.push({ type: "organization", id: organization, expires_at: leaseExpiresAt });
   }
+  const rawActor = (identity as { actor?: { id?: unknown } | null } | null | undefined)?.actor;
+  const agentId = typeof rawActor?.id === "string" && rawActor.id.length > 0 ? rawActor.id : null;
   return {
     id: identity?.principal,
     expires_at: identity?.expiresAt,
     can_write: !!identity?.canWrite,
     memberships,
+    ...(agentId ? { agent_id: agentId } : {}),
   };
 }
 
