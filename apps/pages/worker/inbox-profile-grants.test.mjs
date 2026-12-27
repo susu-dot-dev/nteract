@@ -187,34 +187,35 @@ async function createInboxGrantFixture(t) {
     return { status: res.status, body: await res.json() };
   };
 
-  const sharePage = async (ownerCookie, pageId, targetPrincipal, role, nonce) => {
-    const accessRead = await worker.fetch(
-      new Request(`${pagesDoc.origin}/api/access?page=${pageId}`, {
-        headers: { cookie: ownerCookie, origin: pagesDoc.origin },
-      }),
-      w.env,
-    );
-    assert.equal(accessRead.status, 200);
-    const accessBody = await accessRead.json();
-    const res = await worker.fetch(
-      new Request(`${pagesDoc.origin}/api/access?page=${pageId}`, {
-        method: "POST",
-        headers: {
-          cookie: ownerCookie,
-          origin: pagesDoc.origin,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({
-          action: "set_role",
-          principal: targetPrincipal,
-          role,
-          expected_revision: accessBody.access.revision,
-          nonce,
-        }),
-      }),
-      w.env,
-    );
-    assert.equal(res.status, 200, await res.text());
+  const createOrgSharedPage = async (ownerCookie, title, nonce) => {
+    const proj = await toolCall(ownerCookie, "create_project", {
+      title: `${title} Project`,
+      nonce: `${nonce}-proj`,
+    });
+    assert.equal(proj.status, 200, JSON.stringify(proj.body));
+    const projectId = proj.body.project_id ?? proj.body.result?.project_id;
+    const page = await toolCall(ownerCookie, "create_page", {
+      title,
+      project_id: projectId,
+      nonce,
+      markdown: `${title} body`,
+    });
+    assert.equal(page.status, 200, JSON.stringify(page.body));
+    const pageId = page.body.page_id ?? page.body.result?.page_id;
+    return { projectId, pageId };
+  };
+
+  const revokeOrgProject = async (ownerCookie, projectId, nonce) => {
+    const read = await toolCall(ownerCookie, "get_project_access", { project_id: projectId });
+    assert.equal(read.status, 200, JSON.stringify(read.body));
+    const res = await toolCall(ownerCookie, "manage_project_access", {
+      project_id: projectId,
+      action: "set_organization_access",
+      organization_id: null,
+      expected_revision: read.body.revision,
+      nonce,
+    });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
   };
 
   const postInboxGrants = async (cookie, body, env = w.env) => {
@@ -242,7 +243,8 @@ async function createInboxGrantFixture(t) {
     signIn,
     pushInbox,
     toolCall,
-    sharePage,
+    createOrgSharedPage,
+    revokeOrgProject,
     postInboxGrants,
   };
 }
@@ -382,8 +384,8 @@ test("POST /api/inbox/profile-grants admits owned and confirmed shared inbox sub
     .bind(CAROL_PRINCIPAL, "claude", "Claude", avatarId, "image/png", Date.now())
     .run();
 
-  // Create Page 1 (owned by Bob) and Page 2 (owned by Alice, shared with Bob)
-  // and Page 3 (owned by Alice, shared with Bob then revoked).
+  // Create Page 1 (owned by Bob), Page 2 (owned by Alice in an org-shared Project -> Bob has access),
+  // and Page 3 (owned by Alice in an org-shared Project -> revoked before grant mint).
   const bobOwned = await fx.toolCall(bobCookie, "create_page", {
     title: "Bob Owned",
     nonce: "inbox-grant-p1",
@@ -392,23 +394,16 @@ test("POST /api/inbox/profile-grants admits owned and confirmed shared inbox sub
   assert.equal(bobOwned.status, 200);
   const ownedPageId = bobOwned.body.page_id ?? bobOwned.body.result?.page_id;
 
-  const sharedActive = await fx.toolCall(aliceCookie, "create_page", {
-    title: "Alice Shared Active",
-    nonce: "inbox-grant-p2",
-    markdown: "Shared active page",
-  });
-  assert.equal(sharedActive.status, 200);
-  const sharedPageId = sharedActive.body.page_id ?? sharedActive.body.result?.page_id;
-  await fx.sharePage(aliceCookie, sharedPageId, BOB_PRINCIPAL, "commenter", "share-p2");
-
-  const sharedRevoked = await fx.toolCall(aliceCookie, "create_page", {
-    title: "Alice Shared Revoked",
-    nonce: "inbox-grant-p3",
-    markdown: "Shared revoked page",
-  });
-  assert.equal(sharedRevoked.status, 200);
-  const revokedPageId = sharedRevoked.body.page_id ?? sharedRevoked.body.result?.page_id;
-  await fx.sharePage(aliceCookie, revokedPageId, BOB_PRINCIPAL, "viewer", "share-p3-grant");
+  const { pageId: sharedPageId } = await fx.createOrgSharedPage(
+    aliceCookie,
+    "Alice Shared Active",
+    "inbox-grant-p2",
+  );
+  const { projectId: revokedProjectId, pageId: revokedPageId } = await fx.createOrgSharedPage(
+    aliceCookie,
+    "Alice Shared Revoked",
+    "inbox-grant-p3",
+  );
 
   // Push inbox rows into Bob's Catalog:
   // - ownedPageId: Carol (with unverified Claude agent) + forged actor claiming Alice owns Bob's agent + missing actor
@@ -474,7 +469,7 @@ test("POST /api/inbox/profile-grants admits owned and confirmed shared inbox sub
   });
 
   // Revoke Bob's access to revokedPageId (leave stale shared row in inbox to simulate lapsed access).
-  await fx.sharePage(aliceCookie, revokedPageId, BOB_PRINCIPAL, "none", "share-p3-revoke");
+  await fx.revokeOrgProject(aliceCookie, revokedProjectId, "share-p3-revoke");
 
   // Request inbox grants as Bob using `{ users, actors, agents, shard }`.
   const grantRes = await fx.postInboxGrants(bobCookie, {
@@ -644,13 +639,11 @@ test("POST /api/inbox/profile-grants returns 503 profile_unavailable on DO outag
 
   // A shared Page's host not answering -> 503, never a 200 with `notAdmitted`.
   const aliceCookie = await fx.signIn(ALICE);
-  const shared = await fx.toolCall(aliceCookie, "create_page", {
-    title: "Unreachable",
-    nonce: "inbox-outage-p2",
-    markdown: "Hi",
-  });
-  const sharedPageId = shared.body.page_id ?? shared.body.result?.page_id;
-  await fx.sharePage(aliceCookie, sharedPageId, BOB_PRINCIPAL, "viewer", "share-outage");
+  const { pageId: sharedPageId } = await fx.createOrgSharedPage(
+    aliceCookie,
+    "Unreachable",
+    "inbox-outage-p2",
+  );
   await fx.pushInbox(BOB_PRINCIPAL, {
     source: "shared",
     pageId: sharedPageId,
