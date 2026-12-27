@@ -1,5 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { ArrowLeft, ChevronDown, ChevronRight, Link2, Share2, Users } from "lucide-react";
+import {
+  ArrowLeft,
+  ChevronDown,
+  ChevronRight,
+  FolderInput,
+  Link2,
+  Share2,
+  Users,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
 import { CurrentAccess } from "@nteract/sharing-panel";
 import { AddPerson } from "./AddPerson.tsx";
 import { request } from "./request.ts";
@@ -105,6 +114,7 @@ export type SharingControlsProps = {
   trigger?: boolean;
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
+  onMoveToProject?: () => void;
   returnFocus?: import("react").RefObject<HTMLElement | null> | null;
   panelRef?: import("react").RefObject<HTMLElement | null> | null;
   triggerRef?: import("react").RefObject<HTMLButtonElement | null> | null;
@@ -234,7 +244,7 @@ function AgentHint({ hint }: { hint: ReturnType<typeof agentHint> }) {
       ? "Check agent setup"
       : hint === "reconnect"
         ? "Reconnect an agent"
-        : "setup instructions";
+        : "Connect an agent";
   const guide = (
     <a href="/connect" target="_blank" rel="noopener noreferrer">
       {label}
@@ -258,14 +268,14 @@ function AgentHint({ hint }: { hint: ReturnType<typeof agentHint> }) {
         <path d="M12 8V4H9 M2 14h2 M20 14h2 M9 13v2 M15 13v2" />
       </svg>
       <div>
-        Paste this link into your agent’s chat.
+        Use Copy link to open this Page with your agent.
         <p>
           {hint === "connected" ? (
             <>Can’t open it? {guide}</>
           ) : hint === "reconnect" ? (
             <>New sign-in available. {guide}</>
           ) : (
-            <>The link includes {guide}.</>
+            <>Need to set one up? {guide}.</>
           )}
         </p>
       </div>
@@ -302,6 +312,7 @@ function PageSharing({
   trigger = true,
   open: requested,
   onOpenChange,
+  onMoveToProject,
   returnFocus,
   panelRef,
   triggerRef,
@@ -465,6 +476,13 @@ function PageSharing({
   const audience = linkAccess?.organization?.name ?? linkAccess?.domain;
   const pending = value?.invites?.length ?? 0;
   const inheritedPages = value?.inheritedFrom ?? [];
+  const standaloneLocked = manage && value?.standaloneSharing === false && !inheritedProject;
+  const hasExistingAccess =
+    Boolean(value?.members?.length) ||
+    pending > 0 ||
+    Boolean(linkAccess) ||
+    inheritedPages.length > 0;
+  const showManageAccess = manage && (!standaloneLocked || hasExistingAccess);
   const summary = [
     audience && linkAccess?.role ? `${audience} · ${roleLabel(linkAccess.role)}` : null,
     inheritedProject ? `Project: ${inheritedProject}` : null,
@@ -563,7 +581,9 @@ function PageSharing({
                 <p>
                   {available && !owner
                     ? "Only the owner can add people."
-                    : "Copying doesn’t grant access."}
+                    : standaloneLocked
+                      ? "Only you can open this Page."
+                      : "Copying doesn’t grant access."}
                 </p>
                 {copyStatus === "failed" && <p role="alert">Could not copy the link. Try again.</p>}
                 {copyStatus === "copied" && <p role="status">Link copied.</p>}
@@ -592,10 +612,29 @@ function PageSharing({
                 onAdd={(change) => mutate(change, change.action === "invite" ? "invite" : "pick")}
               />
             )}
-            {manage && value?.standaloneSharing === false && !inheritedProject && (
-              <p className="page-sharing-note">
-                Standalone Pages are private. Move this Page into a Project to share it.
-              </p>
+            {standaloneLocked && (
+              <section className="page-domain-sharing" aria-label="Standalone Page sharing">
+                <p>
+                  Standalone Pages can’t be shared with other people. Move this Page into a Project
+                  to share it with your organization.
+                </p>
+                {onMoveToProject && (
+                  <div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => {
+                        setOpen(false);
+                        onMoveToProject();
+                      }}
+                    >
+                      <FolderInput size={16} aria-hidden="true" />
+                      Move to a Project…
+                    </Button>
+                  </div>
+                )}
+              </section>
             )}
             {manage &&
               (value?.agentPolicy ||
@@ -673,21 +712,23 @@ function PageSharing({
             )}
             {manage && (
               <>
-                <button
-                  type="button"
-                  className="page-preview-entry share-access-entry"
-                  onClick={(event) => navigate("access", event.currentTarget)}
-                >
-                  <Users size={18} aria-hidden="true" />
-                  <span>
-                    <strong>Manage access</strong>
-                    <span>{summary || "Only you"}</span>
-                    {linkAccess?.unverified && (
-                      <span className="share-warning">Check link access</span>
-                    )}
-                  </span>
-                  <ChevronRight size={16} aria-hidden="true" />
-                </button>
+                {showManageAccess && (
+                  <button
+                    type="button"
+                    className="page-preview-entry share-access-entry"
+                    onClick={(event) => navigate("access", event.currentTarget)}
+                  >
+                    <Users size={18} aria-hidden="true" />
+                    <span>
+                      <strong>Manage access</strong>
+                      <span>{summary || "Only you"}</span>
+                      {linkAccess?.unverified && (
+                        <span className="share-warning">Check link access</span>
+                      )}
+                    </span>
+                    <ChevronRight size={16} aria-hidden="true" />
+                  </button>
+                )}
                 {active !== "preview" && (
                   <PreviewEntry
                     pageId={session.pageId}

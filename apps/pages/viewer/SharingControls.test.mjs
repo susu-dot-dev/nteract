@@ -81,6 +81,7 @@ async function fixture(
   {
     current = session(),
     inheritedProject,
+    onMoveToProject,
     strict = false,
     grants = () => json({ agents: [] }),
   } = {},
@@ -93,7 +94,7 @@ async function fixture(
         : fetch(url, options);
   const container = document.body.appendChild(document.createElement("div"));
   const root = createRoot(container);
-  let props = { session: current, inheritedProject };
+  let props = { session: current, inheritedProject, onMoveToProject };
   const render = () =>
     root.render(
       strict
@@ -109,7 +110,7 @@ async function fixture(
     container,
     current,
     async render(next = current) {
-      props = { session: next, inheritedProject };
+      props = { session: next, inheritedProject, onMoveToProject };
       await act(render);
     },
     async toggle() {
@@ -1190,7 +1191,7 @@ for (const role of ["viewer", "commenter", "editor"]) {
       f.container.textContent,
       /Jesse Doe|Manage access|Link preview|Copy as Markdown/,
     );
-    assert.match(f.container.textContent, /Paste this link into your agent/);
+    assert.match(f.container.textContent, /Use Copy link to open this Page with your agent/);
     assert.equal(f.container.querySelector(".share-agent a").getAttribute("href"), "/connect");
     assert.equal(f.container.querySelector(".share-heading span").textContent.toLowerCase(), role);
     assert.equal(f.container.querySelector('select[aria-label^="Role for"]'), null);
@@ -1235,11 +1236,11 @@ test("the agent guide adapts on open and falls back when grants are unavailable"
   await f.settle(late, json({ agents: [] }));
   const guide = () => f.container.querySelector('.share-agent a[href="/connect"]');
   assert.equal(guide().textContent, "Check agent setup");
-  for (const label of ["Reconnect an agent", "setup instructions", "setup instructions"]) {
+  for (const label of ["Reconnect an agent", "Connect an agent", "Connect an agent"]) {
     await f.toggle();
     await f.toggle();
     assert.equal(guide().textContent, label);
-    assert.match(f.container.textContent, /Paste this link/);
+    assert.match(f.container.textContent, /Use Copy link to open this Page with your agent/);
     assert.equal(f.container.querySelector('[role="alert"]'), null);
   }
 });
@@ -1482,4 +1483,50 @@ test("SharingControls tells the owner when inherited access could not be checked
   await flush();
   await f.manage();
   assert.match(f.container.textContent, /Couldn't check access inherited from parent Pages/);
+});
+
+test("SharingControls simplifies standalone authsu Pages, hides empty Manage access, and offers Move to a Project", async (t) => {
+  let moved = 0;
+  const f = await fixture(
+    t,
+    () =>
+      json({
+        ...ledger(),
+        individualSharing: false,
+        standaloneSharing: false,
+      }),
+    {
+      onMoveToProject: () => {
+        moved += 1;
+      },
+    },
+  );
+  await f.toggle();
+  await flush();
+  assert.match(f.container.textContent, /Only you can open this Page/);
+  assert.match(
+    f.container.textContent,
+    /Standalone Pages can’t be shared with other people\. Move this Page into a Project/,
+  );
+  assert.equal(f.container.querySelector(".share-access-entry"), null);
+  const moveBtn = [...f.container.querySelectorAll("button")].find((btn) =>
+    btn.textContent.includes("Move to a Project"),
+  );
+  assert.ok(moveBtn, "offers Move to a Project action");
+  await act(() => moveBtn.click());
+  assert.equal(moved, 1);
+  assert.equal(f.container.querySelector(".page-sharing-popover"), null);
+
+  // Legacy standalone Pages with pre-existing direct collaborators still show Manage access.
+  const legacy = await fixture(t, () =>
+    json({
+      ...ledger(),
+      individualSharing: false,
+      standaloneSharing: false,
+      members: [{ principal: "user:authsu:bob", displayName: "Bob", role: "viewer" }],
+    }),
+  );
+  await legacy.toggle();
+  await flush();
+  assert.ok(legacy.container.querySelector(".share-access-entry"));
 });
