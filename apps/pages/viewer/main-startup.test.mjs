@@ -2627,19 +2627,12 @@ test("the account menu shows memberships and keeps a personal email in the name'
   assert.equal(document.querySelector(".account-actions summary img").src, accountMenu.picture);
 });
 
-test("account menu keeps both sign-out actions and confirms signing out everywhere", async (t) => {
+test("account menu offers only Sign out and posts to /api/auth/logout", async (t) => {
   cleanUp(t);
   history.replaceState(null, "", "/pages");
-  const previousConfirm = Object.getOwnPropertyDescriptor(globalThis, "confirm");
-  t.after(() => {
-    if (previousConfirm) Object.defineProperty(globalThis, "confirm", previousConfirm);
-    else delete globalThis.confirm;
-  });
-  let confirmed = false;
-  globalThis.confirm = () => confirmed;
   const failure = () => Response.json({ error: "Try again" }, { status: 503 });
   const app = await boot(signedIn, catalog, {
-    paths: { "/api/auth/logout": failure, "/api/auth/logout-all": failure },
+    paths: { "/api/auth/logout": failure },
   });
   await settle();
   const button = (label) =>
@@ -2647,13 +2640,7 @@ test("account menu keeps both sign-out actions and confirms signing out everywhe
       (entry) => entry.textContent.trim() === label,
     );
   assert.ok(button("Sign out"));
-  assert.ok(button("Sign out everywhere"));
-  await act(async () => button("Sign out everywhere").click());
-  assert.ok(!app.requests.includes("/api/auth/logout-all"));
-  confirmed = true;
-  await act(async () => button("Sign out everywhere").click());
-  await settle();
-  assert.ok(app.requests.includes("/api/auth/logout-all"));
+  assert.equal(button("Sign out everywhere"), undefined);
   await act(async () => button("Sign out").click());
   await settle();
   assert.ok(app.requests.includes("/api/auth/logout"));
