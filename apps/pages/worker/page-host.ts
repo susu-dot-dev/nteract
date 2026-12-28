@@ -751,10 +751,16 @@ export class Page {
               ),
               this.env,
             ));
-    // Every non-owner AND every agent (including the owner's own agents) must
-    // resolve Project access so Project `agentPolicy` applies uniformly.
+    // Every non-owner, any non-creator (even the Project owner), and every agent
+    // must resolve Project access so Project visibility and Page overrides apply.
     const hasActor = "actor" in identity && Boolean(identity.actor?.id);
-    if (this.metadata && (identity.principal !== this.metadata.owner || hasActor)) {
+    const nonCreatorOwner =
+      Boolean(this.metadata?.creator?.principal) &&
+      identity.principal !== this.metadata?.creator?.principal;
+    if (
+      this.metadata &&
+      (identity.principal !== this.metadata.owner || nonCreatorOwner || hasActor)
+    ) {
       const metadata = this.metadata;
       const snapshot =
         !!listing &&
@@ -2611,9 +2617,6 @@ export class Page {
     this.searchPush?.pump();
     this.commentInbox?.request();
     this.commentInbox?.pump();
-    // Notify active descendant sub-pages best-effort so open sockets drop or
-    // refresh inherited access immediately; the 60 s lease bounds missed pushes.
-    this.notifyDescendantsAccessChanged(metadata);
   }
 
   notifyDescendantsAccessChanged(metadata: PageHostRecord) {

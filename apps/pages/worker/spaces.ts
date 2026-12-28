@@ -118,6 +118,7 @@ export type ProjectAccessInput = {
   agentPolicy?: import("../shared/agent-policy.ts").AgentPolicy | null;
   agentPolicyPreset?: import("../shared/agent-policy.ts").AgentPolicyPresetId | null;
   agentDefaultRole?: LinkRole | null;
+  peopleDefaultRole?: import("../shared/agent-policy.ts").PeopleRole | null;
 };
 export type SpaceReceiptEntry = {
   fingerprint: string;
@@ -340,6 +341,9 @@ export function publicProjectAccess(value: ProjectAccessInput) {
       organization && orgRole
         ? { id: organization.id, name: organization.name, role: orgRole }
         : null,
+    ...(organization && orgRole
+      ? { peopleRole: acl.peopleDefaultRole === "contractor" ? "contractor" : orgRole }
+      : {}),
     ...(resolvedPolicy ? { agentPolicy: resolvedPolicy } : {}),
     ...(resolvedPreset ? { agentPolicyPreset: resolvedPreset } : {}),
   };

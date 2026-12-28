@@ -17,12 +17,21 @@ const bundle = await build({
   platform: "node",
   format: "esm",
   jsx: "automatic",
+  tsconfig: fileURLToPath(new URL("../tsconfig.json", import.meta.url)),
   plugins: [
     {
       name: "test-component",
       setup(build) {
         build.onResolve({ filter: /^[^./]/ }, ({ path }) => {
-          if (path === "@nteract/sharing-panel") return;
+          if (
+            path === "@nteract/sharing-panel" ||
+            path.startsWith("@/") ||
+            path.startsWith("@radix-ui/") ||
+            path === "class-variance-authority" ||
+            path === "clsx" ||
+            path === "tailwind-merge"
+          )
+            return;
           return { path: pathToFileURL(require.resolve(path)).href, external: true };
         });
         build.onLoad({ filter: /\.css$/ }, () => ({ contents: "", loader: "empty" }));
@@ -117,7 +126,10 @@ test("owner shares Project by email with revision fencing; members never fetch t
     );
     await act(async () => document.querySelector('button[aria-label="Copy Project link"]').click());
     assert.equal(copied[0], `http://localhost/project/${project.project_id}`);
-    assert.match(document.body.textContent, /Project link copied/);
+    assert.equal(
+      document.querySelector('button[aria-label="Copy Project link"]')?.textContent,
+      "Copied",
+    );
     const rows = [...document.querySelectorAll("[data-sharing-row]")];
     assert.deepEqual(
       rows.map((row) => row.querySelector("strong").textContent),
@@ -382,10 +394,23 @@ const projectLedger = (stored, { revision = 1, proof = "verified" } = {}) => ({
   organizationAccess: stored ? { ...acme, ...stored } : null,
   ...(stored && { organizationAccessOwnerVerified: proof === "verified" }),
 });
-const linkSelect = () => document.querySelector(".page-domain-sharing select");
+const visibilityEditor = () => document.querySelector(".project-visibility-editor");
+const visibilityRadio = (value) =>
+  document.querySelector(`.project-visibility-option input[type="radio"][value="${value}"]`);
 const roleSelect = () => document.querySelector(".page-organization-role");
+const openVisibilityEditor = async () => {
+  const change = document.querySelector(".project-visibility-change");
+  if (change && change.getAttribute("aria-expanded") !== "true") {
+    await act(async () => change.click());
+  }
+};
+const pickVisibility = async (value) => {
+  await act(async () => {
+    visibilityRadio(value).click();
+  });
+};
 
-test("a Project's owner shares it with an organization, sets the role, and Restricted withdraws it", async (t) => {
+test("a Project's owner switches visibility between Private and an organization, sets the role, and switches back", async (t) => {
   const calls = [];
   const lastChange = () => calls.findLast(([name]) => name === "manage_project_access");
   let current = projectLedger(null);
@@ -397,12 +422,19 @@ test("a Project's owner shares it with an organization, sets the role, and Restr
       });
     return current;
   });
-  assert.deepEqual(
-    [...linkSelect().options].map((option) => option.textContent),
-    ["Restricted", "Anyone in Acme Research with the link"],
+  assert.match(
+    document.querySelector(".project-visibility").textContent,
+    /This project is private\./,
   );
+  assert.equal(visibilityEditor(), null);
+  await openVisibilityEditor();
+  assert.deepEqual(
+    [...document.querySelectorAll(".project-visibility-option strong")].map((el) => el.textContent),
+    ["Private", "Shared with Acme Research"],
+  );
+  assert.doesNotMatch(visibilityEditor().textContent, /Link access|Restricted/);
   assert.equal(roleSelect(), null);
-  await choose(linkSelect(), "org:org-acme");
+  await pickVisibility("org:org-acme");
   const [name, args] = lastChange();
   assert.equal(name, "manage_project_access");
   assert.deepEqual(
@@ -416,15 +448,18 @@ test("a Project's owner shares it with an organization, sets the role, and Restr
       nonce: undefined,
     },
   );
-  assert.equal(linkSelect().value, "org:org-acme");
-  assert.match(document.body.textContent, /Can view\. Members of Acme Research who sign in/);
+  assert.match(
+    document.querySelector(".project-visibility").textContent,
+    /This project is shared with Acme Research\./,
+  );
+  assert.equal(visibilityRadio("org:org-acme").checked, true);
+  assert.match(document.querySelector(".project-defaults").textContent, /People/);
   await choose(roleSelect(), "editor");
   assert.deepEqual(
     { action: lastChange()[1].action, role: lastChange()[1].role },
     { action: "set_organization_access", role: "editor" },
   );
-  assert.match(document.body.textContent, /Can edit\. Members of Acme Research/);
-  await choose(linkSelect(), "");
+  await pickVisibility("");
   assert.deepEqual(
     {
       action: lastChange()[1].action,
@@ -433,31 +468,30 @@ test("a Project's owner shares it with an organization, sets the role, and Restr
     },
     { action: "set_organization_access", organization_id: null, expected_revision: 3 },
   );
-  assert.equal(linkSelect().value, "");
+  assert.equal(visibilityRadio("").checked, true);
   assert.equal(roleSelect(), null);
 });
 
-test("a Project organization the owner can no longer prove stays shared, with sign-in and Restricted", async (t) => {
+test("a Project organization the owner can no longer prove stays shared, with sign-in and Private", async (t) => {
   const calls = [];
   const lastChange = () => calls.findLast(([name]) => name === "manage_project_access");
   let current = projectLedger({ role: "commenter" }, { proof: "expired" });
-  const { choose } = await ownerPanel(t, async (name, args) => {
+  await ownerPanel(t, async (name, args) => {
     calls.push([name, args]);
     if (name === "manage_project_access")
       current = projectLedger(null, { revision: current.revision + 1, proof: "expired" });
     return current;
   });
-  assert.equal(linkSelect().value, "org:org-acme");
-  assert.equal(linkSelect().options[1].disabled, true);
+  assert.equal(visibilityRadio("org:org-acme").checked, true);
+  assert.equal(visibilityRadio("org:org-acme").disabled, true);
   assert.equal(roleSelect().disabled, true);
   const note = document.querySelector(".page-domain-sharing-note");
   assert.match(note.textContent, /membership in Acme Research needs confirming/);
   assert.match(note.textContent, /Members of Acme Research can still open this Project/);
   const signIn = [...note.querySelectorAll("a")].find((a) => a.textContent === "Sign in again");
   assert.equal(signIn?.getAttribute("href"), "/api/auth/login");
-  assert.equal(linkSelect().options[0].textContent, "Restricted");
-  assert.equal(linkSelect().options[0].disabled, false);
-  await choose(linkSelect(), "");
+  assert.equal(visibilityRadio("").disabled, false);
+  await pickVisibility("");
   const [name, args] = lastChange();
   assert.equal(name, "manage_project_access");
   assert.deepEqual(
@@ -469,7 +503,7 @@ test("a Project organization the owner can no longer prove stays shared, with si
 
 test("an applied Project change says so when the members can't be read again", async (t) => {
   let applied = false;
-  const { choose } = await ownerPanel(t, async (name) => {
+  await ownerPanel(t, async (name) => {
     if (name === "manage_project_access") {
       applied = true;
       return { revision: 2 };
@@ -477,7 +511,8 @@ test("an applied Project change says so when the members can't be read again", a
     if (applied) throw new Error("Unavailable");
     return projectLedger(null);
   });
-  await choose(linkSelect(), "org:org-acme");
+  await openVisibilityEditor();
+  await pickVisibility("org:org-acme");
   assert.match(
     document.querySelector('[role="alert"]').textContent,
     /Project access updated, but the members could not be reloaded/,
@@ -735,7 +770,7 @@ test("Project sharing copies the link with the session title's slug, falling bac
   ]);
 });
 
-test("Project owner with a session pageId can open Link preview; closing or switching Projects resets it", async (t) => {
+test("ProjectSharing private view puts visibility statement at top, Default Permissions with Agents below, and secondary Copy/Connect actions at bottom", async (t) => {
   const dom = new JSDOM("<div id='root'></div>", { url: "http://localhost" });
   const saved = new Map();
   for (const [key, value] of Object.entries({
@@ -758,104 +793,238 @@ test("Project owner with a session pageId can open Link preview; closing or swit
     }
   });
   const projectA = { project_id: "prj_3b160b47-6df1-4983-81eb-489ca5a26812", role: "owner" };
-  const projectB = { project_id: "prj_9b160b47-6df1-4983-81eb-489ca5a26899", role: "owner" };
-  const pageId = "12345678-1234-4123-8123-123456789abc";
-  const fetches = [];
-  t.mock.method(globalThis, "fetch", async (url) => {
-    fetches.push(String(url));
-    return Response.json({
-      revision: 3,
-      snapshot: {
-        title: "Published Project",
-        description: "Summary",
-        author: "",
-        asset_id: "a".repeat(64),
-        cover: null,
-        layout: "caption",
-        published_at: "2026-11-14T12:00:00Z",
-      },
-    });
+  let shared = false;
+  const tool = async () => ({
+    revision: 1,
+    individualSharing: false,
+    organizationOptions: [{ id: "org-acme", name: "Acme" }],
+    organizationProof: { "org-acme": "verified" },
+    organizationAccess: shared ? { id: "org-acme", name: "Acme", role: "editor" } : null,
+    agentPolicyPreset: "own_pages",
+    members: {},
+    invites: [],
   });
-  const tool = async () => ({ revision: 1, members: {}, invites: [] });
-  const session = {
-    pageId,
-    snapshot: () => ({ title: "Project Title" }),
-    identity: { principal: "owner", displayName: "Owner" },
-  };
-  const render = (props) =>
+  const renderPanel = () =>
     act(async () => {
       root.render(
         createElement(ProjectSharing, {
+          key: shared ? "shared" : "private",
           project: projectA,
           tool,
-          session,
+          session: {
+            pageId: "12345678-1234-4123-8123-123456789abc",
+            identity: { principal: "owner", displayName: "Owner" },
+          },
           open: true,
           onOpenChange() {},
-          ...props,
         }),
       );
       await new Promise((resolve) => setTimeout(resolve, 20));
     });
 
-  await render({});
-  const entry = document.querySelector("button.page-preview-entry");
-  assert.ok(entry, "owner with session.pageId sees the Link preview entry");
-  assert.match(entry.textContent, /Link preview/);
+  await renderPanel();
 
+  // Link preview and empty Current access table are omitted.
+  assert.equal(document.querySelector(".page-preview-entry"), null);
+  assert.equal(document.querySelector(".published-preview"), null);
+  assert.equal(document.querySelector("[data-sharing-row]"), null);
+
+  // Top plain-English visibility status with bold private and underlined Change?.
+  const visibility = document.querySelector(".project-visibility");
+  assert.ok(visibility);
+  assert.equal(visibility.querySelector("strong")?.textContent, "private");
+  assert.equal(visibility.querySelector(".project-visibility-change")?.textContent, "Change?");
+  assert.equal(document.querySelector(".page-domain-sharing"), null);
+
+  // Default Permissions block sits below visibility and holds Agents preset selector.
+  const defaults = document.querySelector(".project-defaults");
+  assert.ok(defaults);
+  assert.equal(defaults.querySelector("h3")?.textContent, "Default Permissions");
+  assert.match(
+    defaults.textContent,
+    /Control the default permissions for your agents in this project\. Individual pages can override this setting as appropriate\./,
+  );
+  const agentSelect = defaults.querySelector("#project-agent-policy");
+  assert.ok(agentSelect);
+  assert.deepEqual(
+    [...agentSelect.options].map((option) => option.textContent),
+    ["Reader", "Reviewer", "Contractor", "Co-author", "Editor"],
+  );
+  assert.equal(agentSelect.value, "own_pages");
+
+  // Compare levels stays collapsed initially and expands to show every preset with the active row highlighted.
+  assert.equal(defaults.querySelector(".project-levels-table"), null);
+  const compareToggle = defaults.querySelector(".project-levels-toggle");
+  assert.equal(compareToggle?.textContent, "Compare levels");
+  await act(async () => compareToggle.click());
+  const table = defaults.querySelector(".project-levels-table");
+  assert.ok(table);
+  assert.equal(compareToggle.textContent, "Hide levels");
+  assert.equal(
+    table.querySelector('tr[data-agents-selected="true"] th')?.textContent,
+    "Contractor",
+  );
+  assert.equal(table.querySelector('th[colspan="3"]')?.textContent, "Can edit");
+  assert.deepEqual(
+    [...table.querySelectorAll("thead tr:last-child th")].map((th) => th.textContent),
+    ["Theirs", "Yours", "Anyone’s"],
+  );
+  assert.deepEqual(
+    [...table.querySelectorAll("tbody th")].map((th) => th.textContent),
+    ["Reader", "Reviewer", "Contractor", "Co-author", "Editor"],
+  );
+  assert.match(defaults.textContent, /All levels can read Pages\./);
+  await act(async () => compareToggle.click());
+  assert.equal(defaults.querySelector(".project-levels-table"), null);
+
+  // Bottom action row right-aligns Connect Agent and primary Copy Project link CTA.
+  const actions = document.querySelector(".project-actions");
+  assert.ok(actions);
+  const actionItems = [...actions.children];
+  assert.equal(actionItems.length, 2);
+  assert.equal(actionItems[0].getAttribute("href"), "/connect");
+  assert.equal(actionItems[0].textContent, "Connect Agent");
+  assert.equal(actionItems[1].getAttribute("aria-label"), "Copy Project link");
+  assert.equal(actionItems[1].textContent, "Copy Project link");
+  assert.equal(document.querySelector(".share-primary"), null);
+
+  // Changing Agents shows inline saved check next to Agents with no bottom status banner.
   await act(async () => {
-    entry.click();
+    agentSelect.value = "edit";
+    agentSelect.dispatchEvent(new window.Event("change", { bubbles: true }));
     await new Promise((resolve) => setTimeout(resolve, 20));
   });
-  assert.deepEqual(fetches, [
-    `/api/link-preview?page=${pageId}`,
-    `/api/link-preview?page=${pageId}`,
-  ]);
+  assert.ok(defaults.querySelector('.project-save-indicator[data-save-state="saved"]'));
+  assert.doesNotMatch(document.body.textContent, /Project access updated\./);
+
+  // Exact DOM order: visibility -> Default Permissions -> actions.
+  assert.equal(Boolean(visibility.compareDocumentPosition(defaults) & 4), true);
+  assert.equal(Boolean(defaults.compareDocumentPosition(actions) & 4), true);
+
+  // Clicking Change? reveals inline visibility radio options and hides the toggle.
+  await openVisibilityEditor();
+  assert.ok(document.querySelector(".project-visibility-editor"));
+  assert.equal(visibility.querySelector(".project-visibility-change"), null);
+
+  // When org-shared, top line reports the organization name and Default Permissions holds both People and Agents.
+  shared = true;
+  await renderPanel();
+  const sharedVisibility = document.querySelector(".project-visibility");
+  assert.match(sharedVisibility.textContent, /This project is shared with Acme\./);
+  assert.equal(sharedVisibility.querySelector("strong")?.textContent, "Acme");
+  const sharedDefaults = document.querySelector(".project-defaults");
+  const peopleField = sharedDefaults.querySelector(".page-organization-role");
+  const agentField = sharedDefaults.querySelector("#project-agent-policy");
+  assert.ok(peopleField);
+  assert.ok(agentField);
   assert.equal(
-    document.querySelector("img[alt='Currently published preview']")?.getAttribute("src"),
-    `/project/${projectA.project_id}/preview.png?v=3`,
+    sharedDefaults.querySelector(`label[for="${peopleField.id}"]`)?.textContent,
+    "People",
   );
   assert.equal(
-    document.querySelector("a[aria-label='Open published image']")?.getAttribute("href"),
-    `/project/${projectA.project_id}/preview.png?v=3`,
+    sharedDefaults.querySelector(`label[for="${agentField.id}"]`)?.textContent,
+    "Agents",
   );
+  assert.equal(Boolean(peopleField.compareDocumentPosition(agentField) & 4), true);
+  assert.equal(document.querySelector(".project-visibility-editor"), null);
 
-  // Back returns to the sharing panel.
-  await act(async () => {
-    document.querySelector("button[aria-label='Back to sharing']").click();
+  // People dropdown shares the same role hierarchy without Co-author.
+  assert.deepEqual(
+    [...peopleField.options].map((option) => option.textContent),
+    ["Reader", "Reviewer", "Contractor", "Editor"],
+  );
+  // Color swatches tie People and Agents labels to their highlighted rows.
+  assert.ok(
+    sharedDefaults.querySelector(`label[for="${peopleField.id}"] .project-role-swatch.is-people`),
+  );
+  assert.ok(
+    sharedDefaults.querySelector(`label[for="${agentField.id}"] .project-role-swatch.is-agents`),
+  );
+  const sharedCompare = sharedDefaults.querySelector(
+    ".project-defaults-head .project-levels-toggle",
+  );
+  assert.ok(sharedCompare);
+  await act(async () => sharedCompare.click());
+  const sharedTable = sharedDefaults.querySelector(".project-levels-table");
+  assert.ok(sharedTable);
+  assert.equal(
+    sharedTable.querySelector('tr[data-people-selected="true"] th')?.textContent,
+    "Editor",
+  );
+  assert.equal(
+    sharedTable.querySelector('tr[data-agents-selected="true"] th')?.textContent,
+    "Contractor",
+  );
+  assert.match(sharedDefaults.textContent, /\*Co-author applies to agents only\./);
+  assert.ok(
+    sharedTable.querySelector('tr[data-people-selected="true"] .project-role-swatch.is-people'),
+  );
+  assert.ok(
+    sharedTable.querySelector('tr[data-agents-selected="true"] .project-role-swatch.is-agents'),
+  );
+});
+
+test("a rejected save keeps the Project sharing UI visible with an alert instead of resetting to Reload members", async (t) => {
+  const dom = new JSDOM("<div id='root'></div>", { url: "http://localhost" });
+  const saved = new Map();
+  for (const [key, value] of Object.entries({
+    window: dom.window,
+    document: dom.window.document,
+    location: dom.window.location,
+    navigator: { clipboard: { writeText: async () => {} } },
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })) {
+    saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+  }
+  const root = createRoot(document.getElementById("root"));
+  t.after(async () => {
+    await act(async () => root.unmount());
+    dom.window.close();
+    for (const [key, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
   });
-  assert.ok(document.querySelector("button.page-preview-entry"));
-
-  // Reopen Link preview, then close and reopen Share -> resets to sharing panel.
+  const tool = async (name) => {
+    if (name === "manage_project_access") {
+      throw new Error("Choose Can view, Can comment or Can edit");
+    }
+    return {
+      revision: 1,
+      individualSharing: false,
+      organizationOptions: [{ id: "org-acme", name: "Acme" }],
+      organizationProof: { "org-acme": "verified" },
+      organizationAccess: { id: "org-acme", name: "Acme", role: "editor" },
+      agentPolicyPreset: "own_pages",
+      members: {},
+      invites: [],
+    };
+  };
   await act(async () => {
-    document.querySelector("button.page-preview-entry").click();
+    root.render(
+      createElement(ProjectSharing, {
+        project: { project_id: "prj_3b160b47-6df1-4983-81eb-489ca5a26812", role: "owner" },
+        tool,
+        session: { identity: { principal: "owner", displayName: "Owner" } },
+        open: true,
+        onOpenChange() {},
+      }),
+    );
     await new Promise((resolve) => setTimeout(resolve, 20));
   });
-  assert.ok(document.querySelector(".published-preview"));
-  await render({ open: false });
-  await render({ open: true });
-  assert.equal(document.querySelector(".published-preview"), null);
-  assert.ok(document.querySelector("button.page-preview-entry"));
-
-  // Reopen Link preview, then switch Projects -> resets to sharing panel.
+  const peopleSelect = document.querySelector(".page-organization-role");
+  assert.ok(peopleSelect);
   await act(async () => {
-    document.querySelector("button.page-preview-entry").click();
+    peopleSelect.value = "contractor";
+    peopleSelect.dispatchEvent(new window.Event("change", { bubbles: true }));
     await new Promise((resolve) => setTimeout(resolve, 20));
   });
-  assert.ok(document.querySelector(".published-preview"));
-  await render({ project: projectB });
-  assert.equal(document.querySelector(".published-preview"), null);
-  assert.ok(document.querySelector("button.page-preview-entry"));
-
-  // Non-owners, missing pageId, and failed ACL loads never show Link preview.
-  await render({ project: { ...projectA, role: "editor" } });
-  assert.equal(document.querySelector("button.page-preview-entry"), null);
-  await render({ session: { identity: { principal: "owner", displayName: "Owner" } } });
-  assert.equal(document.querySelector("button.page-preview-entry"), null);
-  await render({
-    key: "failed-preview",
-    tool: async () => {
-      throw new Error("Load failed");
-    },
-  });
-  assert.equal(document.querySelector("button.page-preview-entry"), null);
+  assert.ok(document.querySelector(".project-defaults"));
+  assert.equal(document.querySelector(".page-organization-role")?.value, "editor");
+  assert.match(
+    document.querySelector('[role="alert"]')?.textContent ?? "",
+    /Choose Can view, Can comment or Can edit/,
+  );
+  assert.doesNotMatch(document.body.textContent, /Reload members/);
 });

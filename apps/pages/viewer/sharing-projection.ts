@@ -33,7 +33,7 @@ export type OrganizationSharingProjection = {
   stored: StoredOrganizationAccess | null;
   unverified: boolean;
   expired: string | null;
-  options: { value: string; label: string; disabled: boolean; id: string }[];
+  options: { value: string; label: string; disabled: boolean; id: string; name: string }[];
 };
 export type LinkAccessOption = {
   value: string;
@@ -41,6 +41,7 @@ export type LinkAccessOption = {
   disabled: boolean;
   kind?: "organization" | "domain";
   id?: string;
+  name?: string;
 };
 export type LinkAccessProjection = {
   selected: string;
@@ -243,6 +244,7 @@ export function organizationSharingProjection(
       label: `Anyone in ${name} with the link`,
       disabled: !verified.some((option) => option.id === id),
       id,
+      name,
     })),
   };
 }
@@ -291,6 +293,7 @@ export function linkAccessProjection(
         (option): LinkAccessOption => ({
           ...option,
           kind: "domain",
+          name: option.value,
           disabled: option.disabled || !!stored,
         }),
       ),

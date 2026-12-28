@@ -555,6 +555,7 @@ test("sharing tools preserve access guards and require separate OAuth consent", 
       "set_organization_access",
       "set_agent_policy",
       "set_agent_role_override",
+      "set_people_role_override",
     ],
   });
 

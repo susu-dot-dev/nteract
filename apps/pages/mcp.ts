@@ -344,7 +344,7 @@ const WRITE: ToolAnnotations = {
 const DESTRUCTIVE: ToolAnnotations = { ...WRITE, destructiveHint: true };
 const accessRevision = { ...integer, description: "From get_access." };
 const accessPrincipal = { ...string, description: "From access read; never guess." };
-const accessRole = clearable(["viewer", "commenter", "editor"]);
+const accessRole = clearable(["viewer", "commenter", "contractor", "editor"]);
 
 const tool = (
   name: string,
@@ -406,6 +406,7 @@ export const tools: McpToolDescriptor[] = [
         "set_organization_access",
         "set_agent_policy",
         "set_agent_role_override",
+        "set_people_role_override",
       ),
       email: string,
       principal: accessPrincipal,

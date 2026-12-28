@@ -1,4 +1,5 @@
 import { LISTING_FENCE, memberListingEnabled } from "./member-listing.ts";
+import { pageAccess } from "./access.ts";
 import { timingFor, withOpenTiming } from "./server-timing.ts";
 import type { DurableObjectState } from "@cloudflare/workers-types";
 import * as A from "@automerge/automerge";
@@ -101,7 +102,6 @@ import { SourceCopyRequired, sourceCopyRequiredResponse } from "./source-copies.
 import {
   claimParentInvitations,
   claimProjectInvitation,
-  inheritedFromSources,
   resolveInheritedAccess,
   type ParentAccessSnapshot,
   type ProjectAccessEnv,
@@ -517,7 +517,7 @@ async function admitSubjectProfiles(
   }
   if (complete()) return result();
 
-  // For the Page owner, identify() skips refreshing Project access because
+  // For the Page owner/creator, identify() skips refreshing Project access when
   // ownership grants access unconditionally. Refresh lazily when no fresh
   // Project snapshot was already consulted and principals remain unadmitted.
   if (
@@ -525,6 +525,7 @@ async function admitSubjectProfiles(
     !hasFreshProjectAccess &&
     host.metadata &&
     identity.principal === host.metadata.owner &&
+    (!host.metadata.creator?.principal || identity.principal === host.metadata.creator.principal) &&
     typeof host.refreshProjectAccessFor === "function"
   ) {
     try {
@@ -1259,33 +1260,25 @@ export async function run(
       const args = prepared?.args ?? (await pageArguments(request));
       if (args.read) requireAccessInspection(identity);
       else requireAccessActionScope(identity, args.action);
-      if (
-        identity.principal !== loadedPageValue(host.metadata, "metadata").owner &&
-        identity.credentialKind === "oauth"
-      )
+      const metadata = loadedPageValue(host.metadata, "metadata");
+      const creatorPrincipal = metadata.creator?.principal ?? metadata.owner;
+      const mayResolveInherited =
+        identity.principal === metadata.owner || identity.principal === creatorPrincipal;
+      const inherited = mayResolveInherited
+        ? await resolveInheritedAccess(host.env as ProjectAccessEnv, metadata).catch(() => null)
+        : null;
+      const effective = {
+        ...metadata,
+        projectAccess: mayResolveInherited
+          ? (inherited?.project ?? host.projectAccessForCaller(identity))
+          : host.projectAccessForCaller(identity),
+        parentAccess: host.parentAccessForCaller(identity),
+      };
+      if (!pageAccess(effective, identity).canManageAccess && identity.credentialKind === "oauth")
         throw new HttpError(403, "Only the Page owner can manage sharing");
       if (args.read) {
-        const metadata = loadedPageValue(host.metadata, "metadata");
-        const isOwner = identity.principal === metadata.owner;
-        const inherited = isOwner
-          ? await resolveInheritedAccess(host.env as ProjectAccessEnv, metadata).catch(() => null)
-          : null;
-        const effective = {
-          ...metadata,
-          projectAccess: isOwner
-            ? (inherited?.project ?? host.projectAccessForCaller(identity))
-            : host.projectAccessForCaller(identity),
-          parentAccess: host.parentAccessForCaller(identity),
-        };
         const projection = await sharingProjection(effective, identity, host.env);
-        if (!isOwner) return json(projection);
-        const inheritedFrom = inheritedFromSources(inherited?.parents ?? []);
-        return json({
-          ...projection,
-          ...(inheritedFrom.length > 0 && { inheritedFrom }),
-          // The owner must not read a failed lookup as "not shared".
-          ...((!inherited || inherited.parentsUnavailable) && { inheritedFromUnavailable: true }),
-        });
+        return json(projection);
       }
       if (state === "trashed")
         throw new HttpError(409, "Restore this Page before changing access", "page_trashed");
@@ -1296,10 +1289,7 @@ export async function run(
       // the record and receipts as they are by then.
       if (prepared?.pickError) throw prepared.pickError;
       const picked = prepared?.picked;
-      if (
-        !picked &&
-        (await pickNeedsResolving(loadedPageValue(host.metadata, "metadata"), identity, args))
-      )
+      if (!picked && (await pickNeedsResolving(effective, identity, args)))
         return new AfterQueue(async () => {
           let pick;
           try {
@@ -1317,17 +1307,12 @@ export async function run(
           }
           return host.enqueue(request, { identity, args, ...pick });
         });
-      const result = await proposeSharingMutation(
-        loadedPageValue(host.metadata, "metadata"),
-        identity,
-        args,
-        Date.now(),
-        host.env,
-        { picked },
-      );
+      const result = await proposeSharingMutation(effective, identity, args, Date.now(), host.env, {
+        picked,
+      });
       // Replays repeat persistence: an earlier barrier may have failed after
       // installing the in-memory ACL and receipt.
-      await host.installAccess(result.metadata);
+      await host.installAccess({ ...metadata, acl: result.metadata.acl });
       // Only the receipt: nothing after the commit can fail the change. The
       // caller reads the access list again when it needs it.
       return json({ revision: result.receipt.revision });

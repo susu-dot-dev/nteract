@@ -2,7 +2,15 @@
  * Capability checks use decide() in authz.ts. Grant identity (pageGrant) and
  * deletion disclosure (pageRelation) use separate projections of the same
  * relation model. */
-import { ancestorGrantGeneration, projectGrantGeneration } from "../shared/grant-generation.ts";
+import { projectGrantGeneration } from "../shared/grant-generation.ts";
+import {
+  agentRoleOverrideRank,
+  isAgentRoleOverride,
+  isPeopleRole,
+  peopleRoleRank,
+  peopleRoleToLinkRole,
+  type AgentRoleOverride,
+} from "../shared/agent-policy.ts";
 import {
   NO_ACTOR_CHAIN,
   decide,
@@ -56,7 +64,9 @@ export type PageAcl = {
   organizationAccess?: (OrganizationAccessRecord & { name?: string }) | null;
   agentPolicy?: import("../shared/agent-policy.ts").AgentPolicy | null;
   agentDefaultRole?: LinkRole | null;
-  agentRoleOverride?: LinkRole | null;
+  agentRoleOverride?: AgentRoleOverride | null;
+  peopleDefaultRole?: import("../shared/agent-policy.ts").PeopleRole | null;
+  peopleRoleOverride?: import("../shared/agent-policy.ts").PeopleRole | null;
   receipts?: Record<string, SharingReceiptRecord>;
 };
 export type AccessMetadata = PageMetadataRecord & {
@@ -130,7 +140,15 @@ export function pageGrant(
   const revision = revisionOf(metadata);
   if (!metadata || pageState(metadata) === "deleted" || typeof principal !== "string")
     return { role: "none", revision, generation: 0 };
-  if (principal === metadata.owner) return { role: "owner", revision, generation: 0 };
+  const creatorPrincipal =
+    typeof metadata.creator?.principal === "string" && metadata.creator.principal.length > 0
+      ? metadata.creator.principal
+      : null;
+  if (
+    principal === metadata.owner &&
+    (!creatorPrincipal || creatorPrincipal === metadata.owner || !metadata.projectAccess)
+  )
+    return { role: "owner", revision, generation: 0 };
   const member = memberRow(metadata.acl?.members, principal);
   const rank: Record<MemberRole, number> = { none: 0, viewer: 1, commenter: 2, editor: 3 };
   const directRank = member ? rank[member.role] : 0;
@@ -141,54 +159,26 @@ export function pageGrant(
     projectRole = (["editor", "commenter", "viewer"] as readonly LinkRole[]).find((role) =>
       container.relations?.[role]?.some((subject) => subject.id === principal),
     );
+    if (
+      !projectRole &&
+      creatorPrincipal &&
+      container.relations?.owner?.some((subject) => subject.id === principal)
+    )
+      projectRole = "editor";
+    if (projectRole && creatorPrincipal && principal === creatorPrincipal)
+      return { role: "owner", revision, generation: 0 };
+    if (projectRole && isPeopleRole(metadata.acl?.peopleRoleOverride))
+      projectRole = peopleRoleToLinkRole(metadata.acl.peopleRoleOverride);
   }
   const projectRank = projectRole ? rank[projectRole] : 0;
 
-  let bestAncestor: { id: string; role: LinkRole; memberGeneration: number } | null = null;
-  if (Array.isArray(metadata.parentAccess)) {
-    for (const ancestor of metadata.parentAccess) {
-      if (ancestor?.type !== "page") break;
-      if (ancestor.valid_until !== undefined && !(ancestor.valid_until > now)) break;
-      const ancestorRow = ancestor.members ? memberRow(ancestor.members, principal) : null;
-      const role =
-        ancestorRow && ancestorRow.role !== "none"
-          ? ancestorRow.role
-          : !ancestor.members
-            ? (["editor", "commenter", "viewer"] as readonly LinkRole[]).find((candidate) =>
-                ancestor.relations?.[candidate]?.some(
-                  (subject: { type?: string; id?: string | null }) =>
-                    subject.type === "user" && subject.id === principal,
-                ),
-              )
-            : undefined;
-      if (role && ancestor.id && (!bestAncestor || rank[role] > rank[bestAncestor.role])) {
-        bestAncestor = {
-          id: ancestor.id,
-          role,
-          memberGeneration: ancestorRow?.generation ?? 0,
-        };
-      }
-    }
-  }
-  const ancestorRank = bestAncestor ? rank[bestAncestor.role] : 0;
-
-  if (projectRole && projectRank > directRank && projectRank >= ancestorRank)
+  if (projectRole && projectRank > directRank)
     return {
       role: projectRole,
       revision,
       generation: projectGrantGeneration(
         container?.id ?? "",
         memberRow(container?.members, principal)?.generation ?? 0,
-        member?.generation ?? 0,
-      ),
-    };
-  if (bestAncestor && ancestorRank > directRank && ancestorRank > projectRank)
-    return {
-      role: bestAncestor.role,
-      revision,
-      generation: ancestorGrantGeneration(
-        bestAncestor.id,
-        bestAncestor.memberGeneration,
         member?.generation ?? 0,
       ),
     };
@@ -226,17 +216,12 @@ export function audienceEditUntil(
   const bare = { ...identity, domainAccess: undefined, organizations: undefined };
   if (pageAccess(metadata, bare, { now }).canWrite) return Infinity;
   const project = metadata?.projectAccess;
-  const parents = metadata?.parentAccess;
-  const resolved =
-    project || parents
-      ? {
-          ...metadata,
-          ...(project ? { projectAccess: { ...project, valid_until: undefined } } : {}),
-          ...(parents
-            ? { parentAccess: parents.map((ancestor) => ({ ...ancestor, valid_until: undefined })) }
-            : {}),
-        }
-      : metadata;
+  const resolved = project
+    ? {
+        ...metadata,
+        projectAccess: { ...project, valid_until: undefined },
+      }
+    : metadata;
   return pageDecision(resolved, identity, { now }).valid_until;
 }
 
@@ -344,7 +329,8 @@ export function proposeAccessUpdate(
     throw new AccessError(400, "Invalid access update");
   const body = input as Record<string, unknown>;
   const principal = validateAccessPrincipal(body.principal);
-  if (principal === metadata.owner) throw new AccessError(400, "The Page owner cannot be changed");
+  if (principal === metadata.owner || principal === metadata.creator?.principal)
+    throw new AccessError(400, "The Page creator cannot be changed");
   if (
     body.role !== null &&
     (typeof body.role !== "string" || !MEMBER_ROLES.includes(body.role as LinkRole))
@@ -466,26 +452,35 @@ export function restrictAccessDuringCommit<T extends AccessMetadata>(
           proposed.acl?.agentRoleOverride,
         ),
       }),
+      ...((acl.peopleRoleOverride || proposed.acl?.peopleRoleOverride) && {
+        peopleRoleOverride: stricterPeopleOverride(
+          acl.peopleRoleOverride,
+          proposed.acl?.peopleRoleOverride,
+        ),
+      }),
     },
   };
 }
 
+function stricterPeopleOverride(
+  before: import("../shared/agent-policy.ts").PeopleRole | null | undefined,
+  after: import("../shared/agent-policy.ts").PeopleRole | null | undefined,
+): import("../shared/agent-policy.ts").PeopleRole | null {
+  if (!before) return after ?? null;
+  if (!after) return before;
+  return peopleRoleRank(after) < peopleRoleRank(before) ? after : before;
+}
+
 /** Tighter of two per-Page agentRoleOverrides during the commit barrier. */
 function stricterAgentOverride(
-  before: LinkRole | null | undefined,
-  after: LinkRole | null | undefined,
-): LinkRole | null {
-  const validBefore =
-    typeof before === "string" && MEMBER_ROLES.includes(before as LinkRole)
-      ? (before as LinkRole)
-      : null;
-  const validAfter =
-    typeof after === "string" && MEMBER_ROLES.includes(after as LinkRole)
-      ? (after as LinkRole)
-      : null;
+  before: AgentRoleOverride | null | undefined,
+  after: AgentRoleOverride | null | undefined,
+): AgentRoleOverride | null {
+  const validBefore = isAgentRoleOverride(before) ? before : null;
+  const validAfter = isAgentRoleOverride(after) ? after : null;
   if (!validBefore) return validAfter;
   if (!validAfter) return validBefore;
-  return MEMBER_ROLES.indexOf(validAfter) < MEMBER_ROLES.indexOf(validBefore)
+  return agentRoleOverrideRank(validAfter) < agentRoleOverrideRank(validBefore)
     ? validAfter
     : validBefore;
 }

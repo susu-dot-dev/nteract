@@ -42,12 +42,21 @@ const bundle = await build({
   platform: "node",
   format: "esm",
   jsx: "automatic",
+  tsconfig: fileURLToPath(new URL("../tsconfig.json", import.meta.url)),
   plugins: [
     {
       name: "test-component",
       setup(build) {
         build.onResolve({ filter: /^[^./]/ }, ({ path }) => {
-          if (path === "@nteract/sharing-panel") return;
+          if (
+            path === "@nteract/sharing-panel" ||
+            path.startsWith("@/") ||
+            path.startsWith("@radix-ui/") ||
+            path === "class-variance-authority" ||
+            path === "clsx" ||
+            path === "tailwind-merge"
+          )
+            return;
           return { path: pathToFileURL(require.resolve(path)).href, external: true };
         });
         build.onLoad({ filter: /\.css$/ }, () => ({ contents: "", loader: "empty" }));

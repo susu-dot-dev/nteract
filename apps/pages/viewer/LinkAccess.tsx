@@ -109,9 +109,7 @@ export function LinkAccess({
       </div>
       {currentRole && (
         <>
-          <label htmlFor={`${id}-role`}>
-            {linkAccess.organization ? "Members can" : "People can"}
-          </label>
+          <label htmlFor={`${id}-role`}>People</label>
           <div className="relative">
             <select
               id={`${id}-role`}

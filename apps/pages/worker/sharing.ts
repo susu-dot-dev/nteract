@@ -4,8 +4,12 @@ import {
   agentPolicyToPreset,
   isAgentPolicy,
   isAgentPolicyPresetId,
+  isAgentRoleOverride,
+  isPeopleRole,
+  peopleRoleToLinkRole,
   presetToAgentPolicy,
   resolveAgentPolicy,
+  type PeopleRole,
 } from "../shared/agent-policy.ts";
 import { MEMBER_ROLES, pageAccess, proposeAccessUpdate } from "./access.ts";
 import { HttpError } from "./auth.ts";
@@ -118,10 +122,41 @@ export async function organizationSharing(
         )
       : null;
   const presetId = projectAgentPolicy ? agentPolicyToPreset(projectAgentPolicy) : null;
+  const projectOrg = !isProject ? metadata.projectAccess?.organizationAccess : null;
+  const projectOrganizationAccess =
+    projectOrg && typeof projectOrg.id === "string" && projectOrg.id && roleValid(projectOrg.role)
+      ? {
+          id: projectOrg.id,
+          name:
+            typeof projectOrg.name === "string" && projectOrg.name
+              ? projectOrg.name
+              : projectOrg.id,
+          role: projectOrg.role,
+        }
+      : null;
+  const canManageProject =
+    !isProject &&
+    Boolean(
+      metadata.projectAccess?.relations?.owner?.some(
+        (subject) => subject.type === "user" && subject.id === identity.principal,
+      ),
+    );
+  const projectPeopleRole: PeopleRole | null = projectOrganizationAccess
+    ? isPeopleRole(metadata.projectAccess?.people_default_role)
+      ? metadata.projectAccess!.people_default_role!
+      : (projectOrganizationAccess.role as PeopleRole)
+    : null;
   return {
     ...(!provider.emailInvitationsClaimable && { emailInvitationsClaimable: false }),
     ...(!provider.individualSharing && { individualSharing: false }),
     ...(!provider.standaloneSharing && { standaloneSharing: false }),
+    ...(!isProject && metadata.projectAccess?.id ? { projectId: metadata.projectAccess.id } : {}),
+    ...(!isProject && metadata.projectAccess
+      ? { projectOrganizationAccess, projectPeopleRole, canManageProject }
+      : {}),
+    ...(!isProject && isPeopleRole(metadata.acl?.peopleRoleOverride)
+      ? { peopleRoleOverride: metadata.acl!.peopleRoleOverride }
+      : {}),
     ...(projectAgentPolicy ? { agentPolicy: projectAgentPolicy } : {}),
     ...(presetId ? { agentPolicyPreset: presetId } : {}),
     ...(metadata.acl?.agentRoleOverride
@@ -160,9 +195,13 @@ export async function sharingProjection(
     (domain) => domainProof[domain] === "verified",
   );
   const domainView = configuredDomainView(metadata, env);
+  const creatorPrincipal =
+    typeof metadata.creator?.principal === "string" && metadata.creator.principal.length > 0
+      ? metadata.creator.principal
+      : metadata.owner;
   return {
     access,
-    owner: { principal: metadata.owner, displayName: null },
+    owner: { principal: creatorPrincipal, displayName: null },
     domainOptions,
     domainProof,
     domainView,
@@ -575,7 +614,20 @@ export async function proposeSharingMutation<T extends AccessMetadata>(
     acl.domainView = await domainGrant(acl, identity, args, env, now);
     acl.revision++;
   } else if (args.action === "set_organization_access") {
-    acl.organizationAccess = await organizationGrant(acl, identity, args, env, now);
+    if (isProject && args.organization_id !== null && isPeopleRole(args.role)) {
+      acl.organizationAccess = await organizationGrant(
+        acl,
+        identity,
+        { ...args, role: peopleRoleToLinkRole(args.role) },
+        env,
+        now,
+      );
+      if (args.role === "contractor") acl.peopleDefaultRole = "contractor";
+      else delete acl.peopleDefaultRole;
+    } else {
+      acl.organizationAccess = await organizationGrant(acl, identity, args, env, now);
+      delete acl.peopleDefaultRole;
+    }
     acl.revision++;
   } else if (args.action === "set_agent_policy") {
     if (!isProject) throw new HttpError(400, "Agent policy can only be set on a Project");
@@ -600,10 +652,24 @@ export async function proposeSharingMutation<T extends AccessMetadata>(
     acl.revision++;
   } else if (args.action === "set_agent_role_override") {
     if (isProject) throw new HttpError(400, "Use set_agent_policy on a Project");
-    if (args.role !== null && !roleValid(args.role))
-      throw new HttpError(400, "Choose Read, Read + Comment, Edit or Project default");
-    if (args.role === null) delete acl.agentRoleOverride;
-    else acl.agentRoleOverride = args.role;
+    const override =
+      args.role === null ? null : args.preset !== undefined ? args.preset : args.role;
+    if (override !== null && !isAgentRoleOverride(override))
+      throw new HttpError(
+        400,
+        "Choose Reader, Reviewer, Contractor, Co-author, Editor or Project default",
+      );
+    if (override === null) delete acl.agentRoleOverride;
+    else acl.agentRoleOverride = override;
+    acl.revision++;
+  } else if (args.action === "set_people_role_override") {
+    if (isProject) throw new HttpError(400, "Use set_organization_access on a Project");
+    if (args.role !== null && !metadata.projectAccess)
+      throw new HttpError(400, "Move this Page into a Project before setting a People role");
+    if (args.role !== null && !isPeopleRole(args.role))
+      throw new HttpError(400, "Choose Reader, Reviewer, Contractor, Editor or Project default");
+    if (args.role === null) delete acl.peopleRoleOverride;
+    else acl.peopleRoleOverride = args.role;
     acl.revision++;
   } else if (args.action === "set_role") {
     const update = proposeAccessUpdate(metadata, identity, args, { now });

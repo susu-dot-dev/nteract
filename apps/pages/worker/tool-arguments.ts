@@ -48,6 +48,7 @@ const SCHEMA_ARGUMENTS: Map<string, string[]> = new Map([
       "invite_id",
       "domain",
       "organization_id",
+      "preset",
       "expected_revision",
       "nonce",
     ],

@@ -262,10 +262,13 @@ export async function listPages(
         );
         sharedChildren = children;
         // A delegated child has no grants of its own, so the caller holds on
-        // it exactly what the parent's check just reported.
+        // it the Project member role (never the parent Page's own grant).
         memberRows = delegated && {
           ...delegated,
-          role: shared.page.role_partial ? undefined : shared.page.role,
+          role:
+            shared.page.listing?.member && shared.page.listing.member.role !== "none"
+              ? shared.page.listing.member.role
+              : undefined,
         };
         const uncached = sharedChildren.some((id) => !memberRows?.rows.has(id));
         // The same immutable owner scan placed the parent on both sides

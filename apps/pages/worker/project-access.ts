@@ -1,8 +1,7 @@
 import { isMap } from "../model/view-record.ts";
-import { HttpError, logFailure } from "./auth.ts";
+import { HttpError } from "./auth.ts";
 import {
   ancestorObject,
-  domainViewRole,
   memberRow,
   projectObject,
   type AncestorRecord,
@@ -249,8 +248,7 @@ export async function resolveInheritedAccess(
     ? location.ancestors.filter((id): id is string => typeof id === "string" && id.length > 0)
     : [];
   const needProject = Boolean(spaceId && env.PROJECTS);
-  const needParents = Boolean(ancestors.length > 0 && env.PAGES);
-  if (!needProject && !needParents) {
+  if (!needProject) {
     return {
       project: null,
       parents: [],
@@ -259,12 +257,8 @@ export async function resolveInheritedAccess(
         location.page_id === metadata.pageId && { scan: stamp }),
     };
   }
-  const [projectPolicy, parentPolicies] = await Promise.all([
-    needProject && spaceId && env.PROJECTS
-      ? readProjectPolicy(env.PROJECTS, owner, spaceId, now)
-      : Promise.resolve(null),
-    needParents && env.PAGES ? readAncestorPolicies(env.PAGES, owner, ancestors, now) : [],
-  ]);
+  const projectPolicy =
+    spaceId && env.PROJECTS ? await readProjectPolicy(env.PROJECTS, owner, spaceId, now) : null;
   // A move out of a Project or parent can precede a new membership. Never
   // combine an old placement with a newly granted ACL.
   const { location: current, stamp: after } = await placement(env, metadata);
@@ -293,37 +287,11 @@ export async function resolveInheritedAccess(
         ...(current.content === true && { content: true }),
       }
     : null;
-  const parents: ParentAccessSnapshot[] = (parentPolicies ?? []).map((policy) => ({
-    ...policy,
-    location: serialized,
-    ...(scan && { scan }),
-  }));
   return {
     project,
-    parents,
-    ...(parentPolicies === null && { parentsUnavailable: true as const }),
+    parents: [],
     ...(scan && { scan }),
   };
-}
-
-/** Every ancestor's policy, nearest first, or null when any can't be read. */
-async function readAncestorPolicies(
-  pages: NamedDurableObjectNamespace,
-  owner: string,
-  ancestors: readonly string[],
-  now: number,
-): Promise<ParentAccessSnapshot[] | null> {
-  try {
-    const policies = await Promise.all(
-      ancestors.map((ancestorId) => readAncestorPolicy(pages, owner, ancestorId, now)),
-    );
-    const found = policies.filter((policy) => policy !== null);
-    return found.length === ancestors.length ? found : null;
-  } catch (error) {
-    if (!isMap(error) || error.code !== "project_policy_unavailable")
-      logFailure(error, "parent-access");
-    return null;
-  }
 }
 
 /**
@@ -412,15 +380,13 @@ export async function readProjectPolicy(
 export async function inheritedAudience(
   env: ProjectAccessEnv,
   owner: string,
-  { spaceId, ancestors }: { spaceId: string | null; ancestors: readonly string[] },
+  { spaceId }: { spaceId: string | null; ancestors?: readonly string[] },
 ): Promise<"private" | "project" | "parent" | "unavailable"> {
-  const { PROJECTS: projects, PAGES: pages } = env;
-  if ((spaceId && !projects) || (ancestors.length > 0 && !pages)) return "unavailable";
+  const { PROJECTS: projects } = env;
+  if (spaceId && !projects) return "unavailable";
+  if (!spaceId || !projects) return "private";
   try {
-    const [project, parents] = await Promise.all([
-      spaceId && projects ? readProjectPolicy(projects, owner, spaceId) : null,
-      Promise.all(ancestors.map((id) => (pages ? readAncestorPolicy(pages, owner, id) : null))),
-    ]);
+    const project = await readProjectPolicy(projects, owner, spaceId);
     if (
       project &&
       aclHasSharedAccess({
@@ -430,20 +396,7 @@ export async function inheritedAudience(
       } as AclRecord)
     )
       return "project";
-    if (
-      parents.some(
-        (parent) =>
-          parent &&
-          aclHasSharedAccess({
-            members: parent.members,
-            invites: parent.invites,
-            domainView: parent.domainView,
-            organizationAccess: parent.organizationAccess,
-          } as AclRecord),
-      )
-    )
-      return "parent";
-    return (spaceId && !project) || parents.includes(null) ? "unavailable" : "private";
+    return !project ? "unavailable" : "private";
   } catch {
     return "unavailable";
   }
@@ -474,6 +427,7 @@ export type ListingProject = {
   organizationAccess?: OrganizationAccessRecord | null;
   agentPolicy?: import("../shared/agent-policy.ts").AgentPolicy | null;
   agentDefaultRole?: "viewer" | "commenter" | "editor" | null;
+  peopleDefaultRole?: import("../shared/agent-policy.ts").PeopleRole | null;
   parents?: ListingAncestor[];
   valid_until: number;
 };
@@ -511,6 +465,7 @@ export function listingProject(
     ...(snapshot && { organizationAccess: snapshot.organizationAccess }),
     ...(snapshot?.agent_policy && { agentPolicy: snapshot.agent_policy }),
     ...(snapshot?.agent_default_role && { agentDefaultRole: snapshot.agent_default_role }),
+    ...(snapshot?.people_default_role && { peopleDefaultRole: snapshot.people_default_role }),
     ...(options?.parents !== undefined && { parents: [...options.parents] }),
     valid_until: validUntil,
   };
@@ -521,33 +476,11 @@ export function listingProject(
  * undefined when any Page in the chain has pending invitations (so children
  * fall back to full resolution and claim invites if needed). */
 export function listingAncestors(
-  parent: PageMetadataRecord,
-  ancestors: readonly ParentAccessSnapshot[] | null | undefined,
-  principal: string,
+  _parent: PageMetadataRecord,
+  _ancestors: readonly ParentAccessSnapshot[] | null | undefined,
+  _principal: string,
 ): ListingAncestor[] | undefined {
-  if (!parent.pageId) return undefined;
-  if (parent.acl?.invites && Object.keys(parent.acl.invites).length) return undefined;
-  const list: ListingAncestor[] = [
-    {
-      id: parent.pageId,
-      revision: parent.acl?.revision ?? 0,
-      member: memberRow(parent.acl?.members, principal),
-      domainView: parent.acl?.domainView ?? null,
-      organizationAccess: parent.acl?.organizationAccess ?? null,
-    },
-  ];
-  for (const ancestor of ancestors ?? []) {
-    if (!ancestor.id) return undefined;
-    if (ancestor.invites && Object.keys(ancestor.invites).length) return undefined;
-    list.push({
-      id: ancestor.id,
-      revision: ancestor.revision ?? 0,
-      member: memberRow(ancestor.members, principal),
-      domainView: ancestor.domainView ?? null,
-      organizationAccess: ancestor.organizationAccess ?? null,
-    });
-  }
-  return list;
+  return [];
 }
 
 /** Only a Catalog creates this body, on the host-only catalog check.
@@ -557,7 +490,7 @@ export function listingSnapshot(
   metadata: PageMetadataRecord,
   principal: string,
   fence: ProjectAccessFence | null | undefined,
-  parentFence?: ParentAccessFence | null | undefined,
+  _parentFence?: ParentAccessFence | null | undefined,
 ): { project: ProjectAccessSnapshot | null; parents: ParentAccessSnapshot[] } | undefined {
   if (!isMap(body) || body.page_id !== metadata.pageId || !isMap(body.project)) return;
   const project = body.project;
@@ -580,46 +513,6 @@ export function listingSnapshot(
     return;
   if (!Array.isArray(project.parents)) return;
   const parents: ParentAccessSnapshot[] = [];
-  for (const raw of project.parents) {
-    if (
-      !isMap(raw) ||
-      typeof raw.id !== "string" ||
-      !raw.id ||
-      typeof raw.revision !== "number" ||
-      !Number.isSafeInteger(raw.revision) ||
-      raw.revision < 0
-    )
-      return;
-    if (
-      parentFence &&
-      parentFence.owner === metadata.owner &&
-      typeof parentFence.revisions[raw.id] === "number" &&
-      parentFence.revisions[raw.id] > raw.revision
-    )
-      return;
-    const members = raw.member ? { [principal]: raw.member } : {};
-    const { invites: _unusedInvites, ...ancestorFields } = ancestorObject({
-      page_id: raw.id,
-      owner: metadata.owner,
-      acl: {
-        revision: raw.revision,
-        members,
-        domainView: isMap(raw.domainView) ? (raw.domainView as DomainViewRecord) : null,
-        organizationAccess: isMap(raw.organizationAccess)
-          ? (raw.organizationAccess as OrganizationAccessRecord)
-          : null,
-      },
-    });
-    parents.push({
-      ...ancestorFields,
-      id: raw.id,
-      owner: metadata.owner,
-      revision: raw.revision,
-      members,
-      location: project.scan,
-      valid_until: project.valid_until,
-    });
-  }
   if (project.space_id === null) return { project: null, parents };
   if (typeof project.space_id !== "string" || !project.space_id) return;
   const members = project.member ? { [principal]: project.member } : {};
@@ -640,6 +533,12 @@ export function listingSnapshot(
             : {}),
           ...(typeof project.agentDefaultRole === "string"
             ? { agentDefaultRole: project.agentDefaultRole as import("./authz.ts").LinkRole }
+            : {}),
+          ...(typeof project.peopleDefaultRole === "string"
+            ? {
+                peopleDefaultRole:
+                  project.peopleDefaultRole as import("../shared/agent-policy.ts").PeopleRole,
+              }
             : {}),
         },
       }),
@@ -730,28 +629,12 @@ export async function claimProjectInvitation(
  * can claim when opening a descendant Page directly.
  */
 export async function claimableParentIds(
-  parents: readonly ParentAccessSnapshot[] | null | undefined,
-  identity: SharingIdentity,
-  env: PagesEnv,
-  now: number = Date.now(),
+  _parents: readonly ParentAccessSnapshot[] | null | undefined,
+  _identity: SharingIdentity,
+  _env: PagesEnv,
+  _now: number = Date.now(),
 ): Promise<string[]> {
-  if (!Array.isArray(parents) || parents.length === 0) return [];
-  const ids: string[] = [];
-  for (const ancestor of parents) {
-    if (!ancestor?.id || !ancestor.invites || ancestor.owner === identity.principal) continue;
-    for (const invite of Object.values(ancestor.invites) as StoredInvite[]) {
-      if (!(await invitationMatches(identity, invite, env, now))) continue;
-      const previous = ancestor.members?.[identity.principal] as StoredMemberGrant | undefined;
-      if (
-        typeof previous?.changedAtRevision === "number" &&
-        previous.changedAtRevision > (invite.issuedRevision ?? 0)
-      )
-        continue;
-      ids.push(ancestor.id);
-      break;
-    }
-  }
-  return ids;
+  return [];
 }
 
 /**
@@ -816,53 +699,10 @@ export type InheritedPageSource = {
  * Lists only ancestors that actually carry non-owner grants, nearest-first.
  */
 export function inheritedFromSources(
-  parents: readonly ParentAccessSnapshot[],
-  now: number = Date.now(),
+  _parents: readonly ParentAccessSnapshot[],
+  _now: number = Date.now(),
 ): InheritedPageSource[] {
-  const result: InheritedPageSource[] = [];
-  for (const ancestor of parents) {
-    const acl = {
-      members: ancestor.members,
-      invites: ancestor.invites,
-      domainView: ancestor.domainView,
-      organizationAccess: ancestor.organizationAccess,
-    };
-    if (!aclHasSharedAccess(acl, now)) continue;
-    let members = 0;
-    for (const principal of Object.keys(ancestor.members ?? {})) {
-      const row = memberRow(ancestor.members, principal);
-      if (row && row.role !== "none") members++;
-    }
-    let invites = 0;
-    for (const invite of Object.values(ancestor.invites ?? {})) {
-      if (typeof invite?.expiresAt !== "number" || invite.expiresAt > now) invites++;
-    }
-    result.push({
-      page_id: ancestor.id,
-      ...(typeof ancestor.title === "string" && { title: ancestor.title }),
-      members,
-      invites,
-      domainView:
-        typeof ancestor.domainView?.domain === "string"
-          ? {
-              domain: ancestor.domainView.domain,
-              role: domainViewRole(ancestor.domainView) ?? "viewer",
-            }
-          : null,
-      organizationAccess:
-        typeof ancestor.organizationAccess?.id === "string" &&
-        typeof ancestor.organizationAccess?.role === "string"
-          ? {
-              id: ancestor.organizationAccess.id,
-              ...(typeof ancestor.organizationAccess.name === "string" && {
-                name: ancestor.organizationAccess.name,
-              }),
-              role: ancestor.organizationAccess.role,
-            }
-          : null,
-    });
-  }
-  return result;
+  return [];
 }
 
 /**

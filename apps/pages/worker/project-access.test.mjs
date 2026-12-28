@@ -245,7 +245,7 @@ test("another placement or owner supersedes the ancestor state it observed", () 
   assert.equal(stepParents(before, chain(0, 0), before, "user:other").fence.owner, "user:other");
 });
 
-test("a listing's ancestor rows are refused below the host's fence or when malformed", () => {
+test("listingSnapshot ignores parent rows and resolveInheritedAccess does not fetch ancestor policies", async () => {
   const row = { id: near, revision: 3, member: { role: "viewer", generation: 1 } };
   const body = (parents) => ({
     page_id: "page",
@@ -266,17 +266,10 @@ test("a listing's ancestor rows are refused below the host's fence or when malfo
       location: "scan",
       revisions: { [near]: revision },
     });
-  assert.equal(read([row], 3).parents[0].id, near);
-  assert.equal(read([row], 2).parents.length, 1);
-  assert.equal(read([row], 4), undefined, "the host has seen a newer ACL");
-  assert.equal(read([row], 4, "user:other").parents.length, 1);
+  assert.deepEqual(read([row], 3), { project: null, parents: [] });
   assert.deepEqual(read([], 4), { project: null, parents: [] });
-  for (const parents of [undefined, [null], [{ ...row, id: "" }], [{ ...row, revision: -1 }]])
-    assert.equal(read(parents, 0), undefined, JSON.stringify(parents));
-});
+  assert.equal(read(undefined, 0), undefined);
 
-test("an unreadable ancestor withholds ancestor grants and leaves the Project's", async (t) => {
-  t.mock.method(console, "error", () => {});
   const location = {
     complete: true,
     state: "active",
@@ -284,37 +277,24 @@ test("an unreadable ancestor withholds ancestor grants and leaves the Project's"
     space_id: project.space_id,
     ancestors: [near, root],
   };
-  const policy = (page_id) => Response.json({ page_id, owner: "user:owner", acl: { revision: 1 } });
-  const env = (answerRoot) => ({
+  let parentReads = 0;
+  const env = {
     CATALOGS: { getByName: () => ({ fetch: async () => Response.json(location) }) },
     PROJECTS: { getByName: () => ({ fetch: async () => Response.json(project) }) },
     PAGES: {
-      getByName: (id) => ({ fetch: async () => (id === root ? answerRoot() : policy(id)) }),
+      getByName: () => ({
+        fetch: async () => {
+          parentReads++;
+          return new Response(null, { status: 503 });
+        },
+      }),
     },
-  });
-  const healthy = await resolveInheritedAccess(
-    env(() => policy(root)),
-    metadata,
-    now,
-  );
-  assert.deepEqual(
-    healthy.parents.map(({ id }) => id),
-    [near, root],
-  );
-  assert.equal(healthy.parentsUnavailable, undefined);
-  for (const answer of [
-    () => new Response(null, { status: 503 }),
-    () => new Response(null, { status: 404 }),
-    () => new Response("not json"),
-    () => {
-      throw Error("host reset");
-    },
-  ]) {
-    const partial = await resolveInheritedAccess(env(answer), metadata, now);
-    assert.equal(partial.project.id, project.space_id);
-    assert.deepEqual(partial.parents, []);
-    assert.equal(partial.parentsUnavailable, true);
-  }
+  };
+  const resolved = await resolveInheritedAccess(env, metadata, now);
+  assert.equal(resolved.project.id, project.space_id);
+  assert.deepEqual(resolved.parents, []);
+  assert.equal(resolved.parentsUnavailable, undefined);
+  assert.equal(parentReads, 0);
 });
 
 test("a caller this request saw removed from the Project is refused, not told to retry", () => {

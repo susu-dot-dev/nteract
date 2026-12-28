@@ -1,15 +1,17 @@
 import { exceptionMessage } from "./error-message.ts";
 import { useContext, useEffect, useEffectEvent, useId, useReducer, useRef, useState } from "react";
 import { defer } from "rxjs";
-import { ChevronDown, Share2 } from "lucide-react";
-import { SharingPanel, nativePrimitives } from "@nteract/sharing-panel";
+import { Mail, Share2 } from "lucide-react";
+import { CurrentAccess, nativePrimitives } from "@nteract/sharing-panel";
+import { Button } from "@/components/ui/button";
+import { Notice } from "@/components/ui/notice";
 import { copyLinkPath } from "../shared/routes.ts";
 import {
-  AGENT_POLICY_PRESETS,
-  agentPolicyPreset,
   agentPolicyToPreset,
+  isPeopleRole,
   type AgentPolicy,
   type AgentPolicyPresetId,
+  type PeopleRole,
 } from "../shared/agent-policy.ts";
 import { sessionTitle, type TitleSessionLike } from "./address-slug.ts";
 import type { SharingReceipt } from "./response-values.ts";
@@ -21,11 +23,9 @@ import {
   emailInvitationNote,
   linkAccessProjection,
 } from "./sharing-projection.ts";
-import { LinkAccess } from "./LinkAccess.tsx";
 import { MemberPicker } from "./MemberPicker.tsx";
 import { ViewerProfile } from "./ProfilePicture.tsx";
-import { FigurePreviewAction, PreviewEntry } from "./PreviewEntry.tsx";
-import { PublishedPreview } from "./PublishedPreview.tsx";
+import { PermissionsSection, SaveIndicator, SharingActions } from "./SharingSections.tsx";
 import "./sharing-panel.css";
 
 export type SharingAccessRow = import("@nteract/sharing-panel").SharingAccessRow;
@@ -57,6 +57,7 @@ export type ProjectAccessValue = {
   agentPolicy?: AgentPolicy | null;
   agentPolicyPreset?: AgentPolicyPresetId | null;
   agentDefaultRole?: "viewer" | "commenter" | "editor" | null;
+  peopleRole?: PeopleRole | null;
   organizationOptions?: { id: string; name: string }[];
   organizationProof?: Record<string, unknown> | null;
   organizationAccess?: { id: string; name: string; role: string } | null;
@@ -80,13 +81,30 @@ export type ProjectSharingRequest = {
   preset?: AgentPolicyPresetId;
   policy?: AgentPolicy;
 };
+export type ProjectSharingTarget = "visibility" | "people" | "agents" | "members";
 export type ProjectSharingState =
   | { name: "idle"; value: null }
   | { name: "loading"; value: null }
-  | { name: "saving"; value: ProjectAccessValue; request: ProjectSharingRequest }
+  | {
+      name: "saving";
+      value: ProjectAccessValue;
+      request: ProjectSharingRequest;
+      target?: ProjectSharingTarget;
+    }
   // The host applied `request`; the access list is being read again.
-  | { name: "refreshing"; value: ProjectAccessValue; request: ProjectSharingRequest }
-  | { name: "ready"; value: ProjectAccessValue; message: string }
+  | {
+      name: "refreshing";
+      value: ProjectAccessValue;
+      request: ProjectSharingRequest;
+      target?: ProjectSharingTarget;
+    }
+  | {
+      name: "ready";
+      value: ProjectAccessValue;
+      message: string;
+      error?: string;
+      target?: ProjectSharingTarget | null;
+    }
   | { name: "failed"; value: null; error: string };
 export type ProjectSharingEvent =
   | { type: "load" }
@@ -130,6 +148,28 @@ export type ProjectSharingProps = {
 
 const ROLE_MAP: Record<string, string> = ROLE_LABELS;
 
+function requestTarget(
+  request: ProjectSharingRequest,
+  value: ProjectAccessValue | null | undefined,
+): ProjectSharingTarget {
+  if (request.action === "set_agent_policy" || request.action === "set_agent_default_role")
+    return "agents";
+  if (request.action === "set_organization_access") {
+    if (
+      typeof request.organization_id === "string" &&
+      value?.organizationAccess?.id === request.organization_id
+    )
+      return "people";
+    return "visibility";
+  }
+  if (request.action === "set_domain_view") {
+    if (typeof request.domain === "string" && value?.domainView?.domain === request.domain)
+      return "people";
+    return "visibility";
+  }
+  return "members";
+}
+
 export function projectSharingTransition(
   state: ProjectSharingState,
   event: ProjectSharingEvent,
@@ -138,16 +178,35 @@ export function projectSharingTransition(
     state.name === "loading" || state.name === "saving" || state.name === "refreshing";
   if (event.type === "load" && !pending) return { name: "loading", value: null };
   if (event.type === "save" && state.name === "ready")
-    return { name: "saving", value: state.value, request: event.request };
+    return {
+      name: "saving",
+      value: state.value,
+      request: event.request,
+      target: requestTarget(event.request, state.value),
+    };
   if (event.type === "saved" && state.name === "saving")
-    return { name: "refreshing", value: state.value, request: state.request };
+    return {
+      name: "refreshing",
+      value: state.value,
+      request: state.request,
+      target: state.target,
+    };
   if (event.type === "loaded" && (state.name === "loading" || state.name === "refreshing"))
     return {
       name: "ready",
       value: event.value,
       message: state.name === "refreshing" ? "Project access updated." : "",
+      target: state.name === "refreshing" ? (state.target ?? null) : null,
     };
-  if (event.type === "failed" && pending)
+  if (event.type === "failed" && pending) {
+    if (state.name === "saving")
+      return {
+        name: "ready",
+        value: state.value,
+        message: "",
+        error: event.error,
+        target: state.target ?? null,
+      };
     return {
       name: "failed",
       value: null,
@@ -156,6 +215,7 @@ export function projectSharingTransition(
           ? "Project access updated, but the members could not be reloaded."
           : event.error,
     };
+  }
   return state;
 }
 
@@ -266,12 +326,12 @@ export function projectAccessRows(
   return rows;
 }
 
-function description(project: ProjectSharingProject, owner: boolean): string {
-  if (owner) return "Members can open every Page in this Project.";
+const description = (project: ProjectSharingProject, owner: boolean): string => {
+  if (owner) return "People and agents can open every Page in this Project.";
   if (project.role === "unknown") return "Loading Project access…";
   const role = ROLE_MAP[project.role];
   return `${role ? `${role}.` : "Project access unavailable."} Only the Project owner can manage members.`;
-}
+};
 
 /**
  * Project ACLs are separate from a Page's direct grants. No email lookup.
@@ -292,7 +352,8 @@ export function ProjectSharing({
   const [email, setEmail] = useState("");
   const [role, setRole] = useState<SharingInviteScope>("viewer");
   const [copyStatus, setCopyStatus] = useState("");
-  const [previewOpen, setPreviewOpen] = useState(false);
+  const [editingVisibility, setEditingVisibility] = useState(false);
+  const [showAgentLevels, setShowAgentLevels] = useState(false);
   const dialogId = useId();
 
   const panel: import("react").RefObject<HTMLElement | null> = useRef(null);
@@ -302,11 +363,9 @@ export function ProjectSharing({
   const button: import("react").RefObject<HTMLButtonElement | null> = useRef(null);
   const owner = project.role === "owner" && !session?.authRequired;
   useEffect(() => {
-    setPreviewOpen(false);
-  }, [project.project_id]);
-  useEffect(() => {
-    if (!open) setPreviewOpen(false);
-  }, [open]);
+    setEditingVisibility(false);
+    setShowAgentLevels(false);
+  }, [project.project_id, open]);
   useEffect(() => {
     if (open && owner) dispatch({ type: "load" });
     if (open) panel.current?.focus();
@@ -343,18 +402,13 @@ export function ProjectSharing({
 
     const outside = (event: Event) => {
       const target = event.target as Node | null;
-      if (
-        !root.current?.contains(target) &&
-        !root.current?.querySelector(".published-preview[open]")
-      )
-        dismiss();
+      if (!root.current?.contains(target)) dismiss();
     };
     // Document-level: a button that disables mid-save drops focus to <body>,
     // and Escape must still close the panel.
 
     const key = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !root.current?.querySelector(".published-preview[open]"))
-        escape();
+      if (event.key === "Escape") escape();
     };
     document.addEventListener("pointerdown", outside);
     document.addEventListener("focusin", outside);
@@ -425,19 +479,42 @@ export function ProjectSharing({
       : (request.principal ?? request.invite_id ?? request.action)
     : null;
   const failed = state.name === "failed";
-  const previewPageId = owner && !failed && session?.pageId ? session.pageId : null;
   // Only the owner reads the Project's access, so a loaded value is the
   // owner's: its organization choices are theirs to manage.
   const linkAccess =
     owner && state.value
       ? linkAccessProjection({ ...state.value, access: { canManageAccess: true } })
       : null;
+  const sharedAudienceName = linkAccess?.organization?.name ?? linkAccess?.domain ?? null;
   const stateMessage = state.name === "ready" ? state.message : "";
-  const message =
+  const saveError = state.name === "ready" ? (state.error ?? "") : "";
+  const activeTarget =
+    state.name === "saving" || state.name === "refreshing"
+      ? (state.target ?? null)
+      : state.name === "ready" && (state.message || state.error)
+        ? (state.target ?? null)
+        : null;
+  const inlineStatus = (target: ProjectSharingTarget) => {
+    if (activeTarget !== target) return null;
+    if (state.name === "saving" || state.name === "refreshing") {
+      return <SaveIndicator state="saving" />;
+    }
+    if (state.name === "ready" && state.message) {
+      return <SaveIndicator state="saved" />;
+    }
+    return null;
+  };
+  const showBottomMessage =
+    failed ||
+    Boolean(saveError) ||
+    (activeTarget === "members" && (Boolean(request) || Boolean(stateMessage))) ||
+    copyStatus.startsWith("Could not");
+  const bottomMessage =
     (failed && state.error) ||
-    copyStatus ||
-    stateMessage ||
-    (request ? "Updating Project access…" : "");
+    saveError ||
+    (copyStatus.startsWith("Could not") ? copyStatus : "") ||
+    (activeTarget === "members" ? (request ? "Updating Project access…" : stateMessage) : "");
+  const copied = copyStatus === "Project link copied.";
   const organizations = state.value?.organizationOptions ?? [];
   const viewer = useContext(ViewerProfile);
   const ownerIdentity =
@@ -447,19 +524,28 @@ export function ProjectSharing({
           picture: session?.identity?.picture ?? viewer?.picture ?? null,
         }
       : session?.identity;
+  const rows = owner ? projectAccessRows(state.value, ownerIdentity) : [];
+  const hasDirectCollaborators = rows.length > 1;
+  const isPrivate = !sharedAudienceName && !hasDirectCollaborators;
+  const showVisibilityEditor = Boolean(
+    linkAccess && (editingVisibility || linkAccess.expired || linkAccess.unverified),
+  );
+  const loadingAccess =
+    project.role === "unknown" || (owner && ["idle", "loading"].includes(state.name));
+  const showCurrentAccess =
+    owner &&
+    !failed &&
+    state.value !== null &&
+    (state.value.individualSharing !== false || rows.length > 1);
+  const hasAgentPolicy = Boolean(
+    owner && !failed && (state.value?.agentPolicy || state.value?.agentPolicyPreset),
+  );
+  const inviteReady = state.name === "ready" && !!email.trim();
+  const inviteId = `${dialogId}-invite`;
+  const showIndividualNote =
+    owner && !failed && state.value !== null && state.value.individualSharing !== false;
   return (
     <div className="page-sharing" ref={root}>
-      {!open && previewPageId && session?.canManageAccess && (
-        <FigurePreviewAction
-          key={previewPageId}
-          session={{
-            pageId: previewPageId,
-            snapshot: () => session.snapshot?.(),
-            previewScreen: session.previewScreen,
-          }}
-          projectId={project.project_id}
-        />
-      )}
       {trigger && (
         <button
           ref={(node) => {
@@ -489,175 +575,390 @@ export function ProjectSharing({
             if (panelRef) panelRef.current = node;
           }}
         >
-          {previewPageId && previewOpen ? (
-            <PublishedPreview
-              session={{
-                pageId: previewPageId,
-                snapshot: () => session?.snapshot?.(),
-                previewScreen: session?.previewScreen,
-              }}
-              projectId={project.project_id}
-              onBack={() => setPreviewOpen(false)}
-            />
-          ) : (
-            <>
-              <SharingPanel
-                resourceLabel="Project"
-                title="Share Project"
-                description={description(project, owner)}
-                sections={{
-                  publicAccess: false,
-                  invites: owner && !failed && state.value?.individualSharing !== false,
-                  accessRequests: false,
-                  runtimeAccess: false,
-                }}
-                emptyAccessMessage={
-                  failed
-                    ? "Members could not be loaded."
-                    : owner
-                      ? "Only you have access."
-                      : "Members are visible to the Project owner."
-                }
-                accessProjection={{
-                  accessRows: owner ? projectAccessRows(state.value, ownerIdentity) : [],
-                  accessSummary: null,
-                  accessRequestRows: [],
-                  accessRequestSummary: null,
-                  runtimeAccessRows: [],
-                  runtimeAccessSummary: null,
-                }}
-                busyAction={busyAction}
-                copyLinkLabel="Copy Project link"
-                compactCopyLinkLabel="Copy link"
-                onCopyLink={copyLink}
-                formError={null}
-                message={message || null}
-                messageKind={failed ? "error" : "info"}
-                inviteEmail={email}
-                onInviteEmailChange={setEmail}
-                inviteScope={role}
-                onInviteScopeChange={setRole}
-                inviteReady={state.name === "ready" && !!email.trim()}
-                onSubmitInvite={(event) => {
-                  event.preventDefault();
-                  if (email.trim() && event.currentTarget.checkValidity())
-                    save({ action: "invite", email: email.trim(), role });
-                }}
-                onRemoveAccessRow={(accessRow) =>
-                  save(
-                    accessRow.kind === "invite"
-                      ? { action: "revoke_invite", invite_id: accessRow.id }
-                      : { action: "set_role", principal: accessRow.principal, role: null },
-                  )
-                }
-                roleOptions={ROLE_OPTIONS}
-                onChangeAccessRowRole={
-                  state.value?.individualSharing === false
-                    ? undefined
-                    : (accessRow, nextRole) =>
-                        save({ action: "set_role", principal: accessRow.principal, role: nextRole })
-                }
-                onResolveAccessRequest={() => {}}
-                onTogglePublicAccess={() => {}}
-                publicBusy={false}
-                publicEnabled={false}
-                showInitialAccessLoading={
-                  project.role === "unknown" || (owner && ["idle", "loading"].includes(state.name))
-                }
-                primitives={primitives}
-                concealEmails
-              />
-              {owner &&
-                !failed &&
-                state.value?.individualSharing !== false &&
-                state.value?.memberSearch &&
-                organizations.length > 0 && (
-                  <MemberPicker
-                    organizations={organizations}
-                    preferred={state.value.organizationAccess?.id}
-                    busy={state.name !== "ready"}
-                    onGrant={pick}
-                  />
-                )}
-              {owner &&
-                !failed &&
-                (state.value?.agentPolicy || state.value?.agentPolicyPreset) &&
-                (() => {
-                  const activePresetId =
-                    state.value.agentPolicyPreset ??
-                    agentPolicyToPreset(state.value.agentPolicy) ??
-                    null;
-                  const activePreset = agentPolicyPreset(activePresetId);
-                  return (
-                    <section className="page-domain-sharing" aria-label="Agents">
-                      <label htmlFor="project-agent-policy">Agents</label>
-                      <div className="relative">
-                        <select
-                          id="project-agent-policy"
-                          aria-label="Agents"
-                          value={activePresetId ?? ""}
-                          disabled={state.name !== "ready"}
-                          onChange={(event) => {
-                            const next = event.target.value as AgentPolicyPresetId;
-                            if (next) save({ action: "set_agent_policy", preset: next });
-                          }}
-                        >
-                          {!activePresetId && (
-                            <option value="" disabled>
-                              Custom
-                            </option>
-                          )}
-                          {AGENT_POLICY_PRESETS.map((preset) => (
-                            <option key={preset.id} value={preset.id}>
-                              {preset.label}
-                            </option>
-                          ))}
-                        </select>
-                        <ChevronDown
-                          className="pointer-events-none absolute right-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"
-                          aria-hidden="true"
-                        />
-                      </div>
-                      {activePreset && <p>{activePreset.description}</p>}
-                    </section>
-                  );
-                })()}
-              {previewPageId && (
-                <PreviewEntry
-                  pageId={previewPageId}
-                  projectId={project.project_id}
-                  onClick={() => setPreviewOpen(true)}
-                />
-              )}
-              {linkAccess && !failed && (
-                <LinkAccess
-                  linkAccess={linkAccess}
-                  resource="Project"
-                  busy={state.name !== "ready"}
-                  refreshing={state.name === "loading"}
-                  onChange={save}
-                  onRefresh={() => dispatch({ type: "load" })}
-                />
-              )}
-              {failed && (
-                <button
-                  type="button"
-                  className="subtle-button page-sharing-retry"
-                  onClick={() => dispatch({ type: "load" })}
-                >
-                  Reload members
-                </button>
-              )}
-              {owner && !failed && (
-                <p className="page-sharing-note">
-                  {state.value?.individualSharing === false
-                    ? "Share with your organization above. Per-user and email sharing are disabled."
-                    : (emailInvitationNote(state.value) ??
-                      "No email is sent. Share the Project link yourself; access stays pending until they open it signed in with that verified email.")}{" "}
-                  Changes reach open Pages within 60 seconds.
+          <div className="share-overview">
+            {owner && !failed && state.value ? (
+              <header className="project-visibility">
+                <p>
+                  {sharedAudienceName ? (
+                    <>
+                      This project is shared with <strong>{sharedAudienceName}</strong>.
+                    </>
+                  ) : hasDirectCollaborators ? (
+                    <>
+                      This project is <strong>shared</strong> with specific people.
+                    </>
+                  ) : (
+                    <>
+                      This project is <strong>private</strong>.
+                    </>
+                  )}{" "}
+                  {linkAccess && !showVisibilityEditor && (
+                    <button
+                      type="button"
+                      className="project-visibility-change"
+                      aria-expanded={false}
+                      onClick={() => setEditingVisibility(true)}
+                    >
+                      Change?
+                    </button>
+                  )}
+                  {inlineStatus("visibility")}
                 </p>
+              </header>
+            ) : (
+              <header className="share-heading">
+                <div>
+                  <h2>Share Project</h2>
+                  <p>{loadingAccess ? "Loading Project access…" : description(project, owner)}</p>
+                </div>
+              </header>
+            )}
+            {showVisibilityEditor &&
+              linkAccess &&
+              !failed &&
+              (() => {
+                const chooseVisibility = (option: (typeof linkAccess.options)[number]) => {
+                  if (!option.kind) {
+                    save(
+                      linkAccess.organization
+                        ? { action: "set_organization_access", organization_id: null }
+                        : { action: "set_domain_view", domain: null },
+                    );
+                    return;
+                  }
+                  const targetRole = linkAccess.role ?? "viewer";
+                  save(
+                    option.kind === "domain"
+                      ? { action: "set_domain_view", domain: option.value, role: targetRole }
+                      : {
+                          action: "set_organization_access",
+                          organization_id: option.id ?? null,
+                          role: targetRole,
+                        },
+                  );
+                };
+                return (
+                  <section className="project-visibility-editor" aria-label="Project visibility">
+                    <div
+                      className="project-visibility-options"
+                      role="radiogroup"
+                      aria-label="Project visibility"
+                    >
+                      {linkAccess.options.map((option) => {
+                        const checked = linkAccess.selected === option.value;
+                        const label = !option.kind
+                          ? "Private"
+                          : `Shared with ${option.name ?? option.value}`;
+                        const detail = !option.kind
+                          ? "Only you can see this project."
+                          : option.kind === "organization"
+                            ? `Members of ${option.name ?? option.value} can view and collaborate, depending on their permission level`
+                            : `People with a verified ${option.name ?? option.value} email can view this project.`;
+                        return (
+                          <label
+                            key={option.value || "private"}
+                            className="project-visibility-option"
+                            data-selected={checked ? "true" : undefined}
+                            data-disabled={
+                              option.disabled || state.name !== "ready" ? "true" : undefined
+                            }
+                          >
+                            <input
+                              type="radio"
+                              name={`${dialogId}-visibility`}
+                              value={option.value}
+                              checked={checked}
+                              disabled={state.name !== "ready" || option.disabled}
+                              onChange={() => chooseVisibility(option)}
+                            />
+                            <span>
+                              <strong>{label}</strong>
+                              <span>{detail}</span>
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                    {linkAccess.expired ? (
+                      <Notice
+                        variant="card"
+                        tone="warning"
+                        role="note"
+                        className="page-domain-sharing-note"
+                      >
+                        <p>
+                          {linkAccess.expired.kind === "domain"
+                            ? "Your company email verification expired. Sign in again with the same account to enable company sharing."
+                            : `Your membership in ${linkAccess.expired.name} needs confirming. Sign in again with the same account to change this sharing.`}
+                        </p>
+                        {linkAccess.unverified && (
+                          <p>
+                            {linkAccess.organization
+                              ? `Members of ${linkAccess.organization.name} can still open this Project.`
+                              : `People at ${linkAccess.domain} can still open this Project.`}{" "}
+                            {linkAccess.narrowOnly
+                              ? "You can lower their role, or choose Private to stop sharing with them."
+                              : "Choose Private to stop sharing with them."}
+                          </p>
+                        )}
+                        <div className="page-domain-sharing-actions">
+                          <a href="/api/auth/login" target="_blank" rel="noopener noreferrer">
+                            Sign in again
+                          </a>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={state.name !== "ready"}
+                            onClick={() => dispatch({ type: "load" })}
+                          >
+                            Refresh sharing settings
+                          </Button>
+                        </div>
+                      </Notice>
+                    ) : (
+                      linkAccess.unverified &&
+                      (linkAccess.organization ? (
+                        <Notice
+                          variant="card"
+                          tone="warning"
+                          role="note"
+                          className="page-domain-sharing-note"
+                        >
+                          <p>
+                            You are not a member of {linkAccess.organization.name} now. Its members
+                            can still open this Project. Choose Private to stop sharing with them;
+                            sharing again needs membership in {linkAccess.organization.name}.
+                          </p>
+                        </Notice>
+                      ) : (
+                        <Notice
+                          variant="card"
+                          tone="warning"
+                          role="note"
+                          className="page-domain-sharing-note"
+                        >
+                          <p>
+                            You are not signed in with a verified {linkAccess.domain} email. People
+                            at {linkAccess.domain} can still open this Project. You can lower their
+                            role, or choose Private to stop sharing with them; a higher role or
+                            sharing again needs a verified {linkAccess.domain} email.
+                          </p>
+                        </Notice>
+                      ))
+                    )}
+                  </section>
+                );
+              })()}
+            {owner &&
+              !failed &&
+              state.value &&
+              (hasAgentPolicy || Boolean(linkAccess?.role)) &&
+              (() => {
+                const isOrgLink = Boolean(linkAccess?.organization);
+                const rawPeopleRole = isOrgLink
+                  ? (state.value.peopleRole ?? linkAccess?.role ?? null)
+                  : (linkAccess?.role ?? null);
+                const currentRole: PeopleRole | null =
+                  rawPeopleRole && isPeopleRole(rawPeopleRole) ? rawPeopleRole : null;
+                const peopleOptions: readonly PeopleRole[] = isOrgLink
+                  ? ["viewer", "commenter", "contractor", "editor"]
+                  : ["viewer", "commenter", "editor"];
+                const roleRank = ["viewer", "commenter", "editor"];
+                const activePresetId =
+                  state.value.agentPolicyPreset ??
+                  agentPolicyToPreset(state.value.agentPolicy) ??
+                  null;
+                const domainRank = linkAccess?.role ? roleRank.indexOf(linkAccess.role) : -1;
+                return (
+                  <PermissionsSection
+                    headingId={`${dialogId}-defaults`}
+                    levelsId={`${dialogId}-agent-levels`}
+                    heading="Default Permissions"
+                    description={
+                      isPrivate
+                        ? "Control the default permissions for your agents in this project. Individual pages can override this setting as appropriate."
+                        : "Control the default permissions in this project. Individual pages can override this setting as appropriate."
+                    }
+                    showLevels={showAgentLevels}
+                    onToggleLevels={() => setShowAgentLevels((current) => !current)}
+                    people={
+                      currentRole && linkAccess
+                        ? {
+                            id: `${dialogId}-org-role`,
+                            className: "page-organization-role",
+                            value: currentRole,
+                            effectiveRole: currentRole,
+                            options: peopleOptions,
+                            disabled:
+                              state.name !== "ready" ||
+                              (linkAccess.unverified && !linkAccess.narrowOnly),
+                            isOptionDisabled: (optionRole) => {
+                              const rank = roleRank.indexOf(optionRole);
+                              return Boolean(
+                                linkAccess.narrowOnly &&
+                                rank !== -1 &&
+                                domainRank !== -1 &&
+                                rank > domainRank,
+                              );
+                            },
+                            status: inlineStatus("people"),
+                            onChange: (nextRole) => {
+                              const active = linkAccess.options.find(
+                                (candidate) => candidate.value === linkAccess.selected,
+                              );
+                              if (!active?.kind) return;
+                              save(
+                                active.kind === "domain"
+                                  ? {
+                                      action: "set_domain_view",
+                                      domain: active.value,
+                                      role: nextRole,
+                                    }
+                                  : {
+                                      action: "set_organization_access",
+                                      organization_id: active.id ?? null,
+                                      role: nextRole,
+                                    },
+                              );
+                            },
+                          }
+                        : null
+                    }
+                    agents={
+                      hasAgentPolicy
+                        ? {
+                            id: "project-agent-policy",
+                            ariaLabel: "Agents",
+                            value: activePresetId ?? "",
+                            effectivePresetId: activePresetId,
+                            disabled: state.name !== "ready",
+                            status: inlineStatus("agents"),
+                            onChange: (next) => {
+                              if (next)
+                                save({
+                                  action: "set_agent_policy",
+                                  preset: next as AgentPolicyPresetId,
+                                });
+                            },
+                          }
+                        : null
+                    }
+                  />
+                );
+              })()}
+            {owner && !failed && state.value && state.value.individualSharing !== false && (
+              <div className="sharing-panel">
+                <form
+                  data-sharing-invite
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    if (email.trim() && event.currentTarget.checkValidity())
+                      save({ action: "invite", email: email.trim(), role });
+                  }}
+                >
+                  <div>
+                    <label htmlFor={`${inviteId}-email`}>Invite by email</label>
+                    <input
+                      id={`${inviteId}-email`}
+                      name="invite-email"
+                      type="email"
+                      value={email}
+                      placeholder="name@example.com"
+                      autoComplete="email"
+                      onChange={(event) => setEmail(event.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor={`${inviteId}-scope`}>Access</label>
+                    <primitives.ScopeSelect
+                      id={`${inviteId}-scope`}
+                      value={role}
+                      onValueChange={setRole}
+                    />
+                  </div>
+                  <button type="submit" disabled={!inviteReady || busyAction === "invite"}>
+                    <Mail size={16} aria-hidden="true" />
+                    Invite
+                  </button>
+                </form>
+              </div>
+            )}
+            {owner &&
+              !failed &&
+              state.value &&
+              state.value.individualSharing !== false &&
+              state.value.memberSearch &&
+              organizations.length > 0 && (
+                <MemberPicker
+                  organizations={organizations}
+                  preferred={state.value.organizationAccess?.id}
+                  busy={state.name !== "ready"}
+                  onGrant={pick}
+                />
               )}
-            </>
+            {showCurrentAccess && (
+              <div className="sharing-panel">
+                <CurrentAccess
+                  resourceLabel="Project"
+                  accessProjection={{ accessRows: rows, accessSummary: null }}
+                  busyAction={busyAction}
+                  emptyAccessMessage={
+                    failed ? "Members could not be loaded." : "Only you have access."
+                  }
+                  roleOptions={ROLE_OPTIONS}
+                  showInitialAccessLoading={loadingAccess}
+                  concealEmails
+                  onRemoveAccessRow={(accessRow) =>
+                    save(
+                      accessRow.kind === "invite"
+                        ? { action: "revoke_invite", invite_id: accessRow.id }
+                        : { action: "set_role", principal: accessRow.principal, role: null },
+                    )
+                  }
+                  onChangeAccessRowRole={
+                    state.value?.individualSharing === false
+                      ? undefined
+                      : (accessRow, nextRole) =>
+                          save({
+                            action: "set_role",
+                            principal: accessRow.principal,
+                            role: nextRole,
+                          })
+                  }
+                />
+              </div>
+            )}
+            <SharingActions
+              showConnectAgent={Boolean(session?.identity?.principal)}
+              copyLabel="Copy Project link"
+              copied={copied}
+              onCopy={copyLink}
+            />
+          </div>
+          {showBottomMessage && bottomMessage && (
+            <p
+              className="page-sharing-note"
+              role={failed || saveError || copyStatus.startsWith("Could not") ? "alert" : "status"}
+            >
+              {bottomMessage}
+            </p>
+          )}
+          {failed && (
+            <button
+              type="button"
+              className="subtle-button page-sharing-retry"
+              onClick={() => dispatch({ type: "load" })}
+            >
+              Reload members
+            </button>
+          )}
+          {showIndividualNote && (
+            <p className="page-sharing-note">
+              {emailInvitationNote(state.value) ??
+                "No email is sent. Share the Project link yourself; access stays pending until they open it signed in with that verified email."}{" "}
+              Changes reach open Pages within 60 seconds.
+            </p>
           )}
         </section>
       )}

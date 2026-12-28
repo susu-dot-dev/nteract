@@ -107,6 +107,7 @@ test("sharing responses replace snapshots without disclosing unrequested profile
       invites: [{ email: "invited@example.test" }],
       organizationOptions: [{ id: "org", name: "Old org" }],
       organizationAccess: { id: "org", name: "Old org", role: "viewer" },
+      projectOrganizationAccess: { id: "org", name: "Your organization", role: "editor" },
       inheritedFrom: [
         {
           page_id: "parent-1",
@@ -148,6 +149,7 @@ test("sharing responses replace snapshots without disclosing unrequested profile
   assert.deepEqual(body.invites, [{ email: "invited@example.test" }]);
   assert.equal(body.organizationOptions[0].name, "Current org");
   assert.equal(body.organizationAccess.name, "Current org");
+  assert.equal(body.projectOrganizationAccess.name, "Current org");
   assert.equal(body.inheritedFrom[0].organizationAccess.name, "Current org");
   assert.equal(body.inheritedFrom[1].organizationAccess.name, "Organization");
   assert.equal(body.inheritedFrom[2].organizationAccess, null);

@@ -1,4 +1,39 @@
 export type AgentRole = "viewer" | "commenter" | "editor";
+export type PeopleRole = "viewer" | "commenter" | "contractor" | "editor";
+export const PEOPLE_ROLES: readonly PeopleRole[] = Object.freeze([
+  "viewer",
+  "commenter",
+  "contractor",
+  "editor",
+]);
+export const isPeopleRole = (value: unknown): value is PeopleRole =>
+  typeof value === "string" && (PEOPLE_ROLES as readonly string[]).includes(value);
+export const PEOPLE_ROLE_LABELS: Readonly<Record<PeopleRole, string>> = Object.freeze({
+  viewer: "Reader",
+  commenter: "Reviewer",
+  contractor: "Contractor",
+  editor: "Editor",
+});
+export const PEOPLE_ROLE_DESCRIPTIONS: Readonly<Record<PeopleRole, string>> = Object.freeze({
+  viewer: "Can read Pages. Cannot create, comment, or edit.",
+  commenter: "Can read and comment. Cannot create or edit.",
+  contractor: "Creates Pages and edits the ones they created. Comments on other Pages.",
+  editor: "Creates Pages and edits any Page in this Project.",
+});
+export const peopleRoleToLinkRole = (role: PeopleRole): AgentRole =>
+  role === "contractor" ? "commenter" : role;
+export const peopleRoleToPresetId = (
+  role: PeopleRole | null | undefined,
+): AgentPolicyPresetId | null =>
+  role === "viewer"
+    ? "read"
+    : role === "commenter"
+      ? "comment"
+      : role === "contractor"
+        ? "own_pages"
+        : role === "editor"
+          ? "edit"
+          : null;
 
 export type PageAuthorBucket = "self" | "own_user" | "other_agent" | "other_user";
 
@@ -11,6 +46,8 @@ export type AgentPolicy = {
 };
 
 export type AgentPolicyPresetId = "read" | "comment" | "own_pages" | "user_pages" | "edit";
+/** Accepted per-Page agent override: legacy 3-role cap or full 5-level preset ID. */
+export type AgentRoleOverride = AgentRole | AgentPolicyPresetId;
 
 export type AgentPolicyPreset = {
   id: AgentPolicyPresetId;
@@ -24,7 +61,7 @@ export const DEFAULT_AGENT_POLICY_PRESET: AgentPolicyPresetId = "own_pages";
 export const AGENT_POLICY_PRESETS: readonly AgentPolicyPreset[] = Object.freeze([
   Object.freeze({
     id: "read" as const,
-    label: "Read",
+    label: "Reader",
     description: "Can read Pages. Cannot create, comment, or edit.",
     policy: Object.freeze({
       create: false,
@@ -36,7 +73,7 @@ export const AGENT_POLICY_PRESETS: readonly AgentPolicyPreset[] = Object.freeze(
   }),
   Object.freeze({
     id: "comment" as const,
-    label: "Read + Comment",
+    label: "Reviewer",
     description: "Can read and comment. Cannot create or edit.",
     policy: Object.freeze({
       create: false,
@@ -48,7 +85,7 @@ export const AGENT_POLICY_PRESETS: readonly AgentPolicyPreset[] = Object.freeze(
   }),
   Object.freeze({
     id: "own_pages" as const,
-    label: "Create + Edit own",
+    label: "Contractor",
     description: "Creates Pages and edits the ones it created. Comments on other Pages.",
     policy: Object.freeze({
       create: true,
@@ -60,7 +97,7 @@ export const AGENT_POLICY_PRESETS: readonly AgentPolicyPreset[] = Object.freeze(
   }),
   Object.freeze({
     id: "user_pages" as const,
-    label: "Edit user's pages",
+    label: "Co-author",
     description:
       "Creates Pages and edits its own and its user's Pages. Comments on everyone else's.",
     policy: Object.freeze({
@@ -73,7 +110,7 @@ export const AGENT_POLICY_PRESETS: readonly AgentPolicyPreset[] = Object.freeze(
   }),
   Object.freeze({
     id: "edit" as const,
-    label: "Edit",
+    label: "Editor",
     description: "Creates Pages and edits any Page in this Project.",
     policy: Object.freeze({
       create: true,
@@ -118,6 +155,44 @@ export function isAgentPolicy(value: unknown): value is AgentPolicy {
 
 export function isAgentPolicyPresetId(value: unknown): value is AgentPolicyPresetId {
   return typeof value === "string" && PRESETS_BY_ID.has(value);
+}
+
+export function isAgentRoleOverride(value: unknown): value is AgentRoleOverride {
+  return isAgentRole(value) || isAgentPolicyPresetId(value);
+}
+
+/** Map a per-Page `agentRoleOverride` (legacy role or preset ID) to its preset ID. */
+export function agentRoleOverrideToPreset(
+  value: AgentRoleOverride | string | null | undefined,
+): AgentPolicyPresetId | null {
+  if (value === "viewer" || value === "read") return "read";
+  if (value === "commenter" || value === "comment") return "comment";
+  if (value === "own_pages") return "own_pages";
+  if (value === "user_pages") return "user_pages";
+  if (value === "editor" || value === "edit") return "edit";
+  return null;
+}
+
+/** Ordering for `agentRoleOverride` during commit-barrier narrowing. */
+export function agentRoleOverrideRank(
+  value: AgentRoleOverride | string | null | undefined,
+): number {
+  const preset = agentRoleOverrideToPreset(value);
+  if (preset === "read") return 1;
+  if (preset === "comment") return 2;
+  if (preset === "own_pages") return 3;
+  if (preset === "user_pages") return 4;
+  if (preset === "edit") return 5;
+  return 0;
+}
+
+/** Ordering for `peopleRoleOverride` during commit-barrier narrowing. */
+export function peopleRoleRank(value: PeopleRole | string | null | undefined): number {
+  if (value === "viewer") return 1;
+  if (value === "commenter") return 2;
+  if (value === "contractor") return 3;
+  if (value === "editor") return 4;
+  return 0;
 }
 
 export function presetToAgentPolicy(presetId: AgentPolicyPresetId): AgentPolicy {

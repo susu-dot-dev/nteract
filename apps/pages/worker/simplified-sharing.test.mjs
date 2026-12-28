@@ -9,7 +9,7 @@ import {
 } from "../shared/agent-policy.ts";
 import { SqliteD1 } from "../test/sqlite-d1.mjs";
 import { APP_CLIENT_SECRET, startLocalAuthsu } from "../scripts/fixtures/local-authsu.mjs";
-import { pageAccess, restrictAccessDuringCommit } from "./access.ts";
+import { pageAccess, pageGrant, restrictAccessDuringCommit } from "./access.ts";
 import {
   NO_ACTOR_CHAIN,
   decide,
@@ -85,11 +85,11 @@ test("agent policy presets expose copy-edited labels and round-trip cleanly", ()
   assert.deepEqual(
     AGENT_POLICY_PRESETS.map((p) => [p.id, p.label]),
     [
-      ["read", "Read"],
-      ["comment", "Read + Comment"],
-      ["own_pages", "Create + Edit own"],
-      ["user_pages", "Edit user's pages"],
-      ["edit", "Edit"],
+      ["read", "Reader"],
+      ["comment", "Reviewer"],
+      ["own_pages", "Contractor"],
+      ["user_pages", "Co-author"],
+      ["edit", "Editor"],
     ],
   );
   for (const preset of AGENT_POLICY_PRESETS) {
@@ -965,4 +965,427 @@ test("end-to-end authsu: pages:policy scope separation, uniform agent ACL enforc
   });
   assert.equal(blockedOrgCreate.status, 403, JSON.stringify(blockedOrgCreate.body));
   assert.equal(blockedOrgCreate.body.code, "organization_proof_required");
+});
+
+test("Page creator owns Page access and peopleRoleOverride overrides Project default for others (including Project owner)", () => {
+  const project = makeProject({
+    organizationAccess: { ...org, role: "editor" },
+  });
+  const bobPageMeta = makeProjectPage(project, {
+    creator: { principal: "user:authsu:bob" },
+    acl: { revision: 1, peopleRoleOverride: "viewer" },
+  });
+  const bobId = makeIdentity("user:authsu:bob");
+  const aliceId = makeIdentity("user:authsu:owner");
+
+  // Bob (the Page creator) keeps edit + share rights even when peopleRoleOverride is "viewer".
+  const bobAccess = pageAccess(bobPageMeta, bobId, { now });
+  assert.equal(bobAccess.canRead, true);
+  assert.equal(bobAccess.canComment, true);
+  assert.equal(bobAccess.canWrite, true);
+  assert.equal(bobAccess.canManageAccess, true);
+
+  // Alice (the Project owner, NOT the Page creator) has no Page-level share privilege
+  // and is capped by Bob's peopleRoleOverride ("viewer").
+  const aliceAccess = pageAccess(bobPageMeta, aliceId, { now });
+  assert.equal(aliceAccess.canRead, true);
+  assert.equal(aliceAccess.canComment, false);
+  assert.equal(aliceAccess.canWrite, false);
+  assert.equal(aliceAccess.canManageAccess, false);
+  assert.equal(aliceAccess.role, "viewer");
+
+  // If Bob loses Project visibility (Project switched to Private), Bob can no longer access the Page.
+  const privateProject = makeProject({ organizationAccess: null });
+  const privateBobPage = makeProjectPage(privateProject, {
+    creator: { principal: "user:authsu:bob" },
+  });
+  assert.equal(pageAccess(privateBobPage, bobId, { now }).canRead, false);
+
+  // In a viewer-shared Project, peopleRoleOverride: "editor" raises Project-visible people to editor.
+  const viewerProject = makeProject({
+    organizationAccess: { ...org, role: "viewer" },
+  });
+  const widenedBobPage = makeProjectPage(viewerProject, {
+    creator: { principal: "user:authsu:bob" },
+    acl: { revision: 1, peopleRoleOverride: "editor" },
+  });
+  const aliceWidened = pageAccess(widenedBobPage, aliceId, { now });
+  assert.equal(aliceWidened.canWrite, true);
+  assert.equal(aliceWidened.canManageAccess, false);
+});
+
+test("set_people_role_override allows Page creators to override and reset Project People defaults on authsu", async (t) => {
+  const origin = "https://pages.example.invalid";
+  const authsu = await startLocalAuthsu({ appOrigin: origin, appClientSecret: APP_CLIENT_SECRET });
+  t.after(() => authsu.close());
+
+  const orgId = "org-e2e";
+  const alice = { id: "alice", name: "Alice", email: "alice@example.invalid", orgId };
+  const bob = { id: "bob", name: "Bob", email: "bob@example.invalid", orgId };
+  const aliceToken = authsu.appToken(alice, {
+    agentId: "agent-alice",
+    scope: "pages:read pages:write pages:share pages:policy",
+  }).token;
+  const bobToken = authsu.appToken(bob, {
+    agentId: "agent-bob",
+    scope: "pages:read pages:write pages:share",
+  }).token;
+
+  const w = await world(t, {
+    authsu: {
+      NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
+      NOTEBOOK_CLOUD_LOCAL_OIDC: "true",
+      PAGES_AUTHSU_URL: authsu.origin,
+      PAGES_AUTHSU_CLIENT_SECRET: APP_CLIENT_SECRET,
+      NOTEBOOK_CLOUD_APP_SESSION_SECRET: "authsu-e2e-session-secret-".repeat(3),
+    },
+  });
+
+  const callAs = async (token, operation, args = {}) => {
+    const response = await worker.fetch(
+      new Request(`${origin}/api/tools`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+          "x-pages-driver": "Simplified Sharing E2E",
+        },
+        body: JSON.stringify({ operation, arguments: args }),
+      }),
+      w.env,
+    );
+    return { status: response.status, body: await response.json() };
+  };
+
+  // Alice creates an org-shared Project (default org role = editor) and sets agents to Edit
+  // so human People override (rather than own_pages agent cap) is the variable under test.
+  const createdProj = await callAs(aliceToken, "create_project", {
+    title: "Team Space",
+    visibility: "organization",
+    nonce: w.key(),
+  });
+  assert.equal(createdProj.status, 200, JSON.stringify(createdProj.body));
+  const projectId = createdProj.body.project_id;
+  const projAccess = await callAs(aliceToken, "get_project_access", { project_id: projectId });
+  assert.equal(projAccess.status, 200, JSON.stringify(projAccess.body));
+  const setEditPolicy = await callAs(aliceToken, "manage_project_access", {
+    project_id: projectId,
+    action: "set_agent_policy",
+    preset: "edit",
+    expected_revision: projAccess.body.revision,
+    nonce: w.key(),
+  });
+  assert.equal(setEditPolicy.status, 200, JSON.stringify(setEditPolicy.body));
+
+  // Bob (teammate in Acme) creates a Page in Alice's Project.
+  const createdPage = await callAs(bobToken, "create_page", {
+    title: "Bob Spec",
+    project_id: projectId,
+    nonce: w.key(),
+  });
+  assert.equal(createdPage.status, 200, JSON.stringify(createdPage.body));
+  const pageId = createdPage.body.page_id;
+
+  // Bob (Page creator) reads Page access and sees Project org sharing + his ownership.
+  const bobRead = await callAs(bobToken, "get_page_access", { page_id: pageId });
+  assert.equal(bobRead.status, 200, JSON.stringify(bobRead.body));
+  assert.equal(bobRead.body.access.canManageAccess, true);
+  assert.equal(bobRead.body.projectId, projectId);
+  assert.equal(bobRead.body.projectOrganizationAccess?.id, orgId);
+  assert.equal(bobRead.body.projectOrganizationAccess?.role, "editor");
+
+  // Alice (Project owner, NOT Bob's Page creator) cannot manage sharing on Bob's Page.
+  const aliceReadAccess = await callAs(aliceToken, "get_page_access", { page_id: pageId });
+  assert.equal(aliceReadAccess.status, 403, JSON.stringify(aliceReadAccess.body));
+
+  // Bob restricts People on his Page to "viewer" ("People in org can Read").
+  const restrictRes = await callAs(bobToken, "manage_page_access", {
+    page_id: pageId,
+    action: "set_people_role_override",
+    role: "viewer",
+    expected_revision: bobRead.body.access.revision,
+    nonce: w.key(),
+  });
+  assert.equal(restrictRes.status, 200, JSON.stringify(restrictRes.body));
+
+  // Alice can read Bob's Page, but cannot edit it (People override = viewer).
+  const aliceEditBlocked = await callAs(aliceToken, "edit_page", {
+    page_id: pageId,
+    revision: createdPage.body.revision,
+    nonce: w.key(),
+    operations: [{ op: "insert_markdown", markdown: "Blocked" }],
+  });
+  assert.equal(aliceEditBlocked.status, 403, JSON.stringify(aliceEditBlocked.body));
+
+  // Bob resets People back to Project default ("editor"); Alice can edit again.
+  const resetRes = await callAs(bobToken, "manage_page_access", {
+    page_id: pageId,
+    action: "set_people_role_override",
+    role: null,
+    expected_revision: restrictRes.body.revision,
+    nonce: w.key(),
+  });
+  assert.equal(resetRes.status, 200, JSON.stringify(resetRes.body));
+  const aliceEditAllowed = await callAs(aliceToken, "edit_page", {
+    page_id: pageId,
+    revision: createdPage.body.revision,
+    nonce: w.key(),
+    operations: [{ op: "insert_markdown", markdown: "Allowed" }],
+  });
+  assert.equal(aliceEditAllowed.status, 200, JSON.stringify(aliceEditAllowed.body));
+
+  // Standalone Page refuses non-null set_people_role_override.
+  const standalone = await callAs(bobToken, "create_page", {
+    title: "Solo",
+    nonce: w.key(),
+  });
+  const standaloneRead = await callAs(bobToken, "get_page_access", {
+    page_id: standalone.body.page_id,
+  });
+  const standaloneOverride = await callAs(bobToken, "manage_page_access", {
+    page_id: standalone.body.page_id,
+    action: "set_people_role_override",
+    role: "viewer",
+    expected_revision: standaloneRead.body.access.revision,
+    nonce: w.key(),
+  });
+  assert.equal(standaloneOverride.status, 400, JSON.stringify(standaloneOverride.body));
+});
+
+test("contractor role on an org-shared Project lets members create and edit own Pages while commenting on others'", async (t) => {
+  const origin = "https://pages.example.invalid";
+  const authsu = await startLocalAuthsu({ appOrigin: origin, appClientSecret: APP_CLIENT_SECRET });
+  t.after(() => authsu.close());
+
+  const orgId = "org-contractor";
+  const alice = { id: "alice", name: "Alice", email: "alice@example.invalid", orgId };
+  const bob = { id: "bob", name: "Bob", email: "bob@example.invalid", orgId };
+  const aliceToken = authsu.appToken(alice, {
+    agentId: "agent-alice",
+    scope: "pages:read pages:write pages:share pages:policy",
+  }).token;
+  const bobToken = authsu.appToken(bob, {
+    agentId: "agent-bob",
+    scope: "pages:read pages:write pages:share",
+  }).token;
+
+  const w = await world(t, {
+    authsu: {
+      NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
+      NOTEBOOK_CLOUD_LOCAL_OIDC: "true",
+      PAGES_AUTHSU_URL: authsu.origin,
+      PAGES_AUTHSU_CLIENT_SECRET: APP_CLIENT_SECRET,
+      NOTEBOOK_CLOUD_APP_SESSION_SECRET: "authsu-e2e-session-secret-".repeat(3),
+    },
+  });
+
+  const callAs = async (token, operation, args = {}) => {
+    const response = await worker.fetch(
+      new Request(`${origin}/api/tools`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+          "x-pages-driver": "Contractor Role Test",
+        },
+        body: JSON.stringify({ operation, arguments: args }),
+      }),
+      w.env,
+    );
+    return { status: response.status, body: await response.json() };
+  };
+
+  // Alice creates a Project and sets People to contractor and Agents to edit
+  // so People permissions govern the test.
+  const createdProj = await callAs(aliceToken, "create_project", {
+    title: "Contractor Space",
+    visibility: "organization",
+    nonce: w.key(),
+  });
+  assert.equal(createdProj.status, 200, JSON.stringify(createdProj.body));
+  const projectId = createdProj.body.project_id;
+  const projAccess0 = await callAs(aliceToken, "get_project_access", { project_id: projectId });
+  const setContractor = await callAs(aliceToken, "manage_project_access", {
+    project_id: projectId,
+    action: "set_organization_access",
+    organization_id: orgId,
+    role: "contractor",
+    expected_revision: projAccess0.body.revision,
+    nonce: w.key(),
+  });
+  assert.equal(setContractor.status, 200, JSON.stringify(setContractor.body));
+  const setEditAgents = await callAs(aliceToken, "manage_project_access", {
+    project_id: projectId,
+    action: "set_agent_policy",
+    preset: "edit",
+    expected_revision: setContractor.body.revision,
+    nonce: w.key(),
+  });
+  assert.equal(setEditAgents.status, 200, JSON.stringify(setEditAgents.body));
+
+  const projAccess = await callAs(aliceToken, "get_project_access", { project_id: projectId });
+  assert.equal(projAccess.body.organizationAccess?.role, "commenter");
+  assert.equal(projAccess.body.peopleRole, "contractor");
+
+  // Alice creates a Page in the Project; Bob creates his own Page in the Project.
+  const alicePage = await callAs(aliceToken, "create_page", {
+    title: "Alice Page",
+    project_id: projectId,
+    nonce: w.key(),
+  });
+  assert.equal(alicePage.status, 200, JSON.stringify(alicePage.body));
+
+  const bobPage = await callAs(bobToken, "create_page", {
+    title: "Bob Page",
+    project_id: projectId,
+    nonce: w.key(),
+  });
+  assert.equal(bobPage.status, 200, JSON.stringify(bobPage.body));
+
+  // Bob can edit his own Page, cannot edit Alice's Page.
+  const bobEditOwn = await callAs(bobToken, "edit_page", {
+    page_id: bobPage.body.page_id,
+    revision: bobPage.body.revision,
+    nonce: w.key(),
+    operations: [{ op: "insert_markdown", markdown: "Bob wrote this" }],
+  });
+  assert.equal(bobEditOwn.status, 200, JSON.stringify(bobEditOwn.body));
+
+  const bobEditAlice = await callAs(bobToken, "edit_page", {
+    page_id: alicePage.body.page_id,
+    revision: alicePage.body.revision,
+    nonce: w.key(),
+    operations: [{ op: "insert_markdown", markdown: "Blocked" }],
+  });
+  assert.equal(bobEditAlice.status, 403, JSON.stringify(bobEditAlice.body));
+
+  // Switching the Project back to Private clears peopleRole.
+  const revoke = await callAs(aliceToken, "manage_project_access", {
+    project_id: projectId,
+    action: "set_organization_access",
+    organization_id: null,
+    expected_revision: projAccess.body.revision,
+    nonce: w.key(),
+  });
+  assert.equal(revoke.status, 200, JSON.stringify(revoke.body));
+  const afterRevoke = await callAs(aliceToken, "get_project_access", { project_id: projectId });
+  assert.equal(afterRevoke.body.organizationAccess, null);
+  assert.equal(afterRevoke.body.peopleRole, undefined);
+});
+
+test("Page overrides accept unified agent presets, keep pageGrant aligned, and narrow deterministically", async () => {
+  const project = makeProject({
+    organizationAccess: { ...org, role: "editor" },
+    agentPolicy: presetToAgentPolicy("read"),
+  });
+  const alicePage = makeProjectPage(project, {
+    creator: { principal: "user:authsu:alice" },
+  });
+
+  // set_agent_role_override accepts preset IDs via role or preset.
+  const viaRole = await proposeSharingMutation(
+    alicePage,
+    makeIdentity("user:authsu:alice"),
+    {
+      action: "set_agent_role_override",
+      role: "user_pages",
+      expected_revision: 1,
+      nonce: "agent-override-user-pages",
+    },
+    now,
+    authsuEnv,
+  );
+  assert.equal(viaRole.metadata.acl.agentRoleOverride, "user_pages");
+
+  // user_pages lets Alice's agent edit Alice's Page, while capping Bob's agent to commenter.
+  const aliceAgent = principalOf({
+    principal: "user:authsu:alice",
+    canWrite: true,
+    expiresAt: now + 60_000,
+    organizations: [{ ...org, expiresAt: now + 60_000 }],
+    actor: { id: "agent-alice" },
+  });
+  const bobAgent = principalOf({
+    principal: "user:authsu:bob",
+    canWrite: true,
+    expiresAt: now + 60_000,
+    organizations: [{ ...org, expiresAt: now + 60_000 }],
+    actor: { id: "agent-bob" },
+  });
+  assert.equal(
+    effectiveAgentCap(aliceAgent, pageObject(viaRole.metadata, aliceAgent.id))?.role,
+    "editor",
+  );
+  assert.equal(
+    effectiveAgentCap(bobAgent, pageObject(viaRole.metadata, bobAgent.id))?.role,
+    "commenter",
+  );
+
+  // pageGrant reflects peopleRoleOverride for direct Project members and owner for the Page creator.
+  const memberProject = makeProject({
+    members: {
+      "user:authsu:alice": { role: "editor", generation: 1 },
+      "user:authsu:bob": { role: "editor", generation: 1 },
+    },
+    organizationAccess: null,
+  });
+  const restricted = makeProjectPage(memberProject, {
+    creator: { principal: "user:authsu:alice" },
+    acl: { revision: 2, members: {}, peopleRoleOverride: "viewer" },
+  });
+  assert.equal(pageGrant(restricted, "user:authsu:alice", now).role, "owner");
+  assert.equal(pageGrant(restricted, "user:authsu:bob", now).role, "viewer");
+  assert.equal(pageGrant(restricted, "user:authsu:owner", now).role, "viewer");
+
+  // restrictAccessDuringCommit picks commenter over contractor (no rank tie) and narrows presets.
+  const narrowed = restrictAccessDuringCommit(
+    {
+      ...alicePage,
+      acl: {
+        revision: 1,
+        members: {},
+        invites: {},
+        peopleRoleOverride: "contractor",
+        agentRoleOverride: "user_pages",
+      },
+    },
+    {
+      ...alicePage,
+      acl: {
+        revision: 2,
+        members: {},
+        invites: {},
+        peopleRoleOverride: "commenter",
+        agentRoleOverride: "own_pages",
+      },
+    },
+  );
+  assert.equal(narrowed.acl.peopleRoleOverride, "commenter");
+  assert.equal(narrowed.acl.agentRoleOverride, "own_pages");
+
+  // Symmetric order produces the same stricter result.
+  const narrowedReverse = restrictAccessDuringCommit(
+    {
+      ...alicePage,
+      acl: {
+        revision: 1,
+        members: {},
+        invites: {},
+        peopleRoleOverride: "commenter",
+        agentRoleOverride: "own_pages",
+      },
+    },
+    {
+      ...alicePage,
+      acl: {
+        revision: 2,
+        members: {},
+        invites: {},
+        peopleRoleOverride: "contractor",
+        agentRoleOverride: "user_pages",
+      },
+    },
+  );
+  assert.equal(narrowedReverse.acl.peopleRoleOverride, "commenter");
+  assert.equal(narrowedReverse.acl.agentRoleOverride, "own_pages");
 });
