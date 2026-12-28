@@ -31,7 +31,7 @@ import { PROJECT_ACCESS_LEASE_MS } from "./project-access.ts";
 import { plainStub } from "./plain-stub.mjs";
 import { Storage } from "./projects-fixture.mjs";
 import { DocumentPolicy, leaseExpiryError } from "./policy.ts";
-import { proposeSharingMutation, sharingProjection } from "./sharing.ts";
+import { organizationSharing, proposeSharingMutation, sharingProjection } from "./sharing.ts";
 import { purgeImpact } from "./trash.ts";
 
 const now = Math.floor(Date.now() / 1000) * 1000;
@@ -139,9 +139,11 @@ test("an owner without membership evidence is offered no organization and cannot
 test("an owner with current membership can share at each role, and only the owner can", async (t) => {
   const env = kiloEnv(t);
   await recordOrganizationMemberships(env, owner.principal, [acme, other], now);
-  const offered = await sharingProjection(page(), owner, env, now);
+  const offered = await organizationSharing(page(), owner, env, now, asProject);
   assert.deepEqual(offered.organizationOptions, [acme, other]);
   assert.deepEqual(offered.organizationProof, { [acme.id]: "verified", [other.id]: "verified" });
+  const standaloneOffered = await sharingProjection(page(), owner, env, now);
+  assert.deepEqual(standaloneOffered.organizationOptions, []);
   let metadata = page();
   let revision = 1;
   for (const role of ["viewer", "commenter", "editor", "viewer"]) {
@@ -159,7 +161,7 @@ test("an owner with current membership can share at each role, and only the owne
     assert.deepEqual(result.metadata.acl.members, {});
     metadata = result.metadata;
   }
-  const projected = await sharingProjection(metadata, owner, env, now);
+  const projected = await organizationSharing(metadata, owner, env, now, asProject);
   assert.deepEqual(projected.organizationAccess, { ...acme, role: "viewer" });
   assert.equal(projected.organizationAccessOwnerVerified, true);
   // The same nonce replays; a reused nonce with another body is refused.

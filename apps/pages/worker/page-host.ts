@@ -601,7 +601,7 @@ export class Page {
       ? null
       : await this.projectAccessFor(identity, metadata);
     const effective = { ...metadata, projectAccess };
-    const hidden = this.hiddenRefusal(identity, false, metadata);
+    const hidden = this.hiddenRefusal(identity, false, effective);
     if (hidden) throw hidden;
     const deleted = this.deletedRefusal(identity, false, metadata);
     if (deleted) throw deleted;
@@ -2258,10 +2258,11 @@ export class Page {
     // projected, and nothing when it never projected one.
     if (!this.handle && this.pageTitle() === undefined) return;
     const title = catalogTitle(this.pageTitle());
-    // A link audience's reader: someone who opened the Page through company
-    // view or its organization grant.
+    // A link audience's reader: someone who opened the Page through its
+    // organization grant or its Project's organization grant.
+    const enforced = identity ? this.enforcedMetadata(identity) : this.metadata;
     const audience = identity
-      ? openedAudienceKey(this.metadata, identity, pageAccess(this.metadata, identity))
+      ? openedAudienceKey(enforced, identity, pageAccess(enforced, identity))
       : null;
     const observedReader = audience && identity ? identity.principal : null;
     const effects = this.advanceTitleProjection({
@@ -2960,12 +2961,16 @@ export class Page {
     return pageRelation(metadata, principal) !== "none";
   }
 
-  /** A trashed Page is disclosed like a deleted one: only to its owner and
-   * current viewer/editor grant holders. */
+  /** A trashed Page is disclosed to its owner, current direct/Project grant
+   * holders, and organization members who currently hold read access through
+   * the Page or its Project. Everyone else sees the missing-Page response. */
   hiddenWhileTrashed(identity: Partial<CompactIdentity>, metadata = this.metadata) {
-    return (
-      pageState(metadata) === "trashed" && !this.disclosesDeletion(identity?.principal, metadata)
-    );
+    if (pageState(metadata) !== "trashed") return false;
+    if (this.disclosesDeletion(identity?.principal, metadata)) return false;
+    const enforced = metadata === this.metadata ? this.enforcedMetadata(identity) : metadata;
+    if (!enforced) return true;
+    const active = { ...enforced, deleted: false, trash: undefined, purged: undefined };
+    return !pageAccess(active, identity, { now: Date.now() }).canRead;
   }
 
   /** The refusal for a Page this caller can't know about, or undefined:

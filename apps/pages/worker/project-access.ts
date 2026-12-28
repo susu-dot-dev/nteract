@@ -133,12 +133,15 @@ export async function resolveInheritedAccess(
   env: ProjectAccessEnv,
   metadata: PageMetadataRecord | null | undefined,
   now: number = Date.now(),
+  options: { includeTrashed?: boolean } = {},
 ): Promise<InheritedAccessSnapshot> {
   if (!metadata?.owner || !env.CATALOGS || !env.PROJECTS) return { project: null };
+  const includeTrashed = options.includeTrashed === true;
   const owner = metadata.owner;
   const { location, stamp } = await placement(env, metadata);
-  if (!location.complete || (location.state && location.state !== "active"))
-    return { project: null };
+  const allowedState = (state: string | undefined) =>
+    !state || state === "active" || (includeTrashed && state === "trashed");
+  if (!location.complete || !allowedState(location.state)) return { project: null };
   const spaceId =
     typeof location.space_id === "string" && location.space_id ? location.space_id : null;
   if (!spaceId) {
@@ -155,11 +158,7 @@ export async function resolveInheritedAccess(
   const { location: current, stamp: after } = await placement(env, metadata);
   const currentSpace =
     typeof current.space_id === "string" && current.space_id ? current.space_id : null;
-  if (
-    !current.complete ||
-    (current.state && current.state !== "active") ||
-    currentSpace !== spaceId
-  )
+  if (!current.complete || !allowedState(current.state) || currentSpace !== spaceId)
     throw projectPolicyUnavailable();
   const serialized = JSON.stringify({ space_id: spaceId, content: current.content === true });
   const scan =

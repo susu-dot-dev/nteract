@@ -1106,7 +1106,9 @@ export async function resolveProjectAccessFor(
   let scan: string | undefined;
   let unavailable = false;
   try {
-    const inherited = await resolveInheritedAccess(host.env, metadata);
+    const inherited = await resolveInheritedAccess(host.env, metadata, Date.now(), {
+      includeTrashed: pageState(metadata) === "trashed",
+    });
     snapshot = inherited.project;
     scan = inherited.scan;
   } catch (error) {

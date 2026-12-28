@@ -354,7 +354,7 @@ test("without the catalog index flag (no D1 binding), a tag change is refused an
 /** The gateway over a Page namespace that answers like a tag write, recording
  * what reached it. */
 async function gatewayOver(t) {
-  const auth = createAuthsuFixture();
+  const auth = createAuthsuFixture({ appOrigin: "https://page10.runtimed.run" });
   t.mock.method(globalThis, "fetch", auth.fetch);
   const calls = [];
   const namespace = {

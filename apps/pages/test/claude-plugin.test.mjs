@@ -233,7 +233,10 @@ test("claudePluginResponse handles GET, HEAD, disabled deployments, and disallow
 });
 
 test("worker serves /connect/claude-plugin.zip when enabled", async () => {
-  const response = await worker.fetch(new Request(origin + CLAUDE_PLUGIN_PATH), cimdEnv);
+  const response = await worker.fetch(new Request(origin + CLAUDE_PLUGIN_PATH), {
+    ...cimdEnv,
+    PAGES_AUTHSU_URL: "https://auth.example",
+  });
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("content-type"), "application/zip");
   const entries = unzipEntries(new Uint8Array(await response.arrayBuffer()));

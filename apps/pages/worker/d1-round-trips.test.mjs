@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { oidcDatabase } from "@nteract/session";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import { migrateSchema } from "./d1-schema.ts";
+import { membershipsReady } from "./organization-memberships.ts";
 import worker from "./index.ts";
 
 /** `db` as a binding that lists the SQL of every call in `sent`. */
@@ -89,6 +90,7 @@ const starters = (env) =>
 test("the starters reach D1 only when the deployment wrote its own Markdown", async (t) => {
   const file = sqliteD1(t);
   await oidcDatabase({ DB: file.open() });
+  await membershipsReady(file.open());
   const DB = recorded(file.open());
   const env = { ...sessionEnv, DB, PAGES_STARTERS: "meeting,decision" };
   const response = await starters(env);

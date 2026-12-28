@@ -8,6 +8,8 @@ import { documentMutation, operationKey, recoverDocumentMutations } from "./muta
 import { headsFor } from "./revisions.ts";
 import { plainStub } from "./plain-stub.mjs";
 import { MEMBER_FORMATS } from "../model/document-types.ts";
+import { sqliteD1 } from "../test/sqlite-d1.mjs";
+import { browserSession, SESSION_SECRET } from "./browser-session-fixture.mjs";
 
 class Storage {
   values = new Map();
@@ -209,6 +211,14 @@ test("the base barrier precedes intent storage without dropping a concurrent edi
 test("unknown Page lookups write no plain storage, repository, or host state", async (t) => {
   const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
+  const env = {
+    ...auth.env,
+    DB: sqliteD1(t).open(),
+    NOTEBOOK_CLOUD_APP_SESSION_SECRET: SESSION_SECRET,
+  };
+  const browser = await browserSession(env, `${auth.namespace}:${auth.subject}`, {
+    origin: "https://pages.invalid",
+  });
   const token = auth.token();
   for (const [path, body, status] of [
     // Admission routes answer a missing Page exactly as an unreadable one.
@@ -218,9 +228,16 @@ test("unknown Page lookups write no plain storage, repository, or host state", a
     ["/internal/tool", { operation: "read_page", arguments: { page_id: pageId } }, 404],
   ]) {
     const storage = new Storage();
-    const page = new Page(contextFor(storage), auth.env);
+    const page = new Page(contextFor(storage), env);
     await page.ready;
-    const response = await page.fetch(requestFor(token, path, body));
+    const request = path.startsWith("/api/")
+      ? new Request(`https://pages.invalid${path}`, {
+          method: body === undefined ? "GET" : "POST",
+          headers: browser,
+          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        })
+      : requestFor(token, path, body);
+    const response = await page.fetch(request);
     assert.equal(response.status, status, path);
     if (status === 403)
       assert.deepEqual(await response.json(), {

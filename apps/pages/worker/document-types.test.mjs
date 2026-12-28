@@ -18,12 +18,18 @@ import { pageState } from "./access.ts";
 import { ASSET_AUTHORIZE_PATH, ASSET_UPLOAD_OPERATION } from "./asset-uploads.ts";
 import { browserSession, SESSION_SECRET } from "./browser-session-fixture.mjs";
 
+async function browserCall(f, who, path, body) {
+  const sent = await f.asPerson(who, f.request(f.tokens[who], path, body));
+  const response = await f.page.fetch(sent);
+  return { status: response.status, body: await response.json() };
+}
+
 test("connect describes host-owned IDs without changing document bytes or host metadata", async (t) => {
   const f = await fixture(t);
   const metadata = structuredClone(f.page.metadata);
   const bytes = A.save(f.doc());
   const commentsBytes = A.save(f.commentsDoc());
-  const { status, body } = await f.pageCall("owner", `/api/connect?page=${pageId}`);
+  const { status, body } = await browserCall(f, "owner", `/api/connect?page=${pageId}`);
   assert.equal(status, 200);
   assert.deepEqual(body.documents, {
     page: { id: metadata.documentId, type: "pages.page", format: 3 },
@@ -48,7 +54,7 @@ test("comments descriptors follow handle availability, not document content or U
   const f = await fixture(t);
   assert.ok(f.page.commentsUuid);
   f.page.commentsHandle = undefined;
-  const { status, body } = await f.pageCall("owner", `/api/connect?page=${pageId}`);
+  const { status, body } = await browserCall(f, "owner", `/api/connect?page=${pageId}`);
   assert.equal(status, 200);
   assert.equal(Object.hasOwn(body, "commentsDocumentId"), false);
   assert.deepEqual(body.documents, {
@@ -61,9 +67,10 @@ test("Project content discovery describes pages.page, not a separate document ty
   const w = await world(t);
   const project = await w.createProject();
   const host = w.page(project.document_id);
+  const path = `/api/connect?page=${project.document_id}`;
   const response = await host.fetch(
-    new Request(`https://pages.invalid/api/connect?page=${project.document_id}`, {
-      headers: { authorization: `Bearer ${w.auth.token()}` },
+    new Request(`https://pages.invalid${path}`, {
+      headers: await w.credential("owner", path, undefined, true),
     }),
   );
   assert.equal(response.status, 200);
@@ -77,7 +84,7 @@ test("Project content discovery describes pages.page, not a separate document ty
 
 test("connect still refuses unreadable Pages without disclosing descriptors", async (t) => {
   const f = await fixture(t);
-  const { status, body } = await f.pageCall("stranger", `/api/connect?page=${pageId}`);
+  const { status, body } = await browserCall(f, "stranger", `/api/connect?page=${pageId}`);
   assert.equal(status, 403);
   assert.equal(body.code, "page_access_denied");
   assert.equal(Object.hasOwn(body, "documents"), false);
@@ -85,7 +92,7 @@ test("connect still refuses unreadable Pages without disclosing descriptors", as
 
 test("existing discovery consumers ignore known and unknown additive documents metadata", async (t) => {
   const f = await fixture(t);
-  const { body } = await f.pageCall("owner", `/api/connect?page=${pageId}&preview=1`);
+  const { body } = await browserCall(f, "owner", `/api/connect?page=${pageId}&preview=1`);
   const { documents: _documents, ...legacy } = body;
   const discoveries = [
     ["legacy", legacy],
@@ -348,12 +355,12 @@ const UNOPENED = { "pages.page": 99, "pages.comments": 2 };
 test("connect reports the record's formats; a record without them isn't opened", async (t) => {
   const f = await fixture(t);
   assert.deepEqual(f.page.metadata.documentFormats, MEMBER_FORMATS);
-  const stamped = await f.pageCall("owner", `/api/connect?page=${pageId}`);
+  const stamped = await browserCall(f, "owner", `/api/connect?page=${pageId}`);
   assert.equal(stamped.body.documents.page.format, 3);
   assert.equal(stamped.body.documents.comments.format, 2);
   const { documentFormats: _stamp, ...unstamped } = f.page.metadata;
   f.page.metadata = unstamped;
-  const connected = await f.pageCall("owner", `/api/connect?page=${pageId}`);
+  const connected = await browserCall(f, "owner", `/api/connect?page=${pageId}`);
   assert.equal(connected.status, 409);
   assert.equal(connected.body.code, "document_format_unsupported");
   const { sockets, accepted } = fakeSockets(t, f.page);
@@ -404,7 +411,7 @@ async function storedPage(t, documentFormats = UNOPENED) {
 
 test("a record in a format this build writes opens its documents", async (t) => {
   const { f, loads } = await storedPage(t, { ...MEMBER_FORMATS });
-  const connected = await f.pageCall("owner", `/api/connect?page=${pageId}`);
+  const connected = await browserCall(f, "owner", `/api/connect?page=${pageId}`);
   assert.equal(connected.status, 200);
   assert.equal(loads(), 2);
 });
@@ -416,9 +423,9 @@ test("every route that opens a record's documents refuses a format this build do
     assert.equal(response.body.code, "document_format_unsupported", label);
     assert.doesNotMatch(response.body.error, /reload/i, label);
   };
-  refused(await f.pageCall("owner", `/api/connect?page=${pageId}`), "connect");
-  refused(await f.pageCall("owner", `/api/connect?page=${pageId}&preview=1`), "preview");
-  refused(await f.pageCall("owner", "/api/saved", { heads: [] }), "saved");
+  refused(await browserCall(f, "owner", `/api/connect?page=${pageId}`), "connect");
+  refused(await browserCall(f, "owner", `/api/connect?page=${pageId}&preview=1`), "preview");
+  refused(await browserCall(f, "owner", "/api/saved", { heads: [] }), "saved");
   const edit = { revision: "r1", nonce: "unopened-edit" };
   for (const [operation, args] of [
     ["read_page", {}],
@@ -438,7 +445,7 @@ test("every route that opens a record's documents refuses a format this build do
     "asset",
   );
   refused(
-    await f.pageCall("owner", "/internal/card-image/authorize", { page_id: pageId }),
+    await browserCall(f, "owner", "/internal/card-image/authorize", { page_id: pageId }),
     "card image",
   );
   // A member is refused the same way; a stranger can't learn the Page exists.

@@ -254,7 +254,7 @@ export async function earlyEvidence(
   const writesBefore = writes;
   try {
     const directory = organizationDirectory(env);
-    if (!directory || !sessionIds.length) return null;
+    if (!directory || !env?.DB || !sessionIds.length) return null;
     await membershipsReady(env.DB as PagesD1Database);
     const row = await evidenceRow(
       env,
@@ -283,7 +283,7 @@ export async function membershipRecord(
   early?: Promise<EarlyEvidence | null>,
 ): Promise<MembershipRecord | null> {
   const directory = organizationDirectory(env);
-  if (!directory) return null;
+  if (!directory || !env?.DB) return null;
   const hit = cached(principal, now, directory);
   if (hit) return hit.record;
   const started = await early;
@@ -411,6 +411,11 @@ export async function organizationLeases(
   now: number = Date.now(),
   early?: Promise<EarlyEvidence | null>,
 ): Promise<OrganizationLease[]> {
+  if (identity?.credentialKind === "oauth" && Array.isArray(identity.organizations)) {
+    return identity.organizations.filter(
+      (lease) => typeof lease.expiresAt === "number" && lease.expiresAt > now,
+    );
+  }
   const directory = directoryAccount(env, identity, now);
   if (!directory || !identity || typeof identity.expiresAt !== "number") return [];
   const { namespace } = directory;
@@ -435,6 +440,16 @@ export async function organizationProof(
   ids: readonly string[],
   now: number = Date.now(),
 ): Promise<Record<string, OrganizationProofState>> {
+  if (identity?.credentialKind === "oauth" && Array.isArray(identity.organizations)) {
+    const live = new Set(
+      identity.organizations
+        .filter((lease) => typeof lease.expiresAt === "number" && lease.expiresAt > now)
+        .map((lease) => lease.id),
+    );
+    const proof: Record<string, OrganizationProofState> = {};
+    for (const id of ids) proof[id] = live.has(id) ? "verified" : "missing";
+    return proof;
+  }
   const directory = directoryAccount(env, identity, now);
   const record =
     directory && identity ? await membershipRecord(env, identity.principal, now) : null;

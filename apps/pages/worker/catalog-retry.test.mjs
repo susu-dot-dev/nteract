@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { SERVER_SESSION_COOKIE } from "@nteract/session";
 import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
-import { Catalog } from "./index.ts";
+import worker, { Catalog } from "./index.ts";
 import { isolateSetupTimeouts } from "./isolate-setup.ts";
 import { operationKey } from "./mutations.ts";
 
@@ -102,23 +103,53 @@ test("create_page refused while its credential check is starting says nothing wa
   const auth = createAuthsuFixture();
   const saved = { ...isolateSetupTimeouts };
   t.after(() => Object.assign(isolateSetupTimeouts, saved));
-  Object.assign(isolateSetupTimeouts, { wait: 20 });
-  t.mock.method(globalThis, "fetch", () => new Promise(() => {}));
+  Object.assign(isolateSetupTimeouts, { wait: 20, attempt: 20 });
   t.mock.method(console, "error", () => {});
   const storage = new Storage();
-  const catalog = new Catalog(
-    { id: { name: `user:anaconda-fixture:${auth.subject}` }, storage },
-    auth.env,
-  );
-  const refused = await catalog.fetch(
-    new Request("https://pages.invalid/internal/catalog", {
+  // Use a cookie request with a stalled D1 binding so isolateSetup (session store
+  // initialization inside authenticate) times out instead of hanging forever.
+  const stalledDb = {
+    prepare: () => ({
+      bind: () => ({
+        run: () => new Promise(() => {}),
+        first: () => new Promise(() => {}),
+        all: () => new Promise(() => {}),
+      }),
+      run: () => new Promise(() => {}),
+      first: () => new Promise(() => {}),
+      all: () => new Promise(() => {}),
+    }),
+    batch: () => new Promise(() => {}),
+    exec: () => new Promise(() => {}),
+  };
+  let catalogCalls = 0;
+  const env = {
+    ...auth.env,
+    DB: stalledDb,
+    NOTEBOOK_CLOUD_APP_SESSION_SECRET: "fixture-only-session-secret-".repeat(2),
+    CATALOGS: {
+      getByName: () => ({
+        fetch: () => {
+          catalogCalls++;
+          throw new Error("Catalog must not be called while starting");
+        },
+      }),
+    },
+  };
+  const refused = await worker.fetch(
+    new Request("https://pages.invalid/api/tools", {
       method: "POST",
-      headers: { authorization: `Bearer ${auth.token()}`, "x-pages-driver": "ChatGPT" },
+      headers: {
+        cookie: `${SERVER_SESSION_COOKIE}=${"a".repeat(43)}`,
+        origin: "https://pages.invalid",
+        "content-type": "application/json",
+      },
       body: JSON.stringify({
         operation: "create_page",
         arguments: { title: "Created", nonce: "cold-start" },
       }),
     }),
+    env,
   );
   assert.equal(refused.status, 503);
   assert.deepEqual(await refused.json(), {
@@ -126,5 +157,6 @@ test("create_page refused while its credential check is starting says nothing wa
     code: "request_timeout",
     retryable: true,
   });
+  assert.equal(catalogCalls, 0);
   assert.equal(storage.values.size, 0);
 });

@@ -395,6 +395,7 @@ async function startServer(output, deadline) {
   const host = launch(command, args, { cwd: scratch, env, log });
   const server = {
     origin,
+    authsuOrigin: authsu.origin,
     async close() {
       await stop(host);
       await closeLog(log);
@@ -445,7 +446,12 @@ async function runSuite(suite, attempt, mirror) {
     } else {
       server = await startServer(output, deadline);
       command = [suite.script];
-      env = { ...env, PAGES_ORIGIN: server.origin, PAGES_SCREENSHOTS: output };
+      env = {
+        ...env,
+        PAGES_ORIGIN: server.origin,
+        PAGES_E2E_AUTHSU_ORIGIN: server.authsuOrigin,
+        PAGES_SCREENSHOTS: output,
+      };
     }
     if (timedOut || interrupted) throw new Error(timedOut ? "timed out" : "interrupted");
     child = launch(process.execPath, command, { env, log });

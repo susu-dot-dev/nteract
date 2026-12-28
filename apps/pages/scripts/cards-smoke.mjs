@@ -26,6 +26,7 @@ import {
   api,
   createStepLogger,
   launchSmokeBrowser,
+  setProjectOrgRole,
   sharePageViaProject,
   signIn as signInLocal,
   smokeEnv,
@@ -469,7 +470,10 @@ try {
   // Share Launch plan with alice via an org-shared Project. She opens it once,
   // which records it in her library, then sees its card in her grid.
   const shared = created[0].pageId;
-  await sharePageViaProject(owner, shared, { role: "viewer", title: "Cards shared" });
+  const { projectId: sharedProjectId } = await sharePageViaProject(owner, shared, {
+    role: "viewer",
+    title: "Cards shared",
+  });
   // The host holds her durability receipt. She edits nothing, so her copy
   // is never pending, even while the receipt is out.
   const receipts = [];
@@ -512,6 +516,7 @@ try {
   complete("A shared Page's card shows in the member's grid; the owner's other cards don't");
 
   await unsharePageViaProject(owner, shared);
+  await setProjectOrgRole(owner, sharedProjectId, null);
   const revoked = await tool(alice, "page_cards", { page_ids: [shared] });
   assert.equal(revoked.status, 200, JSON.stringify(revoked.body));
   assert.deepEqual(revoked.body.cards, { [shared]: null });
@@ -560,8 +565,13 @@ try {
   await localCatalog(alice, "delete", draftKey);
   complete("A revoked shared Page's pending copy never lists; a device draft still does");
 
-  // Her library lists nothing now: the listing's own check drops the row, and
-  // an account with no Pages and no Projects sees Get started.
+  // Her library lists nothing now once the shared Project's PROJECT_READ_TTL_MS
+  // (30s) expires, and an account with no Pages and no Projects sees Get started.
+  await expect
+    .poll(async () => (await tool(alice, "list_projects")).body?.projects?.length ?? -1, {
+      timeout: 35000,
+    })
+    .toBe(0);
   await alice.reload();
   await expect(alice.locator(".get-started")).toBeVisible({ timeout: 30000 });
   await expect(card(alice, "Launch plan")).toHaveCount(0);

@@ -1,15 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import {
-  createServerAppSession,
-  SERVER_SESSION_COOKIE,
-  oidcDatabase,
-  randomSecret,
-  sealServerSecret,
-  serverSessionContext,
-  serverSessionId,
-} from "@nteract/session";
 import worker, { Page } from "./index.ts";
+import { browserSession } from "./browser-session-fixture.mjs";
 import { world } from "./projects-fixture.mjs";
 import { proposeAccessUpdate } from "./access.ts";
 import { cardBucket } from "./card-bucket-fixture.mjs";
@@ -41,29 +33,44 @@ const PROJECT_REFUSED = JSON.stringify(PROJECT_UNAVAILABLE);
 
 async function linksWorld(t) {
   const w = await world(t);
+  w.env.NOTEBOOK_CLOUD_PUBLIC_ORIGIN = origin;
   const assets = cardBucket();
   w.env.PAGES_ASSETS = assets;
-  const users = ["viewer", "commenter", "editor", "project", "stranger", "member"];
-  const tokens = {
-    owner: w.auth.token(),
-    ...Object.fromEntries(
-      users.map((who) => [
-        who,
-        w.auth.token({ userId: who === "member" ? "member-user" : `${who}-user` }),
-      ]),
-    ),
-  };
+  const users = new Set([
+    "owner",
+    "viewer",
+    "commenter",
+    "editor",
+    "project",
+    "stranger",
+    "member",
+  ]);
+  const sessions = new Map();
   const principal = (who) =>
     who === "owner" ? w.owner : who === "member" ? w.member : `${namespace}:${who}-user`;
+  const sessionFor = (who) => {
+    if (!sessions.has(who))
+      sessions.set(
+        who,
+        browserSession(w.env, principal(who), { origin, displayName: `Session ${who}` }),
+      );
+    return sessions.get(who);
+  };
   /** One request to a link route under `prefix` ("p" or "project"). `who`
-   * null sends no credential. */
+   * null sends no credential; a raw token string is sent as a bearer header. */
   const at =
     (prefix) =>
     async (who, id, file = "meta", { method = "GET", headers = {} } = {}) => {
+      const auth =
+        who === null
+          ? {}
+          : users.has(who)
+            ? await sessionFor(who)
+            : { authorization: `Bearer ${who}` };
       const response = await worker.fetch(
         new Request(`${origin}/${prefix}/${id}/${file}.json`, {
           method,
-          headers: { ...(who && { authorization: `Bearer ${tokens[who] ?? who}` }), ...headers },
+          headers: { ...auth, ...headers },
         }),
         w.env,
       );
@@ -132,7 +139,7 @@ async function linksWorld(t) {
   return {
     w,
     assets,
-    tokens,
+    sessionFor,
     principal,
     get,
     getProject,
@@ -329,58 +336,11 @@ test("answers are never stored, carry no ETag, and every request checks access a
     }
 });
 
-/** A browser session for `principal`, as the server sign-in flow stores it,
- * over the world's database. The world names its public origin so the
- * session's context matches, as a deployment's does. */
-async function browserSession(l, principal) {
-  Object.assign(l.w.env, {
-    NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
-    NOTEBOOK_CLOUD_OIDC_FLOW: "server",
-    NOTEBOOK_CLOUD_APP_SESSION_SECRET: "link-preview-session-fixture-".repeat(2),
-  });
-  const env = l.w.env;
-  await oidcDatabase(env);
-  const now = Math.floor(Date.now() / 1000);
-  const token = randomSecret();
-  const id = await serverSessionId(env, token);
-  const context = serverSessionContext(env, origin);
-  const session = await createServerAppSession(
-    env,
-    {
-      principal,
-      metadata: {
-        provider: "oidc",
-        principalNamespace: namespace,
-        displayName: "Session Reader",
-        email: "reader@example.invalid",
-        emailVerified: true,
-      },
-    },
-    id,
-    now + 3600,
-    now,
-  );
-  await env.DB.prepare(
-    "INSERT INTO oidc_server_sessions (id,context,session_json,sealed,access_expires_at,idle_expires_at,absolute_expires_at) VALUES (?,?,?,?,?,?,?)",
-  )
-    .bind(
-      id,
-      context,
-      JSON.stringify(session),
-      await sealServerSecret(env, {}, `session:${id}:${context}`),
-      now + 3600,
-      now + 7200,
-      now + 86400,
-    )
-    .run();
-  return `${SERVER_SESSION_COOKIE}=${token}`;
-}
-
 test("a browser session cookie reads both routes; sign-out everywhere and a foreign Origin don't", async (t) => {
   const l = await linksWorld(t);
   const id = await l.create("Session plan");
   await l.setRole(id, "member", "viewer");
-  const cookie = await browserSession(l, l.w.member);
+  const { cookie } = await browserSession(l.w.env, l.w.member, { origin });
   // As a browser's same-origin fetch sends it: no Origin on a GET, the
   // session cookie, and Sec-Fetch-Site. The host still sees this origin
   // (the gateway names it), so its own Origin check passes.
@@ -457,7 +417,7 @@ test("card.json reads the stored card and the card image info page_cards attache
     const response = await worker.fetch(
       new Request(`${origin}/api/pages/${id}/card-image?hash=${card.card_hash}&theme=${theme}`, {
         method: "PUT",
-        headers: { authorization: `Bearer ${l.tokens.owner}`, "content-type": type },
+        headers: { ...(await l.sessionFor("owner")), "content-type": type },
         body: bytes,
       }),
       l.w.env,
@@ -483,7 +443,7 @@ test("card.json reads the stored card and the card image info page_cards attache
     (
       await worker.fetch(
         new Request(`${origin}${image.light}`, {
-          headers: { authorization: `Bearer ${l.tokens[who]}` },
+          headers: await l.sessionFor(who),
         }),
         l.w.env,
       )
@@ -591,7 +551,7 @@ test("only the four JSON paths are routes; the gateway never forwards a host's r
     const response = await worker.fetch(
       new Request(`${origin}${LINK_PREVIEW_PATH}`, {
         method,
-        headers: { authorization: `Bearer ${l.tokens.owner}` },
+        headers: await l.sessionFor("owner"),
         ...(method === "POST" && { body: "{}" }),
       }),
       l.w.env,
@@ -851,7 +811,7 @@ test("a Project's card.json carries its content document's card image info; the 
         `${origin}/api/pages/${p.documentId}/card-image?hash=${card.card_hash}&theme=${theme}`,
         {
           method: "PUT",
-          headers: { authorization: `Bearer ${p.tokens.owner}`, "content-type": "image/png" },
+          headers: { ...(await p.sessionFor("owner")), "content-type": "image/png" },
           body: png,
         },
       ),
@@ -875,7 +835,7 @@ test("a Project's card.json carries its content document's card image info; the 
     (
       await worker.fetch(
         new Request(`${origin}${image.light}`, {
-          headers: { authorization: `Bearer ${p.tokens[who]}` },
+          headers: await p.sessionFor(who),
         }),
         p.w.env,
       )
@@ -933,7 +893,7 @@ test("Project routes: signed out, OAuth, upload capabilities and foreign fetches
 test("a browser session cookie reads a Project's routes; sign-out everywhere doesn't", async (t) => {
   const p = await projectWorld(t);
   await p.projectRole(p.projectId, "member", "commenter");
-  const cookie = await browserSession(p, p.w.member);
+  const { cookie } = await browserSession(p.w.env, p.w.member, { origin });
   const browser = (file, headers = {}) =>
     p.getProject(null, p.projectId, file, {
       headers: { cookie, "sec-fetch-site": "same-origin", ...headers },
@@ -1005,11 +965,11 @@ async function hosts(t, options = {}) {
     keep: true,
   });
   await f.storage.put(CONTENT_ACTIVITY_KEY, { content_updated_at: contentAt });
-  /** A link preview check as `who` (a token name), or as `identity`. */
+  /** A link preview check as `who` (a session name), or as `identity`. */
   host.preview = async (page, who, identity) => {
     if (identity) page.linkIdentity = async () => identity;
     const response = await page.fetch(
-      f.request(f.tokens[who] ?? f.tokens.owner, LINK_PREVIEW_PATH, {}),
+      await f.asPerson(who, f.request(f.tokens[who] ?? f.tokens.owner, LINK_PREVIEW_PATH, {})),
     );
     return { status: response.status, body: await response.json() };
   };

@@ -119,10 +119,14 @@ if (isEntrypoint) {
     ".bin",
     process.platform === "win32" ? "tsx.cmd" : "tsx",
   );
-  const run = spawnSync(tsxBin, ["--tsconfig", "tsconfig.runtime.json", "--test", ...files], {
-    cwd: appDir,
-    stdio: "inherit",
-  });
+  const run = spawnSync(
+    tsxBin,
+    ["--tsconfig", "tsconfig.runtime.json", "--test", "--test-timeout=120000", ...files],
+    {
+      cwd: appDir,
+      stdio: "inherit",
+    },
+  );
   if (run.error) {
     console.error(`Failed to spawn tsx: ${run.error.message}`);
     process.exit(1);

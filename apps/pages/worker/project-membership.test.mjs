@@ -95,7 +95,7 @@ for (const cleared of [false, true]) {
       },
     }));
     const request = new Request("https://pages.invalid/api/sync", {
-      headers: { authorization: `Bearer ${w.auth.token({ userId: "member-user" })}` },
+      headers: await w.credential("member", "/api/sync", undefined, true),
     });
     const old = page.identify(request);
     await entered;
@@ -126,7 +126,7 @@ test("a lower revision in a newly resolved Project replaces the old placement", 
   const child = (await w.createPage({ title: "Moving", project_id: older.project_id })).body;
   const page = w.page(child.page_id);
   const request = new Request("https://pages.invalid/api/sync", {
-    headers: { authorization: `Bearer ${w.auth.token({ userId: "member-user" })}` },
+    headers: await w.credential("member", "/api/sync", undefined, true),
   });
   // These revisions are emitted by real Project owners, not Page ACL counters.
   const oldStorage = w.projects.get(older.project_id).ctx.storage;

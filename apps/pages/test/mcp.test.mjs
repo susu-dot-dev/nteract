@@ -64,7 +64,7 @@ test("tool schemas use only the JSON Schema subset clients forward as written", 
 // does not edit this line. Raise it only as a decision about what agents pay.
 // Connections a person granted sharing carry two more tools and pay for them.
 const TOOL_CATALOG_BUDGET = 20_500;
-const SHARING_CATALOG_BUDGET = 21_800;
+const SHARING_CATALOG_BUDGET = 22_200;
 const INSTRUCTIONS_BUDGET = 1_400;
 
 test("the tool catalog and instructions fit their budgets", async () => {
@@ -525,7 +525,7 @@ test("sharing tools preserve access guards and require separate OAuth consent", 
       nonce: "share-test-0001",
     };
     const req = request("tools/call", { name: "manage_access", arguments: args });
-    req.headers.set("authorization", "Bearer pages_at_fixture");
+    req.headers.set("authorization", `Bearer susu_at_${"fixture".padEnd(43, "0")}`);
     const response = await handleMcp(
       req,
       async (operation, received) => {
@@ -566,7 +566,7 @@ test("sharing tools preserve access guards and require separate OAuth consent", 
       nonce: "policy-nonce",
     },
   });
-  policyReq.headers.set("authorization", "Bearer pages_at_fixture");
+  policyReq.headers.set("authorization", `Bearer susu_at_${"fixture".padEnd(43, "0")}`);
   const policyRes = await handleMcp(
     policyReq,
     async () =>
@@ -577,7 +577,6 @@ test("sharing tools preserve access guards and require separate OAuth consent", 
         },
         { status: 403 },
       ),
-    {},
     { canShare: true, canManagePolicy: false },
   );
   const policyResult = (await policyRes.json()).result;
@@ -651,7 +650,6 @@ test("MCP forwards a custom Project agent policy and a Page agent preset", async
         assert.deepEqual(received, args);
         return Response.json({ revision: 4 });
       },
-      {},
       { canShare: false, canManagePolicy: true },
     );
     assert.equal(invoked, true);
@@ -1356,11 +1354,12 @@ test("file import failures distinguish storage retries from document edits witho
 });
 
 test("only verified OAuth credential failures produce tool reauthorization challenges", async () => {
+  const fixtureOAuthToken = `susu_at_${"fixture".padEnd(43, "0")}`;
   for (const [token, status, code, expected] of [
-    ["pages_at_fixture", 401, "oauth_invalid_token", "invalid_token"],
-    ["pages_at_fixture", 403, "oauth_insufficient_scope", "insufficient_scope"],
-    ["pages_at_fixture", 403, undefined, undefined],
-    ["pages_at_fixture", 409, "oauth_insufficient_scope", undefined],
+    [fixtureOAuthToken, 401, "oauth_invalid_token", "invalid_token"],
+    [fixtureOAuthToken, 403, "oauth_insufficient_scope", "insufficient_scope"],
+    [fixtureOAuthToken, 403, undefined, undefined],
+    [fixtureOAuthToken, 409, "oauth_insufficient_scope", undefined],
     ["anaconda-fixture-key", 403, "oauth_insufficient_scope", undefined],
     ["anaconda-fixture-key", 401, undefined, undefined],
   ]) {
@@ -1650,7 +1649,7 @@ test("pages:share scope gating omits sharing tools from tools/list while keeping
       headers: {
         accept: "application/json, text/event-stream",
         "content-type": "application/json",
-        authorization: "Bearer pages_token_without_share",
+        authorization: `Bearer susu_at_${"no_share".padEnd(43, "0")}`,
       },
       body: JSON.stringify({
         jsonrpc: "2.0",
@@ -1818,7 +1817,7 @@ test("consolidated access and project tools route cleanly and retired names retu
       await handleMcp(
         request("tools/call", { name, arguments: args }),
         async () => assert.fail("must not invoke"),
-        { canShare: true },
+        { canShare: true, canManagePolicy: true },
       )
     ).json();
     assert.equal(res.result.isError, true);

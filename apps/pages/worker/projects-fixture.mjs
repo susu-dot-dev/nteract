@@ -220,16 +220,32 @@ export async function world(
     pages.set(id, page);
     return page;
   }
+  const tokenUser = { owner: auth.subject, member: "member-user", stranger: "stranger-user" };
+  const mintOrgToken = (who, list) => {
+    const orgId = Array.isArray(list) && list.length > 0 ? list[0]?.id : undefined;
+    if (tokenUser[who])
+      tokens[who] = auth.token({ userId: tokenUser[who], ...(orgId && { orgId }) });
+    if (who === "owner")
+      tokens.reader = auth.token({
+        userId: auth.subject,
+        scopes: ["pages:read"],
+        ...(orgId && { orgId }),
+      });
+  };
   const organizations = async (who, list, observedAt = Date.now()) => {
     resetMembershipCache();
     await recordOrganizationMemberships(env, principals[who], list, observedAt);
+    mintOrgToken(who, list);
   };
   const orgSeed = initialOrganizations ?? legacyOrganizations;
   if (orgSeed) {
     resetMembershipCache();
     const now = Date.now();
     for (const [who, list] of Object.entries(orgSeed))
-      if (principals[who]) await recordOrganizationMemberships(env, principals[who], list, now);
+      if (principals[who]) {
+        await recordOrganizationMemberships(env, principals[who], list, now);
+        mintOrgToken(who, list);
+      }
   }
   const names = { owner: "Fixture Person", member: "Fixture Person", stranger: "Fixture Person" };
   const sessions = new Map();

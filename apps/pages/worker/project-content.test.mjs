@@ -7,6 +7,7 @@ import { nodeAddresses } from "../model/addresses.ts";
 import { stampFeatures } from "../model/schema-features.ts";
 import { world } from "./projects-fixture.mjs";
 import { headsFor } from "./revisions.ts";
+import { deliverProjectHint } from "./catalog-recipients.ts";
 import { PROJECT_CONTENT_OPERATIONS } from "./project-content.ts";
 import { tools } from "../mcp.ts";
 
@@ -205,10 +206,13 @@ test("alias edits replay the physical journal and keep the stale-revision fence"
   const first = await w.call("owner", "edit_page", alias(args, project.project_id));
   assert.equal(first.status, 200, JSON.stringify(first.body));
   const second = await w.call("owner", "edit_page", args);
-  // The Project address adds kind and project_id; the receipt is the same.
+  // The Project address adds kind and project_id and links to /project/; the receipt is the same.
   assert.equal(first.body.kind, "project");
-  const { project_id: _id, kind: _kind, ...receipt } = first.body;
-  assert.deepEqual(second.body, receipt);
+  assert.equal(first.body.url, `https://pages.invalid/project/${project.project_id}`);
+  assert.equal(second.body.url, `https://pages.invalid/p/${project.document_id}`);
+  const { project_id: _id, kind: _kind, url: _firstUrl, ...receipt } = first.body;
+  const { url: _secondUrl, ...secondReceipt } = second.body;
+  assert.deepEqual(secondReceipt, receipt);
   assert.deepEqual(
     w.heads(project.document_id),
     await headsFor(w.page(project.document_id).ctx.storage, "page", first.body.revision),
@@ -358,8 +362,12 @@ test("patch, comment and presence tools resolve the same content and receipt sco
   const patched = await w.call("owner", "edit_page", patch);
   assert.equal(patched.status, 200, JSON.stringify(patched.body));
   const replay = await w.call("owner", "edit_page", alias(patch, project.project_id));
-  assert.deepEqual(replay.body, {
-    ...patched.body,
+  assert.equal(patched.body.url, `https://pages.invalid/p/${project.document_id}`);
+  assert.equal(replay.body.url, `https://pages.invalid/project/${project.project_id}`);
+  const { url: _patchedUrl, ...patchedReceipt } = patched.body;
+  const { url: _replayUrl, ...replayReceipt } = replay.body;
+  assert.deepEqual(replayReceipt, {
+    ...patchedReceipt,
     kind: "project",
     project_id: project.project_id,
   });
@@ -378,10 +386,20 @@ test("patch, comment and presence tools resolve the same content and receipt sco
   };
   const commented = await w.call("owner", "manage_page_comment", comment);
   assert.equal(commented.status, 200, JSON.stringify(commented.body));
-  assert.deepEqual(
-    (await w.call("owner", "manage_page_comment", alias(comment, project.project_id))).body,
-    { ...commented.body, kind: "project", project_id: project.project_id },
+  const commentReplay = await w.call(
+    "owner",
+    "manage_page_comment",
+    alias(comment, project.project_id),
   );
+  assert.equal(commented.body.url, `https://pages.invalid/p/${project.document_id}`);
+  assert.equal(commentReplay.body.url, `https://pages.invalid/project/${project.project_id}`);
+  const { url: _commentUrl, ...commentReceipt } = commented.body;
+  const { url: _commentReplayUrl, ...commentReplayReceipt } = commentReplay.body;
+  assert.deepEqual(commentReplayReceipt, {
+    ...commentReceipt,
+    kind: "project",
+    project_id: project.project_id,
+  });
   assert.equal(
     (await w.call("owner", "list_page_comments", { project_id: project.project_id })).status,
     200,
@@ -429,13 +447,22 @@ test("content mapping endpoints reject caller credentials and public HTTP routes
     ],
   ];
   for (const [host, path, body] of paths) {
+    const cookie = await w.credential("owner", path, undefined, true);
     const request = new Request(`https://pages.invalid${path}`, {
       method: "POST",
-      headers: { authorization: `Bearer ${w.auth.token()}` },
+      headers: cookie,
       body: JSON.stringify(body),
     });
     assert.equal((await host.fetch(request.clone())).status, 404, path);
     assert.equal((await worker.fetch(request, w.env)).status, 404, path);
+
+    const tokenRequest = new Request(`https://pages.invalid${path}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${w.auth.token()}` },
+      body: JSON.stringify(body),
+    });
+    assert.equal((await host.fetch(tokenRequest.clone())).status, 404, path);
+    assert.equal((await worker.fetch(tokenRequest, w.env)).status, 404, path);
   }
 });
 
@@ -512,8 +539,11 @@ test("Project file imports preserve Page asset identity and recheck edit access"
     file,
   });
   assert.equal(replay.status, 200);
-  const { kind: _kind, project_id: _project, ...asset } = first.body;
-  assert.deepEqual(replay.body, asset);
+  assert.equal(first.body.url, `https://pages.invalid/project/${project.project_id}`);
+  assert.equal(replay.body.url, `https://pages.invalid/p/${project.document_id}`);
+  const { kind: _kind, project_id: _project, url: _assetUrl, ...asset } = first.body;
+  const { url: _replayAssetUrl, ...replayAsset } = replay.body;
+  assert.deepEqual(replayAsset, asset);
   assert.equal(objects.size, 1);
   // File imports use an agent credential, so grant it edit policy before
   // testing the member's changing Project role and the download-time fence.
@@ -585,6 +615,8 @@ test("renaming Project content updates list_projects, get_project, D1 space inde
   const project = await w.createProject("Launch");
   writableContent(w, project);
   assert.equal(await grant(w, project, "editor"), 1);
+  await w.arrive("member");
+  await deliverProjectHint(w.env, w.member, { space_id: project.project_id, owner: w.owner });
   // Seed the D1 space index and member listing before the rename.
   assert.equal((await w.call("owner", "list_projects")).body.projects[0].title, "Launch");
   assert.equal(

@@ -5033,10 +5033,11 @@ top-level nodes ([model/move-nodes.ts](model/move-nodes.ts)):
 `delete_page` moves a Page to Trash; it does not delete the document. The Page
 record keeps its Automerge document, comments, ACL, and signing-key bindings.
 Trashing applies immediately, like an access reduction: member sessions close,
-current viewers and editors get `403 page_trashed` (admission close 4410, retry
+current viewers, editors, and organization members with live access through the Page
+or its Project get `403 page_trashed` (admission close 4410, retry
 "recheck"), and their catalog references are pruned on their next listing.
-Everyone else, including organization viewers and removed members, gets exactly the
-missing-Page response, `403 page_access_denied`. The D1 index retires trashed rows to the owner
+Everyone else, including removed members and organization members without a live
+grant, gets exactly the missing-Page response, `403 page_access_denied`. The D1 index retires trashed rows to the owner
 and lists them only with `in_trash`. Index writes are fenced by the Page's
 lifecycle revision, and every lifecycle transition advances the Catalog entry's
 `updated_at`, so delayed retirements, reports and prunes cannot undo a restore. The owner keeps a

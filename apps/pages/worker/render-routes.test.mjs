@@ -548,7 +548,10 @@ test("a render cookie reads as its minter, whatever other credential the request
   assert.equal(both.status, 200, await both.clone().text());
   assert.deepEqual(w.page(pageId).metadata.acl.members[w.member], before, "no name recorded");
   // The member's own viewer connect records one.
-  const memberSession = await browserSession(w.env, w.member, { origin });
+  const memberSession = await browserSession(w.env, w.member, {
+    origin,
+    displayName: "Member Reader",
+  });
   const own = await w.page(pageId).fetch(
     new Request(`${origin}/api/connect?page=${pageId}`, {
       headers: memberSession,

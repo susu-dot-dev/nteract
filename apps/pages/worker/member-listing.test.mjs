@@ -414,10 +414,11 @@ test("sync socket withdraws before admission and fails closed when withdrawal fa
   const { w, project_id, children } = await tree(t, 1);
   await warm(w, { project_id });
 
+  const ownerSession = await w.credential("owner", "/api/sync", undefined, true);
   const sync = () =>
     w.env.PAGES.getByName(children[0]).fetch(
       new Request("https://pages.invalid/api/sync", {
-        headers: { authorization: `Bearer ${w.token("owner")}`, upgrade: "websocket" },
+        headers: { ...ownerSession, upgrade: "websocket" },
       }),
     );
 
@@ -686,7 +687,7 @@ test("title-projection drift withdraws stale delegation on /internal/lifecycle-s
     new Request("https://pages.invalid/api/saved", {
       method: "POST",
       headers: {
-        authorization: `Bearer ${w.token("owner")}`,
+        ...(await w.credential("owner", "/api/saved", undefined, true)),
         "content-type": "application/json",
       },
       body: JSON.stringify({ heads: A.getHeads(page1.handle.doc()) }),

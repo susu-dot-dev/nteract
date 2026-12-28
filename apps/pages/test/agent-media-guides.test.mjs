@@ -23,6 +23,7 @@ import { handleMcp, listedTools, tools } from "../mcp.ts";
 const origin = "https://pages.example";
 const env = {
   NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
+  PAGES_AUTHSU_URL: "https://auth.example",
   get DB() {
     throw Error("Public documentation must not access account storage");
   },
@@ -92,6 +93,7 @@ test("a Page author can discover the same catalog setup through MCP and the publ
   ]) {
     const config = {
       NOTEBOOK_CLOUD_PUBLIC_ORIGIN: site,
+      PAGES_AUTHSU_URL: "https://auth.example",
       ...(frame && { PAGES_OUTPUT_FRAME_URL: frame }),
     };
     const guide = await (await worker.fetch(new Request(site + "/llms/views.txt"), config)).text();

@@ -126,6 +126,11 @@ try {
   await expect(shared).toBeVisible();
   await away(member);
   await setProjectOrgRole(writer, project.project_id, null);
+  // Access is refused immediately, while list_projects keeps the remembered
+  // answer until PROJECT_READ_TTL_MS (30s) expires because org revocation does
+  // not fan out to member Catalogs.
+  assert.equal((await tool(member, "get_project", { project_id: project.project_id })).status, 404);
+  await member.waitForTimeout(31_000);
   await resume(member);
   await expect(shared).toHaveCount(0);
 

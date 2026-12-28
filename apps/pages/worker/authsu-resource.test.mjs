@@ -265,12 +265,13 @@ test("introspection is authenticated by HTTP Basic as the app client, for the ap
   assert.equal(identity.canWrite, true);
   assert.equal(identity.canShare, false);
   assert.ok(identity.expiresAt > Date.now());
-  // The organization is recorded as evidence for the person.
-  const record = await membershipRecord(f.env, identity.principal);
+  // The live organization lease rides on the bearer identity; bearer auth does
+  // not write to D1.
   assert.deepEqual(
-    record.organizations.map(({ id }) => id),
+    identity.organizations.map(({ id }) => id),
     [ada.orgId],
   );
+  assert.equal(await membershipRecord(f.env, identity.principal), null);
 });
 
 test("without a usable client secret nothing is asked and no token is accepted", async (t) => {

@@ -333,12 +333,14 @@ export class Catalog {
    */
   async location(request: Request) {
     try {
-      if (request.headers.has("authorization") || request.headers.has("cookie")) {
+      const hasCredential = request.headers.has("authorization") || request.headers.has("cookie");
+      const query = catalogFields(await readJson(request));
+      if (query?.project_content !== undefined && hasCredential) throw spaceNotFound();
+      if (hasCredential) {
         const identity = await authenticate(request, this.env);
         if (this.ctx.id.name && this.ctx.id.name !== identity.principal)
           throw new HttpError(403, "Account access denied");
       }
-      const query = catalogFields(await readJson(request));
       if (query?.confirm_scan !== undefined) {
         if (request.headers.has("authorization") || request.headers.has("cookie"))
           throw new HttpError(403, "Host only");

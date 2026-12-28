@@ -530,9 +530,6 @@ try {
   const covers = page.locator("main.projects-view .home-projects > li");
   await expect(covers.locator(".home-project-description").first()).toBeVisible();
   await expect(covers.locator(".home-meta").first()).toContainText(/\d+ Pages?/);
-  await covers.first().getByRole("link").click();
-  await expect(page).toHaveURL(/\/project\/prj_/);
-  complete("All Projects opens /projects, which shows every Project as a cover");
 
   for (const [scheme, width] of [
     ["dark", 1280],
@@ -580,6 +577,12 @@ try {
     await view.context().close();
   }
   complete("Home and /projects stack at 390px and read in dark");
+
+  // Opening the org-shared Project last keeps its content doc (no card preview
+  // yet) from displacing a previewed Page in Jump back in during the checks above.
+  await covers.first().getByRole("link").click();
+  await expect(page).toHaveURL(/\/project\/prj_/);
+  complete("All Projects opens /projects, which shows every Project as a cover");
 
   // Use outsider@personal.test (org-outsider, key "consumer") so org-e2e's
   // shared Projects never appear in the empty / sparse account checks.

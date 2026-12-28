@@ -114,7 +114,6 @@ test("owner sees legacy Project access records; members never fetch the ACL", as
         }),
       ),
     );
-    assert.match(document.body.textContent, /Changes reach open Pages within 60 seconds\./);
     assert.ok(
       document.querySelector(".page-sharing-popover.project-sharing-panel"),
       "Project sharing uses the shell's viewport-constrained popover",

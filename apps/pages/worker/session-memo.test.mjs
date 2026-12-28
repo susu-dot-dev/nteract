@@ -386,10 +386,11 @@ test("GET /api/auth/session holds a renewal on the request's ctx", async (t) => 
     await Promise.all(held);
     return held.length;
   };
-  // Compare renewals on a warm binding. The first request also holds schema setup.
+  // Compare renewals on a warm binding. The first request also holds both
+  // schema setups (sessions and organization memberships).
   const cold = await status(3600);
   const fresh = await status(3600);
-  assert.equal(cold, fresh + 1);
+  assert.equal(cold, fresh + 2);
   assert.equal(await status(30), fresh + 1);
 });
 

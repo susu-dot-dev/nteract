@@ -1292,9 +1292,10 @@ test("an editor through Project organization access issues and uploads with a ca
   const org = { id: "org-mockups", name: "Mockups Org" };
   const project = await w.createProject("Mockups");
   const child = (await w.createPage({ title: "Screens", project_id: project.project_id })).body;
-  // Create the Project and child before recording org membership, and give the
-  // member an authsu token carrying the org claim so agent calls keep the lease.
+  // Create the Project and child before recording org membership (simulating
+  // browser sign-in, since bearer requests no longer write to D1).
   await recordOrganizationMemberships(w.env, w.owner, [org], Date.now());
+  await recordOrganizationMemberships(w.env, w.member, [org], Date.now());
   const memberOrgToken = w.auth.token({ userId: "member-user", orgId: org.id });
   const memberTool = async (operation, args) => {
     const response = await worker.fetch(
@@ -1323,6 +1324,14 @@ test("an editor through Project organization access issues and uploads with a ca
     nonce: w.key(),
   });
   assert.equal(granted.status, 200, JSON.stringify(granted.body));
+  const agentPolicy = await w.call("owner", "manage_project_access", {
+    project_id: project.project_id,
+    action: "set_agent_policy",
+    preset: "edit",
+    expected_revision: 1,
+    nonce: w.key(),
+  });
+  assert.equal(agentPolicy.status, 200, JSON.stringify(agentPolicy.body));
   const issuedMember = await memberTool("create_page_asset_upload", { page_id: child.page_id });
   assert.equal(issuedMember.status, 200, JSON.stringify(issuedMember.body));
   const grant = issuedMember.body;
@@ -1341,7 +1350,7 @@ test("an editor through Project organization access issues and uploads with a ca
     project_id: project.project_id,
     action: "set_organization_access",
     organization_id: null,
-    expected_revision: 1,
+    expected_revision: 2,
     nonce: w.key(),
   });
   assert.equal(revoked.status, 200, JSON.stringify(revoked.body));

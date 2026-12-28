@@ -270,6 +270,21 @@ export function audienceEditUntil(
 }
 
 /**
+ * Whether `identity`'s effective agent policy allows lifecycle actions
+ * (trash, restore, purge), independent of the Page's current lifecycle state.
+ * Callers check this separately from `pageAccess` so replays and barrier
+ * retries on deleted Pages and state-machine refusals on active Pages still run.
+ */
+export function agentAllowsLifecycle(
+  metadata: PageMetadataRecord | null | undefined,
+  identity: Partial<PagesCompactIdentity> | null | undefined,
+): boolean {
+  const principal = principalOf(identity);
+  const cap = effectiveAgentCap(principal, pageObject(metadata, principal.id));
+  return cap === null || cap.role === "editor";
+}
+
+/**
  * The relation a principal holds on a Page record before the lifecycle
  * overlay: what deletion disclosure and the lifecycle owner check read.
  */

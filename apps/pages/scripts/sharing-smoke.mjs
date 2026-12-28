@@ -179,7 +179,7 @@ try {
       // Authsu bearer tokens are restricted to agent routes and rejected on /api/auth/session.
       const session = await keyRequest(keys[name], "/api/auth/session");
       assert.equal(session.status, 403);
-      assert.equal(session.body.code, "access_denied");
+      assert.equal(session.body.error, "This credential is limited to Pages agent tools");
       const listed = await mcp(name, "list_pages", {}, true);
       assert.ok(Array.isArray(listed.pages), `${name} list_pages`);
     }
@@ -368,6 +368,16 @@ try {
     assert.equal((await mcp("reader", "read_page", { page_id: pageId })).page_id, pageId);
     await agentEdit("reader", "shared garden", "should not write", false);
     await agentEdit("consumer", "shared garden", "should not write", false);
+    const projAccess = await tool(owner, "get_project_access", { project_id: sharedProjectId });
+    assert.equal(projAccess.status, 200, JSON.stringify(projAccess.body));
+    const policy = await tool(owner, "manage_project_access", {
+      project_id: sharedProjectId,
+      action: "set_agent_policy",
+      preset: "edit",
+      expected_revision: projAccess.body.revision,
+      nonce: crypto.randomUUID(),
+    });
+    assert.equal(policy.status, 200, JSON.stringify(policy.body));
     await agentEdit("editor", "shared garden", "shared garden for people and agents");
     await expect(content(owner)).toContainText("people and agents");
     await expect(content(editor)).toContainText("people and agents");

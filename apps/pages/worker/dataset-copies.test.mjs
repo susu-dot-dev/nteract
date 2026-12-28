@@ -94,13 +94,13 @@ async function setup(t) {
     assert.equal(created.status, 200, JSON.stringify(created.body));
     return created.body.page_id;
   };
-  /** Upload bytes to `/api/pages/<id>` or `/api/projects/<id>` with an API key. */
+  /** Upload bytes to `/api/pages/<id>` or `/api/projects/<id>` with a browser session. */
   const upload = async (path, bytes = parquet, who = "owner") => {
     const response = await worker.fetch(
       new Request(`${origin}${path}/assets`, {
         method: "POST",
         headers: {
-          authorization: `Bearer ${w.token(who)}`,
+          ...(await w.credential(who, path, undefined, true)),
           "content-type": bytes === png ? "image/png" : PARQUET_MEDIA_TYPE,
         },
         body: bytes,
@@ -137,7 +137,12 @@ async function setup(t) {
     (
       await worker.fetch(
         new Request(`${origin}/api/pages/${pageId}/assets/${assetId}`, {
-          headers: { authorization: `Bearer ${w.token(who)}` },
+          headers: await w.credential(
+            who,
+            `/api/pages/${pageId}/assets/${assetId}`,
+            undefined,
+            true,
+          ),
         }),
         w.env,
       )

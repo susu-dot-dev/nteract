@@ -474,7 +474,8 @@ test("410 drops one message without a gap", async (t) => {
   await w.subscribe();
   w.endpoint.reply = () => ({ status: 410 });
   await w.comment(PAGE, "t1", "m1");
-  await w.run(60 * 60_000);
+  // Stay inside the 1-hour subscription lease so deliveryStatus is still present.
+  await w.run(59 * 60_000);
   assert.equal(w.events().length, 1);
   const { truncated, deliveryStatus } = await w.subscribe({}, { beta: true });
   assert.equal(truncated, false);
@@ -664,6 +665,8 @@ test("turning webhooks off holds what was waiting until they are back", async (t
   assert.equal(w.events().length, 0);
   assert.ok(w.alarm.at >= w.clock.now + eventBounds.offMs - 60_000, "it does not spin");
   Object.assign(config, env);
+  // Renew the subscription lease before stepping forward by eventBounds.offMs (1h).
+  await w.subscribe();
   await w.run(eventBounds.offMs);
   assert.equal(w.events().length, 1);
 });

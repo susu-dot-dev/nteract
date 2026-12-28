@@ -985,7 +985,7 @@ test("a render socket resting on an organization grant closes when the organizat
   await closed(render, "the close at the organization lease's expiry, nine minutes before exp");
 });
 
-test("a Page in Trash refuses a grant-only reader's render socket as not found", async (t) => {
+test("a Page in Trash refuses a live organization reader's render socket with page_trashed", async (t) => {
   const h = await setup(t);
   const cookie = await organizationCookie(h);
   const revision = (await h.tool("owner", "read_page", { include_content: false })).body.revision;
@@ -996,8 +996,8 @@ test("a Page in Trash refuses a grant-only reader's render socket as not found",
   });
   assert.equal(trashed.status, 200, JSON.stringify(trashed.body));
   const response = await renderUpgrade(h, { cookie });
-  assert.equal(response.status, 404);
-  assert.equal((await response.json()).code, "page_not_found");
+  assert.equal(response.status, 403);
+  assert.equal((await response.json()).code, "page_trashed");
 });
 
 /** The upgrade query with only the Page document's format declared. */

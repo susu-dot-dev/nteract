@@ -4,6 +4,7 @@ import { BUILD_FORMATS } from "../model/document-types.ts";
 import { BUILD_FEATURES } from "../model/schema-features.ts";
 import { APP_CLIENT_SECRET, startLocalAuthsu } from "../scripts/fixtures/local-authsu.mjs";
 import worker, { Page } from "./index.ts";
+import { browserSession } from "./browser-session-fixture.mjs";
 import { world } from "./projects-fixture.mjs";
 
 class Socket extends EventTarget {
@@ -85,14 +86,16 @@ async function realHost(w, pageId, accepted = []) {
 }
 
 async function connect(w, host, pageId, presenceId, who = "member") {
+  const principal = who === "owner" ? w.owner : w.member;
+  const headers = await browserSession(w.env, principal, { origin: "https://pages.invalid" });
   const res = await host.fetch(
     new Request(
       `https://pages.invalid/api/sync?sync=automerge&formats=${BUILD_FORMATS}&schema_features=${BUILD_FEATURES.join(",")}&presence_id=${presenceId}&page_id=${pageId}`,
       {
         headers: {
           upgrade: "websocket",
-          authorization: `Bearer ${w.token(who)}`,
-          "x-pages-driver": "Browser",
+          origin: "https://pages.invalid",
+          ...headers,
         },
       },
     ),
@@ -521,7 +524,7 @@ test("an API key can't share a Page by moving or restoring it into a shared plac
   const refused = async (result) => {
     const { status, body } = await result;
     assert.equal(status, 403, JSON.stringify(body));
-    assert.equal(body.code, "sharing_not_allowed");
+    assert.equal(body.code, "oauth_insufficient_scope");
   };
   const memberReads = async (page_id) =>
     (await w.call("member", "read_page", { page_id })).status === 200;

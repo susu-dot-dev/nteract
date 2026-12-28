@@ -7,6 +7,7 @@ import { SEARCH_GUIDE_PATH } from "../agent-search-guide.ts";
 const origin = "https://pages.example";
 const config = (extra = {}) => ({
   NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
+  PAGES_AUTHSU_URL: "https://auth.example",
   get DB() {
     throw Error("Public documentation must not access account storage");
   },

@@ -1296,8 +1296,6 @@ test("authsu reports organizations, through its own directory", async (t) => {
   // Membership evidence does not depend on a client secret.
   assert.deepEqual(directory.memberships({ organizationId: orgId }), {
     organizations: [{ id: orgId, name: AUTHSU_ORGANIZATION_NAME }],
-    credential: null,
-    capabilities: [],
   });
   // A configured secret does not enable a directory credential.
   assert.deepEqual(
@@ -1307,8 +1305,6 @@ test("authsu reports organizations, through its own directory", async (t) => {
     }),
     {
       organizations: [{ id: orgId, name: AUTHSU_ORGANIZATION_NAME }],
-      credential: null,
-      capabilities: [],
     },
   );
   // A name is never taken from the account: evidence holds the placeholder.
@@ -1323,7 +1319,7 @@ test("authsu reports organizations, through its own directory", async (t) => {
   // An account in no organization reports none, secret or not.
   assert.deepEqual(
     authsuDirectory({ ...f.env, PAGES_AUTHSU_CLIENT_SECRET: CLIENT_SECRET }).memberships({}),
-    { organizations: [], credential: null, capabilities: [] },
+    { organizations: [] },
   );
 });
 

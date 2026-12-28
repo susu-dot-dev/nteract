@@ -71,8 +71,6 @@ const vars = {
   NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
   PAGES_AUTHSU_URL: authsuUrl ?? "",
   PAGES_AUTHSU_CLIENT_SECRET: authsuClientSecret,
-  PAGES_AUTHSU_PRINCIPAL_NAMESPACE:
-    process.env.PAGES_AUTHSU_PRINCIPAL_NAMESPACE || "pages-next-local",
 };
 if (configuredFrameUrl) vars.PAGES_OUTPUT_FRAME_URL = configuredFrameUrl;
 if (process.env.PAGES_E2E_ONLY === "true") vars.PAGES_E2E_ONLY = "true";

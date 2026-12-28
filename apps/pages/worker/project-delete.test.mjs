@@ -426,10 +426,30 @@ test("a deletion interrupted before its receipt resumes from the Space removal",
   const project = await w.createProject("Almost");
   const projectId = project.project_id;
   const token = (await preview(w, projectId)).body.preview_token;
-  w.faults.set(projectId, "before");
-  // The fault answers the first Space request: the close. Nothing changed.
+  // Fault the close request itself so the deletion fails before reaching the Space.
+  const origProjects = w.env.PROJECTS;
+  let failClose = true;
+  w.env.PROJECTS = {
+    getByName(id) {
+      const host = origProjects.getByName(id);
+      return {
+        async fetch(request, init) {
+          if (
+            failClose &&
+            id === projectId &&
+            new URL(request.url).pathname === "/internal/space/delete"
+          ) {
+            failClose = false;
+            return Response.json({ error: "Injected outage" }, { status: 500 });
+          }
+          return host.fetch(request, init);
+        },
+      };
+    },
+  };
   const key = w.key();
   assert.equal((await confirm(w, projectId, token, key)).status, 503);
+  w.env.PROJECTS = origProjects;
   assert.equal((await w.receipt(key)).phase, "reserved");
   assert.equal((await w.call("owner", "get_project", { project_id: projectId })).status, 200);
   // The retry closes the Space; then the removal's answer is lost.

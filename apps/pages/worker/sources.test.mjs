@@ -21,6 +21,8 @@ import { write_parquet_ipc } from "@nteract/sift/wasm";
 import "#sift-wasm";
 import { datasetSummaryKey } from "./dataset-summary.ts";
 import { imageAssetKey } from "./image-assets.ts";
+import { sqliteD1 } from "../test/sqlite-d1.mjs";
+import { browserSession, SESSION_SECRET } from "./browser-session-fixture.mjs";
 
 const PARQUET = "application/vnd.apache.parquet";
 const first = "a".repeat(64),
@@ -73,6 +75,8 @@ async function sourcesHost(t, { agentId, store = false } = {}) {
   };
   const env = {
     ...auth.env,
+    DB: sqliteD1(t).open(),
+    NOTEBOOK_CLOUD_APP_SESSION_SECRET: SESSION_SECRET,
     CATALOGS: { getByName: () => ({ fetch: async () => Response.json({ ok: true }) }) },
     PAGES_ASSETS: {
       head: (key) => {
@@ -98,6 +102,9 @@ async function sourcesHost(t, { agentId, store = false } = {}) {
     },
   };
   const token = auth.token({ agentId });
+  const browser = await browserSession(env, `${auth.namespace}:${auth.subject}`, {
+    origin: "https://pages.invalid",
+  });
   const hosts = [];
   t.after(async () => {
     for (const host of hosts) await host.plain?.close();
@@ -113,10 +120,13 @@ async function sourcesHost(t, { agentId, store = false } = {}) {
   // `headers` adds to or replaces the default ones: an agent assertion
   // (`agentHeader`) or another `x-pages-driver`.
   const call = async (host, path, body, headers = {}) => {
+    const authHeaders = path.startsWith("/api/connect")
+      ? browser
+      : { authorization: `Bearer ${token}`, "x-pages-driver": "ChatGPT" };
     const response = await host.fetch(
       new Request(`https://pages.invalid${path}`, {
         method: body === undefined ? "GET" : "POST",
-        headers: { authorization: `Bearer ${token}`, "x-pages-driver": "ChatGPT", ...headers },
+        headers: { ...authHeaders, ...headers },
         ...(body !== undefined && { body: JSON.stringify(body) }),
       }),
     );

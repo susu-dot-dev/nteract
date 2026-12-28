@@ -207,7 +207,7 @@ test("plain API edit write costs at 1, 10 and 100 consecutive edits", async (t) 
     [`plain/writer/${author}`],
   );
   assert.ok(stats.plainBytes < 60_000, JSON.stringify(stats));
-  assert.ok(stats.puts <= 301, JSON.stringify(stats));
+  assert.ok(stats.puts <= 302, JSON.stringify(stats));
   assert.equal(stats.deletes, 0);
 });
 

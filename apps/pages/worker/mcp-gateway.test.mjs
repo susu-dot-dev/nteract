@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
+import { sqliteD1 } from "../test/sqlite-d1.mjs";
+import { browserSession, SESSION_SECRET } from "./browser-session-fixture.mjs";
 import worker from "./index.ts";
 import { catalogIndexTimeouts } from "./catalog-index.ts";
 import { TOOL_REQUEST_TIMEOUT_MS } from "./tool-deadline.ts";
@@ -11,16 +13,31 @@ const pageUrl = `${publicOrigin}/p/${pageId}`;
 // A tool result's url carries the title's slug; a resource uri is the bare link.
 const resultUrl = `${pageUrl}/Public-link`;
 
-test("MCP gateway returns its normal error response when public origin is missing", async (t) => {
-  const auth = createAuthsuFixture();
-  t.mock.method(globalThis, "fetch", auth.fetch);
-  const env = { ...auth.env };
-  delete env.NOTEBOOK_CLOUD_PUBLIC_ORIGIN;
+/** Wait for a mocked host/stream hook, failing immediately if `pending` settles first. */
+async function untilReached(reached, pending, label) {
+  await Promise.race([
+    reached,
+    pending.then(
+      async (response) => {
+        const detail =
+          response instanceof Response
+            ? `${response.status} ${await response.clone().text()}`
+            : String(response);
+        assert.fail(`${label} settled before reaching the stalled stub: ${detail}`);
+      },
+      (error) => {
+        assert.fail(`${label} rejected before reaching the stalled stub: ${error}`);
+      },
+    ),
+  ]);
+}
+
+test("MCP gateway returns its normal error response when public origin is missing", async () => {
+  const env = {};
   const response = await worker.fetch(
     new Request("http://127.0.0.1:9477/mcp", {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${auth.token()}`,
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
       },
@@ -29,10 +46,13 @@ test("MCP gateway returns its normal error response when public origin is missin
     env,
   );
   assert.equal(response.status, 500);
-  assert.deepEqual(await response.json(), { error: "Pages request failed" });
+  assert.deepEqual(await response.json(), {
+    error: "Pages is misconfigured",
+    code: "server_misconfigured",
+  });
 });
 
-test("an API key is not shown the sharing tools, and its sharing calls are refused before any host", async (t) => {
+test("an OAuth token without pages:share is not shown the sharing tools, and its sharing calls are refused before any host", async (t) => {
   const auth = createAuthsuFixture({ appOrigin: publicOrigin });
   t.mock.method(globalThis, "fetch", auth.fetch);
   const calls = [];
@@ -72,15 +92,13 @@ test("an API key is not shown the sharing tools, and its sharing calls are refus
     arguments: { project_id: "prj_11111111-1111-4111-8111-111111111111" },
   });
   assert.equal(read.isError, true);
-  assert.equal(read.structuredContent.code, "sharing_not_allowed");
-  assert.match(read.structuredContent.error, /Share button in the browser/);
-  // No scope would help this credential, so it gets no OAuth challenge.
-  assert.equal(read._meta?.["mcp/www_authenticate"], undefined);
+  assert.equal(read.structuredContent.code, "oauth_insufficient_scope");
+  assert.match(read.structuredContent.error, /sharing permission is required/i);
   assert.deepEqual(calls, []);
 });
 
 test("MCP gateway passes the configured public origin through a private HTTP tunnel", async (t) => {
-  const auth = createAuthsuFixture();
+  const auth = createAuthsuFixture({ appOrigin: publicOrigin });
   t.mock.method(globalThis, "fetch", auth.fetch);
   const calls = [];
   const namespace = {
@@ -145,7 +163,7 @@ test("MCP gateway passes the configured public origin through a private HTTP tun
 });
 
 test("a tool request whose host never answers times out with advice that fits the request", async (t) => {
-  const auth = createAuthsuFixture();
+  const auth = createAuthsuFixture({ appOrigin: publicOrigin });
   t.mock.method(globalThis, "fetch", auth.fetch);
   let reached;
   const silent = {
@@ -180,7 +198,7 @@ test("a tool request whose host never answers times out with advice that fits th
       }),
       env,
     );
-    await called;
+    await untilReached(called, pending, operation);
     t.mock.timers.tick(TOOL_REQUEST_TIMEOUT_MS);
     const response = await pending;
     assert.equal(response.status, 504, operation);
@@ -203,7 +221,7 @@ test("a tool request whose host never answers times out with advice that fits th
       }),
       env,
     );
-    await called;
+    await untilReached(called, pending, name);
     t.mock.timers.tick(TOOL_REQUEST_TIMEOUT_MS);
     const result = (await (await pending).json()).result;
     assert.equal(result.isError, true, name);
@@ -272,6 +290,8 @@ test("a registration whose Catalog never answers returns a retryable timeout", a
   let signal;
   const env = {
     ...auth.env,
+    DB: sqliteD1(t).open(),
+    NOTEBOOK_CLOUD_APP_SESSION_SECRET: SESSION_SECRET,
     CATALOGS: {
       getByName: () => ({
         fetch(request, init) {
@@ -282,16 +302,23 @@ test("a registration whose Catalog never answers returns a retryable timeout", a
       }),
     },
   };
+  const session = await browserSession(env, "user:anaconda-fixture:owner", {
+    origin: "https://pages.invalid",
+  });
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const pending = worker.fetch(
-    new Request("http://127.0.0.1:9477/api/pages/register", {
+    new Request("https://pages.invalid/api/pages/register", {
       method: "POST",
-      headers: { Authorization: `Bearer ${auth.token()}`, "Content-Type": "application/json" },
+      headers: {
+        ...session,
+        origin: "https://pages.invalid",
+        "Content-Type": "application/json",
+      },
       body: JSON.stringify({ page_id: pageId }),
     }),
     env,
   );
-  await called;
+  await untilReached(called, pending, "register");
   t.mock.timers.tick(TOOL_REQUEST_TIMEOUT_MS);
   const response = await pending;
   assert.equal(response.status, 504);
@@ -369,7 +396,7 @@ test("a stalled read_page body times out and cancels its reader", async (t) => {
   };
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const pending = readPage(auth, env);
-  await called;
+  await untilReached(called, pending, "read_page body");
   t.mock.timers.tick(TOOL_REQUEST_TIMEOUT_MS);
   const response = await pending;
   assert.equal(response.status, 504);
@@ -438,7 +465,7 @@ test("a location view that outlasts the tool deadline returns 504, not the raw l
   };
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const pending = readPage(auth, env);
-  await walking;
+  await untilReached(walking, pending, "read_page location");
   t.mock.timers.tick(TOOL_REQUEST_TIMEOUT_MS);
   const response = await pending;
   assert.equal(response.status, 504);
@@ -450,7 +477,7 @@ test("a location view that outlasts the tool deadline returns 504, not the raw l
 });
 
 test("a Page stub's thrown overload or transient error reaches HTTP and MCP callers as a retryable code", async (t) => {
-  const auth = createAuthsuFixture();
+  const auth = createAuthsuFixture({ appOrigin: publicOrigin });
   t.mock.method(globalThis, "fetch", auth.fetch);
   t.mock.method(console, "warn", () => {});
   t.mock.method(console, "error", () => {});
@@ -511,7 +538,7 @@ test("a Page stub's thrown overload or transient error reaches HTTP and MCP call
 });
 
 test("a transient failure is retryable only for a request that is safe to repeat", async (t) => {
-  const auth = createAuthsuFixture();
+  const auth = createAuthsuFixture({ appOrigin: publicOrigin });
   t.mock.method(globalThis, "fetch", auth.fetch);
   t.mock.method(console, "warn", () => {});
   const lost = () =>
@@ -603,7 +630,7 @@ test("a stalled refusal body is cancelled at the tool deadline", async (t) => {
       }),
       { ...auth.env, PAGES: unavailable, CATALOGS: unavailable },
     );
-    await reading;
+    await untilReached(reading, pending, operation);
     t.mock.timers.tick(TOOL_REQUEST_TIMEOUT_MS);
     const response = await pending;
     assert.equal(response.status, 504);

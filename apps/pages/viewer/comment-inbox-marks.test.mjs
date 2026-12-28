@@ -511,9 +511,26 @@ test("the newest message is the one written last in the document, whatever its c
     null,
     "a person's own browser message needs no mark",
   );
-  const agent = {
+  const actorless = {
     ...thread,
     messages: [{ id: "reply", author: { principal: "user:ada", driver: "kilo" } }],
+  };
+  assert.equal(
+    threadMark(actorless, sourceOf, "user:ada"),
+    null,
+    "an actorless message with only a driver label is treated as the person",
+  );
+  const agent = {
+    ...thread,
+    messages: [
+      {
+        id: "reply",
+        author: {
+          principal: "user:ada",
+          actor: { id: "agent:authsu:0190a0b0-0000-7000-8000-000000000001" },
+        },
+      },
+    ],
   };
   assert.deepEqual(threadMark(agent, sourceOf, "user:ada"), {
     thread_id: "t1",

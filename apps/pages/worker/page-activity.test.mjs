@@ -731,7 +731,7 @@ test("agent presence, progress, and comment activity normalize verified actors a
 
   const verified = identity({
     driver: "Agent",
-    actor: { id: "agent-7" },
+    actor: { id: "agent:authsu:agent-7" },
     agentIcon: "mic",
     agentAvatar: `/api/agent-avatars/av_${"A".repeat(22)}`,
     credentialKind: "oauth",

@@ -8,12 +8,13 @@ import {
   launchSmokeBrowser,
   setProjectOrgRole,
   sharePageViaProject,
+  tool,
 } from "./smoke-harness.ts";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { expect } from "@playwright/test";
-import { Client, StreamableHTTPClientTransport, auth } from "@modelcontextprotocol/client";
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { startImageSource } from "./fixtures/local-mcp-image-source.mjs";
 import { imageDownloadUrl, imageFileId, imagePng } from "./fixtures/local-mcp-images.mjs";
 import { purgeTrashedFixture } from "./purge-fixture.mjs";
@@ -25,6 +26,7 @@ const endpoint = origin + "/mcp";
 const callback = origin + "/oauth/test/callback";
 const fullScope = "pages:read pages:write";
 const clients = new Set();
+const pageEmails = new WeakMap();
 const report = {
   completed: [],
   errors: [],
@@ -102,7 +104,6 @@ async function refusedImport(client) {
 async function signIn(email) {
   const context = await browser.newContext({
     viewport: { width: 1280, height: 900 },
-    serviceWorkers: "block",
   });
   const page = await context.newPage();
   page.on("pageerror", (error) => report.errors.push(error.message));
@@ -120,7 +121,9 @@ async function signIn(email) {
       } else if (
         url.origin === origin ||
         (process.env.PAGES_E2E_AUTHSU_ORIGIN &&
-          url.origin === new URL(process.env.PAGES_E2E_AUTHSU_ORIGIN).origin)
+          url.origin === new URL(process.env.PAGES_E2E_AUTHSU_ORIGIN).origin) ||
+        (process.env.PAGES_E2E_OUTPUT_FRAME_ORIGIN &&
+          url.origin === new URL(process.env.PAGES_E2E_OUTPUT_FRAME_ORIGIN).origin)
       ) {
         // A page that navigates or closes drops its paused requests, such as
         // the viewer's /health check on a visibility change. Releasing one
@@ -129,7 +132,7 @@ async function signIn(email) {
           if (!/Invalid InterceptionId/.test(error.message)) throw error;
         });
       } else {
-        report.errors.push("Browser attempted external network");
+        report.errors.push(`Browser attempted external network: ${url.origin}${url.pathname}`);
         await network.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" });
       }
     } catch (error) {
@@ -148,77 +151,82 @@ async function signIn(email) {
   await expect(page.locator(".account-actions")).toBeVisible({
     timeout: 30000,
   });
+  pageEmails.set(page, email);
   return page;
 }
 async function grant(page, scope) {
-  const data = { state: crypto.randomUUID() };
-  const provider = {
-    data,
-    redirectUrl: callback,
-    clientMetadata: {
-      client_name: "Pages image import qualification",
-      redirect_uris: [callback],
-      grant_types: ["authorization_code", "refresh_token"],
-      response_types: ["code"],
-      token_endpoint_auth_method: "none",
-      scope,
-    },
-    state: () => data.state,
-    clientInformation: () => ({ client_id: "pages-local-e2e", token_endpoint_auth_method: "none" }),
-    tokens: () => data.tokens,
-    saveTokens: (value) => {
-      data.tokens = value;
-    },
-    saveCodeVerifier: (value) => {
-      data.verifier = value;
-    },
-    codeVerifier: () => data.verifier,
-    redirectToAuthorization: (value) => {
-      data.authorization = value;
-    },
-    saveDiscoveryState: (value) => {
-      data.discovery = value;
-    },
-    discoveryState: () => data.discovery,
+  const metadataResponse = await localFetch(origin + "/.well-known/oauth-protected-resource/mcp");
+  assert.equal(metadataResponse.status, 200);
+  const metadata = await metadataResponse.json();
+  const issuer = metadata.authorization_servers?.[0];
+  assert.equal(typeof issuer, "string");
+  if (process.env.PAGES_E2E_AUTHSU_ORIGIN)
+    assert.equal(new URL(issuer).origin, new URL(process.env.PAGES_E2E_AUTHSU_ORIGIN).origin);
+  const authsuOrigin = new URL(issuer).origin;
+  const authsuFetch = (url, options = {}) => {
+    assert.equal(new URL(url).origin, authsuOrigin);
+    return fetch(url, {
+      ...options,
+      redirect: "manual",
+      signal: AbortSignal.timeout(30000),
+    });
   };
-  assert.equal(
-    await auth(provider, { serverUrl: endpoint, scope, fetchFn: localFetch }),
-    "REDIRECT",
+  const verifier = randomBytes(32).toString("base64url");
+  const state = crypto.randomUUID();
+  const oauth = {
+    client_id: "pages-local-e2e",
+    redirect_uri: callback,
+    resource: endpoint,
+  };
+  const loginHint = pageEmails.get(page);
+  const authorized = await authsuFetch(
+    issuer +
+      "/oauth/authorize?" +
+      new URLSearchParams({
+        ...oauth,
+        response_type: "code",
+        code_challenge_method: "S256",
+        code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+        scope,
+        state,
+        ...(loginHint ? { login_hint: loginHint } : {}),
+      }),
   );
-  assert.equal(data.authorization.searchParams.get("code_challenge_method"), "S256");
-  assert.equal(data.authorization.searchParams.get("resource"), endpoint);
-  await page.goto(data.authorization.href, { waitUntil: "domcontentloaded" });
-  await expect(
-    page.getByRole("heading", { name: "Connect Local test client to Pages" }),
-  ).toBeVisible();
-  await page.getByRole("button", { name: "Allow access", exact: true }).click();
-  await page.getByRole("link", { name: /^Return to / }).click();
-  await page.waitForURL((url) => url.origin + url.pathname === callback, {
-    waitUntil: "domcontentloaded",
-  });
-  const returned = new URL(page.url());
-  assert.equal(returned.searchParams.get("state"), data.state);
-  assert.equal(returned.searchParams.get("iss"), origin);
-  assert.equal(
-    await auth(provider, {
-      serverUrl: endpoint,
-      authorizationCode: returned.searchParams.get("code"),
-      iss: returned.searchParams.get("iss"),
-      fetchFn: localFetch,
+  assert.equal(authorized.status, 302);
+  await authorized.body?.cancel();
+  const returned = new URL(authorized.headers.get("location"));
+  assert.equal(returned.origin + returned.pathname, callback);
+  assert.equal(returned.searchParams.get("state"), state);
+  assert.equal(returned.searchParams.get("iss"), issuer);
+  const code = returned.searchParams.get("code");
+  assert.ok(code, "Local authsu callback needs a code");
+  const tokenResponse = await authsuFetch(issuer + "/oauth/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      ...oauth,
+      grant_type: "authorization_code",
+      code,
+      code_verifier: verifier,
     }),
-    "AUTHORIZED",
-  );
+  });
+  assert.equal(tokenResponse.status, 200);
+  const tokens = await tokenResponse.json();
   const client = new Client({ name: "Pages MCP image test", version: "1" });
   clients.add(client);
   await client.connect(
     new StreamableHTTPClientTransport(new URL(endpoint), {
-      authProvider: provider,
       fetch: localFetch,
-      requestInit: { headers: { "X-Pages-Driver": "Image import qualification" } },
+      requestInit: {
+        headers: {
+          Authorization: `Bearer ${tokens.access_token}`,
+          "X-Pages-Driver": "Image import qualification",
+        },
+      },
     }),
     { timeout: 30000 },
   );
-  return { client, provider };
+  return { client, issuer, authsuFetch, provider: { data: { tokens } } };
 }
 
 try {
@@ -292,7 +300,7 @@ try {
 
   const uploaded = await owner.context().request.post(origin + `/api/pages/${pageId}/assets`, {
     headers: { Origin: origin, "Content-Type": "image/png" },
-    data: imagePng(),
+    data: Buffer.from(imagePng()),
   });
   assert.equal(uploaded.status(), 200);
   const byteAsset = await uploaded.json();
@@ -433,6 +441,17 @@ try {
     role: "editor",
     title: "MCP image import shared",
   });
+  // editorGrant is an agent credential, so allow agents to edit in the shared Project.
+  const projAccess = await tool(owner, "get_project_access", { project_id: shared.projectId });
+  assert.equal(projAccess.status, 200, JSON.stringify(projAccess.body));
+  const policy = await tool(owner, "manage_project_access", {
+    project_id: shared.projectId,
+    action: "set_agent_policy",
+    preset: "edit",
+    expected_revision: projAccess.body.revision,
+    nonce: randomBytes(16).toString("hex"),
+  });
+  assert.equal(policy.status, 200, JSON.stringify(policy.body));
   const editorImage = imageFile();
   assert.deepEqual(await importImage(editorGrant.client, editorImage), asset);
   assert.equal(source.downloads(editorImage.token), 1);
@@ -457,15 +476,16 @@ try {
     "Read-only OAuth, Page downgrade and revocation deny import and insertion; image reads follow current access",
   );
 
-  const revoked = await localFetch(origin + "/oauth/revoke", {
+  const revokeResponse = await ownerGrant.authsuFetch(ownerGrant.issuer + "/oauth/revoke", {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({
-      client_id: "pages-local-e2e",
       token: ownerGrant.provider.data.tokens.access_token,
+      client_id: "pages-local-e2e",
     }),
   });
-  assert.equal(revoked.status, 200);
+  assert.equal(revokeResponse.status, 200);
+  await revokeResponse.body?.cancel();
   const revokedImage = imageFile(),
     beforeRevoked = source.total();
   const revokedRequest = await localFetch(endpoint, {

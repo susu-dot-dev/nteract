@@ -215,16 +215,11 @@ test("an applied change says so when the list can't be read again", async (t) =>
       applied = true;
       return json({ revision: 2 });
     }
-    return applied
-      ? json({ error: "Unavailable" }, 503)
-      : json({
-          ...ledger(),
-          members: [{ principal: "user:alice", displayName: "Alice", role: "viewer" }],
-        });
+    return applied ? json({ error: "Unavailable" }, 503) : json(organizationLedger(null));
   });
   await f.toggle();
   await f.manage();
-  await choose(f.container.querySelector('select[aria-label="Role for Alice"]'), "editor");
+  await choose(linkSelect(f.container), "org:org-acme");
   await flush();
   assert.match(f.container.textContent, /Access updated, but the list could not be refreshed/);
   assert.match(f.container.textContent, /Retry sharing settings/);
@@ -420,7 +415,7 @@ test("Copy link keeps the slug the address shows for this Page, and adds none", 
   ]) {
     dom.window.history.replaceState(null, "", address);
     await f.toggle();
-    const copy = f.container.querySelector('button[aria-label="Copy link"]');
+    const copy = f.container.querySelector('button[aria-label="Copy Page link"]');
     await act(async () => copy.click());
     assert.equal(copied.at(-1), expected, address);
     await f.toggle();
@@ -555,7 +550,7 @@ test("Page sharing rows render profile pictures and fall back to the person icon
 test("a role change disables controls and a refusal preserves confirmed access", async (t) => {
   const response = deferred();
   const current = {
-    ...ledger(),
+    ...organizationLedger({ role: "viewer" }),
     members: [
       { principal: "colleague", displayName: "Jesse Doe", role: "viewer" },
       { principal: "other", displayName: "Jessica Roe", role: "editor" },
@@ -567,16 +562,15 @@ test("a role change disables controls and a refusal preserves confirmed access",
   await f.toggle();
   await f.manage();
   await flush();
-  const role = () => f.container.querySelector('select[aria-label="Role for Jesse Doe"]');
+  const role = () => roleSelect(f.container);
   await choose(role(), "editor");
   assert.equal(role().disabled, true);
-  const removes = [...f.container.querySelectorAll('button[aria-label^="Remove"]')];
-  assert.equal(removes.length, 2);
-  assert.ok(removes.every((button) => button.disabled));
+  assert.equal(linkSelect(f.container).disabled, true);
   await act(() => response.resolve(json({ error: "Access changed. Try again." }, 409)));
   await flush();
   assert.equal(role().value, "viewer");
   assert.equal(role().disabled, false);
+  assert.equal(linkSelect(f.container).disabled, false);
   assert.match(f.container.textContent, /Access changed/);
   assert.equal(
     f.container.querySelector("[data-sharing-row]").querySelector("select"),

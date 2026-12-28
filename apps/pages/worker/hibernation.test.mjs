@@ -662,7 +662,12 @@ test("hibernating Page survives cold DO eviction, fires dwell/lease/OIDC alarms,
   );
   const serverSocket2 = clientSocket2.other;
   page = new Page(makeCtx(), env);
-  t.mock.timers.tick(OIDC_REAUTH_MS);
+  // Step through the Project safety-net renewal alarm (T + 130 s) before the
+  // 60 s OIDC re-check (T + 140 s) so the revoked session closes with 4401.
+  const renewAheadMs = PROJECT_ACCESS_LEASE_MS - PROJECT_LEASE_RENEW_AHEAD_MS;
+  t.mock.timers.tick(renewAheadMs);
+  await page.alarm();
+  t.mock.timers.tick(OIDC_REAUTH_MS - renewAheadMs);
   await page.alarm();
   assert.deepEqual(clientSocket2.closed, { code: 4401, reason: "sign_in_required" });
   assert.ok(page.ctx.getWebSockets().includes(serverSocket2), "closing socket is still listed");
@@ -932,7 +937,11 @@ test("organization-grant readers hibernate and survive cold DO eviction, and env
   assert.equal(coldClosePage.plain, undefined, "cold fast-path close skips Automerge boot");
   await new Page(orgHost.makeCtx(), env).webSocketClose(ownerServer2, 1000, "tab-closed");
   const closeActions = closeLog.mock.calls.map(({ arguments: [line] }) => JSON.parse(line).action);
-  assert.deepEqual(closeActions, ["page.read", "sync.close"], "cold close accounts for dwell once");
+  assert.deepEqual(
+    closeActions,
+    ["page.visit", "sync.close"],
+    "cold close accounts for dwell once",
+  );
   orgHost.acceptedSockets.delete(ownerServer2);
   closeLog.mock.restore();
 

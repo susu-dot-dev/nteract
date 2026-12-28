@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import { pageAccess, restrictAccessDuringCommit } from "./access.ts";
 import { proposeSharingMutation, sharingProjection } from "./sharing.ts";
+import { recordOrganizationMemberships, resetMembershipCache } from "./organization-memberships.ts";
 
 const now = Date.now();
 const namespace = "user:authsu";
@@ -29,7 +30,15 @@ const orgShareArgs = {
   nonce: "org-share-1",
 };
 
-test("retired individual actions are unknown; Project org sharing enforces owner, revision, replay and conflict", async () => {
+async function orgEnv(t) {
+  resetMembershipCache();
+  const env = { DB: sqliteD1(t).open(), PAGES_AUTHSU_URL: "https://auth.example.org" };
+  await recordOrganizationMemberships(env, owner.principal, [{ id: org.id, name: org.name }], now);
+  return env;
+}
+
+test("retired individual actions are unknown; Project org sharing enforces owner, revision, replay and conflict", async (t) => {
+  const env = await orgEnv(t);
   for (const args of [
     {
       action: "invite",
@@ -55,38 +64,28 @@ test("retired individual actions are unknown; Project org sharing enforces owner
     { action: "revoke_invite", invite_id: "inv-1", expected_revision: 0, nonce: "revoke-1" },
   ]) {
     await assert.rejects(
-      proposeSharingMutation(base, owner, args, now, {}, { isProject: true }),
+      proposeSharingMutation(base, owner, args, now, env, { isProject: true }),
       (error) => error.status === 400 && error.message === "Unknown sharing action",
     );
   }
   await assert.rejects(
-    proposeSharingMutation(base, owner, orgShareArgs, now, {}, { isProject: false }),
+    proposeSharingMutation(base, owner, orgShareArgs, now, env, { isProject: false }),
     (error) => error.status === 403 && error.code === "standalone_sharing_disabled",
   );
   await assert.rejects(
-    proposeSharingMutation(base, editor, orgShareArgs, now, {}, { isProject: true }),
+    proposeSharingMutation(base, editor, orgShareArgs, now, env, { isProject: true }),
     /Only the owner/,
   );
   await assert.rejects(
-    proposeSharingMutation(
-      base,
-      { ...owner, canWrite: false },
-      orgShareArgs,
-      now,
-      {},
-      { isProject: true },
-    ),
+    proposeSharingMutation(base, { ...owner, canWrite: false }, orgShareArgs, now, env, {
+      isProject: true,
+    }),
     /Only the owner/,
   );
 
-  const result = await proposeSharingMutation(
-    base,
-    owner,
-    orgShareArgs,
-    now,
-    {},
-    { isProject: true },
-  );
+  const result = await proposeSharingMutation(base, owner, orgShareArgs, now, env, {
+    isProject: true,
+  });
   assert.equal(result.metadata.acl.revision, 1);
   assert.equal(result.metadata.acl.organizationAccess.id, org.id);
   assert.equal(result.metadata.acl.organizationAccess.role, "editor");
@@ -96,38 +95,29 @@ test("retired individual actions are unknown; Project org sharing enforces owner
       owner,
       { ...orgShareArgs, nonce: "org-share-2" },
       now,
-      {},
+      env,
       { isProject: true },
     ),
     /Sharing changed/,
   );
   assert.equal(
     (
-      await proposeSharingMutation(
-        result.metadata,
-        owner,
-        orgShareArgs,
-        now,
-        {},
-        { isProject: true },
-      )
+      await proposeSharingMutation(result.metadata, owner, orgShareArgs, now, env, {
+        isProject: true,
+      })
     ).replay,
     true,
   );
   await assert.rejects(
-    proposeSharingMutation(
-      result.metadata,
-      owner,
-      { ...orgShareArgs, role: "viewer" },
-      now,
-      {},
-      { isProject: true },
-    ),
+    proposeSharingMutation(result.metadata, owner, { ...orgShareArgs, role: "viewer" }, now, env, {
+      isProject: true,
+    }),
     /different request/,
   );
 });
 
-test("stored direct members retain access and are visible only to the owner", async () => {
+test("stored direct members retain access and are visible only to the owner", async (t) => {
+  const env = await orgEnv(t);
   const withLegacy = {
     ...base,
     acl: {
@@ -152,7 +142,7 @@ test("stored direct members retain access and are visible only to the owner", as
     false,
   );
   assert.equal((await sharingProjection(withLegacy, editor)).members, undefined);
-  const projection = await sharingProjection(withLegacy, owner, {}, now);
+  const projection = await sharingProjection(withLegacy, owner, env, now);
   assert.equal(projection.members[0].principal, editor.principal);
   assert.equal(projection.invites[0].id, "inv-1");
 });
@@ -186,7 +176,8 @@ test("a pending host commit exposes only the intersection of old and new grants"
   );
 });
 
-test("a full sharing receipt window cannot block revocation or replay an evicted request", async () => {
+test("a full sharing receipt window cannot block revocation or replay an evicted request", async (t) => {
+  const env = await orgEnv(t);
   let metadata = base;
   const first = {
     action: "set_organization_access",
@@ -195,7 +186,7 @@ test("a full sharing receipt window cannot block revocation or replay an evicted
     expected_revision: 0,
     nonce: "window-first",
   };
-  metadata = (await proposeSharingMutation(metadata, owner, first, now, {}, { isProject: true }))
+  metadata = (await proposeSharingMutation(metadata, owner, first, now, env, { isProject: true }))
     .metadata;
   for (let i = 0; i < 256; i++)
     metadata = (
@@ -210,7 +201,7 @@ test("a full sharing receipt window cannot block revocation or replay an evicted
           nonce: `window-change-${i}`,
         },
         now,
-        {},
+        env,
         { isProject: true },
       )
     ).metadata;
@@ -220,28 +211,24 @@ test("a full sharing receipt window cannot block revocation or replay an evicted
     expected_revision: metadata.acl.revision,
     nonce: "window-remove",
   };
-  const removed = await proposeSharingMutation(
-    metadata,
-    owner,
-    removal,
-    now,
-    {},
-    { isProject: true },
-  );
+  const removed = await proposeSharingMutation(metadata, owner, removal, now, env, {
+    isProject: true,
+  });
   assert.equal(removed.metadata.acl.organizationAccess, null);
   assert.equal(Object.keys(removed.metadata.acl.receipts).length, 256);
   assert.equal(
-    (await proposeSharingMutation(removed.metadata, owner, removal, now, {}, { isProject: true }))
+    (await proposeSharingMutation(removed.metadata, owner, removal, now, env, { isProject: true }))
       .replay,
     true,
   );
   await assert.rejects(
-    proposeSharingMutation(removed.metadata, owner, first, now, {}, { isProject: true }),
+    proposeSharingMutation(removed.metadata, owner, first, now, env, { isProject: true }),
     /Sharing changed/,
   );
 });
 
-test("receipt retention follows revisions even with numeric idempotency keys", async () => {
+test("receipt retention follows revisions even with numeric idempotency keys", async (t) => {
+  const env = await orgEnv(t);
   let metadata = {
     ...base,
     acl: {
@@ -271,19 +258,14 @@ test("receipt retention follows revisions even with numeric idempotency keys", a
     expected_revision: 300,
     nonce: "12345678",
   };
-  const result = await proposeSharingMutation(
-    metadata,
-    owner,
-    action,
-    now,
-    {},
-    { isProject: true },
-  );
+  const result = await proposeSharingMutation(metadata, owner, action, now, env, {
+    isProject: true,
+  });
   assert.equal(result.receipt.revision, 301);
   assert.equal(result.metadata.acl.receipts["old-receipt-0"], undefined);
   assert.equal(result.metadata.acl.invites.expired, undefined);
   assert.equal(
-    (await proposeSharingMutation(result.metadata, owner, action, now, {}, { isProject: true }))
+    (await proposeSharingMutation(result.metadata, owner, action, now, env, { isProject: true }))
       .replay,
     true,
   );

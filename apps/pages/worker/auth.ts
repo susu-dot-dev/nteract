@@ -20,7 +20,7 @@ import {
   scopesFor,
   type AuthsuResourceConfig,
 } from "./authsu-resource.ts";
-import { recordAuthsuOrganization } from "./authsu-signin.ts";
+import { AUTHSU_ORGANIZATION_NAME } from "./authsu-directory.ts";
 import {
   earlyEvidence,
   type EarlyEvidence,
@@ -428,18 +428,6 @@ async function authenticateAuthsuToken(
     { issuer: authsu.issuer, namespace: authsu.namespace },
     { sub: answer.subject },
   );
-  try {
-    await recordAuthsuOrganization(env, identity.principal, answer.organizationId, Date.now());
-  } catch {
-    throw withAdmissionReason(
-      Object.assign(new Error("Susu sign-in is unavailable. Retry the request."), {
-        status: 503,
-        code: "sign_in_unavailable",
-        retryable: true,
-      }),
-      "credential_unverified",
-    );
-  }
   let actor: { id: string };
   try {
     actor = { id: formatAgentId(IDENTITY_PROVIDER.AUTHSU, answer.actorId) };
@@ -454,6 +442,18 @@ async function authenticateAuthsuToken(
       "credential_invalid",
     );
   }
+  // Attach the live organization lease from introspection directly so bearer
+  // requests neither write to nor wait on D1 (browser sign-in owns D1 writes).
+  const organizations = answer.organizationId
+    ? Object.freeze([
+        Object.freeze({
+          id: answer.organizationId,
+          name: AUTHSU_ORGANIZATION_NAME,
+          namespace: authsu.namespace,
+          expiresAt: answer.expiresAt,
+        }),
+      ])
+    : Object.freeze([]);
   return accountAccess(
     request,
     {
@@ -470,6 +470,7 @@ async function authenticateAuthsuToken(
       canManagePolicy,
       credentialKind: "oauth",
       namespace: authsu.namespace,
+      organizations,
       ...(answer.pageLimit !== undefined && { entitledPageLimit: answer.pageLimit }),
       expiresAt: answer.expiresAt,
     },
@@ -498,7 +499,12 @@ export async function withDomainAccess<T extends DomainIdentity>(
       );
     }
   }
-  const organizations = await organizationLeases(env, identity as PagesIdentity, undefined, early);
+  const organizations =
+    identity.credentialKind === "oauth" && Array.isArray(identity.organizations)
+      ? identity.organizations.filter(
+          (lease) => typeof lease.expiresAt === "number" && lease.expiresAt > Date.now(),
+        )
+      : await organizationLeases(env, identity as PagesIdentity, undefined, early);
   return Object.freeze({
     ...identity,
     ...(organizations.length && { organizations: Object.freeze(organizations) }),

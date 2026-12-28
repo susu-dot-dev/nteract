@@ -164,8 +164,6 @@ test("authsu setup and the agent guide describe this Pages account and its shari
   assert.ok(instructions.includes(kiloClient));
   assert.doesNotMatch(dom.body.textContent, /pages-kilo|Pages revokes the whole connection/);
   assert.match(dom.body.textContent, /Access tokens last 15 minutes/);
-  assert.match(instructions, /Email invitations cannot be claimed here/);
-  assert.match(instructions, /your organization appears under Link access/);
   assert.doesNotMatch(instructions, /email is the sharing entry point/);
 });
 

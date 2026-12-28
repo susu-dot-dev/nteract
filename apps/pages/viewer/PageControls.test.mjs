@@ -334,7 +334,8 @@ test("choosing Share opens the sharing panel; Escape closes it and returns to �
   assert.equal(f.menu(), null, "choosing an item closes the menu");
   const dialog = f.container.querySelector('[role="dialog"][aria-label="Share Page"]');
   assert.ok(dialog, "Share opens the sharing panel");
-  assert.match(dialog.textContent, /Share Page/);
+  assert.match(dialog.textContent, /This page is private\./);
+  assert.equal(dialog.querySelector('input[type="email"]'), null);
   assert.equal(document.activeElement, dialog);
   await f.key("Escape");
   assert.equal(f.container.querySelector('[role="dialog"]'), null);
@@ -455,34 +456,31 @@ test("Tab closes the menu and moves on from ⋯; Shift+Tab closes it and stays o
   assert.equal(f.more().getAttribute("aria-expanded"), "false");
 });
 
-test("rotating with Share open keeps the panel, the draft, the role and the focused field", async (t) => {
+test("rotating with Share open keeps the panel, expanded levels and the focused field", async (t) => {
   const f = await fixture(t, { phone: true });
   const dialog = () => f.container.querySelector('[role="dialog"][aria-label="Share Page"]');
   await f.open();
   await f.click(f.item("Share"));
   const panel = dialog();
-  const email = () => dialog().querySelector('input[type="email"]');
-  const role = () => dialog().querySelector("select");
-  await f.type(email(), "colleague@example.com");
-  await f.type(role(), "editor");
-  await f.focus(email());
-  const input = email();
+  assert.equal(panel.querySelector('input[type="email"]'), null);
+  const role = () => dialog().querySelector("select#page-agent-role");
+  await f.click(panel.querySelector(".project-levels-toggle"));
+  await f.focus(role());
+  const select = role();
 
   await f.setPhone(false);
   assert.equal(f.more(), null, "the desktop header has no ⋯");
   assert.ok(f.byName("Share"), "the desktop Share button is back");
   assert.equal(f.byName("Share").getAttribute("aria-expanded"), "true");
   assert.equal(dialog(), panel, "the same Share panel stays open");
-  assert.equal(email(), input);
-  assert.equal(email().value, "colleague@example.com");
-  assert.equal(role().value, "editor");
-  assert.equal(document.activeElement, input, "focus stays in the email field");
+  assert.equal(role(), select);
+  assert.ok(panel.querySelector(".project-levels-table"), "expanded levels stay open");
+  assert.equal(document.activeElement, select, "focus stays in the Agents role field");
 
   await f.setPhone(true);
   assert.equal(dialog(), panel);
-  assert.equal(email().value, "colleague@example.com");
-  assert.equal(role().value, "editor");
-  assert.equal(document.activeElement, input);
+  assert.ok(panel.querySelector(".project-levels-table"));
+  assert.equal(document.activeElement, select);
   // Escape from the phone panel returns focus to ⋯.
   await f.press("Escape");
   assert.equal(dialog(), null);
@@ -508,13 +506,14 @@ test("desktop to phone with Share opened from its focused button moves focus int
   const panel = dialog();
   assert.ok(panel, "Share opens from its button");
   assert.equal(document.activeElement, trigger, "the Share button keeps focus on desktop");
-  await f.type(panel.querySelector('input[type="email"]'), "colleague@example.com");
+  assert.equal(panel.querySelector('input[type="email"]'), null);
+  await f.click(panel.querySelector(".project-levels-toggle"));
   await f.focus(trigger);
 
   await f.setPhone(true);
   assert.equal(f.byName("Share"), null, "the phone header has no Share button");
   assert.equal(dialog(), panel, "the same Share panel stays open");
-  assert.equal(panel.querySelector('input[type="email"]').value, "colleague@example.com");
+  assert.ok(panel.querySelector(".project-levels-table"), "expanded levels stay open");
   assert.ok(panel.contains(document.activeElement), "focus moves into the Share panel");
   assert.equal(document.activeElement, panel);
 
@@ -528,10 +527,11 @@ test("desktop to phone leaves focus alone when the Share button did not have it"
   const f = await fixture(t, { phone: false });
   const dialog = () => f.container.querySelector('[role="dialog"][aria-label="Share Page"]');
   await f.click(f.byName("Share"));
-  const email = dialog().querySelector('input[type="email"]');
-  await f.focus(email);
+  assert.equal(dialog().querySelector('input[type="email"]'), null);
+  const role = dialog().querySelector("select#page-agent-role");
+  await f.focus(role);
   await f.setPhone(true);
-  assert.equal(document.activeElement, email, "the focused field keeps focus");
+  assert.equal(document.activeElement, role, "the focused field keeps focus");
 });
 
 test("desktop to phone with Share open and its button blurred leaves focus on the page", async (t) => {

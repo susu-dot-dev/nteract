@@ -197,8 +197,8 @@ const share = (w, projectId, organization_id, role, expected_revision) =>
   });
 /** The Project ids `who`'s list_projects returns. Any answer but a 200 with a
  * `projects` array fails, so an empty list always means an empty listing. */
-const listed = async (w, who) => {
-  const response = await w.call(who, "list_projects");
+const listed = async (w, who, person) => {
+  const response = await w.call(who, "list_projects", {}, person);
   assert.equal(response.status, 200, JSON.stringify(response.body));
   assert.ok(Array.isArray(response.body.projects), JSON.stringify(response.body));
   return response.body.projects.map(({ project_id }) => project_id);
@@ -299,19 +299,23 @@ test("the Project leaves the member's list when the grant clears, the lease ends
   const child = (await w.createPage({ title: "Child", project_id })).body;
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   let revision = 0;
-  const open = async () => {
-    assert.equal((await w.call("member", "get_project", { project_id })).status, 200);
-    assert.deepEqual(await listed(w, "member"), [project_id]);
+  const open = async (person) => {
+    assert.equal((await w.call("member", "get_project", { project_id }, person)).status, 200);
+    assert.deepEqual(await listed(w, "member", person), [project_id]);
   };
-  const gone = async (label) => {
+  const gone = async (label, person) => {
     // No message reaches the member's Catalog when an organization grant or
     // lease ends, so its remembered answer can list the Project until it
     // expires (project-read-memo.ts).
     t.mock.timers.tick(PROJECT_READ_TTL_MS);
-    assert.deepEqual(await listed(w, "member"), [], label);
-    assert.equal((await w.call("member", "get_project", { project_id })).status, 404, label);
+    assert.deepEqual(await listed(w, "member", person), [], label);
     assert.equal(
-      (await w.call("member", "read_page", { page_id: child.page_id })).status,
+      (await w.call("member", "get_project", { project_id }, person)).status,
+      404,
+      label,
+    );
+    assert.equal(
+      (await w.call("member", "read_page", { page_id: child.page_id }, person)).status,
       403,
       label,
     );
@@ -321,15 +325,16 @@ test("the Project leaves the member's list when the grant clears, the lease ends
   assert.equal((await share(w, project_id, null, undefined, revision++)).status, 200);
   await gone("the grant cleared");
   assert.equal((await share(w, project_id, acme.id, "viewer", revision++)).status, 200);
-  await open();
-  // The member's evidence ages past its lease.
+  await open(true);
+  // The member's D1 evidence ages past its lease (browser sessions read D1;
+  // bearer tokens carry their live organization lease from introspection).
   await w.env.DB.prepare(
     "UPDATE pages_organization_memberships SET verified_at_ms = ? WHERE principal = ?",
   )
     .bind(Date.now() - AUTHSU_MEMBERSHIP_SECONDS * 1000 - 1000, w.member)
     .run();
   resetMembershipCache();
-  await gone("the lease ended");
+  await gone("the lease ended", true);
   // A fresh membership restores it; clearing ends it again.
   await w.organizations("member", [acme]);
   await open();
@@ -585,4 +590,26 @@ test("a legacy hint removal can preserve an opened hint for an organization-shar
   await w.organizations("member", []);
   assert.deepEqual(await listed(w, "member"), []);
   assert.deepEqual(await openedHints(w), [shared.project_id]);
+});
+
+test("organization members with live access through a shared Project receive page_trashed when a Page is trashed", async (t) => {
+  const w = await world(t, { organizations: { owner: [acme], member: [acme], stranger: [other] } });
+  const { project_id } = await w.createProject("Guild", { visibility: "private" });
+  const child = (await w.createPage({ title: "Child", project_id })).body;
+  assert.equal((await share(w, project_id, acme.id, "editor", 0)).status, 200);
+  assert.equal((await w.call("member", "read_page", { page_id: child.page_id })).status, 200);
+  assert.equal(
+    (await w.call("owner", "delete_page", { page_id: child.page_id, nonce: w.key() })).status,
+    200,
+  );
+  const memberRead = await w.call("member", "read_page", { page_id: child.page_id });
+  assert.equal(memberRead.status, 403, JSON.stringify(memberRead.body));
+  assert.equal(memberRead.body.code, "page_trashed");
+  const strangerRead = await w.call("stranger", "read_page", { page_id: child.page_id });
+  assert.equal(strangerRead.status, 404, JSON.stringify(strangerRead.body));
+  assert.equal(strangerRead.body.code, "page_not_found");
+  await w.organizations("member", []);
+  const revokedRead = await w.call("member", "read_page", { page_id: child.page_id });
+  assert.equal(revokedRead.status, 404, JSON.stringify(revokedRead.body));
+  assert.equal(revokedRead.body.code, "page_not_found");
 });

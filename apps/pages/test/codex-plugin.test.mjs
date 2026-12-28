@@ -254,7 +254,10 @@ test("codexPluginResponse and worker route handle GET, HEAD, disabled deployment
   assert.equal(postRes.status, 405);
   assert.equal(postRes.headers.get("allow"), "GET, HEAD");
 
-  const workerRes = await worker.fetch(new Request(origin + CODEX_PLUGIN_PATH), cimdEnv);
+  const workerRes = await worker.fetch(new Request(origin + CODEX_PLUGIN_PATH), {
+    ...cimdEnv,
+    PAGES_AUTHSU_URL: "https://auth.example",
+  });
   assert.equal(workerRes.status, 200);
   assert.equal(
     JSON.parse(unzipEntries(new Uint8Array(await workerRes.arrayBuffer()))["mcp.json"]).mcpServers

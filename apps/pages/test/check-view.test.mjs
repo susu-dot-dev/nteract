@@ -13,6 +13,7 @@ const execFileAsync = promisify(execFile);
 const origin = "https://pages.example";
 const env = {
   NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
+  PAGES_AUTHSU_URL: "https://auth.example",
   get DB() {
     throw Error("Public check-view route must not touch account storage");
   },

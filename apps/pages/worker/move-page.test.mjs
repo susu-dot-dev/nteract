@@ -190,6 +190,7 @@ test("move_page reparents a Page with its subtree, reorders siblings, and change
     location_revision: 1,
     descendants: 2,
     trashed_descendants: 1,
+    url: `https://pages.invalid/p/${a}`,
   });
   assert.deepEqual(traces.at(-1), ["settle", "plan", "write", "sync"]);
   assert.equal(await storage.get(LOCATION_REVISION_KEY), 1);
@@ -284,6 +285,7 @@ test("move_page moves a subtree across containers: Your items, Project and Proje
     location_revision: 1,
     descendants: 2,
     trashed_descendants: 1,
+    url: `https://pages.invalid/p/${loose}`,
   });
   await subtreeIn(s.project.project_id);
   assert.deepEqual(traces.at(-1), ["settle", "plan", "write", "sync"]);
@@ -459,6 +461,7 @@ test("move_page over JSON returns the receipt with its URL from the configured o
   const s = await stage(w);
   const a = await s.page({ title: "A", project_id: s.project.project_id });
   const b = await s.page({ title: "B", project_id: s.project.project_id });
+  delete w.env.NOTEBOOK_CLOUD_PUBLIC_ORIGIN;
   const unlinked = await s.move(a, b);
   assert.equal(unlinked.status, 200, JSON.stringify(unlinked.body));
   assert.equal(unlinked.body.url, undefined, "no configured origin, no link");

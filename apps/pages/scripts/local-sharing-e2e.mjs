@@ -283,6 +283,7 @@ try {
         ...process.env,
         PAGES_ORIGIN: origin,
         PAGES_E2E_AUTHSU_ORIGIN: authsu.origin,
+        PAGES_E2E_OUTPUT_FRAME_ORIGIN: new URL(outputFrame.url).origin,
         ...(proxy && { PAGES_PROXY_ORIGIN: proxy.origin, PAGES_PROXY_SPKI: proxy.spki ?? "" }),
         PAGES_SCREENSHOTS: output,
         PAGES_E2E_KEY_FILE: keyFile,

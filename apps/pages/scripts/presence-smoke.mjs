@@ -208,7 +208,7 @@ async function setTheme(page, mode) {
   const account = page.locator(".account-actions");
   if (!(await account.evaluate((element) => element.open)))
     await account.locator("summary").click();
-  await expect(account.locator(".account-organizations")).toHaveAttribute("title", /.+/);
+  await expect(account.locator(".account-name")).toHaveText("Dev User");
   await expect(account).not.toContainText("dev@localhost");
   await account
     .getByRole("button", { name: mode === "dark" ? "Dark" : "Light", exact: true })
@@ -294,9 +294,8 @@ try {
     await openActivity(page);
     await expect(popover(page)).toContainText(first.message);
     await expect(popover(page)).toContainText(second.message);
-    await expect(popover(page)).toContainText("Agent");
     await expect(popover(page)).not.toContainText(driver);
-    await expect(popover(page)).toContainText("on behalf of");
+    await expect(popover(page)).not.toContainText("on behalf of");
   }
   await update(first, { message: "Checking sources beside the passage" });
   await expect(popover(b)).toContainText("Checking sources beside the passage");
@@ -513,7 +512,7 @@ try {
   await withinViewport(share, "Share");
   await expect(share.getByText("Copy as Markdown")).toHaveCount(0);
   // Rotating past the phone breakpoint keeps the open panel and its focus.
-  const copyLink = share.getByRole("button", { name: "Copy link", exact: true });
+  const copyLink = share.getByRole("button", { name: "Copy Page link", exact: true });
   await expect(copyLink).toBeVisible();
   await copyLink.focus();
   await phone.setViewportSize({ width: 700, height: 390 });
@@ -550,9 +549,9 @@ try {
   const phoneActivity = phone.getByRole("dialog", { name: "Page activity" });
   await expect(phoneActivity).toContainText("Checking sources beside the passage");
   await expect(phoneActivity).toContainText("Reviewing the introduction");
-  await expect(phoneActivity).toContainText("Agent");
+  await expect(phoneActivity).toContainText("Dev User");
   await expect(phoneActivity).not.toContainText(driver);
-  await expect(phoneActivity).toContainText("on behalf of");
+  await expect(phoneActivity).not.toContainText("on behalf of");
   await withinViewport(phoneActivity, "activity");
   await phone.screenshot({ path: output + "/phone-activity.png" });
   report.screenshots.push("phone-activity.png");

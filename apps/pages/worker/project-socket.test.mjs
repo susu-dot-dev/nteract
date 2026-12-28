@@ -9,6 +9,7 @@ import { BUILD_FEATURES } from "../model/schema-features.ts";
 import { hostTreeOf } from "../sync/host-handle.ts";
 import { decodeFrame, encodeFrame } from "../sync/wire.ts";
 import { parseTiming } from "./server-timing.ts";
+import { browserSession, SESSION_SECRET } from "./browser-session-fixture.mjs";
 import { Page } from "./index.ts";
 
 // Minimal Cloudflare WebSocketPair double that delivers close codes and binary
@@ -116,6 +117,7 @@ async function setupProjectPage(t) {
   let projectReads = 0;
   let pageSpaceId = projectId;
   const env = {
+    NOTEBOOK_CLOUD_APP_SESSION_SECRET: SESSION_SECRET,
     ...auth.env,
     CATALOGS: {
       getByName: () => ({
@@ -148,13 +150,13 @@ async function setupProjectPage(t) {
   const doc = A.change(A.from(createPageData({ pageId, title: "Project Page" })), (draft) =>
     initializePage(draft, "Shared through a Project"),
   );
-  const ownerToken = auth.token({ userId: "owner" });
-  const memberToken = auth.token({ userId: "member" });
-  const member2Token = auth.token({ userId: "member-2" });
+  const ownerSession = await browserSession(env, owner, { origin: "https://pages.invalid" });
+  const memberSession = await browserSession(env, member, { origin: "https://pages.invalid" });
+  const member2Session = await browserSession(env, member2, { origin: "https://pages.invalid" });
   const registered = await page.fetch(
     new Request("https://pages.invalid/internal/register", {
       method: "POST",
-      headers: { authorization: `Bearer ${ownerToken}`, "x-pages-driver": "Browser" },
+      headers: { ...ownerSession, "x-pages-driver": "Browser" },
       body: JSON.stringify({
         page_id: pageId,
         expected_principal: owner,
@@ -167,14 +169,14 @@ async function setupProjectPage(t) {
     }),
   );
   assert.equal(registered.status, 201);
-  const openSync = async (token, presenceId) => {
+  const openSync = async (session, presenceId) => {
     const response = await page.fetch(
       new Request(
         `https://pages.invalid/api/sync?sync=automerge&formats=${BUILD_FORMATS}&schema_features=${BUILD_FEATURES.join(",")}&presence_id=${presenceId}&page_id=${pageId}`,
         {
           headers: {
             upgrade: "websocket",
-            authorization: `Bearer ${token}`,
+            ...session,
             "x-pages-driver": "Browser",
           },
         },
@@ -190,9 +192,9 @@ async function setupProjectPage(t) {
     owner,
     member,
     member2,
-    ownerToken,
-    memberToken,
-    member2Token,
+    ownerSession,
+    memberSession,
+    member2Session,
     openSync,
     getProjectReads: () => projectReads,
     resetProjectReads: () => {
@@ -221,8 +223,8 @@ test("Project sockets renew in place across lease periods with one Project read 
     }
   });
   const ctx = await setupProjectPage(t);
-  const first = await ctx.openSync(ctx.memberToken, "11111111-1111-4111-8111-111111111111");
-  const second = await ctx.openSync(ctx.member2Token, "22222222-2222-4222-8222-222222222222");
+  const first = await ctx.openSync(ctx.memberSession, "11111111-1111-4111-8111-111111111111");
+  const second = await ctx.openSync(ctx.member2Session, "22222222-2222-4222-8222-222222222222");
   ctx.resetProjectReads();
 
   // Stay open across 3+ full 60 s lease periods without dropping either socket.
@@ -270,7 +272,7 @@ test("Project sockets renew in place across lease periods with one Project read 
   // Re-checking admission for the revoked member fails closed.
   const denied = await ctx.page.fetch(
     new Request(`https://pages.invalid/api/connect?page_id=${ctx.pageId}`, {
-      headers: { authorization: `Bearer ${ctx.memberToken}`, "x-pages-driver": "Browser" },
+      headers: { ...ctx.memberSession, "x-pages-driver": "Browser" },
     }),
   );
   assert.equal(denied.status, 403);
@@ -291,14 +293,14 @@ test("opening a Page reports the host's phases to its readers, and to nobody els
     acl: { revision: 1, members: { [ctx.member]: { role: "editor", generation: 1 } } },
   });
   const presence = "55555555-5555-4555-8555-555555555555";
-  const ask = (path, token) =>
+  const ask = (path, session) =>
     ctx.page.fetch(
       new Request(
         `https://pages.invalid${path}?sync=automerge&formats=${BUILD_FORMATS}&schema_features=${BUILD_FEATURES.join(",")}&presence_id=${presence}&page_id=${ctx.pageId}`,
         {
           headers: {
             ...(path === "/api/sync" && { upgrade: "websocket" }),
-            authorization: `Bearer ${token}`,
+            ...session,
             "x-pages-driver": "Browser",
           },
         },
@@ -306,11 +308,11 @@ test("opening a Page reports the host's phases to its readers, and to nobody els
     );
   const names = (response) =>
     parseTiming(response.headers.get("server-timing")).map(({ name }) => name);
-  const connected = await ask("/api/connect", ctx.memberToken);
+  const connected = await ask("/api/connect", ctx.memberSession);
   assert.equal(connected.status, 200);
   for (const name of ["page", "queue", "boot", "auth", "access"])
     assert.ok(names(connected).includes(name), `/api/connect ${name}`);
-  const live = await ask("/api/sync", ctx.memberToken);
+  const live = await ask("/api/sync", ctx.memberSession);
   assert.equal(live.status, 101);
   assert.ok(live.webSocket, "the answer still carries its socket");
   for (const name of ["page", "boot", "auth", "access"])
@@ -319,17 +321,17 @@ test("opening a Page reports the host's phases to its readers, and to nobody els
 
   t.mock.method(console, "warn", () => {});
   for (const path of ["/api/connect", "/api/sync"]) {
-    const refused = await ask(path, ctx.member2Token);
+    const refused = await ask(path, ctx.member2Session);
     assert.equal(refused.status, 403, path);
     assert.equal(refused.headers.get("server-timing"), null, path);
   }
   ctx.page.env.PAGES_SERVER_TIMING = "off";
-  assert.deepEqual(names(await ask("/api/connect", ctx.ownerToken)), []);
+  assert.deepEqual(names(await ask("/api/connect", ctx.ownerSession)), []);
 });
 
 test("Project sockets recover from brief Project unavailability and fail closed with 4503 if it persists", async (t) => {
   const ctx = await setupProjectPage(t);
-  const socket = await ctx.openSync(ctx.memberToken, "33333333-3333-4333-8333-333333333333");
+  const socket = await ctx.openSync(ctx.memberSession, "33333333-3333-4333-8333-333333333333");
 
   // Brief outage at the 50 s renewal mark, recovering before the 60 s deadline.
   // Advance in 15 s steps first so API-key renewal stays fresh before the Project outage.
@@ -358,7 +360,7 @@ test("Project sockets recover from brief Project unavailability and fail closed 
 
 test("a frame arriving right at Project lease expiry closes with 4503 project_lease_expired, not 4401", async (t) => {
   const ctx = await setupProjectPage(t);
-  const socket = await ctx.openSync(ctx.memberToken, "44444444-4444-4444-8444-444444444444");
+  const socket = await ctx.openSync(ctx.memberSession, "44444444-4444-4444-8444-444444444444");
   const [conn] = [...ctx.page.plain.host.connections()].filter((c) => !c.trusted);
   assert.ok(conn);
   // Stop automatic renewal so we can land a frame right at conn.expiresAt before armExpiry runs.
@@ -382,7 +384,7 @@ test("a frame arriving right at Project lease expiry closes with 4503 project_le
 
 test("moving a Page out of its Project closes Project-inherited sockets with 4409 access_changed", async (t) => {
   const ctx = await setupProjectPage(t);
-  const socket = await ctx.openSync(ctx.memberToken, "55555555-5555-4555-8555-555555555555");
+  const socket = await ctx.openSync(ctx.memberSession, "55555555-5555-4555-8555-555555555555");
   ctx.setPageSpaceId(null);
   for (let i = 0; i < 6 && !socket.closed; i++) {
     t.mock.timers.tick(10_000);
@@ -394,10 +396,13 @@ test("moving a Page out of its Project closes Project-inherited sockets with 440
 
 test("downgrading a Project editor closes them with 4409 while the owner stays open, and extendLeases never revives an expired socket", async (t) => {
   const ctx = await setupProjectPage(t);
-  const ownerSocket = await ctx.openSync(ctx.ownerToken, "88888888-8888-4888-8888-888888888888");
-  const memberSocket = await ctx.openSync(ctx.memberToken, "66666666-6666-4666-8666-666666666666");
+  const ownerSocket = await ctx.openSync(ctx.ownerSession, "88888888-8888-4888-8888-888888888888");
+  const memberSocket = await ctx.openSync(
+    ctx.memberSession,
+    "66666666-6666-4666-8666-666666666666",
+  );
   const member2Socket = await ctx.openSync(
-    ctx.member2Token,
+    ctx.member2Session,
     "77777777-7777-4777-8777-777777777777",
   );
 

@@ -134,6 +134,7 @@ export async function startLocalAuthsu({
   const codes = new Map();
   // Access tokens for the app resource, by token: what a subject_token may be.
   const appAccessTokens = new Map();
+  const revokedTokens = new Set();
   // Exchanged tokens for authsu's own API, by token: all the directory takes.
   const accessTokens = new Map();
   const refreshTokens = new Map();
@@ -172,10 +173,11 @@ export async function startLocalAuthsu({
       resource: grant.resource,
       scope: grant.scope.join(" "),
       clientId: grant.clientId,
-      agentId: undefined,
+      agentId: grant.agentId,
       issuedAt,
       expiresAt: issuedAt + accessSeconds,
-      revoked: grant.consentOrder !== newestExchanged.get(grantKey(grant)),
+      revoked:
+        revokedTokens.has(token) || grant.consentOrder !== newestExchanged.get(grantKey(grant)),
     };
   };
 
@@ -305,6 +307,7 @@ export async function startLocalAuthsu({
         issuer: origin,
         authorization_endpoint: `${origin}/oauth/authorize`,
         token_endpoint: `${origin}/oauth/token`,
+        revocation_endpoint: `${origin}/oauth/revoke`,
         scopes_supported: [...OIDC_SCOPES, ...APP_SCOPES, ...(directoryMembers ? AUTH_SCOPES : [])],
         jwks_uri: `${origin}/.well-known/jwks.json`,
         response_types_supported: ["code"],
@@ -380,6 +383,9 @@ export async function startLocalAuthsu({
         account: activeAccount,
         clientId,
         resource: p.get("resource"),
+        ...(devUsers && p.get("resource") === `${appOrigin}/mcp`
+          ? { agentId: `local-${activeAccount.id}` }
+          : {}),
         scope: parsed.names,
         consentOrder: ++consentOrder,
         redirectUri: p.get("redirect_uri"),
@@ -470,6 +476,19 @@ export async function startLocalAuthsu({
         return send(res, 200, issue(grant, { withIdToken: false }));
       }
       return send(res, 400, { error: "unsupported_grant_type" });
+    }
+    // RFC 7009 token revocation endpoint.
+    if (req.method === "POST" && url.pathname === "/oauth/revoke") {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const form = new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
+      const token = form.get("token");
+      if (!token) return oauthError(res, 400, "invalid_request");
+      revokedTokens.add(token);
+      const live = minted.get(token);
+      if (live) live.revoked = true;
+      refreshTokens.delete(token);
+      return send(res, 200, {}, { "cache-control": "no-store" });
     }
     // RFC 7662 as authsu serves it: the app client authenticates by HTTP Basic,
     // the body is `token` alone, and every token that is not a live access

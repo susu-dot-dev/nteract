@@ -69,17 +69,24 @@ export function pageAudience(
 
 /**
  * The audience key a reader opened the Page through, from its access
- * (`pageAccess`): the Page's organization grant. Null for an owner, a member or
- * a Project member.
+ * (`pageAccess`): the Page's organization grant, or its Project's
+ * organization grant when the reader holds a lease for it. Null for an owner,
+ * a direct member, or a direct Project member.
  */
 export function openedAudienceKey(
   metadata: AccessMetadata | null | undefined,
-  _identity: Partial<PagesCompactIdentity> | null | undefined,
+  identity: Partial<PagesCompactIdentity> | null | undefined,
   access: Pick<PageAccessProjection, "source">,
 ): string | null {
   if (access.source === "organization") {
     const id = metadata?.acl?.organizationAccess?.id;
     return typeof id === "string" ? organizationAudienceKey(id) : null;
+  }
+  if (access.source === "project") {
+    const id = metadata?.projectAccess?.organizationAccess?.id;
+    if (typeof id !== "string" || !id) return null;
+    if (!identity?.organizations?.some((org) => org.id === id)) return null;
+    return organizationAudienceKey(id);
   }
   return null;
 }
