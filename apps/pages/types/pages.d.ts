@@ -18,13 +18,6 @@ export interface PagesActor {
   id: string;
 }
 
-export interface PagesAgentAssertion {
-  name?: string;
-  id?: string;
-  model?: string;
-  icon?: string;
-}
-
 export interface PagesCompactIdentity {
   principal: string;
   displayName?: string;

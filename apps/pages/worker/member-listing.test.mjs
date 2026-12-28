@@ -19,29 +19,10 @@ const STRANGER = "user:anaconda-fixture:stranger-user";
 
 async function setRole(w, target, principal, role) {
   const isProject = Boolean(target.project_id && !target.page_id);
-  if (role !== null) {
-    const revision = isProject
-      ? await w.seedProjectMember(target.project_id, principal, role)
-      : await w.seedPageMember(target.page_id, principal, role);
-    return { revision };
-  }
-  const access = await w.call(
-    "owner",
-    isProject ? "get_project_access" : "get_page_access",
-    target,
-  );
-  assert.equal(access.status, 200, JSON.stringify(access.body));
-  const expected_revision = access.body.sharing_revision ?? access.body.revision ?? 0;
-  const res = await w.call("owner", isProject ? "manage_project_access" : "manage_page_access", {
-    ...target,
-    action: "set_role",
-    principal,
-    role: null,
-    expected_revision,
-    nonce: w.key("role"),
-  });
-  assert.equal(res.status, 200, JSON.stringify(res.body));
-  return res.body;
+  const revision = isProject
+    ? await w.seedProjectMember(target.project_id, principal, role ?? "none")
+    : await w.seedPageMember(target.page_id, principal, role ?? "none");
+  return { revision };
 }
 
 async function tree(t, count = 3, env = FLAG) {

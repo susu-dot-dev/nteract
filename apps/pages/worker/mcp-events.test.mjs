@@ -26,7 +26,7 @@ const agent = {
   principal: ME,
   displayName: "Me",
   driver: "Claude Code",
-  agent: { name: "Claude" },
+  actor: { id: "agent:authsu:claude" },
 };
 
 /** An account's events over real SQLite, a clock the test moves, and an
@@ -682,7 +682,7 @@ test("webhook publish stays synchronous and deliver batches live Profiles DO aut
     displayName: "Stale Snapshot",
     driver: "Browser",
   });
-  // An unverified agent without a verified actor omits author_name.
+  // A driver label without a verified actor does not identify an agent.
   await w.comment(SECOND, "t3", "m3", {
     principal: ME,
     displayName: "Stale Snapshot",
@@ -704,7 +704,7 @@ test("webhook publish stays synchronous and deliver batches live Profiles DO aut
   const byMessage = new Map(events.map(({ body }) => [body.data.message_id, body]));
   assert.equal(byMessage.get("m1").data.author_name, "After Rename");
   assert.equal(byMessage.get("m2").data.author_name, "Owner Name");
-  assert.equal("author_name" in byMessage.get("m3").data, false);
+  assert.equal(byMessage.get("m3").data.author_name, "Owner Name");
   assert.equal("authorRef" in byMessage.get("m1"), false);
   assert.equal("authorRef" in byMessage.get("m1").data, false);
 });

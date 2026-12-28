@@ -17,22 +17,8 @@ const PICTURE = "https://avatars.example/rin.png";
 
 async function setRole(w, target, principal, role) {
   const project = Boolean(target.project_id);
-  if (role !== null) {
-    if (project) await w.seedProjectMember(target.project_id, principal, role);
-    else await w.seedPageMember(target.page_id, principal, role);
-    return;
-  }
-  const access = await w.call("owner", project ? "get_project_access" : "get_page_access", target);
-  assert.equal(access.status, 200, JSON.stringify(access.body));
-  const granted = await w.call("owner", project ? "manage_project_access" : "manage_page_access", {
-    ...target,
-    action: "set_role",
-    principal,
-    role: null,
-    expected_revision: access.body.sharing_revision ?? access.body.revision ?? 0,
-    nonce: w.key("role"),
-  });
-  assert.equal(granted.status, 200, JSON.stringify(granted.body));
+  if (project) await w.seedProjectMember(target.project_id, principal, role ?? "none");
+  else await w.seedPageMember(target.page_id, principal, role ?? "none");
 }
 
 async function sharedPage(w, title, role = "viewer") {

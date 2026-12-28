@@ -67,7 +67,7 @@ test("activity uses server-relative expiry and keeps only presentation fields", 
 test("activity keeps account attribution explicit without calling browser selections typing", () => {
   assert.equal(
     activityIdentity({ profileDisplayName: "Kyle Kelley", driver: "ChatGPT" }).label,
-    "ChatGPT on behalf of Kyle Kelley",
+    "Kyle Kelley",
   );
   assert.equal(
     activityIdentity({ profileDisplayName: "Kyle Kelley", driver: "Browser" }).label,
@@ -100,7 +100,7 @@ test("presence labels use profile names and a neutral label for other clients", 
   assert.equal(presenceLabel({ profileDisplayName: "Kyle Kelley" }), "Kyle Kelley");
   assert.equal(
     presenceLabel({ profileDisplayName: "Kyle Kelley", driver: "Mobile" }),
-    "Kyle Kelley · Mobile",
+    "Kyle Kelley",
   );
   assert.equal(presenceLabel({ driver: "Browser" }), "Collaborator");
   assert.equal(presenceLabel({ displayName: "Snapshot Name", driver: "Browser" }), "Collaborator");

@@ -12,7 +12,6 @@ export type CommentAuthor = {
   displayName?: string;
   driver?: string;
   actor?: { id?: string } | null;
-  agent?: { name?: string; model?: string; id?: string; icon?: string } | null;
 };
 export type CommentAttribution = {
   agent: boolean;

@@ -3,7 +3,6 @@ import { commentBodyProjection } from "./comment-content.ts";
 import { addressIndex, nodeAddressAt, nodeAt, resolveAddressFor } from "./addresses.ts";
 import { blockReads, type BlockReads } from "./block-reads.ts";
 import { commentTables, type TableContext } from "./comment-table.ts";
-import { normalizeIconName } from "./icon-catalog.ts";
 import { actorOf, normalizedActor } from "./author.ts";
 
 export type PageAutomergeDoc = import("@automerge/automerge/slim").Doc<
@@ -110,19 +109,8 @@ const strings = (value: unknown, keys: readonly string[]): Record<string, string
  * credential. */
 function actorLabel(actor: unknown): { actor?: { id: string } } {
   const raw = actorOf(actor);
-  return raw ? { actor: normalizedActor(raw) } : {};
-}
-
-/**
- * What the writing client said about itself, when the author holds it:
- * `{ name?, model?, icon? }`. Never verified identity.
- */
-function agentLabels(agent: unknown): { agent?: Record<string, string> } {
-  const labels = strings(agent, ["name", "model"]);
-  const rawIcon =
-    agent && typeof agent === "object" ? (agent as Record<string, unknown>).icon : undefined;
-  if (typeof rawIcon === "string" && normalizeIconName(rawIcon) === rawIcon) labels.icon = rawIcon;
-  return Object.keys(labels).length ? { agent: labels } : {};
+  const normalized = raw && normalizedActor(raw);
+  return normalized ? { actor: normalized } : {};
 }
 
 function blockId(thread: CommentThread): string | null {
@@ -175,7 +163,6 @@ function message(id: string, value: CommentMessage): ReadCommentMessage {
     author: {
       ...strings(value.author, ["principal", "displayName", "driver"]),
       ...actorLabel(value.author?.actor),
-      ...agentLabels(value.author?.agent),
     },
   };
 }

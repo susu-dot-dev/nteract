@@ -83,6 +83,7 @@ test("agent avatars show the person's initial badge and ignore asserted model ma
   const agent = {
     ...author,
     driver: "Kilo",
+    actor: { id: "abc" },
     agent: { name: "Snapshot", model: "claude-opus-5.5" },
   };
   const html = render(createElement(Avatar, { author: agent }));
@@ -107,7 +108,12 @@ test("bylines keep agent delegation and profile pictures suppress the referrer",
 });
 
 test("missing or malformed profiles never borrow the viewer's image or asserted agent icon", () => {
-  const agent = { ...author, driver: "Kilo", agent: { icon: "mic", name: "Old persona" } };
+  const agent = {
+    ...author,
+    driver: "Kilo",
+    actor: { id: "abc" },
+    agent: { icon: "mic", name: "Old persona" },
+  };
   const html = render(createElement(Avatar, { author: agent }), { users: {}, agents: {} });
   assert.doesNotMatch(html, /<img|agent-icon-mic|Old persona/);
   assert.match(html, /Agent on behalf of Collaborator/);

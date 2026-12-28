@@ -28,7 +28,6 @@
 import { commentTables, tableCommentPreview } from "../model/comment-table.ts";
 import { selectionContext, type PageDoc } from "../model/comments.ts";
 import { actorOf, normalizedActor, WRITER_LIMITS } from "../model/author.ts";
-import { normalizeIconName } from "../model/icon-catalog.ts";
 import { actorKey } from "../model/comment-actor.ts";
 import { byCreated, createdOrder } from "../model/comment-order.ts";
 import { commentBodyProjection } from "../model/comment-read.ts";
@@ -53,7 +52,7 @@ export const COMMENT_INBOX_PUSH_KEY = "host/comment-inbox-push";
 
 /** Bumped when inboxThreads changes what a row holds, so every host takes a
  * new push revision and every inbox takes the new rows. */
-export const COMMENT_INBOX_BUILDER_VERSION = 2;
+export const COMMENT_INBOX_BUILDER_VERSION = 3;
 
 /**
  * - `threads`: the most rows one push carries.
@@ -79,13 +78,11 @@ export const COMMENT_INBOX_SOURCES: readonly InboxSource[] = Object.freeze(["own
  */
 export type InboxSource = "owned" | "shared";
 export type InboxRecipient = { principal: string; source: InboxSource };
-export type InboxAgent = { name?: string; model?: string; icon?: string };
 export type InboxAuthor = {
   principal: string;
   displayName: string;
   driver: string;
   actor?: { id: string };
-  agent?: InboxAgent;
 };
 export type InboxLast = {
   message_id: string;
@@ -143,25 +140,16 @@ function line(value: unknown, max: number) {
 
 /**
  * A message's author within WRITER_LIMITS, holding only the fields an
- * author has (model/author.ts). Its labels are what the writer supplied.
+ * author has (model/author.ts).
  */
 function rowAuthor(author: import("../model/comments-doc.ts").CommentAuthor): InboxAuthor {
   const raw = actorOf(author?.actor);
   const actor = raw && normalizedActor(raw);
-  const name = line(author?.agent?.name, WRITER_LIMITS.agentName);
-  const model = line(author?.agent?.model, WRITER_LIMITS.agentModel);
-  const rawIcon = author?.agent?.icon;
-  const icon =
-    typeof rawIcon === "string" && normalizeIconName(rawIcon) === rawIcon ? rawIcon : undefined;
   return {
     principal: typeof author?.principal === "string" ? author.principal : "",
     displayName: line(author?.displayName, WRITER_LIMITS.displayName),
     driver: line(author?.driver, WRITER_LIMITS.driver),
     ...(actor && { actor }),
-    ...(!actor &&
-      (name || model || icon) && {
-        agent: { ...(name && { name }), ...(model && { model }), ...(icon && { icon }) },
-      }),
   };
 }
 

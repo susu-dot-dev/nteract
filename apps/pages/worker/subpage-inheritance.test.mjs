@@ -54,20 +54,9 @@ function installWebSocketPair(t) {
 }
 
 async function grantPageRole(w, pageId, principal, role, expectedRevision = 0) {
-  if (role !== null && role !== "none") {
-    const revision = await w.seedPageMember(pageId, principal, role);
-    return { revision };
-  }
-  const result = await w.call("owner", "manage_page_access", {
-    page_id: pageId,
-    action: "set_role",
-    principal,
-    role: null,
-    expected_revision: w.page(pageId).metadata.acl?.revision ?? expectedRevision,
-    nonce: w.key(),
-  });
-  assert.equal(result.status, 200, JSON.stringify(result.body));
-  return result.body;
+  const revision = await w.seedPageMember(pageId, principal, role ?? "none");
+  assert.equal(revision, expectedRevision + 1);
+  return { revision };
 }
 
 /** A real Page host over `pageId`'s storage that accepts hibernating sockets.
@@ -282,7 +271,7 @@ test("OAuth token without pages:share is blocked from moving a Page into an org-
   const target = (await callAs(ownerFull, "create_page", { title: "Secret Notes", nonce: w.key() }))
     .body;
 
-  // authsu refuses per-user set_role and standalone Page org sharing.
+  // Per-user sharing is unsupported; standalone Page org sharing is disabled.
   const blockedUserGrant = await callAs(ownerFull, "manage_page_access", {
     page_id: standalonePage.page_id,
     action: "set_role",
@@ -291,8 +280,8 @@ test("OAuth token without pages:share is blocked from moving a Page into an org-
     expected_revision: 0,
     nonce: w.key(),
   });
-  assert.equal(blockedUserGrant.status, 403);
-  assert.equal(blockedUserGrant.body.code, "individual_sharing_disabled");
+  assert.equal(blockedUserGrant.status, 400);
+  assert.equal(blockedUserGrant.body.code, "invalid_arguments");
 
   const blockedStandaloneOrg = await callAs(ownerFull, "manage_page_access", {
     page_id: standalonePage.page_id,
@@ -313,8 +302,8 @@ test("OAuth token without pages:share is blocked from moving a Page into an org-
     expected_revision: 0,
     nonce: w.key(),
   });
-  assert.equal(blockedProjectUserGrant.status, 403);
-  assert.equal(blockedProjectUserGrant.body.code, "individual_sharing_disabled");
+  assert.equal(blockedProjectUserGrant.status, 400);
+  assert.equal(blockedProjectUserGrant.body.code, "invalid_arguments");
 
   // Write-only OAuth token CAN move under a private parent and into a private Project.
   assert.equal(

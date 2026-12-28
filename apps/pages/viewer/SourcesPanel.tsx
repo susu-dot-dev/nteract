@@ -34,7 +34,6 @@ export type SourceWriterValue = {
   displayName?: string | null;
   driver?: string;
   actor?: { id?: string } | null;
-  agent?: { name?: string | null } | null;
 };
 export type SourceProducerValue = { at?: TimeInput; by?: SourceWriterValue | null };
 export type SourceHistoryEntry = {

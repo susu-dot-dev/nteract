@@ -6,12 +6,9 @@ import { startLocalAuthsu } from "../scripts/fixtures/local-authsu.mjs";
 import { authsuSignIn, authsuClientDocument } from "./authsu-config.ts";
 import {
   ACCESS_MIN_REMAINING_MS,
-  API_MIN_REMAINING_MS,
   LEASE_MS,
   POLL_MS,
   WAIT_MS,
-  authsuApiToken,
-  dropApiToken,
   grantAccessToken,
   adoptGrant,
   refreshStep,
@@ -196,12 +193,11 @@ function clockAt(start = Date.parse("2026-01-01T00:00:00Z")) {
   return clock;
 }
 
-async function world(t, { directoryMembers, ...options } = {}) {
+async function world(t, options = {}) {
   const clock = clockAt();
   const authsu = await startLocalAuthsu({
     now: clock.now,
     appClientSecret: CLIENT_SECRET,
-    directoryMembers,
     appOrigin: PAGES,
     ...options,
   });
@@ -264,10 +260,6 @@ async function world(t, { directoryMembers, ...options } = {}) {
   };
   const rows = () => db.sqlite.prepare("SELECT * FROM authsu_user_grants").all();
   const refreshes = () => authsu.exchanges().filter((e) => e.grant_type === "refresh_token");
-  const exchanges = () =>
-    authsu
-      .exchanges()
-      .filter((e) => e.grant_type === "urn:ietf:params:oauth:grant-type:token-exchange");
   const stored = async () => {
     const [r] = rows();
     return openServerSecret(
@@ -278,7 +270,6 @@ async function world(t, { directoryMembers, ...options } = {}) {
   };
   const access = (fetcher = fetch, options = {}) =>
     grantAccessToken(env, config, principal, fetcher, { runtime: clock, ...options });
-  const api = (fetcher = fetch) => authsuApiToken(env, config, principal, fetcher, clock);
   return {
     clock,
     authsu,
@@ -289,10 +280,8 @@ async function world(t, { directoryMembers, ...options } = {}) {
     signIn,
     rows,
     refreshes,
-    exchanges,
     stored,
     access,
-    api,
   };
 }
 
@@ -316,6 +305,8 @@ test("a fresh access token is reused and authsu is not asked", async (t) => {
 test("expiry triggers exactly one refresh, and the next caller reuses its result", async (t) => {
   const w = await world(t);
   const tokens = await w.signIn();
+  w.db.sqlite.prepare("UPDATE authsu_user_grants SET api_sealed = ?").run("legacy-cache");
+  assert.equal((await w.access()).accessToken, tokens.access_token);
   // 60 s before the end, the token no longer counts.
   w.clock.ms += minutes(15) - ACCESS_MIN_REMAINING_MS;
   const refreshed = await w.access();
@@ -330,6 +321,7 @@ test("expiry triggers exactly one refresh, and the next caller reuses its result
   const [r] = w.rows();
   assert.equal(r.lease, null);
   assert.equal(r.lease_until_ms, 0);
+  assert.equal(r.api_sealed, null);
   const held = await w.stored();
   assert.notEqual(held.refreshToken, tokens.refresh_token, "the rotated token replaced it");
   assert.equal(held.subject, person.id);
@@ -549,14 +541,10 @@ test("a grant for another issuer or client, or one the key can't open, is missin
 });
 
 test("a new sign-in replaces the grant: generation moves, the lease and cached API token clear", async (t) => {
-  const w = await world(t, {
-    directoryMembers: [{ id: "m", name: "Dana", orgId: person.orgId }],
-  });
+  const w = await world(t);
   await w.signIn();
   assert.equal(w.rows()[0].generation, 1);
-  const api = await w.api();
-  assert.equal(api.generation, 1);
-  assert.ok(w.rows()[0].api_sealed);
+  w.db.sqlite.prepare("UPDATE authsu_user_grants SET api_sealed = ?").run("legacy-cache");
   w.db.sqlite.prepare("UPDATE authsu_user_grants SET lease = 'x', lease_until_ms = 99").run();
   const second = await w.signIn();
   const [r] = w.rows();
@@ -567,114 +555,6 @@ test("a new sign-in replaces the grant: generation moves, the lease and cached A
   assert.equal(r.api_sealed, null);
   assert.equal((await w.stored()).refreshToken, second.refresh_token);
   assert.equal((await w.access()).accessToken, second.access_token);
-});
-
-test("the API token is exchanged once, cached, and replaced inside its last 30 seconds", async (t) => {
-  const w = await world(t);
-  await w.signIn();
-  const first = await w.api();
-  assert.equal(first.scope, "org:read directory:read");
-  assert.equal(w.exchanges().length, 1);
-  assert.equal(w.exchanges()[0].subject_token, (await w.stored()).accessToken);
-  const again = await w.api();
-  assert.equal(again.token, first.token);
-  assert.equal(w.exchanges().length, 1);
-  // The exchanged token lives five minutes: 30 seconds before that it goes.
-  w.clock.ms += minutes(5) - API_MIN_REMAINING_MS - 1;
-  assert.equal((await w.api()).token, first.token);
-  w.clock.ms += 2;
-  const next = await w.api();
-  assert.notEqual(next.token, first.token);
-  assert.equal(w.exchanges().length, 2);
-  assert.equal(next.generation, 1);
-  assert.equal(w.refreshes().length, 0, "the access token was still good");
-});
-
-test("a cached API token never survives a refresh or a new sign-in (generation fence)", async (t) => {
-  const w = await world(t);
-  await w.signIn();
-  const first = await w.api();
-  // A refresh replaces the access token, so the cached exchange is cleared.
-  w.clock.ms += minutes(16);
-  const second = await w.api();
-  assert.notEqual(second.token, first.token);
-  assert.equal(second.generation, 2);
-  assert.equal(w.refreshes().length, 1);
-  assert.equal(w.exchanges().length, 2);
-  // A cache written under an older generation is refused even if it is
-  // still in the row: the sealed binding names the generation.
-  const [r] = w.rows();
-  const stale = await sealServerSecret(
-    w.env,
-    { token: "stale", scope: "org:read directory:read", expiresAtMs: w.clock.now() + minutes(5) },
-    JSON.stringify(["authsu-api", r.issuer, w.principal, 1]),
-  );
-  w.db.sqlite.prepare("UPDATE authsu_user_grants SET api_sealed = ?").run(stale);
-  const third = await w.api();
-  assert.notEqual(third.token, "stale");
-  // And a write fenced on a generation that has moved changes nothing.
-  await dropApiToken(w.env, w.principal, 1);
-  assert.ok(w.rows()[0].api_sealed);
-  await dropApiToken(w.env, w.principal, 2);
-  assert.equal(w.rows()[0].api_sealed, null);
-});
-
-test("an exchange that races a refresh is retried once from a re-read row", async (t) => {
-  const w = await world(t);
-  await w.signIn();
-  // The first exchange is refused (as it is when a refresh replaced the
-  // subject a moment ago); the retry reads the row again and succeeds.
-  let refused = false;
-  const fetcher = async (url, init) => {
-    if (!refused && String(init?.body).includes("token-exchange")) {
-      refused = true;
-      return new Response(JSON.stringify({ error: "invalid_grant" }), {
-        status: 400,
-        headers: { "content-type": "application/json" },
-      });
-    }
-    return fetch(url, init);
-  };
-  const token = await w.api(fetcher);
-  assert.ok(token.token);
-  assert.equal(refused, true);
-  assert.equal(w.exchanges().length, 1, "the refused attempt never reached the fixture");
-  // Twice refused is an error: no endless loop.
-  const always = async (url, init) =>
-    String(init?.body).includes("token-exchange")
-      ? new Response('{"error":"invalid_grant"}', { status: 400 })
-      : fetch(url, init);
-  w.db.sqlite.prepare("UPDATE authsu_user_grants SET api_sealed = NULL").run();
-  await assert.rejects(w.api(always), { name: "AuthsuProtocolError" });
-});
-
-test("the API token needs the client secret, and an unavailable authsu is retryable", async (t) => {
-  const w = await world(t);
-  await w.signIn();
-  await assert.rejects(
-    authsuApiToken(
-      { ...w.env, PAGES_AUTHSU_CLIENT_SECRET: undefined },
-      w.config,
-      w.principal,
-      fetch,
-      w.clock,
-    ),
-    { name: "AuthsuGrantMissing" },
-  );
-  w.authsu.respond((_req, res) => res.writeHead(503).end());
-  await assert.rejects(w.api(), { name: "AuthsuUnavailable" });
-  assert.equal(w.rows()[0].api_sealed, null);
-  assert.equal((await w.api()).scope, "org:read directory:read");
-});
-
-test("an account revoked at authsu leaves no API token", async (t) => {
-  const w = await world(t);
-  await w.signIn();
-  await w.api();
-  w.authsu.revoke(person.id);
-  w.clock.ms += minutes(20);
-  await assert.rejects(w.api(), { name: "AuthsuGrantRevoked" });
-  assert.deepEqual(w.rows(), []);
 });
 
 test("storeGrant adopts a bare refresh token whose access token is unknown", async (t) => {

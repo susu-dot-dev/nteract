@@ -24,11 +24,11 @@ const PAGE = "00000001-0000-4000-8000-000000000000";
 const SECOND = "00000002-0000-4000-8000-000000000000";
 
 const person = (principal) => ({ principal, displayName: "Person", driver: "Browser" });
-const agent = (principal, name = "Claude") => ({
+const agent = (principal) => ({
   principal,
   displayName: "Person",
   driver: "Claude Code",
-  agent: { name },
+  actor: { id: "agent:authsu:one" },
 });
 
 /** A thread row the account takes part in, whose newest message is
@@ -194,13 +194,13 @@ test("reprojecting a verified actor preserves the read mark and arrival order", 
   apply(push(PAGE, 1, [thread("a", "m1", person(OTHER))]));
   markInboxRead(storage, { pageId: PAGE, marks: [{ thread_id: "a", message_id: "m1" }] });
   const before = list({ view: "open" }).threads[0];
-  const verified = { ...person(OTHER), actor: { id: "legacy-agent" } };
+  const verified = { ...person(OTHER), actor: { id: "verified-agent" } };
   apply(push(PAGE, 2, [thread("a", "m1", verified)]));
   const after = list({ view: "open" }).threads[0];
   assert.equal(after.activity_seq, before.activity_seq);
   assert.equal(after.unread, false);
-  assert.deepEqual(after.last.author.actor, { id: "agent:authsu:legacy-agent" });
-  assert.deepEqual(after.actors[0].actor, { id: "agent:authsu:legacy-agent" });
+  assert.deepEqual(after.last.author.actor, { id: "agent:authsu:verified-agent" });
+  assert.deepEqual(after.actors[0].actor, { id: "agent:authsu:verified-agent" });
 });
 
 test("views filter by status, and agents see open threads a person spoke last in", (t) => {
@@ -624,27 +624,16 @@ test("an author keeps only an author's fields", (t) => {
     principal: OTHER,
     displayName: "Person",
     driver: "Claude Code",
-    agent: { name: "Claude", model: "m" },
+    actor: { id: "agent:authsu:one" },
   });
-  // Canonical agent icon survives an inbox push; unknown or non-canonical icons are refused.
-  apply(
-    push(PAGE, 2, [
-      thread("t-icon", "m-icon", {
-        ...agent(OTHER),
-        agent: { name: "Voice Scribe", icon: "mic" },
-      }),
-    ]),
-  );
-  const withIcon = list().threads.find((row) => row.thread_id === "t-icon");
-  assert.deepEqual(withIcon.last.author.agent, { name: "Voice Scribe", icon: "mic" });
-  for (const badIcon of ["not-in-catalog", "microphone"]) {
+  for (const badId of ["", "agent:unknown:one"]) {
     assert.throws(
       () =>
         apply(
           push(PAGE, 3, [
             thread("t-bad-icon", "m-bad", {
               ...agent(OTHER),
-              agent: { name: "Voice Scribe", icon: badIcon },
+              actor: { id: badId },
             }),
           ]),
         ),

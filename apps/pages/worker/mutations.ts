@@ -24,7 +24,6 @@ import { hostWriter, recordWriter } from "./host-writers.ts";
 
 export type PagesDurableObjectStorage = import("../types/pages.d.ts").PagesDurableObjectStorage;
 export type PagesCompactIdentity = import("../types/pages.d.ts").PagesCompactIdentity;
-export type PagesAgentAssertion = import("../types/pages.d.ts").PagesAgentAssertion;
 export type OperationEntry = import("./operation-journal.ts").OperationEntry;
 export type RevisionPlan = import("./revisions.ts").RevisionPlan;
 type PageDoc = import("../types/pages.d.ts").PageDoc;
@@ -141,15 +140,11 @@ export function operationKey(
 export function requireNonce(args: { nonce?: unknown } | null | undefined) {
   if (!validNonce(args?.nonce)) reject(400, NONCE_ERROR_MESSAGE, "invalid_nonce");
 }
-/**
- * `agent` is the client's resolved `{ name?, model? }` assertion, for a write
- * that stores it. Without one the digest covers the request alone.
- */
+/** Fingerprint the request and its authenticated writer. */
 export async function fingerprint(
   operation: string,
   args: unknown,
   identity: Partial<PagesCompactIdentity>,
-  agent?: PagesAgentAssertion | null | undefined,
 ): Promise<string> {
   const bytes = new TextEncoder().encode(
     JSON.stringify({
@@ -158,7 +153,6 @@ export async function fingerprint(
       principal: identity.principal,
       driver: identity.driver,
       ...(identity.actor?.id && { actor: identity.actor.id }),
-      ...(agent && { agent }),
     }),
   );
   return [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))]
@@ -326,7 +320,6 @@ export async function documentMutation({
   onHeads,
   onChangeHashes,
   pageHeads = () => (doc === PAGE_DOC ? A.getHeads(handle.doc()) : undefined),
-  agent,
   // The document whose schema stamp gates writes to `doc`, for a document
   // the Page's stamp gates (plain-sync.ts #gate). A pending intent replays
   // only while this build supports that stamp.
@@ -358,7 +351,6 @@ export async function documentMutation({
   onHeads?: (heads: string[] | undefined) => void;
   onChangeHashes?: (hashes: string[]) => void;
   pageHeads?: () => string[] | undefined;
-  agent?: PagesAgentAssertion | null;
   schemaDoc?: () => A.Doc<unknown>;
   companion?: CompanionMutation;
 }): Promise<Record<string, unknown> | undefined> {
@@ -366,7 +358,7 @@ export async function documentMutation({
   const key = internal
     ? `${INTERNAL_PREFIX}${args.nonce}`
     : await operationKey(args, identity, lane);
-  const digest = await fingerprint(operation, args, identity, agent);
+  const digest = await fingerprint(operation, args, identity);
   const inspected = await inspectOperation(storage, { key, digest });
   const module = documentModule(doc);
   if (!module) throw new TypeError(`Unknown journal document ${doc}`);

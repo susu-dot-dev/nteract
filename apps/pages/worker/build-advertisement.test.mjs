@@ -26,7 +26,9 @@ test("/health advertises the build and the oldest viewer protocol it serves", as
 });
 
 test("API responses, including errors, carry the build headers", async () => {
-  const response = await worker.fetch(new Request(`${origin}/api/nothing-here`), {});
+  const response = await worker.fetch(new Request(`${origin}/api/nothing-here`), {
+    PAGES_AUTHSU_URL: "https://authsu.example.test",
+  });
   assert.equal(response.status, 404);
   assert.deepEqual(await response.json(), { error: "Not found" });
   assert.equal(response.headers.get(BUILD_HEADER), PAGES_BUILD);
@@ -36,6 +38,7 @@ test("API responses, including errors, carry the build headers", async () => {
 test("static assets pass through untouched", async () => {
   const asset = new Response("export {}", { headers: { "content-type": "text/javascript" } });
   const response = await worker.fetch(new Request(`${origin}/app.js`), {
+    PAGES_AUTHSU_URL: "https://authsu.example.test",
     ASSETS: { fetch: async () => asset },
   });
   assert.equal(response, asset);

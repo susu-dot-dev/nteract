@@ -44,7 +44,6 @@ type OnboardingEnvironment = Parameters<typeof pagesPublicOrigin>[0] &
 type GuideParts<P extends IdentityProvider = IdentityProvider> = {
   origin: string;
   provider: P;
-  acceptedClients: string;
   uploadCommand: string;
 };
 
@@ -80,7 +79,7 @@ export const CORE_GUIDES = Object.freeze([
   {
     path: "/llms/connect.txt",
     title: "Connect your agent",
-    description: "Choose API key or OAuth, authentication, session headers, and OAuth lifecycle.",
+    description: "OAuth authentication, session headers, and connection lifecycle.",
   },
   {
     path: "/llms/reading.txt",
@@ -146,7 +145,7 @@ export const CONNECT_CLIENT_GUIDES = Object.freeze([
   {
     path: "/llms/connect/kilo.txt",
     title: "Kilo Desktop / CLI",
-    description: "Kilo Desktop and CLI configuration, OAuth or API key, and per-worktree labels.",
+    description: "Kilo Desktop and CLI OAuth configuration and session attribution.",
   },
   {
     path: "/llms/connect/claude.txt",
@@ -192,7 +191,6 @@ type GuideContext = {
   env: OnboardingEnvironment;
   origin: string;
   provider: IdentityProvider;
-  authsuOAuth: boolean;
   part: ReturnType<typeof authsuParts>;
   emailInviteNote: string;
 };
@@ -202,13 +200,12 @@ function buildGuideContext(env: OnboardingEnvironment): GuideContext {
   const provider = identityProvider(env);
   const options = {
     origin,
-    acceptedClients: acceptedOAuthClients,
     uploadCommand: guideUploadCommand(origin),
   };
   const part = authsuParts({ ...options, provider });
   const emailInviteNote =
     "\n\nIndividual and email sharing are unavailable. To share Pages, share their Project with your organization.";
-  return { env, origin, provider, authsuOAuth: true, part, emailInviteNote };
+  return { env, origin, provider, part, emailInviteNote };
 }
 
 /** The body-text search guide's line in /llms.txt where search is on
@@ -341,20 +338,21 @@ const SHARING_IS_A_PERSONS_CHOICE = `Sharing and agent policy are the person's d
 tools when the connection has pages:share or pages:policy. If the needed permission
 is missing, ask the person to use the Share button or grant the appropriate scope.`;
 
-function errorsGuide({ origin, part, authsuOAuth }: GuideContext) {
+function errorsGuide({ origin, part }: GuideContext) {
   return `# ${PRODUCT_NAME}: Error codes
 
 A refusal's \`code\` is stable; its message is not. JSON puts \`code\` beside \`error\`; MCP puts it in the result with \`result.isError: true\` (check \`isError\` even when HTTP succeeds). Branch on code, not on the error message:
 
 ${part.authErrorItems}
-- oauth_invalid_token (401), oauth_insufficient_scope (403): grant gone or lacks \`pages:read\`/\`pages:write\`/\`pages:share\`/\`pages:policy\`. Reconnect. For sharing, ask the person to use the Share button, or to reconnect and allow sharing; for agent policy changes, use the browser or grant \`pages:policy\`.
-- sharing_not_allowed (403): an API key or Kilo token can't share. Ask the person to use the Share button.
+- oauth_insufficient_scope (403): the credential lacks a required \`pages:read\`/\`pages:write\`/\`pages:share\`/\`pages:policy\` scope. Reconnect and request the needed scope, or ask the person to use the browser for sharing or agent policy changes.
+- sharing_not_allowed (403): this credential cannot manage sharing or agent policy. Ask the person to use the browser or reconnect with the needed OAuth scope.
+- sign_in_unavailable (503, retryable:true): authsu verification or account evidence is unavailable; retry without treating the token as invalid.
 - tool_renamed, argument_renamed: retired name; error names the current one.
 - unknown_tool (MCP), unknown_operation, invalid_arguments: unknown tool/op, invalid JSON/args, or both \`page_id\` and \`project_id\` passed.
 - invalid_page_id, page_not_found: invalid UUID or no accessible Page (\`project_not_found\` when \`project_id\` is inaccessible).
 - invalid_cursor, invalid_list_arguments: restart without cursor or fix query/limit/project_id/parent_id/tags.
 - invalid_tag (400), tag_limit_exceeded (409, max 32/Page), tags_unavailable (503, retryable:true): tag format/limit/DB errors.
-${authsuOAuth ? "" : "- invalid_agent_label (400): `X-Pages-Agent` >80 chars or has control chars.\n"}- invalid_nonce: missing, >128 chars, or control chars; send a fresh UUID.
+- invalid_nonce: missing, >128 chars, or control chars; send a fresh UUID.
 - invalid_revision: missing or malformed handle (\`r…\` / \`c…\`); copy from a read or receipt.
 - stale_revision (409, MCP retryable:true): Page changed; refusal carries \`current_revision\` (and \`comment_revision\`). Reconsider against current content, then resend with \`current_revision\` and a new nonce (reread first for \`replace_nodes\`/\`delete_page\`).
 - invalid_edit_selector: zero/multiple matches, unknown op/mark, or invalid field value (message names it). Fix and resend.
@@ -379,7 +377,6 @@ ${authsuOAuth ? "" : "- invalid_agent_label (400): `X-Pages-Agent` >80 chars or 
 - Placement & \`move_page\`: placement_mismatch, parent_unavailable, nesting_depth_exceeded (>9 levels), placement_cycle, project_content_protected, not_page_owner, page_access_denied (403; agent policy blocks lifecycle or move on this Page), oauth_insufficient_scope or sharing_not_allowed (403; moving or restoring into a shared Project or parent shares it), move_destination_required, invalid_position, position_sibling_unknown, move_policy_unavailable (503, retryable:true), move_unconfirmed (503, retryable:true; retry same nonce/payload).
 - Trash: page_trashed, page_not_in_trash, page_has_children, purge_preview_required, purge_preview_invalid, lifecycle_unsettled (retry shortly).
 - Comments: comment_access_denied, comment_not_author, comment_too_many_lines (400; exceeds rich-text line limit, split into replies or move table to document).
-- Agent profiles: agent_not_found, agent_profile_limit, invalid_agent_slug, invalid_agent_icon, invalid_avatar, avatar_too_large, avatar_not_found, avatar_conflict.
 - Progress (\`/api/tools\`): invalid_presence_target, presence_target_not_found, presence_revision_changed, progress_session_expired, progress_capacity_exceeded, progress_budget_exceeded.
 - Assets & downloads: image_not_found (404), asset_not_found (404), download_capability_invalid (401; call \`read_asset\` again).
 - render_unavailable (404): render links are off on this deployment, or
@@ -393,7 +390,7 @@ ${authsuOAuth ? "" : "- invalid_agent_label (400): `X-Pages-Agent` >80 chars or 
 - Sources & views: invalid_source (400; JSON >1 MiB can 413), source_not_found (404), stale_source (409, returns current \`source_revision\`), modified_source (409, local edits; pass \`replace_modified: true\` to replace), invalid_view, unknown_source, unknown_source_revision, view_limit (400), view_not_found (404), stale_view (409), unknown_view (400), view_unavailable (503, retryable:true), document_conflict (409).
 - Uploads: unsupported_file_download_host (400), invalid_file_download_url (400; see \`/llms/assets-and-sources.txt\`), unsupported_media_type (415), request_canceled (408), upload_capability_expired (401), upload_capability_invalid (401), upload_mismatch (400).
 - Reads: invalid_read_selector, invalid_change_selector, read_target_not_found, ambiguous_section, comment_not_found, read_revision_changed, read_budget_exceeded, changes_budget_exceeded, read_metadata_budget_exceeded, mcp_request_id_too_large (413), search_unavailable (404, search off), search_scope_unavailable (404, Project not owned).
-- Sharing: company_email_proof_required (403), organization_proof_required (403), individual_sharing_disabled (403), standalone_sharing_disabled (403), member_search_unavailable (404/503), member_not_found (404), link_audience_set (409).
+- Sharing: organization_proof_required (403), standalone_sharing_disabled (403).
 - Availability & retries: page_recovery_blocked (tell person), shared_page_unavailable (503, retryable:true), project_policy_unavailable (503, retryable:true), profile_unavailable (503, retryable:true), page_busy (503, retryable:true; wait \`retry_after_ms\` + backoff), page_transient_failure (503), request_timeout (60s), read_failed (retryable:true), outcome_unknown (with nonce + \`retryable:true\`, retry exact nonce/payload; otherwise read and reconcile).
 - HTTP status fallbacks: invalid_request (400), unauthenticated (401), access_denied (403), not_found (404), conflict (409), gone (410), request_too_large (413), rate_limited (429), server_error (5xx; treat writes like \`outcome_unknown\`), request_refused.
 
@@ -414,107 +411,15 @@ requests. The X-Pages-Driver, X-Pages-Agent, X-Pages-Agent-Icon,
 X-Pages-Client and X-Pages-Model headers, the \`driver\` and \`agent\` query
 parameters and \`_meta.agent\` are ignored here, not stored and never an error.`;
 
-function commentAttributionSection(authsuOAuth = false) {
-  if (authsuOAuth) return verifiedAgentSection;
-  return `### Say who wrote a comment
-
-When you add or reply to a comment, Pages stores the agent name, model and
-persona icon you assert on that message. Readers see "<agent name> via <harness>
-for <person>" and the model, worded as reported by the client. These are what
-your client said about itself. They show under the authenticated account, are
-not verified identity, and grant nothing. Send them in one of two ways:
-
-- \`_meta.agent\` with \`name\` (at most 80 characters), \`model\` (at most 120),
-  \`icon\` (for custom agents and personas: a curated Lucide icon name such as
-  \`mic\`, \`graduation-cap\`, or \`feather\`; omit for built-in harnesses like
-  Claude Code, Kilo, Codex, ChatGPT, or OpenCode, which already get their own
-  brand mark) and optionally \`id\` (not stored). On an MCP request put it in the
-  tool call params: \`"params": {"name": "manage_page_comment", "arguments": {...},
-  "_meta": {"agent": {"name": "release agent", "model": "gpt-5", "icon": "mic"}}}\`.
-  On \`POST /api/tools\` put it beside \`operation\` and \`arguments\`:
-  \`{"operation": "manage_page_comment", "arguments": {...},
-  "_meta": {"agent": {"name": "release agent", "model": "gpt-5", "icon": "mic"}}}\`.
-- The X-Pages-Agent header for the name, X-Pages-Model for the model, and
-  X-Pages-Agent-Icon for the persona icon. When \`_meta.agent\` and a header both
-  name the agent or the model, they must match; a mismatch is refused with
-  invalid_arguments. \`_meta.agent.icon\` overrides X-Pages-Agent-Icon without
-  conflicting, and unknown icon names silently fall back to the default badge
-  (full list in /llms/rich-content.txt).
-
-Labels hold no control or bidirectional formatting characters. Pages keeps the
-labels from the request that created the message; editing the message later
-does not change them. Retrying a write with the same nonce and different
-labels is a conflict.`;
-}
-
-function sessionHeadersSection(origin: string, part: GuideContext["part"], authsuOAuth = false) {
-  if (authsuOAuth)
-    return `### Name each session
+function sessionHeadersSection() {
+  return `### Name each session
 
 Do not label sessions. This deployment names an agent only by the identity its
 OAuth grant carries, so X-Pages-Driver, X-Pages-Agent, X-Pages-Agent-Icon,
 X-Pages-Client and X-Pages-Model, and the \`driver\` and \`agent\` query parameters,
-are ignored: they change no caret, comment or edit, and are never an error. Each
-MCP session still gets its own caret through Mcp-Session-Id. To act as a distinct
-agent, connect it as its own authorization.`;
-  return `### Name each session
-
-Three optional headers identify the agent in a Page:
-
-- X-Pages-Driver: the harness, such as Kilo, Codex or Claude Code.
-- X-Pages-Agent: a short session label, such as "release agent", at most 80
-  characters. A blank value means no label. A longer label, or one with a
-  control character, refuses every call with invalid_agent_label (400).
-- X-Pages-Agent-Icon: a curated Lucide icon name for custom agents and
-  personas (such as "mic", "audio-lines", "graduation-cap" or "feather").
-  Built-in harnesses (Claude Code, Kilo, Codex, ChatGPT, OpenCode, Cursor,
-  Copilot, etc.) already get their own brand mark—leave this unset unless
-  you are building a custom agent or persona. Unknown names silently fall
-  back to the driver mark or initials. See /llms/rich-content.txt for the
-  full icon list.
-
-A caret then reads "Kyle's Kilo · release agent". These labels are
-self-declared. Pages always shows them under the account the credential
-authenticates; they never change who made an edit or what it can access.
-
-${part.kiloLabelParagraph}
-
-${part.unlabeledSessionsParagraph}
-
-### Name your client and model
-
-Two more optional headers tell Pages which harness and model made a request.
-Pages records them in usage telemetry, and shows the model on comments you
-write (see "Say who wrote a comment"); they never affect access:
-
-- X-Pages-Client: <harness>/<version>, such as kilo-cli/1.4.2,
-  claude-code/2.1.0 or codex/0.50.0.
-- X-Pages-Model: the model id, such as anthropic/claude-opus-5.5 or gpt-5.
-
-Send printable ASCII, at most 120 characters each; Pages drops other
-characters and truncates longer values. Without X-Pages-Client, Pages uses the
-MCP clientInfo name and version from initialize, or from params._meta under
-revision 2026-07-28. MCP has no model field, so
-send X-Pages-Model if you know it. For Kilo, add
-"X-Pages-Model": "{env:PAGES_MODEL}" beside X-Pages-Agent.
-
-For structured per-call comment attribution (\`_meta.agent\` with \`name\`,
-\`model\`, \`icon\`, and \`id\`), see ${link(origin, "/llms/comments.txt", "Comments")}.
-
-### Register a custom agent avatar
-
-Custom harnesses can register up to 20 agent profiles per account with a custom
-PNG or WebP avatar (static only, at most 64 KiB and 256×256 px; EXIF/text
-metadata is stripped on upload):
-
-- \`GET ${origin}/api/agents\` — list registered agent profiles.
-- \`PUT ${origin}/api/agents/<slug>\` — create or update \`{"display_name": "Voice Scribe", "icon": "mic"}\` (\`slug\` matches \`X-Pages-Agent\` lowercased with spaces/underscores folded to hyphens, e.g. \`voice-scribe\`; \`icon: null\` clears the fallback icon).
-- \`PUT ${origin}/api/agents/<slug>/avatar\` — upload raw \`image/png\` or \`image/webp\` bytes.
-- \`DELETE ${origin}/api/agents/<slug>/avatar\` or \`DELETE ${origin}/api/agents/<slug>\` — remove the avatar or whole profile.
-
-Registered avatars render automatically in presence, outline pips, and comments
-whenever a request names that agent (taking precedence over \`X-Pages-Agent-Icon\`,
-built-in marks, and initials; suppressed for verified \`authsu\` actors).`;
+are ignored: they change no caret, comment or edit, and are never an error. Earlier
+MCP revisions give each session its own caret through Mcp-Session-Id. To act as a
+distinct agent, connect it as its own authorization.`;
 }
 
 function kiloOAuthRecipe({ origin, part }: GuideContext) {
@@ -543,7 +448,7 @@ function customHarnessCimdSection(origin: string) {
     "pages:read pages:write (add pages:share only when the person asks for sharing tools)";
   const lifecycle =
     "Access tokens last 15 minutes, refresh tokens rotate and work once (serialize refreshes), and grants lapse after 30 days without use.";
-  const serverNote = "There is no /oauth/register endpoint: discover the authorization server from";
+  const serverNote = "Pages is the resource server; discover authsu's authorization endpoints from";
   return `### Custom CLIs and harnesses (CIMD)
 
 Host a public HTTPS JSON document (HTTP 200, \`application/json\`, no redirects, ≤5 KiB) and pass its exact URL as \`client_id\`:
@@ -563,8 +468,7 @@ ${cimdClientMetadataExample}
 }
 
 function connectGuide(ctx: GuideContext) {
-  const { origin, authsuOAuth, part } = ctx;
-  const clientDiscovery = true;
+  const { origin, part } = ctx;
   const clientList = CONNECT_CLIENT_GUIDES.map(
     ({ path, title, description }) => `- ${link(origin, path, title)}: ${description}`,
   ).join("\n");
@@ -587,18 +491,17 @@ Read the recipe for your client:
 
 ${clientList}
 
-${part.apiKeySetupSections}## Authentication
+## Authentication
 
 ${part.authenticationSection}
 
 ## OAuth overview
 
-${clientDiscovery ? "" : "Client metadata discovery is disabled on this server. Use a configured client such as the Kilo recipe, or ask the operator to enable discovery before using a metadata-based recipe.\n\n"}- Server URL: ${origin}/mcp
-- Authentication: ${clientDiscovery ? "OAuth with discovery / client metadata (CIMD)" : "OAuth (configured clients)"}
+- Server URL: ${origin}/mcp
+- Authentication: OAuth with discovery / client metadata (CIMD)
 - Permissions: pages:read; add pages:write for editing. Sharing is
   off unless the person separately grants pages:share; existing editing grants do not gain it. Each Page's current
-  sharing permissions still apply. The consent screen also explains that the
-  connection can remain active for up to 30 days.
+  sharing permissions still apply. The connection lapses after 30 days without use.
 
 ${part.humanAuthorizesParagraph}
 
@@ -606,7 +509,7 @@ ${part.oauthDiscoveryParagraph}
 
 ${part.otherClientsParagraph}
 
-${clientDiscovery ? customHarnessCimdSection(origin) : ""}${part.oauthLifetimeParagraph}
+${customHarnessCimdSection(origin)}${part.oauthLifetimeParagraph}
 
 ${part.sharedTokenSetParagraph}
 
@@ -614,7 +517,7 @@ ${part.oauthRouteParagraph}
 
 ## Session, client and model headers
 
-${sessionHeadersSection(origin, part, authsuOAuth)}
+${sessionHeadersSection()}
 ${relatedGuides(origin, ["/llms/mcp.txt", "/llms/errors.txt"])}`;
 }
 
@@ -629,7 +532,7 @@ parallel. **Reload MCP or start a new session, then call list_pages from that
 session.** Only a successful list_pages call proves the connection works;
 configuration alone is not verification.
 
-${part.kiloApiKeySection}${kiloOAuthRecipe(ctx)}
+${kiloOAuthRecipe(ctx)}
 
 ## Session labels
 
@@ -640,7 +543,6 @@ ${relatedGuides(origin, ["/llms/connect.txt", "/llms/mcp.txt"])}`;
 
 function claudeConnectGuide(ctx: GuideContext) {
   const { env, origin, part } = ctx;
-  const clientDiscovery = true;
   const pluginSection = claudePluginEnabled(env)
     ? `### Claude plugin (web, desktop, Cowork, and synced Claude Code)
 
@@ -669,9 +571,9 @@ parallel. **Reload MCP or start a new session, then call list_pages from that
 session.** Only a successful list_pages call proves the connection works;
 configuration alone is not verification.
 
-${part.claudeApiKeySection}${pluginSection}### Claude (web, desktop, mobile and Claude Code OAuth)
+${pluginSection}### Claude (web, desktop, mobile and Claude Code OAuth)
 
-${clientDiscovery ? "" : "Client metadata discovery is disabled on this server. Ask the operator to enable discovery before using a metadata-based recipe.\n\n"}The client starts OAuth — ${origin}/connect has no sign-in button. Claude web,
+The client starts OAuth — ${origin}/connect has no sign-in button. Claude web,
 desktop, and mobile cannot add their own connectors from chat; the human adds
 the connector in Claude Settings.
 
@@ -691,7 +593,6 @@ ${relatedGuides(origin, ["/llms/connect.txt", "/llms/mcp.txt"])}`;
 
 function codexConnectGuide(ctx: GuideContext) {
   const { env, origin, part } = ctx;
-  const keyedOAuthSection = "";
   const pluginSection = codexPluginEnabled(env)
     ? `### Local Codex plugin (alternative to the standalone server)
 
@@ -707,19 +608,18 @@ parallel. **Reload MCP or start a new session, then call list_pages from that
 session.** Only a successful list_pages call proves the connection works;
 configuration alone is not verification.
 
-${part.codexSection}${keyedOAuthSection}${pluginSection}${relatedGuides(origin, ["/llms/connect.txt", "/llms/mcp.txt"])}`;
+${part.codexSection}${pluginSection}${relatedGuides(origin, ["/llms/connect.txt", "/llms/mcp.txt"])}`;
 }
 
 function chatgptConnectGuide(ctx: GuideContext) {
   const { origin, part } = ctx;
-  const clientDiscovery = true;
   return `# ${PRODUCT_NAME}: Connect ChatGPT and other MCP clients
 
 ${instructionsSource(origin)}
 
 ### ChatGPT / cloud connection (OAuth)
 
-${clientDiscovery ? "" : "Client metadata discovery is disabled on this server. Use a configured client such as the Kilo recipe, or ask the operator to enable discovery before using a metadata-based recipe.\n\n"}ChatGPT cannot add its own MCP connectors from a chat prompt, and ${origin}/connect
+ChatGPT cannot add its own MCP connectors from a chat prompt, and ${origin}/connect
 has no sign-in button — the human adds the connector in ChatGPT Settings and
 starts OAuth there.
 
@@ -732,11 +632,10 @@ In ChatGPT Settings -> Apps & Connectors (with Developer Mode enabled if
 required), add a custom MCP server:
 
 - Server URL: ${origin}/mcp
-- Authentication: ${clientDiscovery ? "OAuth with discovery / client metadata (CIMD); leave client ID and secret blank" : "OAuth (configured client); enter client ID pages-chatgpt and leave client secret blank"}
+- Authentication: OAuth with discovery / client metadata (CIMD); leave client ID and secret blank
 - Permissions: pages:read; add pages:write for editing. Sharing is
   off unless the person separately grants pages:share; existing editing grants do not gain it. Each Page's current
-  sharing permissions still apply. The consent screen also explains that the
-  connection can remain active for up to 30 days.
+  sharing permissions still apply. The connection lapses after 30 days without use.
 
 Click Connect or Authenticate in ChatGPT and complete browser authorization.
 
@@ -747,7 +646,7 @@ ${part.oauthRouteParagraph}
 For OAuth discovery, token lifetimes, shared token stores, and custom CIMD
 clients, see ${origin}/llms/connect.txt.
 
-${part.otherApiKeyClientsSection}${relatedGuides(origin, ["/llms/connect.txt", "/llms/mcp.txt"])}`;
+${relatedGuides(origin, ["/llms/connect.txt", "/llms/mcp.txt"])}`;
 }
 
 function sharingGuide({ origin, part, emailInviteNote }: GuideContext) {
@@ -816,7 +715,6 @@ ${VISUAL_CHOICE_ADVICE}
 ### Which path to use
 
 ${IMAGE_TRANSFER_PATHS}
-${part.uploadPathItems}
 - A shell that cannot reach this host (network allowlist): the POST to
   upload_url fails (proxy 403 / failed CONNECT). Don't retry or inline bytes;
   ask the person to allow ${new URL(origin).host} or use Insert image in the browser.
@@ -1414,7 +1312,7 @@ ${editingStructureSection()}
 ${relatedGuides(origin, ["/llms/reading.txt", "/llms/rich-content.txt", "/llms/errors.txt"])}`;
 }
 
-function commentsGuide({ origin, authsuOAuth }: GuideContext) {
+function commentsGuide({ origin }: GuideContext) {
   return `# ${PRODUCT_NAME}: Comments
 
 ## Reading comments and the comment queue
@@ -1497,11 +1395,11 @@ rich text, where each line break takes stored space of its own (a comment of
 roughly 700 short lines is refused with comment_too_many_lines); split larger
 discussions into replies or put the detailed table in the document.
 
-${commentAttributionSection(authsuOAuth)}
+${verifiedAgentSection}
 ${relatedGuides(origin, ["/llms/reading.txt", "/llms/editing.txt", "/llms/errors.txt"])}`;
 }
 
-function mcpGuide({ origin, part, authsuOAuth }: GuideContext) {
+function mcpGuide({ origin, part }: GuideContext) {
   return `# ${PRODUCT_NAME}: Hosted MCP, read_asset and JSON API
 
 ## Hosted MCP
@@ -1549,9 +1447,9 @@ A download URL is a private capability on this Pages origin, scoped to one Page
 and immutable asset. Use GET or HEAD without another credential; Range, If-Range
 and ETag support resumable downloads. It expires within five minutes or the
 issuing credential's remaining life, whichever is shorter. Each request rechecks
-current Page/Project access and an OAuth grant when present. API-key revocation
-is bounded by this expiry because the host has no individual key identifier.
-Already received bytes and an in-progress response cannot be revoked. Keep the
+current Page/Project access, but does not recheck the OAuth grant. Revoking the
+grant alone does not invalidate an issued capability before expiry. Already
+received bytes and an in-progress response cannot be revoked. Keep the
 URL out of document content, comments and logs. Responses are private/no-store.
 Request a fresh URL with read_asset representation:download after expiry.
 
@@ -1570,28 +1468,20 @@ even when HTTP succeeds. Full error catalog: ${link(origin, "/llms/errors.txt", 
 
 ${part.toolAnnotationsParagraph}
 
-Tool edits sync into the browser editor and carry the account/driver label.
+Tool edits sync into the browser editor and carry the verified account and agent.
 Each tool batch is atomic and never streams keystrokes. After it commits, people in
 the Page see your caret where the batch's last operation landed: a selection over
 the text a replace_match or format_match changed that collapses to a caret, or a
 dot on a node you inserted, moved or replaced. A read_page by section, search,
 or node_ids shows where you are reading; whole-page and outline reads
 show nothing. This presence is derived from your calls; you publish nothing extra. People see
-it as your account and client, such as "Kyle's Kilo". If several sessions share one
-account and client, each MCP session already gets its own caret: Pages hands out
+it as your account and agent. For earlier MCP revisions, each session gets its own
+caret: Pages hands out
 an Mcp-Session-Id on initialize, and your client echoes it. Revision 2026-07-28
 has no sessions, so its requests share one caret per client name and version
-from the clientInfo in params._meta. ${
-    authsuOAuth
-      ? `The agent is the one your OAuth grant names, shown beside the person it acts for; no label header changes it (${link(origin, "/llms/connect.txt", "Connect your agent")}).`
-      : `An X-Pages-Agent label names the session ("Kyle's Kilo · release agent"), and
-for custom agents or personas X-Pages-Agent-Icon (or \`_meta.agent.icon\`) picks
-a curated Lucide avatar glyph (such as \`mic\` or \`graduation-cap\`; built-in
-harnesses like Claude Code, Kilo, Codex, ChatGPT, and OpenCode already have
-brand marks and don't need it—see ${link(origin, "/llms/rich-content.txt", "Rich content")}
-for the icon list and ${link(origin, "/llms/connect.txt", "Connect your agent")}
-for headers).`
-  } Use these tools for document work; /api/sync is a binary native client protocol,
+from the clientInfo in params._meta. The agent is the one your OAuth grant names,
+shown beside the person it acts for; no label header changes it (${link(origin, "/llms/connect.txt", "Connect your agent")}).
+Use these tools for document work; /api/sync is a binary native client protocol,
 not a JSON editing endpoint.
 ${relatedGuides(origin, ["/llms/connect.txt", "/llms/reading.txt", "/llms/editing.txt", "/llms/errors.txt"])}`;
 }
@@ -1703,35 +1593,12 @@ can't prove membership now, and you can set Restricted. Members reach the Projec
 and its Pages only while their own membership is current. Pages inherit their
 Project's access and can have people and agent overrides.`;
 
-/** The OAuth clients a deployment admits besides the ones Pages names. */
-const acceptedOAuthClients =
-  "a client whose client ID is the https URL of its client ID metadata document";
-
-// The guide is one template. Each passage that depends on the provider is one
-// entry of keyedParts (a provider with an API key) or oauthOnlyParts (one
-// without), and the two objects have the same entry names.
-//
-// An entry is a whole unit of text: a paragraph, a list item, a numbered step
-// or a section. It never starts or ends inside a sentence and is never a lone
-// word, so a reader of the template can see what each sentence says. When a
-// shared paragraph differs between the variants by even one word, the whole
-// paragraph is an entry in both objects. Duplicated wording is the cost.
-// Name an entry for what it says. oauthOnlyParts leaves out every API-key
-// section and recipe. test/agent-guide.test.mjs holds the names equal.
-
-/** The names of the provider-dependent entries of each variant. Exported for
- * test/agent-guide.test.mjs, which checks the two lists are equal. */
+/** Names of the authsu guide passages, exported for the guide test. */
 export const guidePartNames = (partsOptions: GuideParts<IdentityProvider>) => ({
   authsu: Object.keys(authsuParts(partsOptions)),
 });
 
-function restGuideParts(origin: string, restBearer: string | null) {
-  if (!restBearer) {
-    return {
-      restListingParagraph: "Use list_pages over MCP to list Pages on this deployment.",
-      tagWriteInstructions: "",
-    };
-  }
+function restGuideParts(origin: string, restBearer: string) {
   return {
     restListingParagraph: `With ${restBearer}, \`GET ${origin}/api/pages\` is the same listing: its query
 parameters are list_pages' arguments, spelled the same (limit, cursor, query, tags,
@@ -1763,7 +1630,7 @@ function authsuParts(options: GuideParts<IdentityProvider>) {
   const { origin, provider } = options;
   const account = provider.accountLabel ?? provider.label;
   return {
-    ...oauthOnlyParts(options),
+    ...sharedGuideParts(options),
     ...restGuideParts(origin, "an OAuth access token"),
     // The agent is named by the identity its grant carries; a label header is
     // ignored (worker/authsu-config.ts clientProvenanceDisabled).
@@ -1787,13 +1654,15 @@ see "Session, client and model headers" below. The signed-in account supplies th
 account and author name.`,
     kiloLabelParagraph: `Kilo needs no label: this deployment names an agent by the identity its OAuth grant
 carries, and ignores X-Pages-Agent and the other label headers. Do not add them.`,
-    unlabeledSessionsParagraph: `Each MCP session still gets its own caret through Mcp-Session-Id, so two sessions
-on one authorization show separately.`,
+    unlabeledSessionsParagraph: `With earlier MCP revisions, each session gets its own caret through Mcp-Session-Id,
+so two sessions on one authorization show separately.`,
     humanAuthorizesParagraph: `The human follows the client's authorization link, signs in with a passkey on the
 sign-in page, checks the account and requested permissions, and approves.
 The client receives its credentials from the authorization server for this
 deployment's MCP endpoint, ${origin}/mcp. Do not copy browser cookies.`,
-    oauthDiscoveryParagraph: `Discovery starts at ${origin}/mcp. An unauthenticated request is answered 401 with a
+    oauthDiscoveryParagraph: `Pages is the resource server; authsu is the authorization server and issues
+the access token. Pages checks it with authsu on each request. Discovery starts at
+${origin}/mcp. An unauthenticated request is answered 401 with a
 WWW-Authenticate header whose resource_metadata names
 ${origin}/.well-known/oauth-protected-resource/mcp. That document names the
 authorization server and the scopes, pages:read and pages:write, and
@@ -1867,16 +1736,20 @@ capability is a separate, Page-scoped presigned credential, not the OAuth
 token. It stops at expires_at, at most 10 minutes (or when the OAuth access
 token expires), and sooner when the caller edits only through an organization
 grant whose lease ends. Removing the principal's Page access ends it at once.
-MCP can import files and preserve image references, but it does not return
-image pixels. Pages has no tool that fetches an arbitrary remote URL, and image
-bytes don't go in tool arguments. A reference from read_page is not evidence
-that an agent has seen the image. Copying a document to another deployment also
-requires transferring its private assets; copying Markdown alone is
-insufficient.`,
+Revoking the OAuth grant alone does not invalidate an issued capability before
+expiry. Use read_asset or read_page with include_images to see image content;
+a reference from read_page alone is not evidence that an agent has seen it.
+Pages has no tool that fetches an arbitrary remote URL, and image bytes don't go
+in tool arguments. Copying a document to another deployment also requires
+transferring its private assets; copying Markdown alone is insufficient.`,
     jsonToolsParagraph: `Agents call these operations as MCP tools, with the names and arguments shown
 as operation and arguments in the JSON examples, or via POST ${origin}/api/tools
 with an OAuth access token.`,
     tagTokenSentence: `An OAuth access token with pages:write can change tags on the REST route.`,
+    datasetReaderParagraph: `Readers see a Sift table: they can sort, filter and scroll it, and those changes
+stay in their own view. Nothing they do changes the document. Use read_asset to
+inspect or preview a Parquet dataset, or request a download URL to read its bytes.
+The table loads with the reader's own session.`,
     claudeConnectorParagraph: `Claude signs in with its own client ID metadata document, from which the
 authorization server reads its callback. In Claude's web, desktop or mobile app,
 add a custom connector with the server URL ${origin}/mcp and leave the client ID
@@ -1890,7 +1763,7 @@ inspect binaries to set up this recipe.`,
   };
 }
 
-function oauthOnlyParts({ origin, provider, acceptedClients, uploadCommand }: GuideParts) {
+function sharedGuideParts({ origin, provider, uploadCommand }: GuideParts) {
   const account = provider.accountLabel ?? provider.label;
   const accessEndpointParagraph = [
     `get_access returns effective access and, when permitted, sharing and policy settings.`,
@@ -1903,61 +1776,11 @@ Individual grants and email invitations cannot be created.`,
 retried with its identical nonce and body.`,
   ].join(" ");
   return {
-    ...restGuideParts(origin, null),
-    tagTokenSentence: `A Pages OAuth access token cannot change tags.`,
-    otherClientsParagraph: `Any other MCP client connects the same way when its client ID is the https URL
-of a client ID metadata document it publishes. Pages reads the document once a
-person has signed in and accepts only a callback the document lists; the port
-of a http://localhost or http://127.0.0.1 callback may differ. The client must
-be public (token_endpoint_auth_method none) and use the authorization code flow.
-The consent screen names such a client by the host of its client ID. Pages has
-no registration endpoint, so a client that offers only dynamic client
-registration cannot connect by OAuth.`,
-    oauthLifetimeParagraph: `How an OAuth connection lasts: access tokens expire after 10 minutes. Refresh
-tokens rotate: each one is replaced on use. Newly approved
-connections receive them, including clients that do not request offline_access.
-The grant expires 30 days after authorization, however often it refreshes.
-Nothing needs to run in the background: the client refreshes on its next use
-within those 30 days. After 30 days, authorize again.`,
-    sharedTokenSetParagraph: "",
-    oauthRouteParagraph: `OAuth credentials work on /mcp and authenticated GET /whoami, not the JSON API,
-sharing API, or native sync. To add a local image, an OAuth client calls
-create_page_asset_upload and sends the file to the upload URL it returns; see ${origin}/llms/images-and-datasets.txt.
-After authorization, call list_pages from the actual connected chat. A
-configured plugin alone isn't proof.`,
-    kiloClientParagraph: `Leave clientId and clientSecret unset. Kilo supplies its published client metadata. Request
-pages:read pages:write offline_access for editing and reconnect after expiry.`,
     urlFieldParagraph: `A successful result for a Page carries url, the browser link: create_page,
 read_page, edit_page, move_page and the rest, except a confirmed purge. A
 Project result carries url (/project/<project_id>) and document_id, its content
 document's ID; use url when linking the Project. List results carry url on each
 entry.`,
-    kiloLabelParagraph: `For Kilo, add "X-Pages-Agent": "{env:PAGES_AGENT}" to the headers object of the
-${origin}/llms/connect/kilo.txt. Kilo substitutes environment variables when it loads config,
-and sends an empty header when the variable is unset, which Pages treats as no
-label. Each worktree sets its own label, for example in its .envrc:`,
-    unlabeledSessionsParagraph: `The Kilo process must start with that variable in its environment, such as from
-a shell where direnv loaded the .envrc. Labels are optional: each MCP session
-already gets its own caret through Mcp-Session-Id, so two unlabeled sessions on
-one account still show separately.`,
-    humanAuthorizesParagraph: `The human follows the client's authorization link, signs in to Pages,
-checks the account and requested permissions, and approves.
-Pages issues credentials for this deployment's MCP endpoint; the client never
-receives the credentials you use to sign in. Do not copy browser cookies.`,
-    oauthDiscoveryParagraph: `Discovery: ${origin}/.well-known/oauth-protected-resource/mcp and
-${origin}/.well-known/oauth-authorization-server. The supported
-ChatGPT client ID is https://chatgpt.com/oauth/client.json, with callback
-https://chatgpt.com/connector_platform_oauth_redirect. The predefined public
-client pages-chatgpt uses that same callback when a client ID is requested. PKCE
-S256 is required; no client secret is used. Do not invent a callback URL. If the
-client shows a different callback or registration error, report it for
-deployment configuration rather than asking the human for a credential it can't
-use.`,
-    claudeConnectorParagraph: `Claude signs in with its own client ID metadata document, from which Pages reads
-its callback. In Claude's web, desktop or mobile app, add a custom connector
-with the server URL ${origin}/mcp and leave the client ID and
-secret empty. In the connector dialog the defaults are right: "Sign in now" and
-"Use Claude's published identity". In Claude Code:`,
     kiloAuthorizeParagraph: `Run kilo mcp auth pages. The human follows the browser link, signs in, checks
 the account and permissions, and approves. If no browser opens, give the human
 the link Kilo prints; do not retrieve browser cookies or search for credentials.
@@ -1985,19 +1808,6 @@ are not interchangeable proof of support. If the client cannot supply a file
 descriptor but can run curl, call create_page_asset_upload without file and POST
 the bytes; otherwise ask the human to upload through Pages' image control
 instead of inserting a broken placeholder link.`,
-    uploadCapabilityParagraph: `An OAuth token itself works only on /mcp and GET /whoami, and never authorizes
-the asset route.
-OAuth clients upload with create_page_asset_upload instead: its Pages-Upload
-capability is a separate, Page-scoped credential, not the OAuth token, and
-revoking the connection also ends the upload URLs it issued. They stop at
-expires_at, at most 10 minutes, and sooner when the caller edits only through
-a company domain or organization grant. Removing the principal's Page access ends them
-at once. MCP can import files and preserve image references, but it does not
-return image pixels. Pages has no tool that fetches an arbitrary remote URL, and
-image bytes don't go in tool arguments. A reference from read_page is not
-evidence that an agent has seen the image. Copying a document to another
-deployment also requires transferring its private assets; copying Markdown alone
-is insufficient.`,
     datasetUploadParagraph: `A Page can show a Parquet or CSV file as an interactive table. The file is a private
 Page asset like an image, up to 5 MiB, and the same upload route stores it: get
 an upload URL from create_page_asset_upload (content_type
@@ -2007,15 +1817,6 @@ insert_node operation to place the table. A named upload binds the table to
 its source. An unnamed upload pins it to the asset_id. In the browser, an editor can
 drop or paste a .parquet file into a block. A CSV uploads with content_type
 text/csv and its insert operation includes media_type: "text/csv". ${DATA_FORMAT_ADVICE}`,
-    datasetReaderParagraph: `Readers see a Sift table: they can sort, filter and scroll it, and those changes
-stay in their own view. Nothing they do changes the document. Pages does not
-decode the file on the server, so read the Parquet yourself when you need its
-rows, schema or row count; an OAuth token cannot GET asset_url, so keep the
-source file. The table loads with the reader's own session.`,
-    toolAnnotationsParagraph: `Tool annotations mark reads readOnlyHint, keyed writes idempotentHint, and
-manage_access, delete_page, purge_page and delete_project destructiveHint. resources/list returns document
-links and resources/read reads those URLs. A supported OAuth client sends a
-Pages access token as Authorization: Bearer.`,
     opening: `Shared documents that people and agents edit together. Agents connect over MCP
 at ${origin}/mcp. This deployment signs people and agents in with ${account}
 accounts and has no API keys. Human setup: ${origin}/connect.`,
@@ -2023,73 +1824,10 @@ accounts and has no API keys. Human setup: ${origin}/connect.`,
 list_pages to list what this account can open. The JSON examples in this guide
 show a tool's name as operation and its arguments as arguments. An MCP tool
 takes that name and those arguments.`,
-    authErrorItems: `- auth_required (401): no credential was sent. Connect the MCP client by OAuth;
-  see ${origin}/connect.
-- api_keys_unsupported (401): the bearer is not a Pages OAuth access token. This
-  deployment has no API keys. Connect the MCP client by OAuth.`,
-    connectRoutes: `MCP endpoint: ${origin}/mcp. Human setup: ${origin}/connect.
-This deployment signs people and agents in with ${account} accounts and has
-no API keys. The client starts OAuth (there is no sign-in button on
-${origin}/connect); the person signs in to Pages in the browser and approves
-the requested permissions. Cloud chat apps (ChatGPT, Claude web) cannot edit
-their own MCP connectors from chat — give the human the manual steps for
-Settings.
-
-Choose the route by client:
-
-- Kilo Desktop and CLI: use the generated configuration (see Client recipes below).
-- Codex Desktop, IDE extension, and CLI: remote MCP server with OAuth via CIMD
-  (also the recommended path when corporate/Enterprise ChatGPT disables custom
-  connectors in chat).
-- Claude (web, desktop, mobile) and Claude Code: Claude's client ID metadata
-  documents.
-- ChatGPT (web): custom MCP connector in Settings -> Apps & Connectors.
-- Other clients: this deployment accepts
-  ${acceptedClients},
-  and the configured Kilo client. Dynamic client registration is not enabled;
-  do not try unrelated login flows.
-
-The first OAuth authorization needs a person in a browser. Once a
-person has approved a connection, the client can refresh it unattended for 30
-days. Do not send or search for any other credential. list_pages returns the
-account (principal, display_name). If the account is unexpected, check it with
-the human.`,
     kiloOAuthHeadingAndIntro: `### Kilo Desktop / CLI (OAuth)
 
 Kilo Desktop, the CLI and every worktree share one set of OAuth credentials, so
 one authorization serves all of them.`,
-    kiloConfigMigration: `If the config already has a Pages entry for this deployment, remove its
-Authorization header and replace its oauth setting with the object above. A
-request that still sends that header is refused with api_keys_unsupported. Keep
-X-Pages-Driver and any unrelated headers/settings. Leave any key file alone;
-entries for other deployments may still read it.`,
-    authenticationSection: `Browser: ${origin}/ — choose Sign in, or open ${origin}/api/auth/login.
-Agents connect over MCP by OAuth, with the same ${account} account as browser sign-in.
-This deployment has no API keys. The OAuth scopes are pages:read, pages:write
-and, only when the person chooses it, pages:share. A browser sign-in cookie and an OAuth
-access token are separate credentials.
-
-### Configure the client
-
-Send these optional headers on MCP requests. The OAuth client adds
-Authorization itself:
-
-\`\`\`http
-X-Pages-Driver: Kilo
-X-Pages-Agent: release agent
-X-Pages-Client: kilo-cli/1.4.2
-X-Pages-Model: anthropic/claude-opus-5.5
-\`\`\`
-
-Use your application's name for X-Pages-Driver (for example Kilo or Claude Code).
-X-Pages-Agent is an optional session label; omit it or send it blank for no
-label. X-Pages-Client and X-Pages-Model are optional usage labels; see
-"Session, client and model headers" below. The signed-in account supplies the account and
-author name; driver and agent labels are self-declared, not proof of a vendor
-or a permission grant.`,
-    uploadPathItems: "",
-    apiKeySetupSections: "",
-    kiloApiKeySection: "",
     codexSection: `### Codex Desktop / CLI (OAuth)
 
 This deployment signs people and agents in with ${account} accounts and has no
@@ -2143,8 +1881,6 @@ For OAuth discovery, token lifetimes, shared token stores, and custom CIMD
 clients, see ${origin}/llms/connect.txt.
 
 `,
-    claudeApiKeySection: "",
-    otherApiKeyClientsSection: "",
     uploadStep: `2. For a client-attached image, pass page_id and file alone and continue with the returned asset.
    For a byte upload, call create_page_asset_upload with page_id (or project_id). It
    needs write access (pages:write) and edit access
@@ -2173,10 +1909,8 @@ clients, see ${origin}/llms/connect.txt.
    returns at most 100 entries per read: on a long Page, pass outline.next_offset
    as outline_offset, with that read's revision as revision, until it is
    null.`,
-    byteRouteParagraph: `GET or HEAD of the returned path requires this Page's current read permission.`,
-    jsonToolsParagraph: `Agents call these operations as MCP tools, with the names and arguments shown
-as operation and arguments in the JSON examples. ${origin}/api/tools accepts no
-OAuth token.`,
+    byteRouteParagraph: `The asset_url byte route requires a browser session with current Page read access;
+an OAuth bearer cannot read it directly. Use read_asset for a preview or download URL.`,
     hostedMcpHeaders: `Endpoint: ${origin}/mcp (Streamable HTTP, POST).
 The OAuth client sends Authorization itself. Also send:`,
   };

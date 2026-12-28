@@ -5,15 +5,13 @@
  * Pages public origin. This module is the other: an MCP or REST client gets
  * its token from authsu directly, for `resource=<origin>` or, for an MCP
  * client, `resource=<origin>/mcp`, and presents it here as
- * `Authorization: Bearer susu_at_...`. Pages is then only a resource server.
- * Pages keeps no grant for authsu tokens. Its old token and revoke routes
- * can stay available during a transition for Pages-issued grants only.
+ * `Authorization: Bearer susu_at_...`. Pages is then only a resource server
+ * and keeps no grant for these bearer tokens.
  *
  * authsu access tokens are opaque and read live, so Pages can't verify one
  * itself. It asks authsu, with `POST <issuer>/oauth/introspect` (RFC 7662),
  * authenticating as the app client by HTTP Basic (client id `app.susu.dev`,
- * secret `PAGES_AUTHSU_CLIENT_SECRET`): the same credential, and the same
- * header, as the directory token exchange (authsu-http.ts). authsu answers
+ * secret `PAGES_AUTHSU_CLIENT_SECRET`). authsu answers
  * for the app and MCP resources and names no `resource` parameter; every token
  * that is not a live access token for either is `{"active": false}`. Revoking
  * a grant, an agent or an account therefore ends access at the next request,
@@ -179,9 +177,9 @@ export const isPagesAudience = (
   aud: unknown,
 ): boolean => aud === config.resource || aud === config.mcpResource;
 
-/** This deployment's authsu resource-server settings, or null when it doesn't
- * use authsu for agent OAuth. The same `PAGES_AUTHSU_URL` checks as sign-in apply,
- * and a set but unusable value throws. */
+/** This deployment's authsu resource-server settings, or null when not
+ * configured. The gateway and OAuth metadata route reject missing settings;
+ * the same `PAGES_AUTHSU_URL` checks as sign-in apply to a configured value. */
 export function authsuResource(
   env: PagesEnv,
   request: Pick<Request, "url">,

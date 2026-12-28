@@ -11,7 +11,7 @@ import {
   resolveAgentPolicy,
   type PeopleRole,
 } from "../shared/agent-policy.ts";
-import { MEMBER_ROLES, pageAccess, proposeAccessUpdate } from "./access.ts";
+import { MEMBER_ROLES, pageAccess } from "./access.ts";
 import { HttpError } from "./auth.ts";
 import { fingerprint, operationKey } from "./mutations.ts";
 import { organizationLeases, organizationProof } from "./organization-memberships.ts";
@@ -40,28 +40,11 @@ export type SharingMutationArgs = {
   expected_revision?: unknown;
   role?: unknown;
   organization_id?: unknown;
-  principal?: unknown;
-  email?: unknown;
-  invite_id?: unknown;
   [key: string]: unknown;
 };
 
 const roleValid = (role: unknown): role is LinkRole =>
   typeof role === "string" && MEMBER_ROLES.includes(role as LinkRole);
-/**
- * domainOptions are the host-allowed company domains the requesting owner
- * proves right now; domainProof gives each host-allowed domain's bounded proof
- * state so an owner whose proof expired can be told to sign in again. A stored
- * domainView the owner cannot currently prove stays in effect for readers and
- * is flagged with domainViewOwnerVerified: false, so the owner can see it and
- * switch to Restricted.
- *
- * Organizations follow the same rules: organizationOptions are the
- * organizations the owner proves membership in now, organizationProof gives
- * the proof state of each option and of the stored grant, and a stored
- * organizationAccess the owner cannot prove now is flagged with
- * organizationAccessOwnerVerified: false.
- */
 /**
  * The owner's organization sharing state for a Page or Project record
  * (`acl.organizationAccess` on either): the organizations `identity` proves
@@ -328,14 +311,6 @@ export async function proposeSharingMutation<T extends AccessMetadata>(
       throw new HttpError(409, "This nonce was used for a different request", "nonce_conflict");
     return { metadata, receipt: previous.receipt, replay: true };
   }
-  const blockedIndividual =
-    args.action === "invite" || (args.action === "set_role" && args.role !== null);
-  if (blockedIndividual)
-    throw new HttpError(
-      403,
-      "Per-user and email sharing is disabled for this deployment",
-      "individual_sharing_disabled",
-    );
   if (!isProject && args.action === "set_organization_access" && args.organization_id !== null) {
     throw new HttpError(
       403,
@@ -428,30 +403,6 @@ export async function proposeSharingMutation<T extends AccessMetadata>(
       throw new HttpError(400, "Choose Reader, Reviewer, Editor or Project default");
     if (args.role === null) delete acl.peopleRoleOverride;
     else acl.peopleRoleOverride = args.role;
-    acl.revision++;
-  } else if (args.action === "set_role") {
-    const update = proposeAccessUpdate(metadata, identity, args, { now });
-    acl = {
-      invites: acl.invites,
-      ...structuredClone(update.acl),
-    };
-    if (!update.changed) {
-      acl.revision++;
-      acl.members[update.principal] = {
-        ...acl.members[update.principal],
-        changedAtRevision: acl.revision,
-      };
-    }
-    if (args.role === null) {
-      const email = metadata.acl?.members?.[update.principal]?.email;
-      acl = structuredClone(acl);
-      for (const [id, invite] of Object.entries(acl.invites ?? {}))
-        if (email && invite.email === email) delete acl.invites[id];
-    }
-  } else if (args.action === "revoke_invite") {
-    if (typeof args.invite_id !== "string" || !Object.hasOwn(acl.invites, args.invite_id))
-      throw new HttpError(404, "Invitation not found");
-    delete acl.invites[args.invite_id];
     acl.revision++;
   } else throw new HttpError(400, "Unknown sharing action");
   acl.invites = Object.fromEntries(

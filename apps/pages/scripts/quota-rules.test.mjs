@@ -382,7 +382,8 @@ test("delete prints its preflight, and the fenced write once it has the prefligh
   const env = { DB: db };
   const identity = {
     principal: "user:test:x",
-    credentialKind: "api-key",
+    credentialKind: "oauth",
+    actor: { id: "agent:authsu:fixture" },
     canWrite: true,
     expiresAt: NOW + 60_000,
   };

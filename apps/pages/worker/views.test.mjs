@@ -611,7 +611,7 @@ function browser(plain) {
       displayName: "Reader",
       driver: "Browser",
       canWrite: false,
-      credentialKind: "api-key",
+      credentialKind: "oidc",
       expiresAt: Date.now() + 3_600_000,
     },
     {

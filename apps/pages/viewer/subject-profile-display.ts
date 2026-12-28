@@ -12,7 +12,6 @@ export type SubjectAuthor = {
   principal?: string;
   driver?: string;
   actor?: { id?: unknown } | null;
-  agent?: { name?: unknown } | null;
 };
 
 export function subjectTargets(authors: readonly (SubjectAuthor | null | undefined)[]): string {
@@ -153,7 +152,7 @@ export function selfOnlyProfiles(
   return self && principal ? { users: { [principal]: self }, agents: {} } : null;
 }
 
-/** Display label for an agent (verified or unverified), never falling back to "Collaborator". */
+/** Display label for an agent, never falling back to "Collaborator". */
 export function agentSubjectDisplayName(
   profiles: SubjectProfiles | null,
   principal: string | null | undefined,

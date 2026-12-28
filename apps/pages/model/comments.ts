@@ -18,7 +18,6 @@ import { readViewNode, VIEW_BLOCK } from "../shared/views.ts";
 
 export type PageDoc = import("../types/pages.d.ts").PageDoc;
 export type CommentPageDoc = A.Doc<PageDoc> | PageDoc | A.Doc<unknown>;
-export type PagesAgentAssertion = import("../types/pages.d.ts").PagesAgentAssertion;
 export type AuthorIdentity = import("./author.ts").AuthorIdentity;
 export type CommentAnchor = import("./comments-doc.ts").CommentAnchor;
 export type CommentEndpoint = import("./comments-doc.ts").CommentEndpoint;
@@ -416,10 +415,6 @@ function applyThreadStatuses(
  * without it, `input.body` and `input.body_format` are the content
  * (comment-content.ts setCommentContent). Agent Markdown refuses math and
  * HTML with `unsupported_markdown`.
- *
- * `agent` is `{ name?, model? }`, what the writing client said about itself
- * (shared/client-provenance.ts). A new message keeps it on its author, under
- * the `comment-agent` stamp; later edits never touch it.
  */
 export function applyComment(
   commentsDoc: CommentsDoc,
@@ -429,11 +424,9 @@ export function applyComment(
   {
     page,
     role,
-    agent: _agent,
   }: {
     page?: A.Doc<PageDoc> | PageDoc;
     role?: string;
-    agent?: PagesAgentAssertion | null;
   } = {},
 ): ApplyCommentResult {
   const action = input.action ?? "add",
@@ -450,7 +443,7 @@ export function applyComment(
     return applyThreadStatuses(threads, action, batch, now);
   }
   const author = authorOf(identity);
-  if ((author.actor || author.agent) && ["add", "reply"].includes(action))
+  if (author.actor && ["add", "reply"].includes(action))
     stampFeatures(stampable, [COMMENT_AGENT_FEATURE]);
   const threadId = action === "add" ? crypto.randomUUID() : input.thread_id;
   const messageId = ["add", "reply"].includes(action) ? crypto.randomUUID() : input.message_id;

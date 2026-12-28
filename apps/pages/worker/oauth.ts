@@ -5,6 +5,7 @@ import { BRAND_MARK_HTML, FAVICON_LINK } from "../shared/brand-mark.ts";
 import { PRODUCT_NAME, tabTitle } from "../shared/product.ts";
 import { STYLESHEET, THEME_SCRIPT } from "../shared/shell-assets.ts";
 import { ADVERTISED_SCOPES, authsuResource } from "./authsu-resource.ts";
+import { AuthsuConfigError, authsuConfigFailure } from "./authsu-config.ts";
 
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
 
@@ -80,15 +81,10 @@ export function oauthProtectedResourceMetadata(
 ) {
   const origin = publicOrigin(env);
   const authsu = authsuResource(env, { url: origin + "/" });
+  if (!authsu) throw new AuthsuConfigError("PAGES_AUTHSU_URL is required");
   return {
-    resource: authsu
-      ? mcp
-        ? authsu.mcpResource
-        : authsu.resource
-      : mcp
-        ? origin + "/mcp"
-        : origin,
-    authorization_servers: authsu ? [authsu.issuer] : [],
+    resource: mcp ? authsu.mcpResource : authsu.resource,
+    authorization_servers: [authsu.issuer],
     scopes_supported: [...ADVERTISED_SCOPES],
     bearer_methods_supported: ["header"],
     resource_name: "Pages",
@@ -167,6 +163,8 @@ export async function handleOAuth(request: Request, env: PagesEnv): Promise<Resp
       : null;
   }
   if (!["GET", "HEAD"].includes(request.method)) return methodResponse("GET, HEAD");
+  const misconfigured = authsuConfigFailure(env, request);
+  if (misconfigured) return misconfigured;
   const result = json(
     oauthProtectedResourceMetadata(env, {
       mcp: url.pathname === "/.well-known/oauth-protected-resource/mcp",

@@ -18,7 +18,7 @@ import {
   isAuthsuAccessToken,
   scopesFor,
 } from "./authsu-resource.ts";
-import { authsuIdentity, withoutClientLabels } from "./authsu-config.ts";
+import { AuthsuConfigError, authsuIdentity, withoutClientLabels } from "./authsu-config.ts";
 import { publicIdentity } from "./gateway.ts";
 import { authorOf } from "../model/author.ts";
 import { membershipRecord, resetMembershipCache } from "./organization-memberships.ts";
@@ -134,6 +134,73 @@ test("the /mcp metadata document names the MCP URL as the resource", async (t) =
   assert.equal(response.headers.get("access-control-allow-origin"), "*");
   assert.deepEqual(await response.json(), expected);
   assert.deepEqual(authsuResource(f.env, { url: origin + "/" }).mcpResource, `${origin}/mcp`);
+});
+
+test("a missing issuer fails closed on gateway routes and resource metadata", async (t) => {
+  const f = await fixture(t);
+  t.mock.method(console, "error", () => {});
+  t.mock.method(globalThis, "fetch", () => assert.fail("missing issuer must not contact authsu"));
+  for (const missing of [undefined, ""]) {
+    const env = { ...f.env, PAGES_AUTHSU_URL: missing };
+    for (const path of [
+      "/",
+      "/api/auth/login",
+      "/oauth/client.json",
+      "/api/pages",
+      "/mcp",
+      "/.well-known/oauth-protected-resource",
+      "/.well-known/oauth-protected-resource/mcp",
+    ]) {
+      const response = await worker.fetch(new Request(origin + path), env);
+      assert.equal(response.status, 500, `${path}: ${missing}`);
+      assert.equal((await response.json()).code, "server_misconfigured");
+    }
+    for (const headers of [
+      { authorization: `Bearer susu_at_${"a".repeat(43)}` },
+      { cookie: "__Host-nteract_cloud_server_session=example" },
+      { upgrade: "websocket", connection: "Upgrade" },
+    ]) {
+      const response = await worker.fetch(new Request(origin + "/mcp", { headers }), env);
+      assert.equal(response.status, 500);
+      assert.equal((await response.json()).code, "server_misconfigured");
+    }
+    assert.throws(() => oauthProtectedResourceMetadata(env), AuthsuConfigError);
+    for (const path of [
+      "/.well-known/oauth-protected-resource",
+      "/.well-known/oauth-protected-resource/mcp",
+    ]) {
+      for (const method of ["GET", "HEAD"]) {
+        const response = await handleOAuth(new Request(origin + path, { method }), env);
+        assert.equal(response.status, 500, `${method} ${path}`);
+        if (method === "GET") assert.equal((await response.json()).code, "server_misconfigured");
+      }
+    }
+    const health = await worker.fetch(new Request(origin + "/health"), env);
+    assert.equal(health.status, 200);
+    assert.equal((await health.json()).ok, true);
+  }
+});
+
+test("the missing-issuer backfill diagnostic is limited to opt-in loopback requests", async (t) => {
+  const f = await fixture(t);
+  t.mock.method(console, "error", () => {});
+  const env = { ...f.env, PAGES_AUTHSU_URL: undefined };
+  const request = (host, path = "/dev/authsu-backfill") =>
+    new Request(`${host}${path}`, { method: "POST" });
+  const local = await worker.fetch(request("http://127.0.0.1:9894"), env);
+  assert.equal(local.status, 400);
+  assert.equal((await local.json()).error, "authsu_not_configured");
+  for (const [url, settings] of [
+    ["https://pages.example", env],
+    ["http://127.0.0.1:9894", { ...env, NOTEBOOK_CLOUD_LOCAL_OIDC: undefined }],
+  ]) {
+    const response = await worker.fetch(request(url), settings);
+    assert.equal(response.status, 500);
+    assert.equal((await response.json()).code, "server_misconfigured");
+  }
+  const other = await worker.fetch(request("http://127.0.0.1:9894", "/api/pages"), env);
+  assert.equal(other.status, 500);
+  assert.equal((await other.json()).code, "server_misconfigured");
 });
 
 test("an authsu deployment serves no authorization server endpoints of its own", async (t) => {
@@ -852,9 +919,9 @@ test("calling a hidden sharing tool without pages:share is challenged for pages:
   );
   const manage = await call("pages:read pages:write", "manage_access", {
     ...args,
-    action: "invite",
-    email: "a@example.com",
-    role: "viewer",
+    action: "set_organization_access",
+    organization_id: "org-acme",
+    role: "editor",
     expected_revision: 1,
     nonce: "n1",
   });

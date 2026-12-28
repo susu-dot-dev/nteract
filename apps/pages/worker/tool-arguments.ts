@@ -4,7 +4,8 @@
  * before anything runs. An argument whose name isn't one of them is refused with 400
  * `invalid_arguments`, naming it, so a misspelled or retired guard never
  * turns into a write without its guard. Arguments the hosts add after the
- * boundary (host-to-host calls) are not checked here.
+ * boundary (host-to-host calls) are not checked here. The separate /api/access
+ * proxy uses the same check before forwarding to the Page host.
  *
  * An MCP tool takes the properties of its input schema (mcp.ts). /api/tools
  * takes the same, plus API_ARGUMENTS for the operations the viewer and
@@ -39,18 +40,7 @@ const SCHEMA_ARGUMENTS: Map<string, string[]> = new Map([
   ["get_page_access", ["page_id"]],
   [
     "manage_page_access",
-    [
-      "page_id",
-      "action",
-      "email",
-      "principal",
-      "role",
-      "invite_id",
-      "organization_id",
-      "preset",
-      "expected_revision",
-      "nonce",
-    ],
+    ["page_id", "action", "role", "organization_id", "preset", "expected_revision", "nonce"],
   ],
   ["get_project_access", ["project_id"]],
   [
@@ -58,9 +48,6 @@ const SCHEMA_ARGUMENTS: Map<string, string[]> = new Map([
     [
       "project_id",
       "action",
-      "email",
-      "invite_id",
-      "principal",
       "role",
       "organization_id",
       "preset",

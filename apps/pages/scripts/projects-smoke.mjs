@@ -4,7 +4,7 @@
 // /pages and /projects on a phone-sized screen, filter, sort and group the
 // Pages library as an account with its own and shared Pages, add Pages
 // from a Project at the 640px breakpoint and from the picker,
-// check a direct-grant editor gets no create affordances, a Project editor
+// check a Page-override editor gets no create affordances, a Project editor
 // adds Pages the owner owns while a Project viewer can't, and trash and
 // restore Pages one at a time.
 import assert from "node:assert/strict";
@@ -1073,8 +1073,8 @@ try {
   await phone.keyboard.press("Escape");
   complete("On a phone ⋯ offers New sub-page on a Project's Page, not on the Project itself");
 
-  // Individual sharing is disabled on authsu; verify invite returns 403
-  // individual_sharing_disabled, then set the Project's org role to viewer and
+  // Individual invites are unsupported; verify they return invalid_arguments,
+  // then set the Project's org role to viewer and
   // give Roadmap a Page-level People override of editor. Alice (org-e2e) can
   // edit Roadmap, but as a Project viewer gets no create affordances in the
   // Project, and outsider (org-outsider / keys.consumer) sees no Project.
@@ -1088,8 +1088,8 @@ try {
       expected_revision: current.body.access.revision,
       nonce: crypto.randomUUID(),
     });
-    assert.equal(blocked.status, 403, JSON.stringify(blocked.body));
-    assert.equal(blocked.body.code, "individual_sharing_disabled");
+    assert.equal(blocked.status, 400, JSON.stringify(blocked.body));
+    assert.equal(blocked.body.code, "invalid_arguments");
   }
   await setProjectOrgRole(owner, project.project_id, "viewer");
   await setPagePeopleRoleOverride(owner, roadmap.page_id, "editor");

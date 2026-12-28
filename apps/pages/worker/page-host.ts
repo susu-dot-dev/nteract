@@ -2083,7 +2083,7 @@ export class Page {
       [this.serverSenderId ?? HOST_SENDER_ID]: {
         principal: "service:pages",
         displayName: "Pages",
-        driver: "API",
+        driver: "Pages",
       },
     };
   }

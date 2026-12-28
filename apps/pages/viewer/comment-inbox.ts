@@ -53,13 +53,11 @@ export type InboxEvent = import("./comment-inbox-machine.ts").InboxEvent;
 export type InboxEffect = import("./comment-inbox-machine.ts").InboxEffect;
 export type InboxView = import("./comment-inbox-machine.ts").InboxView;
 export type ToolCall = import("./comment-inbox-count.ts").ToolCall;
-export type InboxAgent = { name?: string; model?: string; icon?: string };
 export type InboxAuthor = {
   principal: string;
   displayName: string;
   driver: string;
   actor?: { id?: string } | null;
-  agent?: InboxAgent;
 };
 /** One row of list_comment_inbox (worker/comment-inbox-read.ts). */
 export type InboxRow = {

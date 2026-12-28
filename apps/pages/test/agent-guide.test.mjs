@@ -118,10 +118,16 @@ test("GET llms.txt is a compact index and every sub-guide is readable without au
   }
   const guide = Object.values(served).join("\n");
   const codeList = served["/llms/errors.txt"];
-  for (const marker of ["auth_required", "oauth_invalid_token", "invalid_nonce"])
+  for (const marker of [
+    "auth_required",
+    "oauth_invalid_token",
+    "sign_in_unavailable",
+    "invalid_nonce",
+  ])
     assert.ok(codeList.includes(marker), marker);
   assert.doesNotMatch(guide, /\bapi_keys_unsupported\b/);
-  const legacyAuthCodes = ["account_unavailable", "sign_in_unavailable"];
+  // This remains in the host's pass-through allowlist but has no producer.
+  const legacyAuthCodes = ["account_unavailable"];
   for (const code of new Set([
     ...CLIENT_ERROR_CODES.filter((code) => !legacyAuthCodes.includes(code)),
     ...RETRYABLE_SERVER_CODES.filter((code) => !legacyAuthCodes.includes(code)),
@@ -287,7 +293,6 @@ test("guidePartNames lists the authsu variant passages", () => {
   const names = guidePartNames({
     origin,
     provider: identityProvider(env),
-    acceptedClients: "",
     uploadCommand: guideUploadCommand(origin),
   });
   assert.ok(names.authsu.length > 20);
@@ -309,11 +314,52 @@ test("the authsu guide sends a client to authsu through this resource's metadata
   );
   assert.match(prose, /scopes, pages:read and pages:write, and/);
   assert.match(prose, new RegExp(`The client's token is for the resource ${testOrigin}/mcp`));
+  assert.match(
+    prose,
+    /Pages is the resource server; authsu is the authorization server and issues the access token/,
+  );
+  assert.match(prose, /Pages checks it with authsu on each request/);
+  assert.match(
+    prose,
+    /OAuth credentials work on \/mcp, \/api\/tools, GET \/api\/pages, Page tag routes/,
+  );
+  assert.match(prose, /connection lapses after 30 days without use/);
   assert.match(guide, /"clientId": "https:\/\/kilo\.ai\/docs\/oauth\/kilo\/client\.json"/);
   assert.match(guide, /"scope": "pages:read pages:write"/);
   assert.doesNotMatch(
     guide,
     /pages-kilo|pages-chatgpt|offline_access|oauth-authorization-server|Pages OAuth|Pages access token|Pages issues|Pages reads|Pages has no registration/,
+  );
+});
+
+test("authsu guide distinguishes supported errors and asset capabilities from legacy paths", () => {
+  const errors = agentSubGuide("/llms/errors.txt", env);
+  const images = agentSubGuide("/llms/images-and-datasets.txt", env).replace(/\s+/g, " ");
+  const mcp = agentSubGuide("/llms/mcp.txt", env).replace(/\s+/g, " ");
+  for (const code of [
+    "oauth_invalid_token",
+    "oauth_insufficient_scope",
+    "sharing_not_allowed",
+    "sign_in_unavailable",
+    "organization_proof_required",
+    "standalone_sharing_disabled",
+  ])
+    assert.match(errors, new RegExp(`\\b${code}\\b`), code);
+  assert.doesNotMatch(
+    errors,
+    /company_email_proof_required|member_search_unavailable|member_not_found|agent_profile_limit|individual_sharing_disabled|link_audience_set/,
+  );
+  assert.doesNotMatch(errors, /an API key or Kilo token/);
+  assert.match(images, /an OAuth bearer cannot read it directly/);
+  assert.match(images, /Use read_asset for a preview or download URL/);
+  assert.match(
+    images,
+    /Revoking the OAuth grant alone does not invalidate an issued capability before expiry/,
+  );
+  assert.match(mcp, /does not recheck the OAuth grant/);
+  assert.match(
+    mcp,
+    /Revoking the grant alone does not invalidate an issued capability before expiry/,
   );
 });
 

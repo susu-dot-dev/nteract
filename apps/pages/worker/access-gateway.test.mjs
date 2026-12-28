@@ -30,11 +30,10 @@ test("an authsu token without pages:share can neither read nor change sharing on
   const fixture = await gatewayFixture(t);
   const headers = { authorization: fixture.bearer, "content-type": "application/json" };
   const change = {
-    action: "set_role",
-    principal: "user:anaconda-fixture:member-user",
-    role: "editor",
+    action: "set_organization_access",
+    organization_id: null,
     expected_revision: 0,
-    nonce: "api-key-share",
+    nonce: "bearer-share",
   };
   const tool = (operation, args) =>
     new Request(`${privateOrigin}/api/tools`, {
@@ -109,6 +108,27 @@ test("a proxied cookie sharing write still requires and preserves the explicit p
   assert.deepEqual(await response.json(), { revision: 1 });
   assert.equal(fixture.forwarded[0].headers.get("origin"), publicOrigin);
   assert.equal((await fixture.forwarded[0].json()).read, false);
+});
+
+test("the browser sharing route rejects removed individual-sharing arguments", async (t) => {
+  const fixture = await gatewayFixture(t);
+  for (const body of [
+    { action: "invite", email: "person@example.test", role: "viewer" },
+    { action: "set_role", principal: "user:authsu:person", role: null },
+    { action: "revoke_invite", invite_id: "old" },
+  ]) {
+    const response = await worker.fetch(
+      fixture.request({
+        method: "POST",
+        headers: { cookie: fixture.cookie, origin: publicOrigin },
+        body: { ...body, expected_revision: 0, nonce: "removed-sharing" },
+      }),
+      fixture.env,
+    );
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).code, "invalid_arguments");
+  }
+  assert.equal(fixture.forwarded.length, 0);
 });
 
 test("a session from the single secret keeps working after the keyring rotates to k2", async (t) => {

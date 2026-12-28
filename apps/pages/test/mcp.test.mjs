@@ -608,6 +608,55 @@ test("access tools advertise authsu sharing and policy actions", () => {
   assert.ok(!descriptor.inputSchema.properties.principal);
   assert.ok(!descriptor.inputSchema.properties.invite_id);
   assert.match(descriptor.description, /pages:policy/);
+  for (const role of [
+    "viewer",
+    "commenter",
+    "contractor",
+    "editor",
+    "read",
+    "comment",
+    "own_pages",
+    "user_pages",
+    "edit",
+    "none",
+  ])
+    assert.ok(descriptor.inputSchema.properties.role.enum.includes(role), role);
+});
+
+test("MCP forwards a custom Project agent policy and a Page agent preset", async () => {
+  const policy = {
+    create: true,
+    self: "editor",
+    own_user: "commenter",
+    other_agent: "viewer",
+    other_user: "viewer",
+  };
+  for (const [target, action, fields] of [
+    ["project", "set_agent_policy", { policy }],
+    ["page", "set_agent_role_override", { role: "user_pages" }],
+  ]) {
+    const args = {
+      [`${target}_id`]: target === "page" ? pageId : "prj_fixture",
+      action,
+      ...fields,
+      expected_revision: 3,
+      nonce: "policy-test-0001",
+    };
+    let invoked = false;
+    const response = await handleMcp(
+      request("tools/call", { name: "manage_access", arguments: args }),
+      async (operation, received) => {
+        invoked = true;
+        assert.equal(operation, `manage_${target}_access`);
+        assert.deepEqual(received, args);
+        return Response.json({ revision: 4 });
+      },
+      {},
+      { canShare: false, canManagePolicy: true },
+    );
+    assert.equal(invoked, true);
+    assert.equal((await response.json()).result.isError, undefined);
+  }
 });
 
 test("MCP advertises typed image insertion and echoes its exact receipt as structured content", async () => {

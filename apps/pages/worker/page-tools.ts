@@ -247,7 +247,6 @@ export async function writeComment(
   const args = body.arguments ?? {};
   // A new message keeps what the client said about itself; an edit, resolve
   // or delete stores none, so a changed label never conflicts with one.
-  const agent = undefined;
   // The Page snapshot a new comment anchors in. The guard captures it and
   // the edit uses it, with no await between them.
   let page: ReturnType<typeof pageDocument> | undefined;
@@ -261,7 +260,6 @@ export async function writeComment(
     operation,
     args,
     identity,
-    agent,
     baseRevision: (input) =>
       passageComment(operation, { action: input.action, selected_text: input.selected_text })
         ? input.revision
@@ -300,7 +298,7 @@ export async function writeComment(
           { ...effectiveArgs, action },
           publicIdentity(identity),
           undefined,
-          { page, role, agent },
+          { page, role },
         );
       } catch (error) {
         throw Object.assign(
@@ -373,7 +371,6 @@ export async function writeSources(
 
   const mediaTypes = new Map<string, string>();
   let importWarnings: Awaited<ReturnType<typeof sourceImportWarnings>> = [];
-  const agent = undefined;
   await host.sourcesDocumentId();
   if (host.sourcesView() && host.pageEditable())
     await recoverDocumentMutations(
@@ -407,7 +404,6 @@ export async function writeSources(
       operation: body.operation,
       args,
       identity,
-      agent,
       // The Page's stamp gates every document of the Page, as SyncHost's
       // gate does, so it is checked before the intent is journaled. A
       // recorded receipt still replays.
@@ -667,7 +663,6 @@ export async function writeView(
   const doc = keyedDoc(VIEW_MODULE, viewId);
   const unsupported = await host.viewFormatRefusal(viewId);
   if (unsupported) throw unsupported;
-  const agent = undefined;
   const uuid =
     host.views?.get(viewId)?.uuid ??
     (await viewDocUuid(loadedPageValue(host.metadata, "metadata").pageId, viewId));
@@ -705,7 +700,6 @@ export async function writeView(
       operation: body.operation,
       args,
       identity,
-      agent,
       // The Page's stamp gates every document of the Page, as SyncHost's
       // gate does, so it is checked before the intent is journaled. A
       // recorded receipt still replays.
@@ -800,7 +794,6 @@ export async function writeViewState(
     typeof req.view_id === "string" ? readView(host.viewDoc(req.view_id), req.view_id) : undefined;
   const viewMeta = viewRecord ? viewStateMetaFromRecord(viewRecord) : undefined;
   const channelRules = (name: string) => host.channelTypeRules(name);
-  const agent = undefined;
   let stateHandle = host.stateHandle;
   if (!stateHandle) stateHandle = await host.ensureStateDocument();
   await recoverDocumentMutations(
@@ -823,7 +816,6 @@ export async function writeViewState(
     operation: body.operation,
     args,
     identity,
-    agent,
     guard: (input) => {
       requireSupportedSchema(loadedPageValue(host.handle, "document handle").doc());
       host.chargeStateRate(identity.principal, req.view_id ?? req.channel ?? "page");

@@ -821,10 +821,7 @@ test("a session renewed while a grant is active keeps the granted profile live p
     now: () => now,
     env: {
       NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
-      NOTEBOOK_CLOUD_OIDC_FLOW: "server",
-      NOTEBOOK_CLOUD_OIDC_ISSUER: "https://issuer.example",
-      NOTEBOOK_CLOUD_OIDC_CLIENT_ID: "oidc-client",
-      NOTEBOOK_CLOUD_OIDC_PRINCIPAL_NAMESPACE: "user:authsu",
+      PAGES_AUTHSU_URL: "https://issuer.example",
       NOTEBOOK_CLOUD_APP_SESSION_SECRET: SESSION_SECRET,
       DB: sqliteD1(t).open(),
     },
@@ -835,8 +832,8 @@ test("a session renewed while a grant is active keeps the granted profile live p
   const id = await serverSessionId(env, token);
   const context = serverSessionContext(env, origin);
   const sessionUntil = async (expiresAt) =>
-    JSON.stringify(
-      await createServerAppSession(
+    JSON.stringify({
+      ...(await createServerAppSession(
         env,
         {
           principal: ALICE,
@@ -845,8 +842,9 @@ test("a session renewed while a grant is active keeps the granted profile live p
         id,
         expiresAt,
         seconds,
-      ),
-    );
+      )),
+      bundleKind: "authsu",
+    });
   await db
     .prepare(
       "INSERT INTO oidc_server_sessions (id,context,session_json,sealed,access_expires_at,idle_expires_at,absolute_expires_at) VALUES (?,?,?,?,?,?,?)",
@@ -855,7 +853,7 @@ test("a session renewed while a grant is active keeps the granted profile live p
       id,
       context,
       await sessionUntil(seconds + 180),
-      await sealServerSecret(env, {}, `session:${id}:${context}`),
+      await sealServerSecret(env, { kind: "authsu" }, `session:${id}:${context}`),
       seconds + 180,
       seconds + 7200,
       seconds + 86400,

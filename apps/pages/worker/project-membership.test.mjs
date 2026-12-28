@@ -6,6 +6,57 @@ import { publicProjectAccess, projectContentMarkdown } from "./spaces.ts";
 
 const org = Object.freeze({ id: "org-shared", name: "Shared Org" });
 
+test("retired individual access mutations are rejected at the tool and Project host boundaries", async (t) => {
+  const w = await world(t);
+  const project = await w.createProject("Private", { visibility: "private" });
+  const page = (await w.createPage({ project_id: project.project_id })).body;
+  for (const [action, fields] of [
+    ["invite", { email: "member@example.invalid", role: "viewer" }],
+    ["set_role", { principal: w.member, role: "viewer" }],
+    ["revoke_invite", { invite_id: "old-invite" }],
+  ]) {
+    for (const [operation, selector] of [
+      ["manage_project_access", { project_id: project.project_id }],
+      ["manage_page_access", { page_id: page.page_id }],
+    ]) {
+      const result = await w.call("owner", operation, {
+        ...selector,
+        action,
+        ...fields,
+        expected_revision: 0,
+        nonce: w.key(),
+      });
+      assert.equal(result.status, 400, `${operation} ${action}`);
+      assert.equal(result.body.code, "invalid_arguments", `${operation} ${action}`);
+    }
+    const response = await w.projects.get(project.project_id).fetch(
+      new Request("https://pages.invalid/internal/space/access", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${w.auth.token({ scopes: ["pages:read", "pages:write", "pages:share"] })}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          space_id: project.project_id,
+          action,
+          expected_revision: 0,
+          nonce: w.key(),
+        }),
+      }),
+    );
+    assert.equal(response.status, 400, `Project host ${action}`);
+  }
+  assert.equal(
+    (await w.call("member", "get_project", { project_id: project.project_id })).status,
+    404,
+  );
+  assert.equal((await w.call("member", "read_page", { page_id: page.page_id })).status, 403);
+  assert.equal(
+    (await w.call("owner", "get_project_access", { project_id: project.project_id })).body.revision,
+    0,
+  );
+});
+
 for (const cleared of [false, true]) {
   test(`an older Project resolution cannot undo a real owner revocation${cleared ? " after access clears" : ""}`, async (t) => {
     const w = await world(t, { organizations: { owner: [org], member: [org] } });
@@ -342,23 +393,23 @@ test("Project sharing output hides tombstones and internal ACL fields including 
     ],
     { role: "viewer", displayName: null },
   );
-  const removal = {
+  assert.equal(await w.seedProjectMember(project.project_id, w.member, "none"), 2);
+  const policy = {
     project_id: project.project_id,
-    action: "set_role",
-    principal: w.member,
-    role: null,
-    expected_revision: 1,
+    action: "set_agent_policy",
+    preset: "edit",
+    expected_revision: 2,
     nonce: w.key(),
   };
-  const removed = await w.call("owner", "manage_project_access", removal);
-  assert.deepEqual(removed.body, { revision: 2 });
+  const changed = await w.call("owner", "manage_project_access", policy);
+  assert.deepEqual(changed.body, { revision: 3 });
   // A receipt an earlier build stored held the roster; its replay doesn't.
   const { storage } = w.projects.get(project.project_id).ctx;
   for (const [key, entry] of await storage.list({ prefix: "host/receipt/" }))
-    if (entry.receipt.revision === 2)
+    if (entry.receipt.revision === 3)
       await storage.put(key, { ...entry, receipt: { ...entry.receipt, members: {}, invites: [] } });
-  assert.deepEqual((await w.call("owner", "manage_project_access", removal)).body, {
-    revision: 2,
+  assert.deepEqual((await w.call("owner", "manage_project_access", policy)).body, {
+    revision: 3,
   });
   assert.deepEqual(
     (await w.call("owner", "get_project_access", { project_id: project.project_id })).body.members,
@@ -439,56 +490,4 @@ test("Space sharing mutations keep host/receipt/ keys bounded to 64 entries in b
       .organizationAccess,
     null,
   );
-});
-
-test("a failing Catalog discovery removal does not turn a committed member removal into a 500", async (t) => {
-  for (const mode of ["throw", "status-500"]) {
-    const w = await world(t);
-    await w.arrive("member");
-    const project = await w.createProject(`Resilient ${mode}`);
-    await w.seedProjectMember(project.project_id, w.member, "viewer");
-    await deliverProjectHint(w.env, w.member, { space_id: project.project_id, owner: w.owner });
-    const getByName = w.env.CATALOGS.getByName.bind(w.env.CATALOGS);
-    let canceled = false;
-    t.mock.method(w.env.CATALOGS, "getByName", (principal) => {
-      const stub = getByName(principal);
-      if (principal !== w.member) return stub;
-      return {
-        fetch: async (request) => {
-          if (new URL(request.url).pathname === "/internal/project-discovery") {
-            if (mode === "throw") throw new Error("catalog transient outage");
-            return {
-              ok: false,
-              status: 500,
-              body: {
-                cancel: async () => {
-                  canceled = true;
-                },
-              },
-            };
-          }
-          return stub.fetch(request);
-        },
-      };
-    });
-    const revoked = await w.call("owner", "manage_project_access", {
-      project_id: project.project_id,
-      action: "set_role",
-      principal: w.member,
-      role: null,
-      expected_revision: 1,
-      nonce: w.key(),
-    });
-    assert.equal(revoked.status, 200, `${mode}: ${JSON.stringify(revoked.body)}`);
-    assert.deepEqual(
-      (await w.call("owner", "get_project_access", { project_id: project.project_id })).body
-        .members,
-      {},
-    );
-    if (mode === "status-500") assert.equal(canceled, true);
-    assert.equal(
-      (await w.call("member", "get_project", { project_id: project.project_id })).status,
-      404,
-    );
-  }
 });

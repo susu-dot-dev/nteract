@@ -91,13 +91,10 @@ test("a mutation replaces cached access and a late GET cannot overwrite it", asy
   await cache.read();
   const read = cache.read({ force: true });
   await tick();
-  const mutation = cache.mutate(
-    { action: "invite", email: "person@example.com", role: "viewer" },
-    "invite",
-  );
+  const mutation = cache.mutate({ action: "set_agent_policy", preset: "read" }, "agents");
   assert.equal(calls[1].signal.aborted, true);
-  assert.equal(cache.getSnapshot().busy, "invite");
-  assert.equal(await cache.mutate({ action: "invite" }, "invite"), false);
+  assert.equal(cache.getSnapshot().busy, "agents");
+  assert.equal(await cache.mutate({ action: "set_agent_policy", preset: "read" }, "agents"), false);
   await tick();
   const body = JSON.parse(calls[2].body);
   assert.equal(body.expected_revision, 1);
@@ -126,11 +123,14 @@ test("a change stays applied when the read after it fails, and the next names it
     },
   });
   await cache.read();
-  assert.equal(await cache.mutate({ action: "invite" }, "invite"), true);
+  assert.equal(await cache.mutate({ action: "set_agent_policy", preset: "read" }, "agents"), true);
   assert.match(cache.getSnapshot().error.message, /Access updated, but the list/);
   assert.equal(cache.getSnapshot().busy, null);
   assert.equal(cache.getSnapshot().value.access.revision, 2);
-  assert.equal(await cache.mutate({ action: "invite" }, "invite"), true);
+  assert.equal(
+    await cache.mutate({ action: "set_agent_policy", preset: "comment" }, "agents"),
+    true,
+  );
   assert.equal(bodies[1].expected_revision, 2);
   assert.equal(cache.getSnapshot().error, null);
 });
@@ -146,7 +146,10 @@ test("a conflict refreshes the ledger while retaining the actionable error", asy
     },
   });
   await cache.read();
-  await assert.rejects(cache.mutate({ action: "invite" }, "invite"), conflict);
+  await assert.rejects(
+    cache.mutate({ action: "set_agent_policy", preset: "read" }, "agents"),
+    conflict,
+  );
   assert.equal(cache.getSnapshot().value.access.revision, 2);
   assert.equal(cache.getSnapshot().error, conflict);
   assert.equal(cache.getSnapshot().busy, null);
@@ -285,7 +288,7 @@ test("local drafts and unavailable sessions do not preload or mutate sharing", a
     const cache = createSharingAccess(value, { request: () => assert.fail("No request expected") });
     assert.equal(sharingAvailable(value), false);
     assert.equal(await cache.read(), null);
-    assert.equal(await cache.mutate({}, "invite"), false);
+    assert.equal(await cache.mutate({}, "agents"), false);
   }
 });
 
@@ -300,7 +303,7 @@ test("permission downgrade hides management data on revalidation and forbids wri
   cache.invalidate();
   await cache.read();
   assert.equal(cache.getSnapshot().value.owner, undefined);
-  assert.equal(await cache.mutate({}, "invite"), false);
+  assert.equal(await cache.mutate({}, "agents"), false);
   assert.equal(calls, 2);
 });
 

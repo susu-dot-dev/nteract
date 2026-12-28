@@ -528,19 +528,7 @@ test("retrying an unpinned source_from nonce replays its original receipt even a
     ).status,
     200,
   );
-  assert.equal(
-    (
-      await w.call("owner", "manage_project_access", {
-        project_id: projectId,
-        action: "set_role",
-        principal: w.member,
-        role: null,
-        expected_revision: 1,
-        nonce: w.key(),
-      })
-    ).status,
-    200,
-  );
+  await w.seedProjectMember(projectId, w.member, "none");
 
   // Exact retry replays the rev-1 receipt without consulting the revoked Project.
   const retry = await w.call("member", "edit_page", payload);

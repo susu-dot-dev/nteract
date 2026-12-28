@@ -124,36 +124,10 @@ async function setup(t) {
       nonce: nonce ?? w.key(),
       operations,
     });
-  /** Give `w.member` a role on a Page (expected_revision counts its grants). */
-  const share = async (pageId, role, expected_revision = 0) => {
-    if (role !== null) {
-      await w.seedPageMember(pageId, w.member, role);
-      return { status: 200, body: { revision: expected_revision + 1 } };
-    }
-    return w.call("owner", "manage_page_access", {
-      page_id: pageId,
-      action: "set_role",
-      principal: w.member,
-      role: null,
-      expected_revision: w.page(pageId).metadata.acl?.revision ?? expected_revision,
-      nonce: w.key(),
-    });
-  };
-  const shareProject = async (projectId, role, expected_revision = 0) => {
-    if (role !== null) {
-      await w.seedProjectMember(projectId, w.member, role);
-      return { status: 200, body: { revision: expected_revision + 1 } };
-    }
-    const record = await w.projects.get(projectId).ctx.storage.get("space/record");
-    return w.call("owner", "manage_project_access", {
-      project_id: projectId,
-      action: "set_role",
-      principal: w.member,
-      role: null,
-      expected_revision: record?.acl?.revision ?? expected_revision,
-      nonce: w.key(),
-    });
-  };
+  /** Seed legacy ACL records; null leaves a revoked tombstone. */
+  const share = (pageId, role) => w.seedPageMember(pageId, w.member, role ?? "none");
+  const shareProject = (projectId, role) =>
+    w.seedProjectMember(projectId, w.member, role ?? "none");
   /** Requests the hosts of `ids` received since `from`. */
   const reached = (ids, from = 0) => hosts.slice(from).filter((entry) => ids.includes(entry.id));
   /** Storage calls on `pageId`'s assets since `from`. */
@@ -265,14 +239,8 @@ test("the destination's edit check comes first; the source isn't asked without i
   const a = await create("Source");
   const b = await create("Destination");
   const assetId = await upload(`/api/pages/${a}`);
-  {
-    const shared = await share(a, "viewer");
-    assert.equal(shared.status, 200, JSON.stringify(shared.body));
-  }
-  {
-    const shared = await share(b, "viewer");
-    assert.equal(shared.status, 200, JSON.stringify(shared.body));
-  }
+  await share(a, "viewer");
+  await share(b, "viewer");
   const from = hosts.length;
   const calls = bucket.calls.length;
   const refused = await edit({ page_id: b }, [dataframe(assetId, a)], { who: "member" });
@@ -288,10 +256,7 @@ test("a source the caller can't read is refused the same whether the dataset is 
   const a = await create("Source");
   const b = await create("Destination");
   const assetId = await upload(`/api/pages/${a}`);
-  {
-    const shared = await share(b, "editor");
-    assert.equal(shared.status, 200, JSON.stringify(shared.body));
-  }
+  await share(b, "editor");
   const answers = [];
   for (const [asset, from] of [
     [assetId, a],
@@ -465,14 +430,8 @@ test("a retry with the same nonce replays without the source; a new nonce checks
   const b = await create("Destination");
   const first = await upload(`/api/pages/${a}`);
   const second = await upload(`/api/pages/${a}`, variant(2));
-  {
-    const shared = await share(a, "viewer");
-    assert.equal(shared.status, 200, JSON.stringify(shared.body));
-  }
-  {
-    const shared = await share(b, "editor");
-    assert.equal(shared.status, 200, JSON.stringify(shared.body));
-  }
+  await share(a, "viewer");
+  await share(b, "editor");
   const request = {
     page_id: b,
     revision: await revision({ page_id: b }, "member"),
@@ -482,10 +441,7 @@ test("a retry with the same nonce replays without the source; a new nonce checks
   const applied = await w.call("member", "edit_page", request);
   assert.equal(applied.status, 200, JSON.stringify(applied.body));
   // The source closes to the member.
-  {
-    const shared = await share(a, null, 1);
-    assert.equal(shared.status, 200, JSON.stringify(shared.body));
-  }
+  await share(a, null);
   const from = hosts.length;
   const replay = await w.call("member", "edit_page", request);
   assert.equal(replay.status, 200, JSON.stringify(replay.body));
@@ -557,10 +513,7 @@ test("a Project shelves datasets for its members' Pages, inside it and out", asy
   const project = await w.createProject("Shelf");
   const assetId = await upload(`/api/projects/${project.project_id}`);
   assert.ok(bucket.objects.has(imageAssetKey(project.document_id, assetId)));
-  {
-    const shared = await shareProject(project.project_id, "editor");
-    assert.equal(shared.status, 200, JSON.stringify(shared.body));
-  }
+  await shareProject(project.project_id, "editor");
   const inside = await create("Inside", "member", { project_id: project.project_id });
   const outside = await create("Outside", "member");
   for (const page of [inside, outside]) {
@@ -583,10 +536,7 @@ test("a Project shelves datasets for its members' Pages, inside it and out", asy
   }
   // A removed member is refused.
   const second = await upload(`/api/projects/${project.project_id}`, variant(3));
-  {
-    const shared = await shareProject(project.project_id, null, 1);
-    assert.equal(shared.status, 200, JSON.stringify(shared.body));
-  }
+  await shareProject(project.project_id, null);
   const removed = await edit({ page_id: outside }, [dataframe(second, project.project_id)], {
     who: "member",
   });

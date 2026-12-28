@@ -21,12 +21,12 @@ import {
 } from "./usage.ts";
 
 const identity = {
-  principal: "anaconda:user-1",
+  principal: "user:authsu:user-1",
   displayName: "Kyle",
-  namespace: "anaconda",
-  credentialKind: "api-key",
-  driver: "Kilo",
-  agent: "release agent",
+  namespace: "user:authsu",
+  credentialKind: "oauth",
+  driver: "Agent",
+  actor: { id: "agent:authsu:release-agent" },
   session: "0123456789abcdef",
   canWrite: true,
   verifiedEmail: "kyle@example.com",
@@ -52,12 +52,11 @@ test("usage event has a fixed shape and omits secrets and absent fields", () => 
     event: USAGE_EVENT,
     action: "tool.call",
     surface: "mcp",
-    principal: "anaconda:user-1",
+    principal: "user:authsu:user-1",
     display_name: "Kyle",
-    namespace: "anaconda",
-    credential: "api-key",
-    driver: "Kilo",
-    agent: "release agent",
+    namespace: "user:authsu",
+    credential: "oauth",
+    driver: "Agent",
     session: "0123456789abcdef",
     client: "kilo-cli/1.2.3",
     mcp_client: "kilo/1.2.3",
@@ -311,8 +310,8 @@ test("MCP clientInfo from initialize is carried onto tool-call usage events", as
   const forgedCall = toolCalls().at(-1);
   assert.equal(forgedCall.mcp_client, 'admin{"principal":"x"}');
   assert.equal(forgedCall.principal, tool.principal);
-  assert.equal(forgedCall.driver, "Claude Code");
-  assert.equal(forgedCall.credential, "api-key");
+  assert.equal(forgedCall.driver, "Agent");
+  assert.equal(forgedCall.credential, "oauth");
 
   // A refusal before invoke() authenticates still names the caller.
   const refused = await post({

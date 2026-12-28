@@ -105,7 +105,6 @@ export type SharingControlsProps = {
 };
 
 const ROLE_MAP: Record<string, string> = ROLE_LABELS;
-const ROLE_OPTIONS = Object.entries(ROLE_LABELS).map(([value, label]) => ({ value, label }));
 
 const roleLabel = (role: string): string => ROLE_MAP[role] ?? ROLE_LABELS.viewer;
 
@@ -152,8 +151,7 @@ function accessRows(value: PageSharingAccessValue): PageSharingRow[] {
         principal: member.principal,
         ...directMemberLabel(member.principal, member, { duplicateNames }),
         badge: roleLabel(member.role),
-        role: Object.hasOwn(ROLE_LABELS, member.role) ? member.role : undefined,
-        removable: true,
+        removable: false,
       }),
     );
   for (const invite of value?.invites ?? [])
@@ -165,7 +163,7 @@ function accessRows(value: PageSharingAccessValue): PageSharingRow[] {
         badge: roleLabel(invite.role),
         stateLabel: "Pending",
         stateTone: "pending",
-        removable: true,
+        removable: false,
       }),
     );
   return rows;
@@ -763,17 +761,8 @@ function PageSharing({
                   accessProjection={{ accessRows: accessRows(value), accessSummary: null }}
                   busyAction={busy}
                   emptyAccessMessage="No direct collaborators are listed."
-                  roleOptions={ROLE_OPTIONS}
                   concealEmails
-                  onRemoveAccessRow={(row) =>
-                    void mutate(
-                      row.kind === "invite"
-                        ? { action: "revoke_invite", invite_id: row.id }
-                        : { action: "set_role", principal: row.principal, role: null },
-                      row.id,
-                    )
-                  }
-                  onChangeAccessRowRole={undefined}
+                  onRemoveAccessRow={() => {}}
                 />
               </div>
               {inheritedProject && (

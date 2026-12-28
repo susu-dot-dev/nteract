@@ -128,7 +128,7 @@ export const credentialRequired = (env: PagesEnv): HttpError =>
 /**
  * The refusal for a bearer that is not an authsu OAuth access token.
  */
-const apiKeysUnsupported = (env: PagesEnv): HttpError =>
+const invalidOAuthToken = (env: PagesEnv): HttpError =>
   withAdmissionReason(
     new HttpError(
       401,
@@ -559,7 +559,7 @@ async function authenticateRequest(
       );
     const authsu = isAuthsuAccessToken(token) ? authsuResource(env, request) : null;
     if (authsu) return authenticateAuthsuToken(request, env, authsu, token);
-    throw apiKeysUnsupported(env);
+    throw invalidOAuthToken(env);
   }
   if (!request.headers.has("cookie"))
     throw withAdmissionReason(
@@ -680,7 +680,6 @@ export const CLIENT_ERROR_CODES = Object.freeze([
   "oauth_invalid_token",
   "oauth_insufficient_scope",
   "sharing_not_allowed",
-  "individual_sharing_disabled",
   "standalone_sharing_disabled",
   "nonce_conflict",
   "creation_conflict",
@@ -739,7 +738,6 @@ export const CLIENT_ERROR_CODES = Object.freeze([
   "invalid_cursor",
   "invalid_list_arguments",
   "organization_proof_required",
-  "link_audience_set",
   "project_id_as_page_id",
   "page_id_as_project_id",
   "project_not_found",

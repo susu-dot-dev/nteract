@@ -343,7 +343,17 @@ const WRITE: ToolAnnotations = {
 
 const DESTRUCTIVE: ToolAnnotations = { ...WRITE, destructiveHint: true };
 const accessRevision = { ...integer, description: "From get_access." };
-const accessRole = clearable(["viewer", "commenter", "contractor", "editor"]);
+const accessRole = clearable([
+  "viewer",
+  "commenter",
+  "contractor",
+  "editor",
+  "read",
+  "comment",
+  "own_pages",
+  "user_pages",
+  "edit",
+]);
 
 const tool = (
   name: string,
@@ -417,7 +427,7 @@ export const tools: McpToolDescriptor[] = [
       role: {
         ...accessRole,
         description:
-          "Project organization role: viewer, commenter, contractor or editor. Page override: viewer, commenter, editor or 'none' to reset.",
+          "Project organization role: viewer, commenter, contractor or editor. Page People override: viewer, commenter or editor. Page agent override also accepts agent presets. Use 'none' to reset an override.",
       },
       organization_id: nullableString,
       preset: {

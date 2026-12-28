@@ -68,7 +68,7 @@ test("Project sharing transitions reject out-of-order completions and duplicate 
     }
 });
 
-test("owner shares Project by email with revision fencing; members never fetch the ACL", async () => {
+test("owner sees legacy Project access records; members never fetch the ACL", async () => {
   const dom = new JSDOM("<div id='root'></div>", { url: "http://localhost" });
   const saved = new Map();
   const copied = [];
@@ -84,12 +84,12 @@ test("owner shares Project by email with revision fencing; members never fetch t
   }
   const root = createRoot(document.getElementById("root"));
   const calls = [];
-  const lastChange = () => calls.findLast(([name]) => name === "manage_project_access");
   const project = { project_id: "prj_3b160b47-6df1-4983-81eb-489ca5a26812", role: "owner" };
   const tool = async (name, args) => {
     calls.push([name, args]);
     return {
       revision: 4,
+      individualSharing: false,
       members: { "account:member": { role: "viewer" }, removed: { role: "none" } },
       invites: [
         {
@@ -148,35 +148,7 @@ test("owner shares Project by email with revision fencing; members never fetch t
     assert.equal(rows[2].querySelector("strong").textContent, "p•••@example.com");
     assert.equal(document.querySelector('select[aria-label="Role for removed"]'), null);
     assert.doesNotMatch(document.body.textContent, /removed:/);
-    await act(async () =>
-      document.querySelector('button[aria-label="Remove Account 79b9bdec"]').click(),
-    );
-    assert.equal(calls[1][0], "manage_project_access");
-    assert.deepEqual(
-      { ...calls[1][1], nonce: undefined },
-      {
-        project_id: project.project_id,
-        action: "set_role",
-        principal: "account:member",
-        role: null,
-        expected_revision: 4,
-        nonce: undefined,
-      },
-    );
-    assert.ok(calls[1][1].nonce);
-    await act(async () =>
-      document.querySelector('button[aria-label="Remove pending@example.com"]').click(),
-    );
-    assert.equal(lastChange()[1].action, "revoke_invite");
-    assert.equal(lastChange()[1].invite_id, "pending");
-    const memberRole = document.querySelector('select[aria-label="Role for Account 79b9bdec"]');
-    await act(async () => {
-      memberRole.value = "commenter";
-      memberRole.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
-    });
-    assert.equal(lastChange()[1].action, "set_role");
-    assert.equal(lastChange()[1].principal, "account:member");
-    assert.equal(lastChange()[1].role, "commenter");
+    assert.equal(document.querySelector('select[aria-label="Role for Account 79b9bdec"]'), null);
     await act(async () =>
       root.render(
         createElement(ProjectSharing, {
@@ -184,6 +156,7 @@ test("owner shares Project by email with revision fencing; members never fetch t
           project,
           tool: async () => ({
             revision: 5,
+            individualSharing: false,
             invites: [],
             members: {
               "account:claimed": { email: "person@example.com", role: "editor" },
@@ -195,7 +168,7 @@ test("owner shares Project by email with revision fencing; members never fetch t
       ),
     );
     assert.equal(document.querySelector('[aria-label="Pending access"]'), null);
-    assert.ok(document.querySelector('select[aria-label^="Role for Account "]'));
+    assert.equal(document.querySelector('select[aria-label^="Role for Account "]'), null);
     assert.equal(document.querySelector('select[aria-label="Role for person@example.com"]'), null);
     await act(async () =>
       root.render(
@@ -527,36 +500,11 @@ test("Project sharing hides account IDs for unique named members and keeps them 
   const rowProps = (node) => node[Object.keys(node).find((key) => key.startsWith("__reactProps"))];
   await act(async () => rowProps(rows[0]).onPointerEnter());
   assert.equal(rows[0].getAttribute("title"), "Jean Du Plessis");
-  assert.equal(
-    rows[0].querySelector("select").getAttribute("aria-label"),
-    "Role for Jean Du Plessis",
-  );
-  assert.equal(
-    rows[0].querySelector("button").getAttribute("aria-label"),
-    "Remove Jean Du Plessis",
-  );
   assert.doesNotMatch(rows[0].innerHTML, /Account /);
-
-  assert.equal(
-    rows[1].querySelector("select").getAttribute("aria-label"),
-    `Role for Alex, Account ${alexOne}`,
-  );
-  assert.equal(
-    rows[1].querySelector("button").getAttribute("aria-label"),
-    `Remove Alex, Account ${alexOne}`,
-  );
-  assert.equal(
-    rows[2].querySelector("button").getAttribute("aria-label"),
-    `Remove alex, Account ${alexTwo}`,
-  );
-  assert.equal(
-    rows[3].querySelector("button").getAttribute("aria-label"),
-    `Remove owner, Account ${ownerCollisionId}`,
-  );
-  assert.equal(
-    rows[4].querySelector("button").getAttribute("aria-label"),
-    `Remove Account ${bareId}`,
-  );
+  for (const row of rows) {
+    assert.equal(row.querySelector("select"), null);
+    assert.equal(row.querySelector("button"), null);
+  }
 });
 
 test("Project sharing rows render profile pictures and fall back to the person icon on error or when absent", async (t) => {

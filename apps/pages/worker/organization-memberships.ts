@@ -3,15 +3,15 @@
  * an identity carries from it. The directory is an adapter
  * (organization-directory.ts); `organizationDirectory` picks it.
  *
- * Every successful sign-in exchange, the browser code exchange and the agent
- * token exchange alike, reports the account's organizations through the
+ * Every successful browser sign-in and agent token introspection reports the
+ * account's organizations through the
  * directory's `memberships`. The host keeps the newest report per principal
  * as one D1 row of `pages_organization_memberships`: the directory's
  * `provider`, the organizations, `verified_at_ms` (when Pages sent the
  * exchange that reported them, in milliseconds by Pages' clock), the
- * directory's opaque `directory_credential`, and the `capabilities` it
- * advertised with that exchange. Every successful exchange
- * writes, in one statement (`recordOrganizationMemberships`), so the row
+ * historical directory credential and capabilities columns, which Pages no
+ * longer reads or updates. Every successful exchange writes, in one statement
+ * (`recordOrganizationMemberships`), so the row
  * always holds the newest answer any isolate received, and a slow exchange
  * can't undo a newer one. That costs one D1 write per browser sign-in, and
  * for an agent token at least one per exchange in each isolate: requests that
@@ -41,34 +41,15 @@
  * `membershipRecord` uses its answer, and only for the principal the checked
  * session names.
  *
- * The directory credential and capabilities are read only by
- * `directoryAccess`, never cached, and never join the record the cache
- * holds, so the credential stays on the server and out of every identity. A
- * newer exchange without them clears them.
- *
- * Kilo deployments kept this evidence in `kilo_memberships` before the table
- * took the directory's name. Its migrations still run first, so every
- * database has that table in its last shape, and the first migration here
- * copies its rows: evidence a person holds keeps counting across the deploy.
- * Each Kilo write also goes to that table, without the credential, so a
- * build rolled back to reads current evidence, and each read takes the newer
- * of the two rows (`evidenceRow`), so an exchange a rolled-back build handled
- * counts after rolling forward. A later build stops both and drops the table
- * once every deployment has run this one for longer than the evidence
- * lasts.
- *
  * No organization id or name, and no credential, reaches a log line from
  * here. */
-import { identityProvider } from "../identity-provider.ts";
 import { migrateSchema } from "./d1-schema.ts";
 import { isolateSetup } from "./isolate-setup.ts";
 import { authsuDirectory } from "./authsu-directory.ts";
-import { knownCapabilities } from "./organization-directory.ts";
 
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
 export type PagesD1Database = import("../types/pages.d.ts").PagesD1Database;
 export type PagesIdentity = import("../types/pages.d.ts").PagesIdentity;
-export type DirectoryCapability = import("./organization-directory.ts").DirectoryCapability;
 export type OrganizationDirectoryAdapter =
   import("./organization-directory.ts").OrganizationDirectoryAdapter;
 export type OrganizationEntry = Readonly<{ id: string; name: string }>;
@@ -88,8 +69,6 @@ export type EvidenceRow = {
   organizations?: unknown;
   verified_at_ms?: unknown;
   provider?: unknown;
-  directory_credential?: unknown;
-  capabilities?: unknown;
 };
 
 /** An evidence row read before its request's session was checked, the count of
@@ -102,13 +81,10 @@ export const CACHE_MS = 30_000;
 export const MAX_CACHED = 1000;
 
 /**
- * This deployment's organization directory, or null when its sign-in
- * reports no organizations.
+ * This deployment's authsu organization directory.
  */
 export function organizationDirectory(env: PagesEnv): OrganizationDirectoryAdapter | null {
-  const provider = identityProvider(env);
-  if (!provider.organizations) return null;
-  return provider.id === "authsu" ? (authsuDirectory(env) as OrganizationDirectoryAdapter) : null;
+  return authsuDirectory(env);
 }
 
 const MIGRATIONS = Object.freeze([
@@ -125,13 +101,7 @@ const MIGRATIONS = Object.freeze([
       )`,
     ]),
   }),
-  // What the directory advertised with that exchange, as a JSON array of
-  // names. The default reads as nothing advertised, so a row an earlier
-  // build of this table wrote offers nothing until that person's next
-  // exchange through this build. An earlier build still running names no
-  // capabilities in its write, so its update leaves the column as it was
-  // and the credential it stores decides: Kilo mints one only while it
-  // advertises member search.
+  // Historical search metadata remains in the schema for existing databases.
   Object.freeze({
     version: 2,
     name: "directory_capabilities",
@@ -247,18 +217,7 @@ type PrincipalSql = Readonly<{ sql: string; values: readonly string[] }>;
 const onePrincipal = (principal: string): PrincipalSql => ({ sql: "?", values: [principal] });
 
 /**
- * The newest stored answer for `who`: `{ principal, organizations,
- * verified_at_ms, provider, directory_credential, capabilities }`, or null.
- *
- * While `kilo_memberships` exists, a Kilo directory's answer is the newer of
- * this table's row and that one's. A build rolled back to, or an older
- * isolate, writes only the legacy table, so an exchange it handled (one that
- * removed someone from an organization, say) is newer there; the copy ran
- * once and doesn't carry it over. That row has no credential and advertises
- * nothing, so the person can't search until their next exchange through this
- * build. In a tie this
- * table's row wins. Read the new table alone once the legacy table is
- * dropped.
+ * The newest stored membership answer for `who`, or null.
  */
 async function evidenceRow(
   env: PagesEnv,
@@ -268,8 +227,7 @@ async function evidenceRow(
   const db = env.DB as PagesD1Database;
   return db
     .prepare(
-      `SELECT organizations, verified_at_ms, provider, directory_credential, capabilities,
-      principal
+      `SELECT organizations, verified_at_ms, provider, principal
     FROM pages_organization_memberships WHERE principal = ${who.sql}`,
     )
     .bind(...who.values)
@@ -356,33 +314,19 @@ export async function membershipRecord(
  *
  * The row's `verified_at_ms` never moves back. Every exchange writes, equal
  * answer or not, so that time always reaches the newest exchange seen.
- *
- * `credential` is the directory credential the exchange carried, or null. It
- * follows the same order: a later exchange replaces it, null included, and
- * one in the same millisecond keeps whichever is set. Two credentials that
- * close name the same person on the same deployment, so either serves.
- *
- * `capabilities` is what the directory advertised with the exchange. It
- * follows the organizations' rule: a later exchange replaces it, and one in
- * the same millisecond that advertised something else leaves nothing
- * advertised, so a tie never turns a feature on.
+ * The historical directory columns are not updated.
  */
 export async function recordOrganizationMemberships(
   env: PagesEnv,
   principal: string,
   organizations: readonly { id: string; name: string }[],
   sentAt: number,
-  credential: string | null = null,
-  capabilities: readonly string[] = [],
 ): Promise<void> {
   const directory = organizationDirectory(env);
   if (!directory) throw new Error("This deployment's sign-in reports no organizations");
   writes++;
   try {
-    await write(env, principal, directory.provider, organizations, sentAt, {
-      credential,
-      capabilities: JSON.stringify(knownCapabilities(capabilities)),
-    });
+    await write(env, principal, directory.provider, organizations, sentAt);
   } finally {
     writes++;
     // The row may now differ from both this answer and this isolate's view,
@@ -408,7 +352,6 @@ async function write(
   provider: string,
   organizations: readonly { id: string; name: string }[],
   sentAt: number,
-  { credential, capabilities }: { credential: string | null; capabilities: string },
 ) {
   const db = env.DB as PagesD1Database;
   await membershipsReady(db);
@@ -416,8 +359,8 @@ async function write(
   const table = "pages_organization_memberships";
   await db
     .prepare(
-      `INSERT INTO ${table} (principal, provider, organizations, verified_at_ms, directory_credential, capabilities)
-    VALUES (?, ?, ?, ?, ?, ?)
+      `INSERT INTO ${table} (principal, provider, organizations, verified_at_ms)
+    VALUES (?, ?, ?, ?)
     ON CONFLICT (principal) DO UPDATE SET
       provider = excluded.provider,
       organizations = CASE
@@ -425,82 +368,11 @@ async function write(
         WHEN excluded.organizations = ${table}.organizations THEN ${table}.organizations
         ELSE '[]'
       END,
-      directory_credential = CASE
-        WHEN excluded.verified_at_ms > ${table}.verified_at_ms
-          THEN excluded.directory_credential
-        ELSE COALESCE(excluded.directory_credential, ${table}.directory_credential)
-      END,
-      capabilities = CASE
-        WHEN excluded.verified_at_ms > ${table}.verified_at_ms THEN excluded.capabilities
-        WHEN excluded.capabilities = ${table}.capabilities THEN ${table}.capabilities
-        ELSE '[]'
-      END,
       verified_at_ms = excluded.verified_at_ms
     WHERE excluded.verified_at_ms >= ${table}.verified_at_ms`,
     )
-    .bind(
-      principal,
-      provider,
-      stored,
-      Math.floor(sentAt),
-      typeof credential === "string" && credential ? credential : null,
-      capabilities,
-    )
+    .bind(principal, provider, stored, Math.floor(sentAt))
     .run();
-}
-
-/**
- * What `identity`'s newest exchange left it for the directory, `{
- * credential, capabilities }`, or null when the evidence it came with no
- * longer counts or `identity` isn't an account of this deployment's
- * directory. `credential` is null when the exchange carried none (one an
- * older build handled carries none); `capabilities` is the known names the
- * directory advertised. The issuer may expire or revoke a credential before the organization evidence expires. Reads D1
- * every time: it is never cached.
- */
-export async function directoryAccess(
-  env: PagesEnv,
-  identity: PagesIdentity | null | undefined,
-  now: number = Date.now(),
-): Promise<{ credential: string | null; capabilities: DirectoryCapability[] } | null> {
-  const directory = directoryAccount(env, identity, now);
-  if (!directory || !identity) return null;
-  await membershipsReady(env.DB as PagesD1Database);
-  const row = await evidenceRow(env, onePrincipal(identity.principal), directory);
-  if (
-    !row ||
-    row.provider !== directory.provider ||
-    typeof row.verified_at_ms !== "number" ||
-    !Number.isSafeInteger(row.verified_at_ms) ||
-    evidenceEnd({ verifiedAtMs: row.verified_at_ms }, directory) <= now
-  )
-    return null;
-
-  let advertised: unknown;
-  try {
-    advertised = typeof row.capabilities === "string" ? JSON.parse(row.capabilities) : [];
-  } catch {
-    advertised = [];
-  }
-  return {
-    credential:
-      typeof row.directory_credential === "string" && row.directory_credential
-        ? row.directory_credential
-        : null,
-    capabilities: knownCapabilities(advertised),
-  };
-}
-
-/**
- * The directory credential `identity`'s newest exchange carried while its
- * evidence counts, or null (`directoryAccess`).
- */
-export async function directoryCredential(
-  env: PagesEnv,
-  identity: PagesIdentity | null | undefined,
-  now: number = Date.now(),
-): Promise<string | null> {
-  return (await directoryAccess(env, identity, now))?.credential ?? null;
 }
 
 /**

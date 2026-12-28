@@ -41,22 +41,10 @@ const alias = (args, projectId) =>
       key === "page_id" ? ["project_id", projectId] : [key, value],
     ),
   );
-const grant = async (w, project, role, direct = false, expected_revision = 0) => {
-  if (role !== null) {
-    const revision = direct
-      ? await w.seedPageMember(project.document_id, w.member, role)
-      : await w.seedProjectMember(project.project_id, w.member, role);
-    return { status: 200, body: { revision } };
-  }
-  return w.call("owner", direct ? "manage_page_access" : "manage_project_access", {
-    ...(direct ? { page_id: project.document_id } : { project_id: project.project_id }),
-    action: "set_role",
-    principal: w.member,
-    role: null,
-    expected_revision,
-    nonce: w.key(),
-  });
-};
+const grant = (w, project, role, direct = false) =>
+  direct
+    ? w.seedPageMember(project.document_id, w.member, role ?? "none")
+    : w.seedProjectMember(project.project_id, w.member, role ?? "none");
 
 test("content descriptors accept exactly one selector without changing placement tools", () => {
   for (const tool of tools) {
@@ -150,7 +138,7 @@ for (const direct of [false, true])
       const w = await world(t);
       const project = await w.createProject();
       writableContent(w, project);
-      assert.equal((await grant(w, project, role, direct)).status, 200);
+      assert.equal(await grant(w, project, role, direct), 1);
       // A direct grant reads by document ID only, as a plain Page; the
       // project_id selector never widens it to the Project.
       if (direct) {
@@ -191,7 +179,7 @@ for (const direct of [false, true])
           404,
         );
       }
-      assert.equal((await grant(w, project, null, direct, 1)).status, 200);
+      assert.equal(await grant(w, project, null, direct), 2);
       assert.equal(
         (await w.call("member", "read_page", { project_id: project.project_id })).status,
         404,
@@ -454,13 +442,13 @@ test("content mapping endpoints reject caller credentials and public HTTP routes
 test("revocation during alias resolution is enforced by final Page admission", async (t) => {
   const w = await world(t);
   const project = await w.createProject();
-  assert.equal((await grant(w, project, "editor")).status, 200);
+  assert.equal(await grant(w, project, "editor"), 1);
   const host = w.projects.get(project.project_id);
   const fetch = host.fetch.bind(host);
   t.mock.method(host, "fetch", async (request) => {
     const response = await fetch(request);
     if (new URL(request.url).pathname === "/internal/space/content") {
-      assert.equal((await grant(w, project, null, false, 1)).status, 200);
+      assert.equal(await grant(w, project, null), 2);
     }
     return response;
   });
@@ -501,7 +489,7 @@ test("Project file imports preserve Page asset identity and recheck edit access"
     if (String(url).startsWith("https://files.oaiusercontent.com/")) {
       downloads++;
       assert.equal(options.headers.authorization, undefined);
-      if (revokeOnDownload) assert.equal((await grant(w, project, null, false, 3)).status, 200);
+      if (revokeOnDownload) assert.equal(await grant(w, project, null), 4);
       return new Response(png, { headers: { "content-type": "image/png" } });
     }
     return w.auth.fetch(url, options);
@@ -537,14 +525,14 @@ test("Project file imports preserve Page asset identity and recheck edit access"
     nonce: w.key(),
   });
   assert.equal(policy.status, 200, JSON.stringify(policy.body));
-  assert.equal((await grant(w, project, "commenter")).status, 200);
+  assert.equal(await grant(w, project, "commenter"), 2);
   assert.equal(
     (await w.call("member", "create_page_asset_upload", { project_id: project.project_id, file }))
       .status,
     403,
   );
   assert.equal(downloads, 2, "commenter cannot start a download");
-  assert.equal((await grant(w, project, "editor", false, 1)).status, 200);
+  assert.equal(await grant(w, project, "editor"), 3);
   revokeOnDownload = true;
   assert.equal(
     (await w.call("member", "create_page_asset_upload", { project_id: project.project_id, file }))
@@ -559,13 +547,13 @@ test("membership removal never removes an independent direct content grant", asy
   const w = await world(t);
   const project = await w.createProject();
   writableContent(w, project);
-  assert.equal((await grant(w, project, "editor")).status, 200);
-  assert.equal((await grant(w, project, "viewer", true)).status, 200);
+  assert.equal(await grant(w, project, "editor"), 1);
+  assert.equal(await grant(w, project, "viewer", true), 1);
   assert.equal(
     (await w.call("member", "read_page", { project_id: project.project_id })).status,
     200,
   );
-  assert.equal((await grant(w, project, null, false, 1)).status, 200);
+  assert.equal(await grant(w, project, null), 2);
   // No longer a Project reader: the selector is closed, the direct grant isn't.
   assert.equal(
     (await w.call("member", "read_page", { project_id: project.project_id })).status,
@@ -596,7 +584,7 @@ test("renaming Project content updates list_projects, get_project, D1 space inde
   const w = await world(t);
   const project = await w.createProject("Launch");
   writableContent(w, project);
-  assert.equal((await grant(w, project, "editor")).status, 200);
+  assert.equal(await grant(w, project, "editor"), 1);
   // Seed the D1 space index and member listing before the rename.
   assert.equal((await w.call("owner", "list_projects")).body.projects[0].title, "Launch");
   assert.equal(

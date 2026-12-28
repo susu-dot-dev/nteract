@@ -33,6 +33,7 @@ import {
   socketJoinedKey,
 } from "./hibernation.ts";
 import { Page, alarmRetryDelay } from "./index.ts";
+import { browserSession } from "./browser-session-fixture.mjs";
 import { recordOrganizationMemberships, resetMembershipCache } from "./organization-memberships.ts";
 import { PROJECT_ACCESS_LEASE_MS } from "./project-access.ts";
 import { PROJECT_LEASE_RENEW_AHEAD_MS } from "./project-lease.ts";
@@ -242,7 +243,7 @@ test("encodeSocketAttachment strips proofs, keeps actor and org namespaces, enfo
     null,
   );
 
-  // Missing sessionCheck (e.g. API key) returns null so the host keeps it on the resident path.
+  // An attachment without sessionCheck cannot be hibernated.
   assert.equal(
     encodeSocketAttachment({
       senderId: "b-1",
@@ -254,8 +255,8 @@ test("encodeSocketAttachment strips proofs, keeps actor and org namespaces, enfo
         principal: "user:kilo:alice",
         displayName: "Alice",
         namespace: "user:kilo",
-        credentialKind: "api-key",
-        driver: "API",
+        credentialKind: "oauth",
+        driver: "Agent",
         canWrite: true,
         expiresAt: 61_000,
       },
@@ -372,7 +373,7 @@ test("nextAlarmAt picks the earliest wake across dwell, reauth, expiry, and Proj
   assert.equal(nextAlarmAt({ sockets: [], cardDueAt: 61_000, now: 1_000 }), 61_000);
   assert.equal(
     nextAlarmAt({
-      sockets: [{ closed: false, driver: "API", expiresAt: 30_000 }],
+      sockets: [{ closed: false, driver: "Agent", expiresAt: 30_000 }],
       cardDueAt: 61_000,
       now: 1_000,
     }),
@@ -382,7 +383,12 @@ test("nextAlarmAt picks the earliest wake across dwell, reauth, expiry, and Proj
   assert.equal(
     nextAlarmAt({
       sockets: [
-        { closed: false, driver: "API", usageState: { name: "open", nextAt: 500 }, expiresAt: 800 },
+        {
+          closed: false,
+          driver: "Agent",
+          usageState: { name: "open", nextAt: 500 },
+          expiresAt: 800,
+        },
       ],
       projectLeaseState: null,
       now: 1_000,
@@ -411,7 +417,7 @@ test("hibernating Page survives cold DO eviction, fires dwell/lease/OIDC alarms,
   const oidcDb = new SqliteD1();
   const sessionSecret = "test-session-secret-0123456789abcdef0123456789";
   const owner = "user:anaconda-fixture:owner";
-  const reader = "user:kilo-oidc:reader";
+  const reader = "user:anaconda-fixture:reader";
   const pageId = "99999999-9999-4999-8999-999999999999";
   const projectId = "prj_00000000-0000-4000-8000-000000000009";
   let project = {
@@ -424,8 +430,6 @@ test("hibernating Page survives cold DO eviction, fires dwell/lease/OIDC alarms,
   const env = {
     ...auth.env,
     DB: oidcDb,
-    NOTEBOOK_CLOUD_OIDC_ISSUER: "https://oidc.invalid",
-    NOTEBOOK_CLOUD_OIDC_CLIENT_ID: "pages-test",
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: "https://pages.invalid",
     NOTEBOOK_CLOUD_APP_SESSION_SECRET: sessionSecret,
     CATALOGS: {
@@ -445,17 +449,17 @@ test("hibernating Page survives cold DO eviction, fires dwell/lease/OIDC alarms,
 
   // Seed the same server OIDC session records as sign-in, in SQLite.
   const sessionCtx = serverSessionContext(env, "https://pages.invalid");
-  async function seedReaderSession(expiry) {
+  async function seedSession(principal, expiry) {
     const now = Math.floor(Date.now() / 1000);
     const rawToken = randomSecret();
     const id = await serverSessionId(env, rawToken);
     const session = await createServerAppSession(
       env,
       {
-        principal: reader,
+        principal,
         scope: "editor",
         metadata: {
-          principalNamespace: "kilo-oidc",
+          principalNamespace: "user:anaconda-fixture",
           displayName: "Reader",
           emailVerified: false,
         },
@@ -466,7 +470,7 @@ test("hibernating Page survives cold DO eviction, fires dwell/lease/OIDC alarms,
     );
     const sealed = await sealServerSecret(
       env,
-      { refreshToken: "refresh-token-value" },
+      { kind: "authsu", refreshToken: "refresh-token-value" },
       `session:${id}:${sessionCtx}`,
     );
     oidcDb.sqlite
@@ -475,10 +479,19 @@ test("hibernating Page survives cold DO eviction, fires dwell/lease/OIDC alarms,
         (id, context, session_json, sealed, access_expires_at, idle_expires_at, absolute_expires_at, generation, lease, lease_until, retry_after)
         VALUES (?, ?, ?, ?, ?, ?, ?, 1, NULL, 0, 0)`,
       )
-      .run(id, sessionCtx, JSON.stringify(session), sealed, expiry, expiry, expiry);
+      .run(
+        id,
+        sessionCtx,
+        JSON.stringify({ ...session, bundleKind: "authsu" }),
+        sealed,
+        expiry,
+        expiry,
+        expiry,
+      );
     return `${SERVER_SESSION_COOKIE}=${rawToken}`;
   }
-  const cookieHeader = await seedReaderSession(Math.floor(startMs / 1000) + 3600);
+  const cookieHeader = await seedSession(reader, Math.floor(startMs / 1000) + 3600);
+  const ownerCookie = await seedSession(owner, Math.floor(startMs / 1000) + 3600);
   const rawCookieToken = cookieHeader.slice(SERVER_SESSION_COOKIE.length + 1);
 
   const storage = new HibernatingStorage();
@@ -509,7 +522,7 @@ test("hibernating Page survives cold DO eviction, fires dwell/lease/OIDC alarms,
   const registered = await page.fetch(
     new Request("https://pages.invalid/internal/register", {
       method: "POST",
-      headers: { authorization: `Bearer ${ownerToken}`, "x-pages-driver": "Browser" },
+      headers: { cookie: ownerCookie, origin: "https://pages.invalid" },
       body: JSON.stringify({
         page_id: pageId,
         expected_principal: owner,
@@ -686,9 +699,9 @@ test("hibernating Page survives cold DO eviction, fires dwell/lease/OIDC alarms,
   assert.equal(idlePage.plain, undefined, "idle push does not boot Automerge document");
   page = idlePage;
 
-  // 6. API-key sockets stay on the resident path (not registered via acceptWebSocket).
+  // 6. Agent bearer credentials cannot open browser sync sockets.
   const beforeAccepted = acceptedSockets.size;
-  const apiKeyRes = await page.fetch(
+  const bearerRes = await page.fetch(
     new Request(
       `https://pages.invalid/api/sync?sync=automerge&formats=${BUILD_FORMATS}&schema_features=${BUILD_FEATURES.join(",")}&presence_id=33333333-3333-4333-8333-333333333333&page_id=${pageId}`,
       {
@@ -700,8 +713,8 @@ test("hibernating Page survives cold DO eviction, fires dwell/lease/OIDC alarms,
       },
     ),
   );
-  assert.equal(apiKeyRes.status, 101);
-  assert.equal(acceptedSockets.size, beforeAccepted, "non-OIDC socket stays on resident path");
+  assert.equal(bearerRes.status, 403);
+  assert.equal(acceptedSockets.size, beforeAccepted, "bearer socket was not admitted");
   await page.plain?.close();
 });
 
@@ -725,8 +738,6 @@ test("organization-grant readers hibernate and survive cold DO eviction, and env
 
   const env = {
     DB: oidcDb,
-    NOTEBOOK_CLOUD_OIDC_ISSUER: "https://oidc.invalid",
-    NOTEBOOK_CLOUD_OIDC_CLIENT_ID: "pages-test",
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: "https://pages.invalid",
     NOTEBOOK_CLOUD_APP_SESSION_SECRET: sessionSecret,
     PAGES_AUTHSU_URL: "https://authsu.invalid",
@@ -757,7 +768,11 @@ test("organization-grant readers hibernate and survive cold DO eviction, and env
       nowSeconds + 3600,
       nowSeconds,
     );
-    const sealed = await sealServerSecret(env, { refreshToken: "rt" }, `session:${id}:${ctx}`);
+    const sealed = await sealServerSecret(
+      env,
+      { kind: "authsu", refreshToken: "rt" },
+      `session:${id}:${ctx}`,
+    );
     await oidcDb
       .prepare(
         `INSERT INTO oidc_server_sessions
@@ -767,7 +782,7 @@ test("organization-grant readers hibernate and survive cold DO eviction, and env
       .bind(
         id,
         ctx,
-        JSON.stringify(appSession),
+        JSON.stringify({ ...appSession, bundleKind: "authsu" }),
         sealed,
         nowSeconds + 3600,
         nowSeconds + 3600,
@@ -921,7 +936,7 @@ test("organization-grant readers hibernate and survive cold DO eviction, and env
   orgHost.acceptedSockets.delete(ownerServer2);
   closeLog.mock.restore();
 
-  // Reopen and verify changing NOTEBOOK_CLOUD_OIDC_CLIENT_ID invalidates on the next alarm.
+  // Reopen and verify changing the authsu issuer invalidates on the next alarm.
   const ownerClient3 = await openCookieSync(
     orgHost,
     orgPageId,
@@ -931,7 +946,7 @@ test("organization-grant readers hibernate and survive cold DO eviction, and env
   t.mock.timers.tick(OIDC_REAUTH_MS);
   await new Page(orgHost.makeCtx(), {
     ...env,
-    NOTEBOOK_CLOUD_OIDC_CLIENT_ID: "pages-rotated",
+    PAGES_AUTHSU_URL: "https://other-authsu.invalid",
   }).alarm();
   assert.deepEqual(ownerClient3.closed, { code: 4401, reason: "sign_in_required" });
 });
@@ -1235,7 +1250,7 @@ test("a socket whose joined and awaited documents outgrow its attachment keeps t
   t.mock.method(globalThis, "fetch", auth.fetch);
   const oidcDb = new SqliteD1();
   const owner = "user:anaconda-fixture:owner";
-  const reader = "user:kilo-oidc:reader";
+  const reader = "user:anaconda-fixture:reader";
   const pageId = "88888888-8888-4888-8888-888888888888";
   const projectId = "prj_00000000-0000-4000-8000-000000000008";
   const project = {
@@ -1246,8 +1261,6 @@ test("a socket whose joined and awaited documents outgrow its attachment keeps t
   const env = {
     ...auth.env,
     DB: oidcDb,
-    NOTEBOOK_CLOUD_OIDC_ISSUER: "https://oidc.invalid",
-    NOTEBOOK_CLOUD_OIDC_CLIENT_ID: "pages-test",
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: "https://pages.invalid",
     NOTEBOOK_CLOUD_APP_SESSION_SECRET: "test-session-secret-0123456789abcdef0123456789",
     CATALOGS: {
@@ -1267,7 +1280,11 @@ test("a socket whose joined and awaited documents outgrow its attachment keeps t
     {
       principal: reader,
       scope: "editor",
-      metadata: { principalNamespace: "kilo-oidc", displayName: "Reader", emailVerified: false },
+      metadata: {
+        principalNamespace: "user:anaconda-fixture",
+        displayName: "Reader",
+        emailVerified: false,
+      },
     },
     `cache-${sessionId}`,
     nowSeconds + 3600,
@@ -1275,7 +1292,7 @@ test("a socket whose joined and awaited documents outgrow its attachment keeps t
   );
   const sealed = await sealServerSecret(
     env,
-    { refreshToken: "refresh-token-value" },
+    { kind: "authsu", refreshToken: "refresh-token-value" },
     `session:${sessionId}:${sessionCtx}`,
   );
   oidcDb.sqlite
@@ -1287,7 +1304,7 @@ test("a socket whose joined and awaited documents outgrow its attachment keeps t
     .run(
       sessionId,
       sessionCtx,
-      JSON.stringify(appSession),
+      JSON.stringify({ ...appSession, bundleKind: "authsu" }),
       sealed,
       nowSeconds + 3600,
       nowSeconds + 3600,
@@ -1318,13 +1335,11 @@ test("a socket whose joined and awaited documents outgrow its attachment keeps t
   const doc = A.change(A.from(createPageData({ pageId, title: "Many views" })), (draft) =>
     initializePage(draft, "Hello"),
   );
+  const ownerHeaders = await browserSession(env, owner, { origin: "https://pages.invalid" });
   const registered = await page.fetch(
     new Request("https://pages.invalid/internal/register", {
       method: "POST",
-      headers: {
-        authorization: `Bearer ${auth.token({ userId: "owner" })}`,
-        "x-pages-driver": "Browser",
-      },
+      headers: ownerHeaders,
       body: JSON.stringify({
         page_id: pageId,
         expected_principal: owner,

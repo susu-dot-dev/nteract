@@ -344,7 +344,11 @@ function sessionDatabase(t) {
     },
   };
   return {
-    env: { DB, NOTEBOOK_CLOUD_APP_SESSION_SECRET: "fixture-only-session-secret-".repeat(2) },
+    env: {
+      DB,
+      PAGES_AUTHSU_URL: "https://authsu.example.test",
+      NOTEBOOK_CLOUD_APP_SESSION_SECRET: "fixture-only-session-secret-".repeat(2),
+    },
     held: held.promise,
     release: release.resolve,
     schema,
@@ -410,7 +414,11 @@ test(
         };
       },
     };
-    const env = { DB, NOTEBOOK_CLOUD_APP_SESSION_SECRET: "fixture-only-session-secret-".repeat(2) };
+    const env = {
+      DB,
+      PAGES_AUTHSU_URL: "https://authsu.example.test",
+      NOTEBOOK_CLOUD_APP_SESSION_SECRET: "fixture-only-session-secret-".repeat(2),
+    };
     t.mock.method(console, "error", () => {});
     t.mock.method(console, "warn", () => {});
     t.mock.timers.enable({ apis: ["setTimeout", "Date"] });

@@ -126,22 +126,7 @@ async function linksWorld(t) {
   };
   /** `who`'s membership role in Project `projectId`; null removes it. */
   const projectRole = async (projectId, who, role) => {
-    if (role !== null) {
-      await w.seedProjectMember(projectId, principal(who), role);
-      await settle();
-      return;
-    }
-    const roster = await w.call("owner", "get_project_access", { project_id: projectId });
-    assert.equal(roster.status, 200, JSON.stringify(roster.body));
-    const changed = await w.call("owner", "manage_project_access", {
-      project_id: projectId,
-      action: "set_role",
-      principal: principal(who),
-      role: null,
-      expected_revision: roster.body.revision,
-      nonce: w.key(),
-    });
-    assert.equal(changed.status, 200, JSON.stringify(changed.body));
+    await w.seedProjectMember(projectId, principal(who), role ?? "none");
     await settle();
   };
   return {

@@ -9,8 +9,7 @@
  * from a membership lease (organization-memberships.ts) matching `id` in the same
  * `namespace`, and ends with that lease.
  *
- * A Page has at most one link audience: a company domain (`acl.domainView`)
- * or an organization, never both. */
+ * A Page has at most one link audience: an organization. */
 import { identityProvider } from "../identity-provider.ts";
 import { MEMBER_ROLES } from "./access.ts";
 import { organizationDirectory } from "./organization-memberships.ts";
@@ -22,8 +21,7 @@ export type PageAccessProjection = import("./access.ts").PageAccessProjection;
 export type LinkRole = import("./authz.ts").LinkRole;
 
 /**
- * The listing index's audience key for an organization. A company domain is
- * its own key; a domain never holds a colon, so the two can't collide.
+ * The listing index's audience key for an organization.
  */
 export const organizationAudienceKey = (id: string): string => `org:${encodeURIComponent(id)}`;
 

@@ -243,14 +243,7 @@ async function setup(t, { renderLinks = true } = {}) {
     markdown: "Some text",
   });
   assert.equal(created.status, 201, JSON.stringify(created.body));
-  // Seed the member's edit grant and its agent's edit policy; removals go through `/internal/access`.
-  const access = async (args) =>
-    call(
-      "owner",
-      "/internal/access",
-      { action: "set_role", nonce: `render-socket-${++nonces}`, ...args },
-      await browserSession(env, owner, { origin }),
-    );
+  // Seed the member's legacy edit grant and its agent's edit policy.
   await page.installAccess({
     ...page.metadata,
     acl: {
@@ -260,7 +253,7 @@ async function setup(t, { renderLinks = true } = {}) {
       agentRoleOverride: "edit",
     },
   });
-  return { env, page, storage, owner, member, tokens, hops, sent, call, tool, access, renewals };
+  return { env, page, storage, owner, member, tokens, hops, sent, call, tool, renewals };
 }
 
 /** A render link `who` minted on the Page with an OAuth credential, signed as
@@ -548,8 +541,10 @@ test("a render socket reads as its minter: removing the member closes it and ref
   const ownerBearer = { authorization: `Bearer ${h.tokens.owner}` };
   const render = await opened(await renderUpgrade(h, { cookie, ...ownerBearer }));
   await render.sync(documentId(h));
-  const removed = await h.access({ principal: h.member, role: null, expected_revision: 1 });
-  assert.equal(removed.status, 200, JSON.stringify(removed.body));
+  const acl = structuredClone(h.page.metadata.acl);
+  acl.revision++;
+  acl.members[h.member] = { role: "none", generation: 2, changedAtRevision: acl.revision };
+  await h.page.installAccess({ ...h.page.metadata, acl });
   await settle();
   if (!render.socket.closed) {
     render.socket.send(encodeFrame({ t: "sync", doc: hostTreeOf(documentId(h)), m: null, r: 99 }));

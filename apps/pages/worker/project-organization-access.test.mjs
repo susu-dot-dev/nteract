@@ -552,37 +552,36 @@ test("a Page moved out of an organization-shared Project no longer grants throug
   assert.equal((await w.call("member", "read_page", { page_id: sibling.page_id })).status, 403);
 });
 
-test("removing a legacy member row from a Project with an organization grant swaps their member hint for an opened one", async (t) => {
+test("a legacy hint removal can preserve an opened hint for an organization-shared Project", async (t) => {
   const w = await world(t, { organizations: { owner: [acme], member: [acme] } });
   await w.arrive("member");
   const shared = await w.createProject("Guild", { visibility: "private" });
   const plain = await w.createProject("Plain", { visibility: "private" });
-  const removeRole = (project_id, expected_revision) =>
-    manage(w, "owner", {
-      project_id,
-      action: "set_role",
-      principal: w.member,
-      role: null,
-      expected_revision,
-    });
   assert.equal((await share(w, shared.project_id, acme.id, "viewer", 0)).status, 200);
-  await w.seedProjectMember(shared.project_id, w.member, "editor");
-  await discover(w, { space_id: shared.project_id, owner: w.owner });
-  await w.seedProjectMember(plain.project_id, w.member, "editor");
-  await discover(w, { space_id: plain.project_id, owner: w.owner });
+  for (const project of [shared, plain]) {
+    await w.seedProjectMember(project.project_id, w.member, "editor");
+    assert.equal((await discover(w, { space_id: project.project_id, owner: w.owner })).status, 200);
+  }
   assert.deepEqual(
     (await listed(w, "member")).sort(),
     [shared.project_id, plain.project_id].sort(),
   );
-  assert.deepEqual(await openedHints(w), [], "a member's open reads through the member row");
-  assert.equal((await removeRole(shared.project_id, 2)).status, 200);
-  assert.equal((await removeRole(plain.project_id, 1)).status, 200);
-  assert.deepEqual(await memberHints(w), [], "both member hints go");
-  assert.deepEqual(await openedHints(w), [shared.project_id], "only the shared one is opened");
-  assert.deepEqual(await listed(w, "member"), [shared.project_id], "still reached through acme");
-  const opened = await w.call("member", "get_project", { project_id: shared.project_id });
-  assert.equal(opened.body.role, "viewer");
-  // Someone who can't read through the organization holds only a hidden hint.
+  assert.deepEqual(await openedHints(w), []);
+  for (const project of [shared, plain]) {
+    await w.seedProjectMember(project.project_id, w.member, "none");
+    const hint = { space_id: project.project_id, owner: w.owner, remove: true };
+    assert.equal(
+      (await discover(w, project === shared ? { ...hint, opened: true } : hint)).status,
+      200,
+    );
+  }
+  assert.deepEqual(await memberHints(w), []);
+  assert.deepEqual(await openedHints(w), [shared.project_id]);
+  assert.deepEqual(await listed(w, "member"), [shared.project_id]);
+  assert.equal(
+    (await w.call("member", "get_project", { project_id: shared.project_id })).body.role,
+    "viewer",
+  );
   await w.organizations("member", []);
   assert.deepEqual(await listed(w, "member"), []);
   assert.deepEqual(await openedHints(w), [shared.project_id]);

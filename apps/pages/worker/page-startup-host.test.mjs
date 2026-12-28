@@ -840,22 +840,16 @@ test("an abandoned object can't put back a member the new object revoked", async
   await until(held.reached, "the old boot holds its record, with the member, in memory");
   giveUp();
   await assert.rejects(old.ready);
-  // The new object boots and revokes the member.
+  // The new object boots and installs a legacy ACL tombstone.
   const next = h.cold();
   await next.ready;
-  const revoke = await next.fetch(
-    await h.f.asPerson(
-      "owner",
-      h.f.request(h.f.tokens.owner, "/internal/access", {
-        action: "set_role",
-        principal: h.f.member,
-        role: null,
-        expected_revision: 1,
-        nonce: "abandoned-revoke",
-      }),
-    ),
-  );
-  assert.equal(revoke.status, 200, JSON.stringify(await revoke.clone().json()));
+  await next.documentReady();
+  const acl = proposeAccessUpdate(
+    next.metadata,
+    { principal: h.f.owner, canWrite: true, expiresAt: Date.now() + 60_000 },
+    { principal: h.f.member, role: null, expected_revision: 1 },
+  ).acl;
+  await next.installAccess({ ...next.metadata, acl });
   const revoked = await h.f.storage.get("host/document");
   assert.equal(revoked.acl.members[h.f.member]?.role ?? "none", "none");
   // The old boot resumes and reaches its host/document write.

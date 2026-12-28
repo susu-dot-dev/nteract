@@ -727,25 +727,12 @@ test("a revision or a nonce is not an upload capability", async (t) => {
 
 async function seedMemberRole(w, pageId, principal, role) {
   const page = w.page(pageId);
-  if (role === null) {
-    const revision = page.metadata.acl?.revision ?? 0;
-    const result = await w.call("owner", "manage_page_access", {
-      page_id: pageId,
-      action: "set_role",
-      principal,
-      role: null,
-      expected_revision: revision,
-      nonce: w.key(),
-    });
-    assert.equal(result.status, 200, JSON.stringify(result.body));
-    return;
-  }
   const acl = structuredClone(page.metadata.acl ?? { revision: 0, members: {}, invites: {} });
   acl.revision = (acl.revision ?? 0) + 1;
   acl.members ??= {};
   const previous = acl.members[principal];
   acl.members[principal] = {
-    role,
+    role: role ?? "none",
     generation: (previous?.generation ?? 0) + 1,
     changedAtRevision: acl.revision,
     ...(previous?.displayName && { displayName: previous.displayName }),

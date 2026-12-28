@@ -19,7 +19,6 @@ export type CommentAuthor = {
   displayName: string;
   driver: string;
   actor?: import("../types/pages.d.ts").PagesActor;
-  agent?: import("../types/pages.d.ts").PagesAgentAssertion;
 };
 export type CommentMessage = {
   richText: string;
@@ -56,7 +55,7 @@ export type CommentsDoc = {
  *         [messageId]: {
  *           richText: rich text,   // the editor's spans, as a Page body holds
  *           bodyFormat?: "plain",  // written as literal text; reads return it
- *           author: { principal, displayName, driver, agent? },
+ *           author: { principal, displayName, driver, actor? },
  *           createdAt: ISO string,
  *           deletedAt: null | ISO string,   // soft delete
  *         },
@@ -81,10 +80,8 @@ export type CommentsDoc = {
  * document; the comments document never names a host or an origin.
  *
  * `author.principal` is the authenticated account. `displayName` and `driver`
- * are labels the writer supplies; they never authorize anything. `agent` is
- * `{ name?, model? }`, what a tool client said about itself when it created
- * the message (shared/client-provenance.ts bounds). It is set once, only
- * under the `comment-agent` stamp, and is never verified identity.
+ * are labels; they never authorize anything. Host-authored messages may also
+ * carry the verified agent `actor` from the credential.
  * comment-authority.ts holds the per-author rules every incoming change from
  * a peer must pass.
  *
@@ -112,7 +109,7 @@ export const COMMENT_CELLS_FEATURE = "comment-cells";
 /** A selection carries a saved excerpt for display after detachment. */
 export const COMMENT_QUOTE_FEATURE = "comment-quote";
 export const COMMENT_QUOTE_LENGTH = 320;
-/** The comments document carries this stamp once a message author holds `agent`. */
+/** The comments document carries this stamp once a message author holds an actor. */
 export const COMMENT_AGENT_FEATURE = "comment-agent";
 
 /**

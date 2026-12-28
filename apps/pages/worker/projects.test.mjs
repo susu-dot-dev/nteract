@@ -1582,19 +1582,8 @@ function spy(w) {
 }
 
 async function setListingRole(w, project_id, role, expected_revision) {
-  if (role !== null) {
-    await w.seedProjectMember(project_id, w.member, role);
-    return;
-  }
-  const result = await w.call("owner", "manage_project_access", {
-    project_id,
-    action: "set_role",
-    principal: w.member,
-    role: null,
-    expected_revision,
-    nonce: w.key(),
-  });
-  assert.equal(result.status, 200, JSON.stringify(result.body));
+  const revision = await w.seedProjectMember(project_id, w.member, role ?? "none");
+  assert.equal(revision, expected_revision + 1);
 }
 
 test("shared listings batch placement and policy reads but check every candidate Page", async (t) => {
@@ -1679,14 +1668,7 @@ test("listing access is local to a request and Page grants survive Project remov
   assert.deepEqual(ids(all), [first, second]);
   assert.equal(all.body.next_cursor, null);
   // Removing the parent grant too leaves only directly granted children readable.
-  await w.call("owner", "manage_page_access", {
-    page_id: parent_id,
-    action: "set_role",
-    principal: w.member,
-    role: null,
-    expected_revision: 1,
-    nonce: w.key(),
-  });
+  assert.equal(await w.seedPageMember(parent_id, w.member, "none"), 2);
   await w.settle();
   assert.equal((await w.call("member", "read_page", { page_id: first })).status, 200);
   assert.equal((await w.call("member", "read_page", { page_id: second })).status, 200);

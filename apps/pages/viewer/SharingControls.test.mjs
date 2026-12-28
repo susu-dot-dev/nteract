@@ -452,12 +452,7 @@ test("the owner can distinguish bare account grants and people who share a name"
     rows.map((e) => e.querySelector("span").textContent),
     ids.map((id) => `Account ${id}`),
   );
-  assert.deepEqual(
-    [...named.container.querySelectorAll('button[aria-label^="Remove Alex"]')].map((button) =>
-      button.getAttribute("aria-label"),
-    ),
-    ids.map((id) => `Remove Alex, Account ${id}`),
-  );
+  assert.equal(named.container.querySelector('button[aria-label^="Remove Alex"]'), null);
 });
 
 test("unique named collaborators omit account IDs from text, tooltips, and aria-labels", async (t) => {
@@ -492,14 +487,7 @@ test("unique named collaborators omit account IDs from text, tooltips, and aria-
     rows.map((row) => row.getAttribute("title")),
     ["Jean Du Plessis", "Igor Šćekić"],
   );
-  assert.deepEqual(
-    rows.map((row) => row.querySelector("button").getAttribute("aria-label")),
-    ["Remove Jean Du Plessis", "Remove Igor Šćekić"],
-  );
-  assert.deepEqual(
-    rows.map((row) => row.querySelector("button").getAttribute("title")),
-    ["Remove Jean Du Plessis", "Remove Igor Šćekić"],
-  );
+  assert.ok(rows.every((row) => row.querySelector("button") === null));
   assert.doesNotMatch(f.container.innerHTML, /Account /);
 });
 
@@ -524,7 +512,7 @@ test("a collaborator sharing the owner's display name shows an account ID", asyn
   const person = f.container.querySelectorAll("[data-sharing-person]")[1];
   assert.equal(person.querySelector("strong").textContent, "kyle kelley");
   assert.equal(person.querySelector("span").textContent, `Account ${id}`);
-  assert.ok(f.container.querySelector(`button[aria-label="Remove kyle kelley, Account ${id}"]`));
+  assert.equal(f.container.querySelector(`button[aria-label^="Remove kyle kelley"]`), null);
 });
 
 test("Page sharing rows render profile pictures and fall back to the person icon on error or when absent", async (t) => {

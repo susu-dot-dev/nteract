@@ -966,7 +966,11 @@ unset (or set it to the exact Pages public origin). Any value other than the
 Pages origin (including a trailing slash or a path) makes every request answer
 500 `server_misconfigured`, health checks included, and logs
 `config.authsu_invalid` naming the setting, until it is removed. A malformed
-`PAGES_AUTHSU_URL` fails the same way. A deployment that leaves
+`PAGES_AUTHSU_URL` fails the same way. If `PAGES_AUTHSU_URL` is missing, Pages
+returns `500 server_misconfigured` except for the health check and public library
+catalog; local development also permits its loopback backfill diagnostic.
+Local HTTP issuers require both a loopback address and
+`NOTEBOOK_CLOUD_LOCAL_OIDC=true`. A deployment that leaves
 `NOTEBOOK_CLOUD_PUBLIC_ORIGIN` unset has no origin to compare at startup, so a
 wrong resource there fails only sign-in and renewal. Keep the existing Pages D1
 binding, migrations and [session signing key](#session-key-rotation). Pages

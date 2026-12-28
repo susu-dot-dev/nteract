@@ -97,7 +97,7 @@ export type ViewEditReceipt = {
  *   producer: {
  *     kind: "edit_page",
  *     at: string,                // ISO 8601, the host's clock when it wrote
- *     by: { principal, displayName, driver, agent?: { name?, model? } },
+ *     by: { principal, displayName, driver, actor?: { id } },
  *   },
  * }
  * ```

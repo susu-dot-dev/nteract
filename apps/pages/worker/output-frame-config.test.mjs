@@ -102,6 +102,7 @@ test("gateway applies runtime frame configuration to root, bare and slugged Page
   for (const level of ["log", "info", "warn", "error"]) t.mock.method(console, level, () => {});
   const env = {
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
+    PAGES_AUTHSU_URL: "https://auth.example.org",
     PAGES_OUTPUT_FRAME_URL: frame,
     ASSETS: { fetch: async () => asset() },
     PAGES: { getByName: () => ({ fetch: async () => Response.json(null) }) },
@@ -128,6 +129,7 @@ test("only opted-in viewer shells admit the Cloudflare Web Analytics beacon", as
   for (const setting of [undefined, "0", "1"]) {
     const shell = await worker.fetch(new Request(origin + "/pages"), {
       NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
+      PAGES_AUTHSU_URL: "https://auth.example.org",
       PAGES_CLOUDFLARE_WEB_ANALYTICS: setting,
       ASSETS: { fetch: async () => asset() },
     });
@@ -218,6 +220,7 @@ test("gateway applies PAGES_LIBRARY_ORIGIN to Page shells and refuses a malforme
   for (const level of ["log", "info", "warn", "error"]) t.mock.method(console, level, () => {});
   const env = {
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
+    PAGES_AUTHSU_URL: "https://auth.example.org",
     PAGES_LIBRARY_ORIGIN: "https://libraries.example",
     ASSETS: { fetch: async () => asset() },
     PAGES: { getByName: () => ({ fetch: async () => Response.json(null) }) },

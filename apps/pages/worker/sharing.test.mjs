@@ -29,7 +29,7 @@ const orgShareArgs = {
   nonce: "org-share-1",
 };
 
-test("individual invites and member grants are disabled; Project org sharing enforces owner, revision, replay and conflict", async () => {
+test("retired individual actions are unknown; Project org sharing enforces owner, revision, replay and conflict", async () => {
   for (const args of [
     {
       action: "invite",
@@ -45,10 +45,18 @@ test("individual invites and member grants are disabled; Project org sharing enf
       expected_revision: 0,
       nonce: "role-1",
     },
+    {
+      action: "set_role",
+      principal: editor.principal,
+      role: null,
+      expected_revision: 0,
+      nonce: "role-remove-1",
+    },
+    { action: "revoke_invite", invite_id: "inv-1", expected_revision: 0, nonce: "revoke-1" },
   ]) {
     await assert.rejects(
       proposeSharingMutation(base, owner, args, now, {}, { isProject: true }),
-      (error) => error.status === 403 && error.code === "individual_sharing_disabled",
+      (error) => error.status === 400 && error.message === "Unknown sharing action",
     );
   }
   await assert.rejects(
@@ -119,7 +127,7 @@ test("individual invites and member grants are disabled; Project org sharing enf
   );
 });
 
-test("legacy direct members and invites can be inspected and removed", async () => {
+test("stored direct members retain access and are visible only to the owner", async () => {
   const withLegacy = {
     ...base,
     acl: {
@@ -144,35 +152,9 @@ test("legacy direct members and invites can be inspected and removed", async () 
     false,
   );
   assert.equal((await sharingProjection(withLegacy, editor)).members, undefined);
-
-  const revoked = await proposeSharingMutation(
-    withLegacy,
-    owner,
-    {
-      action: "set_role",
-      principal: editor.principal,
-      role: null,
-      expected_revision: 1,
-      nonce: "revoke-test-1",
-    },
-    now,
-  );
-  assert.equal(revoked.metadata.acl.members[editor.principal].role, "none");
-  assert.equal(revoked.metadata.acl.members[editor.principal].generation, 2);
-  await assert.rejects(sharingProjection(revoked.metadata, editor), /no longer have access/);
-
-  const inviteRevoked = await proposeSharingMutation(
-    revoked.metadata,
-    owner,
-    {
-      action: "revoke_invite",
-      invite_id: "inv-1",
-      expected_revision: 2,
-      nonce: "revoke-invite-1",
-    },
-    now,
-  );
-  assert.equal(inviteRevoked.metadata.acl.invites["inv-1"], undefined);
+  const projection = await sharingProjection(withLegacy, owner, {}, now);
+  assert.equal(projection.members[0].principal, editor.principal);
+  assert.equal(projection.invites[0].id, "inv-1");
 });
 
 test("a pending host commit exposes only the intersection of old and new grants", async () => {
@@ -187,24 +169,19 @@ test("a pending host commit exposes only the intersection of old and new grants"
     },
   };
   assert.equal(pageAccess(restrictAccessDuringCommit(base, granted), editor).canRead, false);
-  const removed = await proposeSharingMutation(
-    granted,
-    owner,
-    {
-      action: "set_role",
-      principal: editor.principal,
-      role: null,
-      expected_revision: 1,
-      nonce: "commit-removal",
+  const removed = {
+    ...granted,
+    acl: {
+      ...granted.acl,
+      revision: 2,
+      members: {
+        [editor.principal]: { role: "none", generation: 2, changedAtRevision: 2 },
+      },
     },
-    now,
-  );
+  };
+  assert.equal(pageAccess(restrictAccessDuringCommit(granted, removed), editor).canRead, false);
   assert.equal(
-    pageAccess(restrictAccessDuringCommit(granted, removed.metadata), editor).canRead,
-    false,
-  );
-  assert.equal(
-    pageAccess(restrictAccessDuringCommit(granted, removed.metadata), owner).canManageAccess,
+    pageAccess(restrictAccessDuringCommit(granted, removed), owner).canManageAccess,
     true,
   );
 });

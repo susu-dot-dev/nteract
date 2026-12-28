@@ -242,8 +242,8 @@ test("reverse selections trust live native peers and expire on server time or di
 });
 
 const blockTarget = (f) => [{ kind: "block", block_id: f.blockId }];
-// An API-key agent session.
-const agentIdentity = (extra = {}) => identity({ credentialKind: "api-key", ...extra });
+// An authsu bearer agent session.
+const agentIdentity = (extra = {}) => identity({ credentialKind: "oauth", ...extra });
 
 test("an agent reads a selection by its node and offsets from that node's marker", (t) => {
   const f = fixture(t, "First paragraph.\n\nSecond paragraph.");
@@ -336,11 +336,15 @@ test("agent presence needs an agent driver, current read access and a live crede
   const f = fixture(t);
   const count = () => f.broadcasts.length;
   assert.equal(
-    f.activity.agentEvent(identity({ driver: "Browser" }), "write", blockTarget(f)),
+    f.activity.agentEvent(
+      identity({ driver: "Browser", credentialKind: "oidc" }),
+      "write",
+      blockTarget(f),
+    ),
     false,
   );
   assert.equal(
-    f.activity.agentEvent(identity({ principal: "user:stranger" }), "write", blockTarget(f)),
+    f.activity.agentEvent(agentIdentity({ principal: "user:stranger" }), "write", blockTarget(f)),
     false,
   );
   assert.equal(count(), 0);

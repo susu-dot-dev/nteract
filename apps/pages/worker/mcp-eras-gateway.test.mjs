@@ -58,9 +58,7 @@ test("2026-07-28 admission matches legacy: only tools/list and ping skip the cre
   t.mock.method(globalThis, "fetch", () => assert.fail("anonymous MCP must stay local"));
   const env = {
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
-    NOTEBOOK_CLOUD_OIDC_ISSUER: "https://issuer.example",
-    NOTEBOOK_CLOUD_OIDC_CLIENT_ID: "oidc-client",
-    NOTEBOOK_CLOUD_OIDC_PRINCIPAL_NAMESPACE: "user:example",
+    PAGES_AUTHSU_URL: "https://issuer.example",
   };
   const clientInfo = { name: "connector", version: "1" };
   const listed = await worker.fetch(modern("tools/list", {}, { clientInfo }), env);

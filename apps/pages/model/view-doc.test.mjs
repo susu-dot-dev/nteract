@@ -101,19 +101,19 @@ test("setView writes the view, mints revisions and replaces the spec as text", (
   assert.ok(!patches.some((patch) => patch.action === "put" && patch.path[0] === "spec"));
 });
 
-test("view reads normalize a copied producer actor without changing the stored view", () => {
-  const legacy = { ...by, actor: { id: "legacy" } };
+test("view reads normalize historical authsu actors without changing the stored view", () => {
+  const verified = { ...by, actor: { id: "one" } };
   const doc = A.change(viewGenesis(uuid), (draft) =>
-    setView(draft, op(), { sourcesDoc: sources(), by: legacy }),
+    setView(draft, op(), { sourcesDoc: sources(), by: verified }),
   );
   const heads = A.getHeads(doc);
-  assert.equal(readView(doc, "daily").producer.by.actor.id, "agent:authsu:legacy");
-  assert.equal(doc.producer.by.actor.id, "legacy");
+  assert.equal(readView(doc, "daily").producer.by.actor.id, "agent:authsu:one");
+  assert.equal(doc.producer.by.actor.id, "one");
   assert.deepEqual(A.getHeads(doc), heads);
   const malformed = A.change(A.clone(doc), (draft) => {
     draft.producer.by.actor.id = "agent:unknown:x";
   });
-  assert.equal(readView(malformed, "daily").producer.by.actor.id, "agent:unknown:x");
+  assert.equal(readView(malformed, "daily").producer.by.actor, undefined);
 });
 
 test("a padded title is stored and read trimmed, and a stored title is bounded before any trim", () => {

@@ -35,16 +35,6 @@ function watchCatalogs(t, env) {
 const holds = (db) =>
   db.rows("SELECT principal, space_id, opened FROM pages_project_holds ORDER BY space_id");
 
-const setRole = (w, project_id, role, expected_revision) =>
-  w.call("owner", "manage_project_access", {
-    project_id,
-    action: "set_role",
-    principal: w.member,
-    role,
-    expected_revision,
-    nonce: w.key(),
-  });
-
 test("Pages shared with a newcomer make no Catalog, and their first listing shows them all", async (t) => {
   const f = await catalogFixture(t);
   const { storage } = f.catalog(member).ctx;
@@ -185,12 +175,16 @@ test("a Project shared with a newcomer waits in D1 until they list Projects", as
   assert.deepEqual(holds(w.db), []);
 });
 
-test("a Project taken back before the newcomer arrives leaves nothing", async (t) => {
+test("a stale Project hint cannot give a newcomer revoked access", async (t) => {
   const w = await world(t);
   const { project_id } = await w.createProject("Launch");
   await w.seedProjectMember(project_id, w.member, "viewer");
   await deliverProjectHint(w.env, w.member, { space_id: project_id, owner: w.owner });
-  assert.equal((await setRole(w, project_id, null, 1)).status, 200);
+  await w.seedProjectMember(project_id, w.member, "none");
+  assert.equal(holds(w.db).length, 1, "seeding a tombstone does not send a removal hint");
+  const listed = await w.call("member", "list_projects", {});
+  assert.equal(listed.status, 200, JSON.stringify(listed.body));
+  assert.deepEqual(listed.body.projects, []);
   assert.deepEqual(holds(w.db), []);
 });
 

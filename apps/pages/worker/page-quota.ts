@@ -9,22 +9,16 @@
  * The limit comes from the first match of:
  *
  * 1. a `principal` rule equal to the authenticated account ID;
- * 2. an `email` rule equal to the account's server-verified email;
- * 3. a `domain` rule equal to that email's domain, lowercased;
- * 4. an identity-provider `entitlement` (`entitledPageLimit`, when valid);
- * 5. the deploy target's default, `PAGES_DEFAULT_PAGE_QUOTA` (250 when unset).
+ * 2. an identity-provider `entitlement` (`entitledPageLimit`, when valid);
+ * 3. the deploy target's default, `PAGES_DEFAULT_PAGE_QUOTA` (250 when unset).
  *
  * A matching rule replaces the default, so it may be lower, including 0,
  * which pauses the account: it can't create or restore Pages, but it can still
  * move them to Trash, which no limit caps at 0. A quota never deletes or hides
  * a Page the account already has.
  *
- * Only server-verified email counts. An API key's or Kilo agent token's
- * identity carries the email the identity provider's account endpoint verified.
- * A browser session or OAuth grant carries only HMAC
- * bindings of the verified email and its domain (app-session.ts), so each rule
- * is checked against those bindings at the time they were verified. Nothing a
- * caller sends is read as an email.
+ * Email and domain rules left in the older schema are not consulted. Nothing a
+ * caller sends is read as an email for quota matching.
  *
  * Rules live in D1 (`pages_quota_rules`). The gateway reads the whole table,
  * at most QUOTA_RULE_LIMIT rows, once per isolate per `pageQuotaBounds.rulesMs`,

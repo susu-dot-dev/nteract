@@ -16,8 +16,8 @@ export type ActorClaim =
 // Page host's persisted prefix and 8 random bytes, and sets the change's own
 // Automerge `author` to its writer id. The id names one record under
 // `plain/writer/<id>`: the authorOf shape (model/author.ts) of the
-// authenticated account and the agent labels its client sent, bounded by
-// WRITER_LIMITS. The id is the first 8 bytes of the SHA-256 of that record,
+// authenticated account and any verified actor, bounded by WRITER_LIMITS.
+// The id is the first 8 bytes of the SHA-256 of that record,
 // so a writer is stored once however many edits it makes, and a retry
 // derives the same id.
 //

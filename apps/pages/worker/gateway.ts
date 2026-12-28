@@ -40,7 +40,7 @@ import {
   SERVER_SESSION_COOKIE,
 } from "@nteract/session";
 import { sessionKeysFailure } from "./session-keys.ts";
-import { handleLocalAuthsuBackfill } from "./authsu-backfill.ts";
+import { handleLocalAuthsuBackfill, LOCAL_AUTHSU_BACKFILL_PATH } from "./authsu-backfill.ts";
 import { handleAuthsuSyncQueue, handleLocalAuthsuSync } from "./authsu-sync-queue.ts";
 import type { AuthsuQueueBatch } from "./authsu-sync-queue.ts";
 type ServerSessionEnvironment = import("@nteract/session").ServerSessionEnvironment;
@@ -1464,7 +1464,17 @@ export default {
       if (library) return withTransportSecurity(request, library);
       const misconfigured = sessionKeysFailure(env, request);
       if (misconfigured) return withTransportSecurity(request, misconfigured);
-      const authsuMisconfigured = authsuConfigFailure(env, request);
+      const url = new URL(request.url);
+      // Health already works without an issuer; keep the local backfill
+      // diagnostic able to report its missing configuration too. Neither is
+      // a general auth bypass, and an invalid configured issuer still fails.
+      const missingIssuerException =
+        !env.PAGES_AUTHSU_URL &&
+        (url.pathname === "/health" ||
+          (url.pathname === LOCAL_AUTHSU_BACKFILL_PATH &&
+            env.NOTEBOOK_CLOUD_LOCAL_OIDC === "true" &&
+            isLoopbackHost(url.hostname)));
+      const authsuMisconfigured = missingIssuerException ? null : authsuConfigFailure(env, request);
       if (authsuMisconfigured) return withTransportSecurity(request, authsuMisconfigured);
       return withTransportSecurity(
         request,
@@ -2123,13 +2133,21 @@ const gateway = {
         return env.PAGES.getByName(pageId).fetch(internal);
       }
       if (url.pathname === "/api/access") {
-        await authenticate(request, env);
+        const identity = await authenticate(request, env);
         const pageId = url.searchParams.get("page");
         if (!validPageId(pageId)) throw new HttpError(400, "Invalid page_id", "invalid_page_id");
         if (!["GET", "POST"].includes(request.method)) throw new HttpError(405, "Use GET or POST");
         // This route forwards without invoke(), so it applies the same
         // argument step invoke() does: a role of CLEAR reaches the Page as null.
         const accessArgs = request.method === "POST" ? await readJson(request) : {};
+        if (request.method === "POST") {
+          if (!isMap(accessArgs))
+            throw new HttpError(400, "Invalid sharing arguments", "invalid_arguments");
+          checkArguments(
+            { transport: "http-tools", operation: "manage_page_access", args: accessArgs },
+            identity,
+          );
+        }
         const internal = forwarded(request, "/internal/access", {
           ...hostArguments("manage_page_access", isMap(accessArgs) ? accessArgs : {}),
           read: request.method === "GET",

@@ -4,9 +4,8 @@
  * Browser sessions are Pages' own cookies and hold no authsu token. At the
  * code exchange the sign-in stores the refresh token, the access token it came
  * with and the subject here, keyed by the person's principal. Renewing a
- * session asks `grantAccessToken` whether the grant is still live; member
- * search asks `authsuApiToken` for the short-lived token authsu's own API
- * takes. Ending a Pages session leaves the grant. A new sign-in replaces it:
+ * session asks `grantAccessToken` whether the grant is still live. Ending a
+ * Pages session leaves the grant. A new sign-in replaces it:
  * authsu supersedes the older grant for the same user, client and resource at
  * each code exchange, so there is nothing to revoke.
  *
@@ -20,7 +19,7 @@
  * refresh token, no Durable Object stands behind it and nothing can rebuild a
  * row. Deleting one ends that person's grant at Pages; the next sign-in stores
  * a new one. Tokens in it are sealed with the session key, bound to the
- * issuer and principal (and, for the cached API token, the row's generation).
+ * issuer and principal.
  * Nothing here logs a token, a secret or a principal. */
 import {
   assertOidcSigningAlgorithmsSupported,
@@ -34,11 +33,8 @@ import { isolateSetup } from "./isolate-setup.ts";
 import { AUTHSU_PAGE_LIMIT_CLAIM, authsuPageLimit } from "./authsu-config.ts";
 import {
   AuthsuGrantRefused,
-  AuthsuProtocolError,
   AuthsuUnavailable,
-  authsuClientSecret,
   authsuEndpoints,
-  exchangeForDirectoryToken,
   tokenExchange,
 } from "./authsu-http.ts";
 
@@ -57,11 +53,6 @@ export type SealedGrant = {
   subject: string;
   pageLimit?: number | null;
 };
-/** The exchanged token as cached in the row (`api_sealed`). */
-export type ApiToken = { token: string; scope: string; expiresAtMs: number };
-/** What `authsuApiToken` returns: the token and the grant generation it is
- * cached under, which `dropApiToken` fences on. */
-export type ApiAccess = ApiToken & { generation: number };
 /** A row as D1 returns it. */
 export type GrantRow = {
   principal: string;
@@ -71,7 +62,6 @@ export type GrantRow = {
   generation: number;
   lease: string | null;
   lease_until_ms: number;
-  api_sealed: string | null;
   updated_at_ms: number;
 };
 
@@ -96,8 +86,6 @@ export class AuthsuGrantRevoked extends Error {
 
 /** A token with less than this left is renewed, not used. */
 export const ACCESS_MIN_REMAINING_MS = 60_000;
-/** The cached API token is replaced with less than this left. */
-export const API_MIN_REMAINING_MS = 30_000;
 /** How long one holder owns a refresh. Longer than the fetch timeout. */
 export const LEASE_MS = 30_000;
 /** A waiter re-reads this often, up to `WAIT_MS`. */
@@ -138,8 +126,6 @@ const bindingText = (config: AuthsuSignInConfig): string => JSON.stringify(clien
 
 const grantBinding = (issuer: string, principal: string): string =>
   JSON.stringify(["authsu-grant", issuer, principal]);
-const apiBinding = (issuer: string, principal: string, generation: number): string =>
-  JSON.stringify(["authsu-api", issuer, principal, generation]);
 
 /** The effects the driver runs. Tests replace the clock and the sleep. */
 export type GrantRuntime = {
@@ -268,7 +254,7 @@ function database(env: PagesEnv): PagesD1Database {
 async function readRow(db: PagesD1Database, principal: string): Promise<GrantRow | null> {
   return (await db
     .prepare(
-      `SELECT principal, issuer, client, sealed, generation, lease, lease_until_ms, api_sealed, updated_at_ms
+      `SELECT principal, issuer, client, sealed, generation, lease, lease_until_ms, updated_at_ms
       FROM authsu_user_grants WHERE principal = ?`,
     )
     .bind(principal)
@@ -665,90 +651,4 @@ async function releaseLease(
   } catch {
     // The lease expires by itself.
   }
-}
-
-/**
- * The exchanged token for authsu's own API (RFC 8693, scope `EXCHANGE_SCOPE`
- * from authsu-http.ts) for `principal`: the cached one if it has more than 30
- * seconds left, else one exchange from the grant's access token, cached
- * fenced on the grant's generation. authsu accepts a primary access token as
- * the subject only while it is live, so a refresh that raced this call can
- * make the exchange fail once: the row is read again and the exchange tried
- * once more.
- */
-export async function authsuApiToken(
-  env: PagesEnv,
-  config: AuthsuSignInConfig,
-  principal: string,
-  fetcher: typeof fetch = fetch,
-  runtime: GrantRuntime = realRuntime,
-): Promise<ApiAccess> {
-  const secret = authsuClientSecret(env);
-  if (!secret) throw new AuthsuGrantMissing();
-  const db = database(env);
-  await ready(db);
-  const keyringEnv = env as unknown as ServerSessionEnvironment;
-
-  for (let attempt = 0; ; attempt++) {
-    const access = await grantAccessToken(env, config, principal, fetcher, { runtime });
-    const row = await readRow(db, principal);
-    if (row && row.generation === access.generation && row.api_sealed) {
-      try {
-        const cached = (await openServerSecret(
-          keyringEnv,
-          row.api_sealed,
-          apiBinding(config.issuer, principal, row.generation),
-        )) as ApiToken;
-        if (cached.expiresAtMs - runtime.now() > API_MIN_REMAINING_MS)
-          return { ...cached, generation: row.generation };
-      } catch {
-        // An unreadable cache is replaced below.
-      }
-    }
-    let issued;
-    try {
-      issued = await exchangeForDirectoryToken(fetcher, config.issuer, secret, access.accessToken);
-    } catch (error) {
-      // authsu refuses an exchange whose subject is no longer the grant's live
-      // access token. That happens when a refresh replaced it a moment ago.
-      if (error instanceof AuthsuProtocolError && attempt === 0) continue;
-      throw error;
-    }
-    const token: ApiToken = {
-      token: issued.access_token,
-      scope: issued.scope,
-      expiresAtMs: runtime.now() + issued.expires_in * 1000,
-    };
-    const sealed = await sealServerSecret(
-      keyringEnv,
-      token,
-      apiBinding(config.issuer, principal, access.generation),
-    );
-    // Fenced: a refresh or a new sign-in since the read leaves its own row.
-    await db
-      .prepare(
-        `UPDATE authsu_user_grants SET api_sealed = ?
-        WHERE principal = ? AND generation = ?`,
-      )
-      .bind(sealed, principal, access.generation)
-      .run();
-    return { ...token, generation: access.generation };
-  }
-}
-
-/** Drops the cached API token after authsu's API refused it. Fenced on the
- * generation the token was cached under, so a newer grant keeps its own. */
-export async function dropApiToken(
-  env: PagesEnv,
-  principal: string,
-  generation: number,
-): Promise<void> {
-  const db = database(env);
-  await ready(db);
-  await db
-    .prepare(
-      "UPDATE authsu_user_grants SET api_sealed = NULL WHERE principal = ? AND generation = ?",
-    )
-    .bind(principal, generation)
-    .run();
 }

@@ -145,7 +145,7 @@ test("synced comment changes cannot carry author.actor, while host comments stor
   assert.match(decision.reason.message, /actor/i);
 });
 
-test("sources-doc validates and preserves both actor and agent writers", () => {
+test("sources-doc preserves historical authsu actors and rejects asserted agent labels", () => {
   let doc = sourcesGenesis(UUID);
   const byActor = {
     principal: "user:authsu:ada",
@@ -175,14 +175,17 @@ test("sources-doc validates and preserves both actor and agent writers", () => {
     driver: "Kilo",
     agent: { name: "release agent", model: "gpt-5" },
   };
-  doc = A.change(doc, (draft) => {
-    setSources(
-      draft,
-      [{ op: "set_source", source_id: "s2", name: "Data 2", asset_id: "b".repeat(64) }],
-      { mediaTypes, by: byAgent, at: "2026-12-08T00:01:00.000Z" },
-    );
-  });
-  assert.deepEqual(readSource(doc, "s2")?.producer.by, byAgent);
+  assert.throws(
+    () =>
+      A.change(doc, (draft) => {
+        setSources(
+          draft,
+          [{ op: "set_source", source_id: "s2", name: "Data 2", asset_id: "b".repeat(64) }],
+          { mediaTypes, by: byAgent, at: "2026-12-08T00:01:00.000Z" },
+        );
+      }),
+    /writer and time/,
+  );
 });
 
 test("withDomainAccess rejects a malformed actor, and fingerprint distinguishes verified actors", async () => {
@@ -336,9 +339,9 @@ test("viewer attribution uses profile names and never promotes client agent labe
     agent: { name: "Reviewer", model: "claude-opus" },
   };
   const kiloAttr = attribution(kiloAuthor, profiles);
-  assert.equal(kiloAttr.agent, true);
-  assert.equal(kiloAttr.name, "Agent");
+  assert.equal(kiloAttr.agent, false);
+  assert.equal(kiloAttr.name, "Ada Lovelace");
   assert.equal(kiloAttr.via, null);
   assert.equal(kiloAttr.model, null);
-  assert.equal(bylineText(kiloAuthor), "Agent for Collaborator");
+  assert.equal(bylineText(kiloAuthor), "Collaborator");
 });

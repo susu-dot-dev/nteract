@@ -64,10 +64,7 @@ export type ProjectSharingRequest = {
   action: string;
   expected_revision: number;
   nonce: string;
-  email?: string;
   role?: string | null;
-  principal?: string;
-  invite_id?: string;
   organization_id?: string | null;
   preset?: AgentPolicyPresetId;
   policy?: AgentPolicy;
@@ -205,8 +202,6 @@ export function projectSharingTransition(
   return state;
 }
 
-const ROLE_OPTIONS = Object.entries(ROLE_LABELS).map(([value, label]) => ({ value, label }));
-
 const row = (
   value: Partial<ProjectAccessRow> & {
     id: string;
@@ -225,8 +220,8 @@ const row = (
 
 /**
  * Rows for the shared panel. The owner row comes from the signed-in identity:
- * only the owner reads the ACL, so the viewer is the owner. Members carry
- * `role` so the panel renders their role picker; invites are revoke-only.
+ * only the owner reads the ACL, so the viewer is the owner. Historical direct
+ * grants and invites are shown without controls for unsupported mutations.
  */
 export function projectAccessRows(
   value: ProjectAccessValue | null | undefined,
@@ -269,8 +264,6 @@ export function projectAccessRows(
         principal,
         ...directMemberLabel(principal, member, { duplicateNames }),
         badge: ROLE_MAP[member.role],
-        role: member.role,
-        removable: true,
       }),
     );
   }
@@ -285,7 +278,6 @@ export function projectAccessRows(
         badge: ROLE_MAP[invite.role] || "Access unavailable",
         stateLabel: expired ? "Expired" : "Pending",
         stateTone: expired ? null : "pending",
-        removable: true,
       }),
     );
   }
@@ -412,14 +404,7 @@ export function ProjectSharing({
     }
   };
   const request = state.name === "saving" || state.name === "refreshing" ? state.request : null;
-  // Non-null for every save: the panel disables each row's role menu while
-  // this is set. A save that names no principal or invitation (link access,
-  // an organization grant) reads as its action.
-  const busyAction = request
-    ? request.action === "invite"
-      ? "invite"
-      : (request.principal ?? request.invite_id ?? request.action)
-    : null;
+  const busyAction = request?.action ?? null;
   const failed = state.name === "failed";
   // Only the owner reads the Project's access, so a loaded value is the
   // owner's: its organization choices are theirs to manage.
@@ -473,16 +458,10 @@ export function ProjectSharing({
   );
   const loadingAccess =
     project.role === "unknown" || (owner && ["idle", "loading"].includes(state.name));
-  const showCurrentAccess =
-    owner &&
-    !failed &&
-    state.value !== null &&
-    (state.value.individualSharing !== false || rows.length > 1);
+  const showCurrentAccess = owner && !failed && state.value !== null && rows.length > 1;
   const hasAgentPolicy = Boolean(
     owner && !failed && (state.value?.agentPolicy || state.value?.agentPolicyPreset),
   );
-  const showIndividualNote =
-    owner && !failed && state.value !== null && state.value.individualSharing !== false;
   return (
     <div className="page-sharing" ref={root}>
       {trigger && (
@@ -748,26 +727,9 @@ export function ProjectSharing({
                   emptyAccessMessage={
                     failed ? "Members could not be loaded." : "Only you have access."
                   }
-                  roleOptions={ROLE_OPTIONS}
                   showInitialAccessLoading={loadingAccess}
                   concealEmails
-                  onRemoveAccessRow={(accessRow) =>
-                    save(
-                      accessRow.kind === "invite"
-                        ? { action: "revoke_invite", invite_id: accessRow.id }
-                        : { action: "set_role", principal: accessRow.principal, role: null },
-                    )
-                  }
-                  onChangeAccessRowRole={
-                    state.value?.individualSharing === false
-                      ? undefined
-                      : (accessRow, nextRole) =>
-                          save({
-                            action: "set_role",
-                            principal: accessRow.principal,
-                            role: nextRole,
-                          })
-                  }
+                  onRemoveAccessRow={() => {}}
                 />
               </div>
             )}
@@ -794,9 +756,6 @@ export function ProjectSharing({
             >
               Reload members
             </button>
-          )}
-          {showIndividualNote && (
-            <p className="page-sharing-note">Changes reach open Pages within 60 seconds.</p>
           )}
         </section>
       )}

@@ -94,7 +94,7 @@ test("HSTS reaches immutable asset responses on HTTPS edge requests", async () =
   const asset = Response.redirect("https://page10.runtimed.run/elsewhere", 302);
   const response = await worker.fetch(
     new Request(`${publicUrl}/p/some-page`, { headers: viaEdge("https") }),
-    { ASSETS: { fetch: async () => asset } },
+    { PAGES_AUTHSU_URL: "https://authsu.example.test", ASSETS: { fetch: async () => asset } },
   );
   assert.equal(response.status, 302);
   assert.equal(response.headers.get("location"), "https://page10.runtimed.run/elsewhere");
@@ -119,7 +119,10 @@ for (const status of [304, 204]) {
   test(`HSTS reaches an immutable ${status} asset response with an empty stream body`, async () => {
     const response = await worker.fetch(
       new Request(`${publicUrl}/p/some-page`, { headers: viaEdge("https") }),
-      { ASSETS: { fetch: async () => assetStyle(status) } },
+      {
+        PAGES_AUTHSU_URL: "https://authsu.example.test",
+        ASSETS: { fetch: async () => assetStyle(status) },
+      },
     );
     assert.equal(response.status, status);
     assert.equal(response.headers.get("etag"), '"abc"');
@@ -131,7 +134,7 @@ test("HSTS is set in place on a mutable response", async () => {
   const mutable = new Response("ok");
   const response = await worker.fetch(
     new Request(`${publicUrl}/p/some-page`, { headers: viaEdge("https") }),
-    { ASSETS: { fetch: async () => mutable } },
+    { PAGES_AUTHSU_URL: "https://authsu.example.test", ASSETS: { fetch: async () => mutable } },
   );
   assert.equal(response, mutable);
   assert.equal(response.headers.get("strict-transport-security"), "max-age=31536000");
@@ -147,6 +150,7 @@ test("a request without Cloudflare headers is served as before", async () => {
   // Local dev: assets are passed through by identity.
   const asset = new Response("export {}", { headers: { "content-type": "text/javascript" } });
   const page = await worker.fetch(new Request("http://localhost:9894/app.js"), {
+    PAGES_AUTHSU_URL: "https://authsu.example.test",
     ASSETS: { fetch: async () => asset },
   });
   assert.equal(page, asset);

@@ -210,21 +210,15 @@ test("a discovery message for a Project, added or removed, drops its answer", as
   assert.deepEqual((await list()).reads, []);
   await discovery({ space_id: project.project_id, owner: w.owner });
   assert.deepEqual((await list()).reads, [project.project_id], "added");
-  // The owner removes the member: their own Catalog hears of it.
-  const removed = await w.call("owner", "manage_project_access", {
-    project_id: project.project_id,
-    action: "set_role",
-    principal: w.member,
-    role: null,
-    expected_revision: 1,
-    nonce: w.key(),
-  });
-  assert.equal(removed.status, 200, JSON.stringify(removed.body));
+  // A legacy removal notification invalidates the hint and its cached answer.
+  assert.equal(await w.seedProjectMember(project.project_id, w.member, "none"), 2);
+  const removed = await discovery({ space_id: project.project_id, owner: w.owner, remove: true });
+  assert.equal(removed.status, 200);
   assert.equal(w.catalog(w.member).projectReads.holds(project.project_id), false, "removed");
   assert.deepEqual((await list()).body.projects, []);
 });
 
-test("get_project and access changes this Catalog handles drop the Project's answer", async (t) => {
+test("get_project and supported access changes drop their Catalog's remembered answer", async (t) => {
   const { w, project, list } = await memberWorld(t);
   const catalog = w.catalog(w.member);
   await list();
@@ -234,18 +228,19 @@ test("get_project and access changes this Catalog handles drop the Project's ans
     200,
   );
   assert.equal(catalog.projectReads.holds(project.project_id), false, "get_project (join)");
+  const own = await w.call("member", "create_project", { title: "Mine", nonce: w.key() });
+  assert.equal(own.status, 200, JSON.stringify(own.body));
   await list();
-  assert.ok(catalog.projectReads.holds(project.project_id));
-  // The member leaving goes through their own Catalog; the host decides.
-  await w.call("member", "manage_project_access", {
-    project_id: project.project_id,
-    action: "set_role",
-    principal: w.member,
-    role: null,
-    expected_revision: 1,
+  assert.ok(catalog.projectReads.holds(own.body.project_id));
+  const changed = await w.call("member", "manage_project_access", {
+    project_id: own.body.project_id,
+    action: "set_agent_policy",
+    preset: "edit",
+    expected_revision: 0,
     nonce: w.key(),
   });
-  assert.equal(catalog.projectReads.holds(project.project_id), false, "access change (leave)");
+  assert.equal(changed.status, 200, JSON.stringify(changed.body));
+  assert.equal(catalog.projectReads.holds(own.body.project_id), false, "access change");
 });
 
 test("create, update and delete in this Catalog drop the Project's answer", async (t) => {

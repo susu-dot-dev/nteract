@@ -4,6 +4,7 @@ import { browserSession, SESSION_SECRET } from "./browser-session-fixture.mjs";
 import worker from "./index.ts";
 import { fixture, pageId, trashArgs } from "./trash-fixture.mjs";
 import { world } from "./projects-fixture.mjs";
+import { proposeAccessUpdate } from "./access.ts";
 
 const discover = async (f, who, query = "&preview=1") => {
   const path = `/api/connect?page=${pageId}${query}`;
@@ -43,14 +44,12 @@ test("the preview follows the reader's access: granted, revoked, never granted",
   assert.equal(granted.body.identity.principal, f.member);
   assert.deepEqual(granted.body.preview, expected(f));
 
-  const revoke = await f.pageCall("owner", "/internal/access", {
-    action: "set_role",
-    principal: f.member,
-    role: null,
-    expected_revision: 1,
-    nonce: "revoke-member-preview",
-  });
-  assert.equal(revoke.status, 200, JSON.stringify(revoke.body));
+  const { acl } = proposeAccessUpdate(
+    f.page.metadata,
+    { principal: f.owner, canWrite: true, expiresAt: Date.now() + 60_000 },
+    { principal: f.member, role: null, expected_revision: 1 },
+  );
+  await f.page.installAccess({ ...f.page.metadata, acl });
   const revoked = await discover(f, "member");
   assert.equal(revoked.status, 403);
   assert.equal(revoked.body.code, "page_access_denied");
@@ -64,6 +63,32 @@ test("the preview follows the reader's access: granted, revoked, never granted",
 
   // The owner still reads it, so the refusals above are about access.
   assert.deepEqual((await discover(f, "owner")).body.preview, expected(f));
+});
+
+test("retired individual access actions are rejected for Pages and Projects", async (t) => {
+  const w = await world(t);
+  const page = await w.createPage({ title: "Legacy access" });
+  const project = await w.createProject("Legacy access");
+  for (const [resource, id] of [
+    ["page", page.body.page_id],
+    ["project", project.project_id],
+  ]) {
+    for (const action of [
+      { action: "invite", email: "person@example.test", role: "viewer" },
+      { action: "set_role", principal: w.member, role: "viewer" },
+      { action: "set_role", principal: w.member, role: null },
+      { action: "revoke_invite", invite_id: "old" },
+    ]) {
+      const result = await w.call("owner", `manage_${resource}_access`, {
+        [`${resource}_id`]: id,
+        ...action,
+        expected_revision: 0,
+        nonce: w.key(),
+      });
+      assert.equal(result.status, 400, JSON.stringify(result.body));
+      assert.equal(result.body.code, "invalid_arguments");
+    }
+  }
 });
 
 test("a Page in Trash gets no preview, even for the owner who can read it", async (t) => {

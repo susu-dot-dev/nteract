@@ -488,7 +488,7 @@ test("list_page_comments without a Page is the agent's queue: open threads a per
     principal: w.owner,
     displayName: "Person",
     driver: "Claude Code",
-    agent: { name: "Claude" },
+    actor: { id: "agent:authsu:claude" },
   };
   push(w.owner, pageId, [
     thread("asked", "m1", person(OTHER)),

@@ -74,10 +74,7 @@ test("a D1 outage fails the schema check instead of passing for a new database",
 
 const sessionEnv = {
   NOTEBOOK_CLOUD_PUBLIC_ORIGIN: "https://pages.example",
-  NOTEBOOK_CLOUD_OIDC_FLOW: "server",
-  NOTEBOOK_CLOUD_OIDC_ISSUER: "https://issuer.example",
-  NOTEBOOK_CLOUD_OIDC_CLIENT_ID: "oidc-client",
-  NOTEBOOK_CLOUD_OIDC_PRINCIPAL_NAMESPACE: "user:anaconda",
+  PAGES_AUTHSU_URL: "https://issuer.example",
   NOTEBOOK_CLOUD_APP_SESSION_SECRET: "d1-round-trips-fixture-".repeat(3),
 };
 const starters = (env) =>

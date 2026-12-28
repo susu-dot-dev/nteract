@@ -62,7 +62,6 @@
  */
 import { actorOf, normalizedActor, WRITER_LIMITS } from "../model/author.ts";
 import { isAgentAuthor } from "../model/comment-actor.ts";
-import { normalizeIconName } from "../model/icon-catalog.ts";
 import { MAX_PAGE_TITLE } from "../shared/page-title.ts";
 import { COMMENT_INBOX_BOUNDS, COMMENT_INBOX_SOURCES } from "./comment-inbox-push.ts";
 import { migrateObjectSchema } from "./object-sql-schema.ts";
@@ -284,7 +283,6 @@ function validateRevisions(value: unknown): Revisions {
  * @param author As received.
  */
 function validAuthor(author: unknown): InboxAuthor {
-  const agent = isRecord(author) ? author.agent : undefined;
   const raw = isRecord(author) && author.actor !== undefined ? actorOf(author.actor) : undefined;
   const actor = raw && normalizedActor(raw);
   if (
@@ -292,14 +290,7 @@ function validAuthor(author: unknown): InboxAuthor {
     !isText(author.principal, PRINCIPAL_MAX) ||
     !isText(author.displayName, WRITER_LIMITS.displayName) ||
     !isText(author.driver, WRITER_LIMITS.driver) ||
-    (author.actor !== undefined && !raw) ||
-    (agent !== undefined &&
-      (!isRecord(agent) ||
-        (agent.name !== undefined && !isText(agent.name, WRITER_LIMITS.agentName)) ||
-        (agent.model !== undefined && !isText(agent.model, WRITER_LIMITS.agentModel)) ||
-        (agent.icon !== undefined &&
-          (!isText(agent.icon, WRITER_LIMITS.agentIcon) ||
-            normalizeIconName(agent.icon) !== agent.icon))))
+    (author.actor !== undefined && !actor)
   )
     throw invalid("An author needs principal, displayName and driver within their bounds");
   return {
@@ -307,14 +298,6 @@ function validAuthor(author: unknown): InboxAuthor {
     displayName: author.displayName,
     driver: author.driver,
     ...(actor && { actor }),
-    ...(!actor &&
-      agent && {
-        agent: {
-          ...(typeof agent.name === "string" && { name: agent.name }),
-          ...(typeof agent.model === "string" && { model: agent.model }),
-          ...(typeof agent.icon === "string" && { icon: agent.icon }),
-        },
-      }),
   };
 }
 

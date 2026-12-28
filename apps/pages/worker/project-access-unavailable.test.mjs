@@ -34,20 +34,8 @@ async function projectPage(t) {
   return { w, project, pageId: created.body.page_id };
 }
 
-const setProjectRole = async (w, project, role, expected_revision) => {
-  if (role !== null) {
-    const revision = await w.seedProjectMember(project.project_id, w.member, role);
-    return { status: 200, body: { revision } };
-  }
-  return w.call("owner", "manage_project_access", {
-    project_id: project.project_id,
-    action: "set_role",
-    principal: w.member,
-    role: null,
-    expected_revision,
-    nonce: w.key(),
-  });
-};
+const setProjectRole = (w, project, role) =>
+  w.seedProjectMember(project.project_id, w.member, role ?? "none");
 
 const read = (w, who, pageId) => w.call(who, "read_page", { page_id: pageId });
 
@@ -55,7 +43,7 @@ const codeOf = (body) => body?.code ?? body?.error?.code;
 
 test("a known Project member whose Project read fails is told to try again, not refused", async (t) => {
   const { w, project, pageId } = await projectPage(t);
-  assert.equal((await setProjectRole(w, project, "editor", 0)).status, 200);
+  assert.equal(await setProjectRole(w, project, "editor"), 1);
   assert.equal((await read(w, "member", pageId)).status, 200);
   // The snapshot's lease runs out; the next read can't renew it.
   const host = w.page(pageId);
@@ -75,7 +63,7 @@ test("a known Project member whose Project read fails is told to try again, not 
 
 test("during a Project outage a stranger is refused exactly as without one", async (t) => {
   const { w, project, pageId } = await projectPage(t);
-  assert.equal((await setProjectRole(w, project, "editor", 0)).status, 200);
+  assert.equal(await setProjectRole(w, project, "editor"), 1);
   assert.equal((await read(w, "member", pageId)).status, 200, "the host holds a snapshot");
   const usual = await read(w, "stranger", pageId);
   assert.equal(usual.status, 403, JSON.stringify(usual.body));
@@ -88,7 +76,7 @@ test("during a Project outage a stranger is refused exactly as without one", asy
 
 test("a host with no settled Project snapshot refuses a member as for a stranger", async (t) => {
   const { w, project, pageId } = await projectPage(t);
-  assert.equal((await setProjectRole(w, project, "editor", 0)).status, 200);
+  assert.equal(await setProjectRole(w, project, "editor"), 1);
   const outage = projectOutage(t, w);
   outage.failing = true;
   const refused = await read(w, "member", pageId);
@@ -117,7 +105,7 @@ test("a Page outside any Project refuses a stranger as before", async (t) => {
 
 test("one caller's failed Project read leaves inherited access in place for others", async (t) => {
   const { w, project, pageId } = await projectPage(t);
-  assert.equal((await setProjectRole(w, project, "editor", 0)).status, 200);
+  assert.equal(await setProjectRole(w, project, "editor"), 1);
   const host = w.page(pageId);
   const identities = new Map();
   const identify = host.identify.bind(host);
@@ -143,9 +131,9 @@ test("one caller's failed Project read leaves inherited access in place for othe
 
 test("a member removed during an outage is not admitted by the snapshot from before", async (t) => {
   const { w, project, pageId } = await projectPage(t);
-  assert.equal((await setProjectRole(w, project, "editor", 0)).status, 200);
+  assert.equal(await setProjectRole(w, project, "editor"), 1);
   assert.equal((await read(w, "member", pageId)).status, 200, "the host holds a live snapshot");
-  assert.equal((await setProjectRole(w, project, null, 1)).status, 200);
+  assert.equal(await setProjectRole(w, project, null), 2);
   const outage = projectOutage(t, w);
   outage.failing = true;
   // The snapshot's lease has not run out, but this caller's read failed.
@@ -166,13 +154,13 @@ test("a member removed during an outage is not admitted by the snapshot from bef
 
 test("a member removed from the Project loses access at the next read after a failed one", async (t) => {
   const { w, project, pageId } = await projectPage(t);
-  assert.equal((await setProjectRole(w, project, "editor", 0)).status, 200);
+  assert.equal(await setProjectRole(w, project, "editor"), 1);
   assert.equal((await read(w, "member", pageId)).status, 200);
   const outage = projectOutage(t, w);
   outage.failing = true;
   await read(w, "stranger", pageId);
   outage.failing = false;
-  assert.equal((await setProjectRole(w, project, null, 1)).status, 200);
+  assert.equal(await setProjectRole(w, project, null), 2);
   const refused = await read(w, "member", pageId);
   assert.equal(refused.status, 403, JSON.stringify(refused.body));
   assert.equal(w.page(pageId).projectAccess.revision, 2, "the removal is installed");

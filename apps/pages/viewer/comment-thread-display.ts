@@ -2,7 +2,6 @@
 // wrote each message, and when. Nothing here writes to a document or imports
 // Automerge; document-anchored location reading lives in
 // comment-thread-location.ts. Stored Markdown stays exactly as written.
-import { isAgentAuthor } from "../model/comment-actor.ts";
 import { actorIdOf, agentDisplayName } from "./agent-identity.ts";
 import { presenceColor } from "./presence-color.ts";
 import type { SubjectProfiles } from "./comment-author-pictures.ts";
@@ -14,7 +13,6 @@ export type CommentAuthor =
       displayName?: string;
       driver?: string;
       actor?: { id?: unknown } | null;
-      agent?: { name?: unknown; model?: unknown; icon?: unknown } | null;
     }
   | null
   | undefined;
@@ -123,19 +121,16 @@ export function attribution(
   const person =
     (author?.principal && profiles?.users[author.principal]?.displayName?.trim()) || "Collaborator";
   const actor = actorIdOf(author);
-  const driver = actor ? "" : author?.driver?.trim() || "";
-  const agent = Boolean(actor) || isAgentAuthor(author);
+  const agent = Boolean(actor);
   const agentName = actor
     ? subjectAgentProfile(profiles, author?.principal, actor)?.displayName?.trim() ||
       agentDisplayName(actor)
-    : agent
-      ? "Agent"
-      : null;
+    : null;
   const model = null;
   const icon = null;
   const name = agentName ?? person;
   const via = null;
-  const { background, foreground } = presenceColor(author?.principal, actor ?? driver);
+  const { background, foreground } = presenceColor(author?.principal, actor ?? "");
   return {
     agent,
     name,
@@ -149,9 +144,7 @@ export function attribution(
     personInitials: initials(person),
     color: background,
     foreground,
-    key: actor
-      ? `${author?.principal ?? ""}/${actor}`
-      : `${author?.principal ?? ""}/${driver.toLowerCase()}/${agent ? "" : person}`,
+    key: actor ? `${author?.principal ?? ""}/${actor}` : `${author?.principal ?? ""}/${person}`,
   };
 }
 

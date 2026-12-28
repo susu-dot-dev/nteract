@@ -210,18 +210,18 @@ try {
       "Synthetic API keys use verified provider identities; invalid/unscoped keys and private reads denied",
     );
   }
-  // Standalone Pages are private; individual sharing (invite / non-null set_role)
-  // and standalone org sharing are rejected server-side.
+  // Standalone Pages are private; individual and standalone org sharing are
+  // rejected server-side.
   const blockedInvite = await access({ action: "invite", email: "bob@localhost", role: "viewer" });
-  assert.equal(blockedInvite.status, 403);
-  assert.equal(blockedInvite.body.code, "individual_sharing_disabled");
+  assert.equal(blockedInvite.status, 400);
+  assert.equal(blockedInvite.body.code, "invalid_arguments");
   const blockedRole = await access({
     action: "set_role",
     principal: identities[1].body.identity.principal,
     role: "editor",
   });
-  assert.equal(blockedRole.status, 403);
-  assert.equal(blockedRole.body.code, "individual_sharing_disabled");
+  assert.equal(blockedRole.status, 400);
+  assert.equal(blockedRole.body.code, "invalid_arguments");
   const blockedStandalone = await access({
     action: "set_organization_access",
     organization_id: "org-e2e",

@@ -579,18 +579,13 @@ export class Space {
           requireWrite(identity);
           if (
             typeof args.action !== "string" ||
-            ![
-              "set_role",
-              "invite",
-              "revoke_invite",
-              "set_organization_access",
-              "set_agent_policy",
-              "set_agent_default_role",
-            ].includes(args.action)
+            !["set_organization_access", "set_agent_policy", "set_agent_default_role"].includes(
+              args.action,
+            )
           )
             throw new HttpError(
               400,
-              "Choose set_role, revoke_invite, set_organization_access, set_agent_policy or set_agent_default_role",
+              "Choose set_organization_access, set_agent_policy or set_agent_default_role",
             );
           if (
             Object.keys(args).some(
@@ -599,11 +594,7 @@ export class Space {
                   "space_id",
                   "read",
                   "action",
-                  "principal",
-                  "email",
-                  "invite_id",
                   "organization_id",
-                  "member_id",
                   "role",
                   "preset",
                   "policy",
@@ -619,11 +610,7 @@ export class Space {
             {
               space_id: args.space_id,
               action: args.action,
-              principal: args.principal,
-              email: args.email,
-              invite_id: args.invite_id,
               organization_id: args.organization_id,
-              member_id: args.member_id,
               role: args.role,
               preset: args.preset,
               policy: args.policy,
@@ -634,7 +621,6 @@ export class Space {
           const previous = (await this.ctx.storage.get(receiptKey(key))) as
             | SpaceReceiptEntry
             | undefined;
-          // A pick the Project holds no receipt for is resolved with the
           if (previous) {
             if (previous.fingerprint !== digest)
               throw new HttpError(
@@ -658,64 +644,17 @@ export class Space {
           // Only the receipt: nothing about the roster can fail a committed
           // change. The caller reads the access again when it needs it.
           const receipt = { revision: proposed.receipt.revision };
-          const granted =
-            args.action === "set_role" && args.role !== null && typeof args.principal === "string"
-              ? args.principal
-              : null;
-          if (granted) {
-            const discovered = await deliverProjectHint(this.env as RecipientEnv, granted, {
-              space_id: record.space_id,
-              owner: record.owner,
-            });
-            if (!discovered) throw new HttpError(503, "Project discovery unavailable; retry");
-          }
           await this.ctx.storage.put({
             [RECORD]: next,
             [receiptKey(key)]: { fingerprint: digest, receipt, at: Date.now() },
           });
           await this.ctx.storage.sync();
-          // The removed person's member hint goes. While the Project has an
-          // organization grant they may still read it through the
-          // organization, so the same request records an opened hint: the
-          // list re-checks it on every read, and it is bounded and evictable.
-          // The response's status is not read: the Catalog writes the opened
-          // hint before it removes the member hint, so a failure leaves at
-          // worst the member hint, which the list re-checks.
           if (args.action === "set_organization_access") {
             await this.syncOrgIndex(next);
           }
-          if (
-            [
-              "set_role",
-              "set_organization_access",
-              "set_agent_policy",
-              "set_agent_default_role",
-            ].includes(args.action)
-          ) {
-            const push = notifyProjectAccessChanged(this.env, next);
-            if (typeof this.ctx.waitUntil === "function") this.ctx.waitUntil(push);
-            else void push;
-          }
-          if (
-            args.action === "set_role" &&
-            args.role === null &&
-            typeof args.principal === "string"
-          ) {
-            try {
-              await deliverProjectHint(
-                this.env as RecipientEnv,
-                args.principal,
-                next.acl?.organizationAccess
-                  ? {
-                      space_id: record.space_id,
-                      owner: record.owner,
-                      remove: true,
-                      opened: true,
-                    }
-                  : { space_id: record.space_id, remove: true },
-              );
-            } catch {}
-          }
+          const push = notifyProjectAccessChanged(this.env, next);
+          if (typeof this.ctx.waitUntil === "function") this.ctx.waitUntil(push);
+          else void push;
           try {
             await pruneReceipts(this.ctx.storage);
           } catch {
@@ -737,8 +676,7 @@ export class Space {
       if (path === "/internal/space/update") return await this.update(identity, args, record);
       throw new HttpError(404, "Not found");
     } catch (error) {
-      // Shared invitation validation uses Page wording internally. Keep this
-      // Project endpoint's actionable errors in its own product vocabulary.
+      // Keep shared access errors in the Project endpoint's vocabulary.
       if (error instanceof Error) {
         const status = (error as unknown as { status?: unknown }).status;
         if (typeof status === "number" && status >= 400 && status < 500)

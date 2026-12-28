@@ -252,6 +252,7 @@ function startingGateway(t, extra = {}) {
   return {
     DB: database(t, { hangs: () => true }),
     NOTEBOOK_CLOUD_APP_SESSION_SECRET: "fixture-only-session-secret-".repeat(2),
+    PAGES_AUTHSU_URL: "https://authsu.example",
     ...extra,
   };
 }

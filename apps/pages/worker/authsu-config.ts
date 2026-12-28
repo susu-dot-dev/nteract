@@ -5,9 +5,7 @@
  * is a public client: authorization code with PKCE, no client secret. The
  * client id is the URL of a client metadata document Pages serves itself
  * (`AUTHSU_CLIENT_PATH`), which authsu fetches to learn the callback. The
- * directory is reached separately, by RFC 8693 token exchange as authsu's one
- * confidential client (authsu-http.ts), so the sign-in client never holds a
- * secret. */
+ * sign-in client never holds a secret. */
 
 import { issuerProfilePicture, parseOidcSigningAlgorithms } from "@nteract/session";
 import { serverMisconfiguredResponse } from "./error-page.ts";
@@ -76,14 +74,15 @@ export const AUTHSU_CALLBACK_PATH = "/oidc";
  * resource, so sign-in never asks for them. */
 export const AUTHSU_SCOPE = "openid email profile offline_access";
 
-/** A set but unusable authsu setting. Its message names the setting and never
+/** A missing or unusable authsu setting. Its message names the setting and never
  * carries a value from it. */
 export class AuthsuConfigError extends Error {}
 
 /**
- * This deployment's authsu issuer origin, or null when it doesn't use authsu.
- * `PAGES_AUTHSU_URL` turns it on and must be a bare `https:` origin; a
- * loopback `http:` origin is accepted only beside the local test issuer flag.
+ * This deployment's authsu issuer origin, or null when it is not configured.
+ * `PAGES_AUTHSU_URL` must be a bare `https:` origin. The Pages development
+ * launcher starts an HTTP loopback authsu fixture, so an HTTP issuer is
+ * accepted only for a loopback host with the explicit local OIDC opt-in.
  * A set but unusable value throws, so a misconfigured deployment fails loudly
  * and never falls back to another sign-in.
  */
@@ -168,8 +167,8 @@ export function authsuSigningAlgorithms(env: PagesEnv | null | undefined): strin
 }
 
 /**
- * This deployment's authsu sign-in settings, or null when it doesn't use
- * authsu. The resource is the Pages public origin (`authsuResource`). A set
+ * This deployment's authsu sign-in settings, or null when not configured.
+ * The resource is the Pages public origin (`authsuResource`). A set
  * but unusable value throws, so a misconfigured deployment fails loudly and
  * never falls back to another sign-in.
  */
@@ -196,13 +195,14 @@ export function authsuSignIn(
 }
 
 /**
- * A 500 for every request past the library route while `PAGES_AUTHSU_URL` is
- * unusable, while `PAGES_AUTHSU_SIGNING_ALGORITHMS` is invalid, or while
- * `PAGES_AUTHSU_RESOURCE` differs from `NOTEBOOK_CLOUD_PUBLIC_ORIGIN`.
+ * A 500 when `PAGES_AUTHSU_URL` is missing or unusable, when
+ * `PAGES_AUTHSU_SIGNING_ALGORITHMS` is invalid, or when `PAGES_AUTHSU_RESOURCE`
+ * differs from `NOTEBOOK_CLOUD_PUBLIC_ORIGIN`. The gateway preserves its
+ * public health and local diagnostic exceptions before calling this check.
  */
 export function authsuConfigFailure(env: PagesEnv, request?: Request): Response | null {
   try {
-    if (!authsuIssuer(env)) return null;
+    if (!authsuIssuer(env)) throw new AuthsuConfigError("PAGES_AUTHSU_URL is required");
     authsuSigningAlgorithms(env);
     const rawOrigin = env.NOTEBOOK_CLOUD_PUBLIC_ORIGIN;
     const publicOrigin = typeof rawOrigin === "string" ? rawOrigin.trim() : "";

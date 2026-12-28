@@ -120,8 +120,7 @@ test("CLEAR reaches the Page as null, over MCP, the tools route and REST, and nu
   };
   const access = (role) => ({
     page_id: pageId,
-    action: "set_role",
-    principal: "someone",
+    action: "set_people_role_override",
     role,
     expected_revision: 0,
     nonce: crypto.randomUUID(),
@@ -172,6 +171,28 @@ test("CLEAR reaches the Page as null, over MCP, the tools route and REST, and nu
   assert.equal(args.operations[0].attrs.level, 2);
   assert.equal(args.operations[3].title, CLEAR);
   assert.equal(hostArguments("set_role_elsewhere", { role: CLEAR }).role, CLEAR);
+});
+
+test("retired individual sharing fields are refused by MCP and tools", async (t) => {
+  const g = await gateway(t);
+  const person = { cookie: g.cookie, origin: publicOrigin };
+  for (const field of ["email", "principal", "invite_id"]) {
+    for (const operation of ["manage_page_access", "manage_project_access"]) {
+      assert.equal(allowedArguments(operation, "http-tools").has(field), false);
+      assert.equal(allowedArguments(operation, "http-rest").has(field), false);
+    }
+    const args = {
+      page_id: pageId,
+      action: "set_people_role_override",
+      role: "viewer",
+      expected_revision: 0,
+      nonce: crypto.randomUUID(),
+      [field]: "obsolete",
+    };
+    refused(await g.tool("cookie", "manage_page_access", args), field);
+    refused(await g.mcp("manage_access", args, person), field);
+  }
+  assert.equal(g.forwarded.length, 0, "no Page saw a refused sharing call");
 });
 
 test("delete_page with base_heads from an agent credential is refused and nothing is trashed", async (t) => {

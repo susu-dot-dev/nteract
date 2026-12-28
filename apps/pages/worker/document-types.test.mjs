@@ -16,6 +16,7 @@ import { DocumentPolicy } from "./policy.ts";
 import { plainStub } from "./plain-stub.mjs";
 import { pageState } from "./access.ts";
 import { ASSET_AUTHORIZE_PATH, ASSET_UPLOAD_OPERATION } from "./asset-uploads.ts";
+import { browserSession, SESSION_SECRET } from "./browser-session-fixture.mjs";
 
 test("connect describes host-owned IDs without changing document bytes or host metadata", async (t) => {
   const f = await fixture(t);
@@ -209,7 +210,7 @@ function openSocket(f, sockets, formats) {
     principal: f.owner,
     displayName: "Owner",
     driver: "Browser",
-    credentialKind: "api-key",
+    credentialKind: "oidc",
     canWrite: true,
     expiresAt: Date.now() + 3_600_000,
   };
@@ -565,9 +566,13 @@ async function plainHost(t) {
   const storage = new PlainStorage();
   const env = {
     ...auth.env,
+    NOTEBOOK_CLOUD_APP_SESSION_SECRET: SESSION_SECRET,
     CATALOGS: { getByName: () => ({ fetch: async () => Response.json({ ok: true }) }) },
   };
   const token = auth.token();
+  const browser = await browserSession(env, `${auth.namespace}:${auth.subject}`, {
+    origin: "https://pages.invalid",
+  });
   const hosts = [];
   t.after(async () => {
     for (const host of hosts) await host.plain?.close();
@@ -584,7 +589,7 @@ async function plainHost(t) {
     host.fetch(
       new Request(`https://pages.invalid${path}`, {
         method: body === undefined ? "GET" : "POST",
-        headers: { authorization: `Bearer ${token}`, "x-pages-driver": "ChatGPT" },
+        headers: path === "/internal/register" ? browser : { authorization: `Bearer ${token}` },
         ...(body !== undefined && { body: JSON.stringify(body) }),
       }),
     );

@@ -18,20 +18,8 @@ async function sharedProject(w, role, title = "Shared") {
   return project;
 }
 
-const setRole = async (w, project, role, expected_revision) => {
-  if (role !== null) {
-    const revision = await w.seedProjectMember(project.project_id, w.member, role);
-    return { status: 200, body: { revision } };
-  }
-  return w.call("owner", "manage_project_access", {
-    project_id: project.project_id,
-    action: "set_role",
-    principal: w.member,
-    role: null,
-    expected_revision,
-    nonce: w.key(),
-  });
-};
+const setRole = (w, project, role) =>
+  w.seedProjectMember(project.project_id, w.member, role ?? "none");
 
 const pageCount = async (w, who) => (await w.call(who, "list_pages")).body.quota.count;
 
@@ -284,7 +272,7 @@ test("a retry after the editor is removed completes the reserved creation once",
   });
   const args = { title: "Reserved", project_id: project.project_id, nonce: w.key() };
   assert.equal((await w.call("member", "create_page", args)).status, 500);
-  assert.equal((await setRole(w, project, null, 1)).status, 200);
+  assert.equal(await setRole(w, project, null), 2);
   const retried = await w.call("member", "create_page", args);
   assert.equal(retried.status, 200, JSON.stringify(retried.body));
   assert.equal(await pageCount(w, "owner"), ownerBefore + 1);
@@ -306,7 +294,7 @@ test("a downgrade between the editor's decision and the owner's write is refused
   aroundForward(t, w, async (run) => {
     if (downgrade) {
       downgrade = false;
-      assert.equal((await setRole(w, project, "viewer", 1)).status, 200);
+      assert.equal(await setRole(w, project, "viewer"), 2);
     }
     return run();
   });
@@ -401,7 +389,7 @@ test("a lost Page host answer resumes through the owner's pending entry, after a
   );
   assert.equal(pending.creator, w.member);
   assert.equal(w.page(pending.page_id).metadata.owner, w.owner);
-  assert.equal((await setRole(w, project, null, 1)).status, 200);
+  assert.equal(await setRole(w, project, null), 2);
   const retried = await w.call("member", "create_page", args);
   assert.equal(retried.status, 200, JSON.stringify(retried.body));
   assert.equal(retried.body.page_id, pending.page_id);

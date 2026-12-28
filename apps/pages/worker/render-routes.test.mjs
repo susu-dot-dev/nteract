@@ -171,24 +171,12 @@ function assertRenderHeaders(response, cache = "no-store") {
 
 async function setRole(w, pageId, role, revision) {
   const page = w.page(pageId);
-  if (role === null) {
-    const result = await w.call("owner", "manage_page_access", {
-      page_id: pageId,
-      action: "set_role",
-      principal: w.member,
-      role: null,
-      expected_revision: revision,
-      nonce: w.key(),
-    });
-    assert.equal(result.status, 200, JSON.stringify(result.body));
-    return;
-  }
   const acl = structuredClone(page.metadata.acl ?? { revision: 0, members: {}, invites: {} });
   acl.revision = revision + 1;
   acl.members ??= {};
   const previous = acl.members[w.member];
   acl.members[w.member] = {
-    role,
+    role: role ?? "none",
     generation: (previous?.generation ?? 0) + 1,
     changedAtRevision: acl.revision,
     ...(previous?.displayName && { displayName: previous.displayName }),

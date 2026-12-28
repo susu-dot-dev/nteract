@@ -18,7 +18,7 @@ const identity = {
   principal: "user:anaconda-fixture:writer",
   displayName: "Writer",
   driver: "Kilo",
-  credentialKind: "api-key",
+  credentialKind: "oauth",
 };
 
 class Storage {
@@ -63,7 +63,7 @@ test("a writer record is the authorOf shape, and its id follows its content, not
   const others = await Promise.all([
     writerId(hostWriter({ ...identity, actor: { id: "agent:authsu:019e2a000002" } })),
     writerId(hostWriter(identity)),
-    writerId(hostWriter({ ...withActor, driver: "API" })),
+    writerId(hostWriter({ ...withActor, driver: "Agent" })),
     writerId(hostWriter({ ...withActor, principal: "user:x" })),
   ]);
   assert.equal(new Set([id, ...others]).size, 5);
@@ -121,7 +121,7 @@ test("decoded host writer actors are normalized without changing stored CBOR or 
   await storage.put(recorded.writes);
   const invalidChange = { actor: prefix + "b", author: recorded.id };
   const read = await resolveWriters({ storage, prefix }, [invalidChange]);
-  assert.equal(read(invalidChange).actor.id, "agent:unknown:x");
+  assert.equal(read(invalidChange).actor, undefined);
 });
 
 test("resolveWriters believes an author only under the host prefix, and reads each writer once", async () => {

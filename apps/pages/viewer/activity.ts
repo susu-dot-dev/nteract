@@ -444,21 +444,19 @@ export function activityIdentity(
       label: `${agentName} on behalf of ${name}`,
     };
   }
-  const delegated = !!driver && driver.toLowerCase() !== "browser";
   return {
     name,
     driver,
     actor: null,
     agentName: null,
-    delegated,
-    label: delegated ? `${driver} on behalf of ${name}` : name,
+    delegated: false,
+    label: name,
   };
 }
 
 /**
  * The short name on a peer's caret: the person's name when they're in the
- * browser, the verified agent and person when an actor is present, or their
- * name and the client that holds the session ("Kyle Kelley · Mobile").
+ * browser, or the verified agent and person when an actor is present.
  */
 export function presenceLabel(
   identity:
@@ -472,9 +470,9 @@ export function presenceLabel(
     | null
     | undefined,
 ): string {
-  const { name, agentName, delegated, driver } = activityIdentity(identity);
+  const { name, agentName } = activityIdentity(identity);
   if (agentName) return `${agentName} · ${name}`;
-  return delegated ? `${name} · ${driver}` : name;
+  return name;
 }
 
 export function progressPassages(session: ActivitySessionLike, now: number = sessionNow(session)) {

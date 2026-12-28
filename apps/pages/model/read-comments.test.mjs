@@ -331,7 +331,7 @@ test("a replica that hasn't synced yet projects no comments; legacy threads fail
   assert.throws(() => threadsOf(legacy, undefined), { code: "stored_form_unsupported" });
 });
 
-test("historical author.agent reads back as name and model; an author without it has no agent field", () => {
+test("client-asserted author.agent never reaches comment reads", () => {
   let { doc, ids } = fixture();
   doc = A.change(doc, (draft) => {
     ids.named = applyCommentTo(
@@ -362,42 +362,36 @@ test("historical author.agent reads back as name and model; an author without it
   });
   const [thread] = projectReadComments(doc, { thread_ids: [ids.first.thread_id] });
   const byId = (id) => thread.messages.find((value) => value.id === id).author;
-  assert.deepEqual(byId(ids.named.message_id), {
-    ...author,
-    agent: { name: "release agent", model: "gpt-5" },
-  });
-  assert.deepEqual(byId(ids.modelOnly.message_id), { ...author, agent: { model: "m-1" } });
+  assert.deepEqual(byId(ids.named.message_id), author);
+  assert.deepEqual(byId(ids.modelOnly.message_id), author);
   assert.deepEqual(byId(ids.first.message_id), author);
   assert.equal(Object.hasOwn(byId(ids.first.message_id), "agent"), false);
 });
 
-test("comment read projections normalize copied actors without changing the document", async () => {
+test("comment read projections normalize historical authsu actors and ignore invalid ones", async () => {
   const { projectComments } = await import("./comments.ts");
   let { doc, ids } = fixture();
   doc = A.change(doc, (draft) => {
     const thread = draft.threads[ids.first.thread_id];
-    thread.author.actor = { id: "old-id" };
-    thread.messages[ids.first.message_id].author.actor = { id: "old-id" };
+    thread.author.actor = { id: "one" };
+    thread.messages[ids.first.message_id].author.actor = { id: "one" };
     thread.messages[ids.reply.message_id].author.actor = { id: "agent:unknown:x" };
   });
   const heads = A.getHeads(doc);
   const [compact] = projectReadComments(doc, { thread_ids: [ids.first.thread_id] });
   assert.equal(
     compact.messages.find((m) => m.id === ids.first.message_id).author.actor.id,
-    "agent:authsu:old-id",
+    "agent:authsu:one",
   );
-  assert.equal(
-    compact.messages.find((m) => m.id === ids.reply.message_id).author.actor.id,
-    "agent:unknown:x",
-  );
+  assert.equal(compact.messages.find((m) => m.id === ids.reply.message_id).author.actor, undefined);
   const full = projectComments(doc, { threads: doc.threads }).find(
     (t) => t.id === ids.first.thread_id,
   );
-  assert.equal(full.author.actor.id, "agent:authsu:old-id");
+  assert.equal(full.author.actor.id, "agent:authsu:one");
   assert.equal(
     full.messages.find((m) => m.id === ids.first.message_id).author.actor.id,
-    "agent:authsu:old-id",
+    "agent:authsu:one",
   );
-  assert.equal(doc.threads[ids.first.thread_id].author.actor.id, "old-id");
+  assert.equal(doc.threads[ids.first.thread_id].author.actor.id, "one");
   assert.deepEqual(A.getHeads(doc), heads);
 });
