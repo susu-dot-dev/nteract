@@ -33,6 +33,9 @@ import type { OperationEntry } from "./operation-journal.ts";
 import { inspectOperation, reserveOperation } from "./operation-journal.ts";
 import { validateMoveInput } from "./page-request.ts";
 import { inheritedAudience, type ProjectAccessEnv } from "./project-access.ts";
+import { pageAccess } from "./access.ts";
+import { projectObject, type ProjectRecord } from "./authz.ts";
+import { createItemsDecision } from "./project-create.ts";
 import { STORAGE_KEYS_PER_CALL } from "./storage-guard.ts";
 
 export interface CatalogMoveHost {
@@ -51,7 +54,6 @@ export type MoveRun = ReturnType<typeof validateMoveInput> & {
   plan?: PlannedMoveWrite;
   receipt?: MoveReceipt;
   sourceSpace?: string | null;
-  sourceParent?: string | null;
   movedActiveIds?: string[];
   trashedDescendants?: string[];
 };
@@ -215,10 +217,7 @@ async function planMoveEvent(host: CatalogMoveHost, run: MoveRun): Promise<MoveP
     if (!record || record.pending || record.deletion)
       return refuse("project_not_found", "Project not found");
   }
-  const sourceLocation = deriveLocation(entries, pageId);
   const sourceSpace = projectOf(entries, pageId);
-  const sourceParent = entry.parent_id ?? null;
-  const sourceAncestors = new Set(sourceLocation.ok ? sourceLocation.ancestors : []);
   const destination = {
     ...(spaceId !== undefined && { project_id: spaceId }),
     ...(parentId && { parent_id: parentId }),
@@ -230,17 +229,12 @@ async function planMoveEvent(host: CatalogMoveHost, run: MoveRun): Promise<MoveP
   const plan = planMove({ revision, entries, contents, projects }, pageId, destination, position);
   if (!plan.ok) return refuse(plan.code, plan.message);
   // A credential that may not share can organize private Pages, but can't
-  // move a Page into a shared Project or under a shared ancestor.
+  // move a Page into a shared Project.
   if (!maySharePages(run.identity)) {
     const enteredSpace =
       plan.moved.space_id && plan.moved.space_id !== sourceSpace ? plan.moved.space_id : null;
-    const destAncestors = plan.moved.parent_id
-      ? [plan.moved.parent_id, ...(derivedParent?.ok ? derivedParent.ancestors : [])]
-      : [];
-    const addedAncestors = destAncestors.filter((id) => !sourceAncestors.has(id));
     const audience = await inheritedAudience(host.env as ProjectAccessEnv, run.identity.principal, {
       spaceId: enteredSpace,
-      ancestors: addedAncestors,
     });
     if (audience === "unavailable")
       return refuse(
@@ -250,15 +244,107 @@ async function planMoveEvent(host: CatalogMoveHost, run: MoveRun): Promise<MoveP
     if (audience !== "private")
       return refuse(
         sharingRefusalCode(run.identity),
-        `Pages sharing permission is required to move a Page ${audience === "project" ? "into a shared Project" : "under a shared parent"}. Its owner can move it in the browser`,
+        "Pages sharing permission is required to move a Page into a shared Project. Its owner can move it in the browser",
       );
+  }
+  // Every agent (including the owner's own agents) is bound by Project
+  // `agentPolicy` and per-Page `agentRoleOverride` when moving Pages.
+  if (run.identity.actor?.id) {
+    const fetchSpacePolicy = async (targetSpaceId: string): Promise<ProjectRecord | null> => {
+      if (!host.env.PROJECTS) return null;
+      try {
+        const res = await host.env.PROJECTS.getByName(targetSpaceId).fetch(
+          new Request("https://pages.internal/internal/space/policy", {
+            method: "POST",
+            body: JSON.stringify({ space_id: targetSpaceId, owner: run.identity.principal }),
+          }),
+        );
+        if (!res.ok) {
+          await res.body?.cancel?.();
+          return null;
+        }
+        return (await res.json()) as ProjectRecord;
+      } catch {
+        return null;
+      }
+    };
+    const fetchPagePolicy = async (
+      targetPageId: string,
+    ): Promise<{
+      page_id: string;
+      owner: string;
+      creator?: { principal?: string; agentId?: string };
+      acl?: ProjectRecord["acl"];
+    } | null> => {
+      if (!host.env.PAGES) return null;
+      try {
+        const res = await host.env.PAGES.getByName(targetPageId).fetch(
+          new Request("https://pages.internal/internal/page/policy", {
+            method: "POST",
+            body: JSON.stringify({ page_id: targetPageId, owner: run.identity.principal }),
+          }),
+        );
+        if (!res.ok) {
+          await res.body?.cancel?.();
+          return null;
+        }
+        return (await res.json()) as {
+          page_id: string;
+          owner: string;
+          creator?: { principal?: string; agentId?: string };
+          acl?: ProjectRecord["acl"];
+        };
+      } catch {
+        return null;
+      }
+    };
+    if (sourceSpace) {
+      const [spacePolicy, pagePolicy] = await Promise.all([
+        fetchSpacePolicy(sourceSpace),
+        fetchPagePolicy(pageId),
+      ]);
+      if (!spacePolicy || !pagePolicy)
+        return refuse(
+          "move_policy_unavailable",
+          "Source sharing policy is temporarily unavailable",
+        );
+      const access = pageAccess(
+        {
+          pageId,
+          owner: pagePolicy.owner,
+          ...(pagePolicy.creator && { creator: pagePolicy.creator }),
+          acl: pagePolicy.acl,
+          projectAccess: {
+            ...projectObject(spacePolicy),
+            valid_until: Infinity,
+          },
+        },
+        run.identity,
+      );
+      if (!access.canWrite)
+        return refuse("page_access_denied", "Agent policy does not allow moving this Page");
+    }
+    const enteredSpace =
+      plan.moved.space_id && plan.moved.space_id !== sourceSpace ? plan.moved.space_id : null;
+    if (enteredSpace) {
+      const destPolicy = await fetchSpacePolicy(enteredSpace);
+      if (!destPolicy)
+        return refuse(
+          "move_policy_unavailable",
+          "Destination sharing policy is temporarily unavailable",
+        );
+      if (!createItemsDecision(destPolicy, run.identity).allowed)
+        return refuse(
+          "project_create_forbidden",
+          "This Project's agent policy does not allow agents to add Pages to it.",
+        );
+    }
   }
   const trashedIds = subtreeOf(entries, pageId)
     .filter(({ page_id }) => entries.get(page_id)?.state === "trashed")
     .map(({ page_id }) => page_id);
   const trashed = trashedIds.length;
   run.sourceSpace = sourceSpace;
-  run.sourceParent = sourceParent;
   run.movedActiveIds = subtreeOf(entries, pageId)
     .filter(({ page_id }) => entries.get(page_id)?.state !== "trashed")
     .map(({ page_id }) => page_id);
@@ -336,10 +422,7 @@ async function writeMove(host: CatalogMoveHost, run: MoveRun) {
     for (let at = 0; at < puts.length; at += perPut)
       await target.put(Object.fromEntries(puts.slice(at, at + perPut)));
   });
-  if (
-    (run.sourceSpace !== plan.moved.space_id || run.sourceParent !== plan.moved.parent_id) &&
-    run.movedActiveIds?.length
-  ) {
+  if (run.sourceSpace !== plan.moved.space_id && run.movedActiveIds?.length) {
     const push = notifyPagesAccessChanged(host.env, run.movedActiveIds);
     if (typeof host.ctx.waitUntil === "function") host.ctx.waitUntil(push);
     else void push;

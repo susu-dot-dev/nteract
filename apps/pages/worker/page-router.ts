@@ -1,4 +1,5 @@
 import { LISTING_FENCE, memberListingEnabled } from "./member-listing.ts";
+import { isUnconditionalPageOwner, pageAccess } from "./access.ts";
 import { timingFor, withOpenTiming } from "./server-timing.ts";
 import type { DurableObjectState } from "@cloudflare/workers-types";
 import * as A from "@automerge/automerge";
@@ -55,8 +56,8 @@ import { pagePreview } from "../model/page-preview.ts";
 import { pageCard } from "../model/page-card.ts";
 import { currentSnapshots, saveViewSnapshot } from "./view-snapshots.ts";
 import {
-  authenticate,
-  requireSharing,
+  requireAccessActionScope,
+  requireAccessInspection,
   requireWrite,
   HttpError,
   errorResponse,
@@ -98,11 +99,8 @@ import { validPageId } from "./registration.ts";
 import { DatasetCopyRequired, checkHintedAssets, copyRequiredResponse } from "./dataset-copies.ts";
 import { SourceCopyRequired, sourceCopyRequiredResponse } from "./source-copies.ts";
 import {
-  claimParentInvitations,
   claimProjectInvitation,
-  inheritedFromSources,
   resolveInheritedAccess,
-  type ParentAccessSnapshot,
   type ProjectAccessEnv,
   LISTING_HEADER,
   type ListingProject,
@@ -302,7 +300,6 @@ export interface PageRouterHost {
   cacheTitle(identity?: Partial<CompactIdentity> | null): void;
   projectAccessForCaller(identity?: object | null): ProjectAccessSnapshot | null;
   projectAccessResolutionUnavailable?(identity?: object | null): boolean;
-  parentAccessForCaller(identity?: object | null): readonly ParentAccessSnapshot[];
   inheritedPartial(identity?: object | null): boolean;
   refreshProjectAccessFor(identity: object, metadata: PageHostRecord): Promise<void>;
   pageTitle(): unknown;
@@ -516,14 +513,18 @@ async function admitSubjectProfiles(
   }
   if (complete()) return result();
 
-  // For the Page owner, identify() skips refreshing Project access because
+  // For the Page owner/creator, identify() skips refreshing Project access when
   // ownership grants access unconditionally. Refresh lazily when no fresh
   // Project snapshot was already consulted and principals remain unadmitted.
   if (
     wanted.size > admittedUsers.size &&
     !hasFreshProjectAccess &&
     host.metadata &&
-    identity.principal === host.metadata.owner &&
+    isUnconditionalPageOwner(
+      host.metadata,
+      identity.principal,
+      Boolean("actor" in identity && identity.actor?.id),
+    ) &&
     typeof host.refreshProjectAccessFor === "function"
   ) {
     try {
@@ -892,15 +893,22 @@ export async function run(
             ...mermaidSyntaxWarnings(doc),
           ].filter(Boolean);
           const documentId = interpretAsDocumentId(generateAutomergeUrl());
+          const creatorReference = creationReference(identity);
+          const creatorAgentId = creatorReference.agentId;
           const metadata: PageHostRecord = {
             recordStorage: "automerge",
             ...(memberListingEnabled(host.env) && { memberListing: 1 }),
             pageId: args.page_id,
             owner: delegated ? owner : identity.principal,
-            // Who asked for the Page when that isn't its owner: a Project
-            // member adding a Page the Project owner owns.
-            ...(delegated && {
-              creator: { principal: identity.principal },
+            // Record who asked for the Page: principal when delegated (a
+            // Project member adding a Page the Project owner owns), and the
+            // creating agent id whenever an agent created it so linked-actor
+            // authz lets agents edit their own Pages.
+            ...((delegated || creatorAgentId) && {
+              creator: {
+                ...(delegated && { principal: identity.principal }),
+                ...(creatorAgentId && { agentId: creatorAgentId }),
+              },
             }),
             documentId,
             // The Page's comments document, by its deployment-relative id.
@@ -924,7 +932,6 @@ export async function run(
           const clock = await revisionClock(host.ctx.storage);
           created = revisionPlan(host.ctx.storage, clock.at, clock.horizon);
           metadata.createdReceipt.revision = await created.handle(PAGE_DOC, A.getHeads(doc));
-          const creatorReference = creationReference(identity);
           intent = { metadata, bytes: A.save(doc), creatorReference };
           assertIntentSize("host/creation", [intent.bytes], { metadata, creatorReference });
         } catch (error) {
@@ -1075,20 +1082,13 @@ export async function run(
         identity.principal !== metadata.owner
       ) {
         const project = host.projectAccessForCaller(identity);
-        const parents = host.parentAccessForCaller(identity);
         const projectClaimed = await claimProjectInvitation(
           host.env as ProjectAccessEnv,
           request,
           project,
           identity as SharingIdentity,
         );
-        const parentClaimed = await claimParentInvitations(
-          host.env as ProjectAccessEnv,
-          request,
-          parents,
-          identity as SharingIdentity,
-        );
-        if (projectClaimed || parentClaimed) {
+        if (projectClaimed) {
           await host.refreshProjectAccessFor(identity, metadata);
         }
       }
@@ -1229,7 +1229,6 @@ export async function run(
           {
             ...loadedPageValue(host.metadata, "metadata"),
             projectAccess: host.projectAccessForCaller(identity),
-            parentAccess: host.parentAccessForCaller(identity),
           },
           identity,
           {
@@ -1249,33 +1248,27 @@ export async function run(
       return response;
     }
     if (url.pathname === "/internal/access") {
-      requireSharing(identity);
       const args = prepared?.args ?? (await pageArguments(request));
-      if (
-        identity.principal !== loadedPageValue(host.metadata, "metadata").owner &&
-        identity.credentialKind === "oauth"
-      )
+      if (args.read) requireAccessInspection(identity);
+      else requireAccessActionScope(identity, args.action);
+      const metadata = loadedPageValue(host.metadata, "metadata");
+      const creatorPrincipal = metadata.creator?.principal ?? metadata.owner;
+      const mayResolveInherited =
+        identity.principal === metadata.owner || identity.principal === creatorPrincipal;
+      const inherited = mayResolveInherited
+        ? await resolveInheritedAccess(host.env as ProjectAccessEnv, metadata).catch(() => null)
+        : null;
+      const effective = {
+        ...metadata,
+        projectAccess: mayResolveInherited
+          ? (inherited?.project ?? host.projectAccessForCaller(identity))
+          : host.projectAccessForCaller(identity),
+      };
+      if (!pageAccess(effective, identity).canManageAccess && identity.credentialKind === "oauth")
         throw new HttpError(403, "Only the Page owner can manage sharing");
       if (args.read) {
-        const metadata = loadedPageValue(host.metadata, "metadata");
-        const effective = {
-          ...metadata,
-          projectAccess: host.projectAccessForCaller(identity),
-          parentAccess: host.parentAccessForCaller(identity),
-        };
         const projection = await sharingProjection(effective, identity, host.env);
-        if (identity.principal !== metadata.owner) return json(projection);
-        const inherited = await resolveInheritedAccess(
-          host.env as ProjectAccessEnv,
-          metadata,
-        ).catch(() => null);
-        const inheritedFrom = inheritedFromSources(inherited?.parents ?? []);
-        return json({
-          ...projection,
-          ...(inheritedFrom.length > 0 && { inheritedFrom }),
-          // The owner must not read a failed lookup as "not shared".
-          ...((!inherited || inherited.parentsUnavailable) && { inheritedFromUnavailable: true }),
-        });
+        return json(projection);
       }
       if (state === "trashed")
         throw new HttpError(409, "Restore this Page before changing access", "page_trashed");
@@ -1286,10 +1279,7 @@ export async function run(
       // the record and receipts as they are by then.
       if (prepared?.pickError) throw prepared.pickError;
       const picked = prepared?.picked;
-      if (
-        !picked &&
-        (await pickNeedsResolving(loadedPageValue(host.metadata, "metadata"), identity, args))
-      )
+      if (!picked && (await pickNeedsResolving(effective, identity, args)))
         return new AfterQueue(async () => {
           let pick;
           try {
@@ -1307,17 +1297,12 @@ export async function run(
           }
           return host.enqueue(request, { identity, args, ...pick });
         });
-      const result = await proposeSharingMutation(
-        loadedPageValue(host.metadata, "metadata"),
-        identity,
-        args,
-        Date.now(),
-        host.env,
-        { picked },
-      );
+      const result = await proposeSharingMutation(effective, identity, args, Date.now(), host.env, {
+        picked,
+      });
       // Replays repeat persistence: an earlier barrier may have failed after
       // installing the in-memory ACL and receipt.
-      await host.installAccess(result.metadata);
+      await host.installAccess({ ...metadata, acl: result.metadata.acl });
       // Only the receipt: nothing after the commit can fail the change. The
       // caller reads the access list again when it needs it.
       return json({ revision: result.receipt.revision });
@@ -1404,7 +1389,7 @@ export async function run(
       // A viewer that wrote comments waits for those heads too.
       if (comment_heads !== undefined && host.commentsHandle)
         await host.waitForHeads(comment_heads, schema_features, host.commentsHandle);
-      loadedPageValue(host.policy, "access policy").account(await authenticate(request, host.env));
+      loadedPageValue(host.policy, "access policy").account(await host.identify(request));
       const durableHeads = A.getHeads(
         pageDocument(loadedPageValue(host.handle, "document handle").doc()),
       );
@@ -1814,7 +1799,7 @@ export async function run(
               // The Page queue orders ACL changes; OAuth/key expiry and revocation
               // can still happen while immutable object metadata is being read.
               loadedPageValue(host.policy, "access policy").account(
-                await authenticate(request, host.env),
+                await host.identify(request),
                 true,
               );
             }

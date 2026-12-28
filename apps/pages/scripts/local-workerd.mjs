@@ -51,6 +51,10 @@ export async function localWorkerd({ project, port, vars }) {
   const withVars = path.join(project, "wrangler.local.json");
   const encoded = path.join(project, "workerd.local.bin");
   try {
+    // Delete any previous encoded binary before compiling so workerd's
+    // directory scan does not embed it into the new output (doubling its size
+    // every run until stdout exceeds maxBuffer).
+    await rm(encoded, { force: true });
     await writeFile(
       withVars,
       JSON.stringify({ ...config, vars: { ...config.vars, ...vars } }, null, 2),

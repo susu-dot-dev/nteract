@@ -541,6 +541,305 @@
 .add-person .member-picker-actions button {
   min-width: 88px;
 }
+.project-visibility {
+  padding: 14px 16px;
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--foreground);
+}
+.project-visibility p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.project-visibility .project-visibility-detail {
+  margin-top: 4px;
+  font-size: 12.5px;
+  color: var(--muted-foreground);
+}
+.project-visibility .project-visibility-detail a {
+  color: var(--foreground);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.project-visibility .project-visibility-action {
+  margin-top: 10px;
+}
+.page-permission-source {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--muted-foreground);
+}
+.project-visibility a.project-visibility-change {
+  margin-left: 6px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.project-visibility-change {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--foreground);
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.project-visibility-change:hover {
+  color: var(--muted-foreground);
+}
+.project-visibility-change:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 1px var(--ring);
+  border-radius: var(--radius-sm);
+}
+.project-visibility-editor {
+  display: grid;
+  gap: 12px;
+  padding: 0 16px 16px;
+}
+.project-visibility-options {
+  display: grid;
+  gap: 8px;
+}
+.project-visibility-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--background);
+  cursor: pointer;
+}
+.project-visibility-option[data-selected="true"] {
+  border-color: var(--foreground);
+  background: color-mix(in srgb, var(--accent) 45%, var(--background));
+}
+.project-visibility-option[data-disabled="true"] {
+  opacity: 0.6;
+  cursor: default;
+}
+.project-visibility-option input[type="radio"] {
+  margin-top: 2px;
+  flex-shrink: 0;
+  accent-color: var(--primary);
+}
+.project-visibility-option span {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.project-visibility-option strong {
+  font-weight: 600;
+  color: var(--foreground);
+}
+.project-visibility-option span > span {
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+.project-defaults {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  border-top: 1px solid var(--border);
+}
+.project-defaults-head {
+  display: grid;
+  gap: 4px;
+}
+.project-defaults-head h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--foreground);
+}
+.project-defaults-head p,
+.project-defaults-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--muted-foreground);
+}
+.project-defaults-field {
+  display: grid;
+  gap: 6px;
+}
+.project-defaults-field label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--foreground);
+}
+.project-defaults-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.project-defaults-label-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.project-role-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.project-role-swatch {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+.project-role-swatch.is-people {
+  background: var(--sev-info);
+}
+.project-role-swatch.is-agents {
+  background: var(--sev-warn);
+  border-radius: 50%;
+}
+.project-level-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.project-save-indicator {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 6px;
+  vertical-align: middle;
+  color: var(--muted-foreground);
+}
+.project-defaults-label-row .project-save-indicator {
+  margin-left: 0;
+}
+.project-save-spinner {
+  animation: project-save-spin 0.8s linear infinite;
+}
+@keyframes project-save-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .project-save-spinner {
+    animation: none;
+  }
+}
+.project-save-check {
+  color: var(--sev-ok);
+}
+.project-levels-toggle {
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+.project-levels-toggle:hover {
+  color: var(--foreground);
+}
+.project-levels-wrap {
+  display: grid;
+  gap: 6px;
+  margin-top: 2px;
+}
+.project-levels-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  font-size: 12px;
+  line-height: 1.35;
+}
+.project-levels-table th,
+.project-levels-table td {
+  padding: 5px 6px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  font-weight: 400;
+  color: var(--muted-foreground);
+  white-space: nowrap;
+}
+.project-levels-table .is-center {
+  text-align: center;
+}
+.project-levels-table .is-group {
+  text-align: center;
+  border-left: 1px solid var(--border);
+  font-weight: 600;
+}
+.project-levels-table thead tr:last-child th:first-child,
+.project-levels-table tbody th + td + td + td {
+  border-left: 1px solid var(--border);
+}
+.project-levels-table thead th {
+  font-weight: 600;
+  color: var(--foreground);
+  background: color-mix(in srgb, var(--accent) 35%, var(--background));
+}
+.project-levels-table tbody th {
+  font-weight: 500;
+  color: var(--foreground);
+}
+.project-levels-table tbody tr:last-child th,
+.project-levels-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+.project-levels-table tbody tr[data-people-selected="true"] th,
+.project-levels-table tbody tr[data-people-selected="true"] td {
+  background: color-mix(in srgb, var(--sev-info) 12%, var(--background));
+  color: var(--foreground);
+}
+.project-levels-table tbody tr[data-people-selected="true"] th {
+  box-shadow: inset 3px 0 0 var(--sev-info);
+}
+.project-levels-table tbody tr[data-agents-selected="true"] th,
+.project-levels-table tbody tr[data-agents-selected="true"] td {
+  background: color-mix(in srgb, var(--sev-warn) 14%, var(--background));
+  color: var(--foreground);
+}
+.project-levels-table tbody tr[data-agents-selected="true"] th {
+  box-shadow: inset 3px 0 0 var(--sev-warn);
+}
+.project-levels-table tbody tr[data-people-selected="true"][data-agents-selected="true"] th,
+.project-levels-table tbody tr[data-people-selected="true"][data-agents-selected="true"] td {
+  background: color-mix(in srgb, var(--sev-ok) 12%, var(--background));
+  color: var(--foreground);
+}
+.project-levels-table tbody tr[data-people-selected="true"][data-agents-selected="true"] th {
+  box-shadow: inset 3px 0 0 var(--sev-ok);
+}
+.project-defaults-field select {
+  min-width: 0;
+  width: 100%;
+  appearance: none;
+  -webkit-appearance: none;
+  padding: 8px 34px 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--background);
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+}
+.project-defaults-field select:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 1px var(--ring);
+}
+.project-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--border);
+}
 @media (max-width: 520px) {
   .add-person .member-picker-actions select {
     height: 42px;

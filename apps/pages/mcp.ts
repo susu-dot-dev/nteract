@@ -97,6 +97,8 @@ export type HandleMcpOptions = {
   /** Whether the credential may manage sharing. False lists no sharing tools and
    * sends their calls to the host, which refuses them. */
   canShare?: boolean;
+  /** Whether the credential may manage agent access policies (`pages:policy`). */
+  canManagePolicy?: boolean;
 };
 
 const string = { type: "string" };
@@ -342,7 +344,7 @@ const WRITE: ToolAnnotations = {
 const DESTRUCTIVE: ToolAnnotations = { ...WRITE, destructiveHint: true };
 const accessRevision = { ...integer, description: "From get_access." };
 const accessPrincipal = { ...string, description: "From access read; never guess." };
-const accessRole = clearable(["viewer", "commenter", "editor"]);
+const accessRole = clearable(["viewer", "commenter", "contractor", "editor"]);
 
 const tool = (
   name: string,
@@ -381,7 +383,7 @@ const tool = (
 export const tools: McpToolDescriptor[] = [
   tool(
     "get_access",
-    "Read Page or Project access, sharing revision, members, invites, and domain/org options (pages:share). Pass page_id or project_id, never both.",
+    "Read Page/Project access, sharing revision, members, invites, policy, domain/org options (pages:share|pages:policy). Pass page_id or project_id.",
     {
       page_id: page,
       project_id: project,
@@ -392,7 +394,7 @@ export const tools: McpToolDescriptor[] = [
   ),
   tool(
     "manage_access",
-    "Share a Page (and its sub-pages) or whole Project as owner (pages:share). Pass page_id or project_id, never both. role:'none' removes; no invite email sent.",
+    "Share or set agent policy on Page/Project as owner (pages:share|pages:policy). role:'none' removes; no invite email sent.",
     {
       page_id: page,
       project_id: project,
@@ -402,6 +404,9 @@ export const tools: McpToolDescriptor[] = [
         "revoke_invite",
         "set_domain_view",
         "set_organization_access",
+        "set_agent_policy",
+        "set_agent_role_override",
+        "set_people_role_override",
       ),
       email: string,
       principal: accessPrincipal,
@@ -409,6 +414,8 @@ export const tools: McpToolDescriptor[] = [
       invite_id: string,
       domain: nullableString,
       organization_id: nullableString,
+      preset: choice("read", "comment", "own_pages", "user_pages", "edit"),
+      policy: { type: "object" },
       expected_revision: accessRevision,
       nonce,
     },
@@ -614,6 +621,7 @@ export const tools: McpToolDescriptor[] = [
       project_id: project,
       title: { ...string, description: `Under ${SUGGESTED_PAGE_TITLE} characters.` },
       description: string,
+      visibility: choice("private", "organization"),
       expected_revision: { ...integer, description: "From list_projects." },
       nonce,
     },
@@ -790,7 +798,10 @@ const linklessTools = tools.map(withoutRender);
  */
 export function listedTools(
   env: Record<string, unknown> | undefined,
-  { canShare = false }: { canShare?: boolean } = {},
+  {
+    canShare = false,
+    canManagePolicy = false,
+  }: { canShare?: boolean; canManagePolicy?: boolean } = {},
 ): McpToolDescriptor[] {
   const rendered = renderLinksEnabled(env) ? tools : linklessTools;
   const base = !searchIndexEnabled(env)
@@ -810,7 +821,7 @@ export function listedTools(
         };
         return [listPages, SEARCH_TOOL];
       });
-  return canShare ? base : base.filter((entry) => !isShareTool(entry));
+  return canShare || canManagePolicy ? base : base.filter((entry) => !isShareTool(entry));
 }
 
 function deploymentServerInfo(env: McpEnv, origin: string, includeInlineIcon: boolean) {
@@ -1142,7 +1153,7 @@ export async function handleMcp(
   request: Request,
   invoke: McpInvokeFn,
   env: McpEnv,
-  { onInitialize, canShare = false }: HandleMcpOptions = {},
+  { onInitialize, canShare = false, canManagePolicy = false }: HandleMcpOptions = {},
 ): Promise<Response> {
   if (request.method !== "POST")
     return new Response(null, { status: 405, headers: { Allow: "POST" } });
@@ -1274,11 +1285,12 @@ export async function handleMcp(
         "Projects have editable content (pass project_id prj_… instead of page_id, never both, to Page tools) and nested Pages. Link with url field; in chat, use [Title](url) or bare url, never raw/truncated page_id. Don't repeat title in H1 (opening_heading_repeats_title).\n" +
         "Every write takes a unique nonce (1-128 chars; reuse to retry). Copy revisions verbatim (r… Page, c… comments, s… source); superseded:true with applied:false means not applied.\n" +
         richContentInstructions(origin) +
-        (canShare ? "" : SHARING_OFF),
+        (canShare || canManagePolicy ? "" : SHARING_OFF),
       cacheHints: CACHE_HINTS,
     });
-    const allTools = listedTools(env, { canShare: true });
-    const listed = canShare ? allTools : listedTools(env);
+    const canAccessTools = canShare || canManagePolicy;
+    const allTools = listedTools(env, { canShare: true, canManagePolicy: true });
+    const listed = canAccessTools ? allTools : listedTools(env);
     server.setRequestHandler("tools/list", async () => ({
       tools: listed,
     }));
@@ -1306,10 +1318,21 @@ export async function handleMcp(
         return failed({ error: err.message, code: err.code });
       }
 
+      const policyAction =
+        params.name === "manage_access" &&
+        typeof params.arguments?.["action"] === "string" &&
+        ["set_agent_policy", "set_agent_role_override", "set_agent_default_role"].includes(
+          params.arguments["action"],
+        );
       let dispatched: { operation: string; args: Record<string, unknown> };
-      if (!canShare && isShareTool(descriptor)) {
+      if (
+        isShareTool(descriptor) &&
+        ((!canShare && !canManagePolicy) ||
+          (params.name === "manage_access" && policyAction && !canManagePolicy) ||
+          (params.name === "manage_access" && !policyAction && !canShare))
+      ) {
         // Scope checks always run before argument validation so a token lacking
-        // pages:share receives the WWW-Authenticate challenge even on malformed args.
+        // pages:share or pages:policy receives the WWW-Authenticate challenge even on malformed args.
         dispatched = {
           operation: params.name === "get_access" ? "get_page_access" : "manage_page_access",
           args: params.arguments ?? {},
@@ -1360,10 +1383,14 @@ export async function handleMcp(
             : result.status === 403 && body["code"] === "oauth_insufficient_scope"
               ? "insufficient_scope"
               : null);
+        const challengeScopes =
+          oauthError === "insufficient_scope" && policyAction
+            ? ["pages:read", "pages:write", "pages:policy"]
+            : descriptor.securitySchemes[0].scopes;
         const authMeta = oauthError
           ? {
               "mcp/www_authenticate": [
-                `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp", error="${oauthError}", error_description="${oauthError === "invalid_token" ? "Reconnect your Pages account to continue" : "Allow the requested Pages permissions to continue"}", scope="${descriptor.securitySchemes[0].scopes.join(" ")}"`,
+                `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp", error="${oauthError}", error_description="${oauthError === "invalid_token" ? "Reconnect your Pages account to continue" : "Allow the requested Pages permissions to continue"}", scope="${challengeScopes.join(" ")}"`,
               ],
             }
           : undefined;

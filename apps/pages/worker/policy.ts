@@ -117,6 +117,11 @@ export class DocumentPolicy {
     identity: Partial<PagesCompactIdentity> | null | undefined,
     write: boolean | "comment" = false,
   ): PageAccessProjection {
+    // An agent writing or commenting on a Page must fail closed when the
+    // Page's Project policy could not be read: otherwise an unavailable Space
+    // would look like a standalone Page and bypass Project `agentPolicy`.
+    if (write && identity?.actor?.id && this.projectUnavailable(identity))
+      throw projectPolicyUnavailable();
     const access = pageAccess(this.metadata(identity), identity, { now: this.now() });
     if (access.trashed && (!access.canRead || write))
       throw pageTrashed(access, pageGrant(this.metadata(identity), identity?.principal));

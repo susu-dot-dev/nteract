@@ -37,12 +37,21 @@ const bundle = await build({
   platform: "node",
   format: "esm",
   jsx: "automatic",
+  tsconfig: fileURLToPath(new URL("../tsconfig.json", import.meta.url)),
   plugins: [
     {
       name: "test-component",
       setup(build) {
         build.onResolve({ filter: /^[^./]/ }, ({ path }) => {
-          if (path === "@nteract/sharing-panel") return;
+          if (
+            path === "@nteract/sharing-panel" ||
+            path.startsWith("@/") ||
+            path.startsWith("@radix-ui/") ||
+            path === "class-variance-authority" ||
+            path === "clsx" ||
+            path === "tailwind-merge"
+          )
+            return;
           return { path: pathToFileURL(require.resolve(path)).href, external: true };
         });
         build.onLoad({ filter: /\.css$/ }, () => ({ contents: "", loader: "empty" }));
@@ -81,6 +90,7 @@ async function fixture(
   {
     current = session(),
     inheritedProject,
+    onMoveToProject,
     strict = false,
     grants = () => json({ agents: [] }),
   } = {},
@@ -93,7 +103,7 @@ async function fixture(
         : fetch(url, options);
   const container = document.body.appendChild(document.createElement("div"));
   const root = createRoot(container);
-  let props = { session: current, inheritedProject };
+  let props = { session: current, inheritedProject, onMoveToProject };
   const render = () =>
     root.render(
       strict
@@ -109,7 +119,7 @@ async function fixture(
     container,
     current,
     async render(next = current) {
-      props = { session: next, inheritedProject };
+      props = { session: next, inheritedProject, onMoveToProject };
       await act(render);
     },
     async toggle() {
@@ -146,9 +156,13 @@ async function fixture(
 
 test("preloads on mount and opens repeatedly without blanking or fetching again", async (t) => {
   let calls = 0;
+  const withMember = () => ({
+    ...ledger(),
+    members: [{ principal: "user:alice", displayName: "Alice", role: "viewer" }],
+  });
   const f = await fixture(t, async () => {
     calls++;
-    return json(ledger());
+    return json(withMember());
   });
   assert.equal(calls, 1);
   assert.equal(f.container.querySelector('[role="dialog"]'), null);
@@ -177,12 +191,12 @@ test("known owner can compose while preloading, but cannot submit without the se
   assert.doesNotMatch(f.container.textContent, /complete email/);
   await f.typeEmail("pat@example.org");
   assert.equal(f.container.querySelector('button[type="submit"]').disabled, true);
-  assert.doesNotMatch(f.container.textContent, /Only the owner/);
+  assert.doesNotMatch(f.container.textContent, /Only the (owner|Page creator)/);
   await f.submit();
   assert.equal(calls, 1);
   await f.settle(response, json(ledger()));
-  await f.manage();
-  assert.match(f.container.textContent, /account-a owner/);
+  assert.equal(f.container.querySelector(".share-access-entry"), null);
+  assert.equal(f.container.querySelector('button[type="submit"]').disabled, false);
 });
 
 test("temporary preload failure preserves the owner's visible invite draft through retry", async (t) => {
@@ -268,14 +282,18 @@ test("an applied invite clears its draft and says so when the list can't be read
 
 test("account/Page switch never renders the previous private ledger or its delayed response", async (t) => {
   const delayed = deferred();
+  const withMember = (rev, principal) => ({
+    ...ledger(rev, principal),
+    members: [{ principal: "user:alice", displayName: "Alice", role: "viewer" }],
+  });
   const f = await fixture(t, (url) =>
-    url.endsWith("page-a") ? delayed.promise : Promise.resolve(json(ledger(2, "account-b"))),
+    url.endsWith("page-a") ? delayed.promise : Promise.resolve(json(withMember(2, "account-b"))),
   );
   await f.toggle();
   await f.render(session("page-b", "account-b"));
   assert.equal(f.container.querySelector('[role="dialog"]'), null);
   await f.toggle();
-  await f.settle(delayed, json(ledger()));
+  await f.settle(delayed, json(withMember()));
   await f.manage();
   assert.match(f.container.textContent, /account-b owner/);
   assert.doesNotMatch(f.container.textContent, /account-a owner/);
@@ -283,9 +301,13 @@ test("account/Page switch never renders the previous private ledger or its delay
 
 test("session access loss clears cached rows and restoration preloads again", async (t) => {
   let calls = 0;
+  const withMember = () => ({
+    ...ledger(),
+    members: [{ principal: "user:alice", displayName: "Alice", role: "viewer" }],
+  });
   const f = await fixture(t, async () => {
     calls++;
-    return json(ledger());
+    return json(withMember());
   });
   await f.toggle();
   f.current.authRequired = true;
@@ -302,7 +324,12 @@ test("session access loss clears cached rows and restoration preloads again", as
 test("an access error exposes retry without cached owner controls", async (t) => {
   let failure = true;
   const f = await fixture(t, async () =>
-    failure ? json({ error: "Sharing access was removed" }, 403) : json(ledger()),
+    failure
+      ? json({ error: "Sharing access was removed" }, 403)
+      : json({
+          ...ledger(),
+          members: [{ principal: "user:alice", displayName: "Alice", role: "viewer" }],
+        }),
   );
   await f.toggle();
   assert.match(f.container.textContent, /Sharing access was removed/);
@@ -317,7 +344,15 @@ test("an access error exposes retry without cached owner controls", async (t) =>
 });
 
 test("StrictMode effect restart can still preload sharing", async (t) => {
-  const f = await fixture(t, async () => json(ledger()), { strict: true });
+  const f = await fixture(
+    t,
+    async () =>
+      json({
+        ...ledger(),
+        members: [{ principal: "user:alice", displayName: "Alice", role: "viewer" }],
+      }),
+    { strict: true },
+  );
   await f.toggle();
   await f.manage();
   assert.match(f.container.textContent, /account-a owner/);
@@ -326,7 +361,12 @@ test("StrictMode effect restart can still preload sharing", async (t) => {
 
 test("an owner without company email proof sees no company link option", async (t) => {
   const f = await fixture(t, async () =>
-    json({ ...ledger(), domainOptions: [], domainView: null }),
+    json({
+      ...ledger(),
+      domainOptions: [],
+      domainView: null,
+      members: [{ principal: "user:alice", displayName: "Alice", role: "viewer" }],
+    }),
   );
   await f.toggle();
   await f.manage();
@@ -489,7 +529,12 @@ test("company proof that expires before the owner's choice lands shows sign-in i
 });
 
 test("a personal-account owner with a missing company proof still sees no company row", async (t) => {
-  const f = await fixture(t, async () => json(companyLedger("missing")));
+  const f = await fixture(t, async () =>
+    json({
+      ...companyLedger("missing"),
+      members: [{ principal: "user:alice", displayName: "Alice", role: "viewer" }],
+    }),
+  );
   await f.toggle();
   await f.manage();
   assert.match(f.container.textContent, /account-a owner/);
@@ -646,7 +691,10 @@ test("an owner shares with a company domain, sets its role, and Restricted withd
     { action, domain, role },
     { action: "set_domain_view", domain: "anaconda.com", role: "viewer" },
   );
-  assert.match(f.container.textContent, /People can/);
+  assert.equal(
+    f.container.querySelector(`label[for="${roleSelect(f.container).id}"]`)?.textContent,
+    "People",
+  );
   assert.match(
     f.container.textContent,
     /Can view\. People who sign in with a verified anaconda\.com email can open the link/,
@@ -689,8 +737,8 @@ test("an organization the owner can no longer prove stays shared, with sign-in a
 test("an owner who belongs to no organization and has no grant sees no link access row", async (t) => {
   const f = await fixture(t, async () => json(organizationLedger(null, { proof: "missing" })));
   await f.toggle();
-  await f.manage();
-  assert.match(f.container.textContent, /account-a owner/);
+  await flush();
+  assert.equal(f.container.querySelector(".share-access-entry"), null);
   assert.equal(f.container.querySelector(".page-domain-sharing"), null);
 });
 
@@ -1184,13 +1232,13 @@ for (const role of ["viewer", "commenter", "editor"]) {
     await flush();
     assert.equal(requests, 0);
     assert.doesNotMatch(f.container.textContent, /Loading sharing settings/);
-    assert.match(f.container.textContent, /Only the owner can add people/);
+    assert.match(f.container.textContent, /Only the Page creator can change sharing/);
     assert.match(f.container.textContent, /People with access to Field notes/);
     assert.doesNotMatch(
       f.container.textContent,
       /Jesse Doe|Manage access|Link preview|Copy as Markdown/,
     );
-    assert.match(f.container.textContent, /Paste this link into your agent/);
+    assert.match(f.container.textContent, /Use Copy link to open this Page with your agent/);
     assert.equal(f.container.querySelector(".share-agent a").getAttribute("href"), "/connect");
     assert.equal(f.container.querySelector(".share-heading span").textContent.toLowerCase(), role);
     assert.equal(f.container.querySelector('select[aria-label^="Role for"]'), null);
@@ -1235,11 +1283,11 @@ test("the agent guide adapts on open and falls back when grants are unavailable"
   await f.settle(late, json({ agents: [] }));
   const guide = () => f.container.querySelector('.share-agent a[href="/connect"]');
   assert.equal(guide().textContent, "Check agent setup");
-  for (const label of ["Reconnect an agent", "setup instructions", "setup instructions"]) {
+  for (const label of ["Reconnect an agent", "Connect an agent", "Connect an agent"]) {
     await f.toggle();
     await f.toggle();
     assert.equal(guide().textContent, label);
-    assert.match(f.container.textContent, /Paste this link/);
+    assert.match(f.container.textContent, /Use Copy link to open this Page with your agent/);
     assert.equal(f.container.querySelector('[role="alert"]'), null);
   }
 });
@@ -1416,7 +1464,10 @@ test("an open collaborator panel starts fetching settings only after promotion",
     t,
     async () => {
       reads++;
-      return json(ledger());
+      return json({
+        ...ledger(),
+        members: [{ principal: "user:alice", displayName: "Alice", role: "viewer" }],
+      });
     },
     { current },
   );
@@ -1432,7 +1483,7 @@ test("an open collaborator panel starts fetching settings only after promotion",
   assert.doesNotMatch(f.container.textContent, /account-a owner|Manage access/);
 });
 
-test("SharingControls shows inherited parent Pages to owners and parent-inherited note to collaborators", async (t) => {
+test("SharingControls does not show parent-Page inheritance messages or notes", async (t) => {
   const parentId = "00000000-0000-4000-8000-0000000000bb";
   const f = await fixture(t, () =>
     json({
@@ -1447,24 +1498,15 @@ test("SharingControls shows inherited parent Pages to owners and parent-inherite
           organizationAccess: null,
         },
       ],
+      inheritedFromUnavailable: true,
     }),
   );
   await f.toggle();
   await flush();
-  assert.match(f.container.textContent, /Parent: Architecture Handbook/);
-  await f.manage();
-  assert.match(
-    f.container.textContent,
-    /Access granted here also applies to sub-pages under this Page/,
-  );
-  assert.match(
-    f.container.textContent,
-    /Inherited from Architecture Handbook \(anaconda\.com \(can view\) · 2 people\)/,
-  );
-  assert.equal(
-    f.container.querySelector(`a[href="/p/${parentId}/Architecture-Handbook"]`)?.textContent,
-    "Architecture Handbook",
-  );
+  assert.doesNotMatch(f.container.textContent, /Parent: Architecture Handbook/);
+  assert.doesNotMatch(f.container.textContent, /Inherited from Architecture Handbook/);
+  assert.doesNotMatch(f.container.textContent, /Couldn't check access inherited from parent Pages/);
+  assert.equal(f.container.querySelector(".share-access-entry"), null);
 
   const collab = {
     ...session(),
@@ -1473,13 +1515,216 @@ test("SharingControls shows inherited parent Pages to owners and parent-inherite
   };
   const g = await fixture(t, () => json(ledger()), { current: collab });
   await g.toggle();
-  assert.match(g.container.textContent, /Your access is inherited from a parent Page/);
+  assert.doesNotMatch(g.container.textContent, /Your access is inherited from a parent Page/);
 });
 
-test("SharingControls tells the owner when inherited access could not be checked", async (t) => {
-  const f = await fixture(t, () => json({ ...ledger(), inheritedFromUnavailable: true }));
+test("SharingControls simplifies standalone authsu Pages, hides empty Manage access, and offers Move to a Project", async (t) => {
+  let moved = 0;
+  const f = await fixture(
+    t,
+    () =>
+      json({
+        ...ledger(),
+        individualSharing: false,
+        standaloneSharing: false,
+      }),
+    {
+      onMoveToProject: () => {
+        moved += 1;
+      },
+    },
+  );
   await f.toggle();
   await flush();
-  await f.manage();
-  assert.match(f.container.textContent, /Couldn't check access inherited from parent Pages/);
+  assert.match(f.container.textContent, /This page is private\./);
+  assert.match(
+    f.container.textContent,
+    /Standalone Pages can’t be shared with other people\. Move this Page into a Project/,
+  );
+  assert.equal(f.container.querySelector(".share-access-entry"), null);
+  assert.ok(f.container.querySelector("#page-agent-role"));
+  assert.equal(f.container.querySelector(".project-actions a")?.getAttribute("href"), "/connect");
+  assert.ok(f.container.querySelector('.project-actions button[aria-label="Copy Page link"]'));
+  const moveBtn = [...f.container.querySelectorAll("button")].find((btn) =>
+    btn.textContent.includes("Move to a Project"),
+  );
+  assert.ok(moveBtn, "offers Move to a Project action");
+  await act(() => moveBtn.click());
+  assert.equal(moved, 1);
+  assert.equal(f.container.querySelector(".page-sharing-popover"), null);
+
+  // Legacy standalone Pages with pre-existing direct collaborators still show Manage access.
+  const legacy = await fixture(t, () =>
+    json({
+      ...ledger(),
+      individualSharing: false,
+      standaloneSharing: false,
+      members: [{ principal: "user:authsu:bob", displayName: "Bob", role: "viewer" }],
+    }),
+  );
+  await legacy.toggle();
+  await flush();
+  assert.ok(legacy.container.querySelector(".share-access-entry"));
+});
+
+test("SharingControls on Project Pages uses a single editable Permissions section with Go to project link and Project default / override options", async (t) => {
+  const posts = [];
+  const projectId = "prj_3b160b47-6df1-4983-81eb-489ca5a26812";
+  const projectHref = `/project/${projectId}/Product-Specs`;
+  let currentPeopleOverride = null;
+  let currentAgentOverride = null;
+  const f = await fixture(
+    t,
+    async (_url, options) => {
+      if (options?.method === "POST") {
+        const body = JSON.parse(options.body);
+        posts.push(body);
+        if (body.action === "set_people_role_override") currentPeopleOverride = body.role;
+        if (body.action === "set_agent_role_override") currentAgentOverride = body.role;
+        return json({ revision: posts.length + 1 });
+      }
+      return json({
+        ...ledger(posts.length + 1),
+        individualSharing: false,
+        standaloneSharing: false,
+        projectId,
+        projectOrganizationAccess: { id: "org-acme", name: "Acme", role: "commenter" },
+        projectPeopleRole: "contractor",
+        peopleRoleOverride: currentPeopleOverride,
+        agentPolicyPreset: "own_pages",
+        agentRoleOverride: currentAgentOverride,
+      });
+    },
+    { inheritedProject: "Product Specs" },
+  );
+  await f.toggle();
+  await flush();
+
+  // No dead-end Manage access button, Link preview, or legacy robot hint box.
+  assert.equal(f.container.querySelector(".share-access-entry"), null);
+  assert.equal(f.container.querySelector(".page-preview-entry"), null);
+  assert.equal(f.container.querySelector(".published-preview"), null);
+  assert.equal(f.container.querySelector(".share-agent"), null);
+
+  // Exactly one link to the Project page, beside the top visibility statement.
+  const visibility = f.container.querySelector(".project-visibility");
+  assert.ok(visibility);
+  assert.match(visibility.textContent, /This project is shared with Acme\./);
+  assert.equal(visibility.querySelector("strong")?.textContent, "Acme");
+  const settingsLinks = [...f.container.querySelectorAll('a[href^="/project/"]')];
+  assert.equal(settingsLinks.length, 1);
+  assert.equal(settingsLinks[0].textContent, "Go to project");
+  assert.equal(settingsLinks[0].getAttribute("href"), projectHref);
+
+  // Permissions section is always visible directly with People + Agents, swatches, and From project tags.
+  const defaults = f.container.querySelector(".project-defaults");
+  const actions = f.container.querySelector(".project-actions");
+  assert.ok(defaults);
+  assert.ok(actions);
+  assert.equal(defaults.querySelector("h3")?.textContent, "Permissions");
+  assert.equal(Boolean(visibility.compareDocumentPosition(defaults) & 4), true);
+  assert.equal(Boolean(defaults.compareDocumentPosition(actions) & 4), true);
+  assert.equal(
+    [...defaults.querySelectorAll("button")].some((b) =>
+      ["Override", "Edit", "Clear Overrides", "Reset"].includes(b.textContent),
+    ),
+    false,
+  );
+  const peopleSelect = defaults.querySelector("#page-people-role");
+  const agentSelect = defaults.querySelector("#page-agent-role");
+  assert.ok(peopleSelect);
+  assert.ok(agentSelect);
+  assert.deepEqual(
+    [...defaults.querySelectorAll(".page-permission-source")].map((el) => el.textContent),
+    ["From project", "From project"],
+  );
+  assert.deepEqual(
+    [...peopleSelect.options].map((option) => option.textContent),
+    ["Project default (Contractor)", "Reader", "Reviewer", "Editor"],
+  );
+  assert.deepEqual(
+    [...agentSelect.options].map((option) => option.textContent),
+    [
+      "Project default (Contractor)",
+      "Reader",
+      "Reviewer",
+      "Contractor (override)",
+      "Co-author",
+      "Editor",
+    ],
+  );
+
+  // Pinning People to Reviewer flips its source tag to Page override and shows saved check.
+  await choose(peopleSelect, "commenter");
+  assert.deepEqual(posts.at(-1), {
+    action: "set_people_role_override",
+    role: "commenter",
+    expected_revision: 1,
+    nonce: posts.at(-1).nonce,
+  });
+  assert.deepEqual(
+    [...defaults.querySelectorAll(".page-permission-source")].map((el) => el.textContent),
+    ["Page override", "From project"],
+  );
+  assert.ok(defaults.querySelector('.project-save-indicator[data-save-state="saved"]'));
+  assert.doesNotMatch(f.container.textContent, /Access updated\./);
+
+  // Picking Project default clears the override back to From project.
+  await choose(peopleSelect, "");
+  assert.equal(posts.at(-1).action, "set_people_role_override");
+  assert.equal(posts.at(-1).role, null);
+  assert.deepEqual(
+    [...defaults.querySelectorAll(".page-permission-source")].map((el) => el.textContent),
+    ["From project", "From project"],
+  );
+
+  // Compare levels highlights active effective rows.
+  await choose(peopleSelect, "viewer");
+  await choose(agentSelect, "user_pages");
+  const compareBtn = defaults.querySelector(".project-levels-toggle");
+  assert.ok(compareBtn);
+  await act(async () => compareBtn.click());
+  const table = defaults.querySelector(".project-levels-table");
+  assert.ok(table);
+  assert.equal(table.querySelector('tr[data-people-selected="true"] th')?.textContent, "Reader");
+  assert.equal(
+    table.querySelector('tr[data-agents-selected="true"] th')?.textContent,
+    "Co-author*",
+  );
+
+  // Private Project Page keeps Permissions as the heading with Agents as a control row under it.
+  const priv = await fixture(
+    t,
+    async () =>
+      json({
+        ...ledger(),
+        individualSharing: false,
+        standaloneSharing: false,
+        projectId,
+        projectOrganizationAccess: null,
+        agentPolicyPreset: "own_pages",
+      }),
+    { inheritedProject: "Private Vault" },
+  );
+  await priv.toggle();
+  await flush();
+  assert.equal(priv.container.querySelector(".share-access-entry"), null);
+  assert.equal(priv.container.querySelector("#page-people-role"), null);
+  assert.match(priv.container.textContent, /This project is private\./);
+  assert.equal(priv.container.querySelectorAll('a[href^="/project/"]').length, 1);
+  assert.ok(priv.container.querySelector(`a[href="/project/${projectId}/Private-Vault"]`));
+  assert.equal(priv.container.querySelector(".project-defaults h3")?.textContent, "Permissions");
+  assert.equal(
+    priv.container.querySelector('.project-defaults label[for="page-agent-role"]')?.textContent,
+    "Agents",
+  );
+  assert.ok(
+    priv.container.querySelector(
+      '.project-defaults label[for="page-agent-role"] .project-role-swatch.is-agents',
+    ),
+  );
+  assert.equal(
+    priv.container.querySelector(".page-permission-source")?.textContent,
+    "From project",
+  );
 });

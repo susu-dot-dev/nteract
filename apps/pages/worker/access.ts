@@ -2,18 +2,35 @@
  * Capability checks use decide() in authz.ts. Grant identity (pageGrant) and
  * deletion disclosure (pageRelation) use separate projections of the same
  * relation model. */
-import { ancestorGrantGeneration, projectGrantGeneration } from "../shared/grant-generation.ts";
+import { projectGrantGeneration } from "../shared/grant-generation.ts";
+import {
+  agentPolicyToPreset,
+  agentRoleOverrideRank,
+  isAgentRoleOverride,
+  isPeopleRole,
+  peopleRoleAllowsOwnPageEdit,
+  peopleRoleRank,
+  peopleRoleToLinkRole,
+  resolveAgentPolicy,
+  type AgentPolicyPresetId,
+  type AgentRoleOverride,
+  type PeopleRole,
+} from "../shared/agent-policy.ts";
 import {
   NO_ACTOR_CHAIN,
   decide,
   domainViewRole,
+  effectiveAgentCap,
   heldRelation,
   holdsOrganizationGrant,
+  isUnconditionalPageOwner,
   memberRow,
   pageObject,
   pageState,
   principalOf,
 } from "./authz.ts";
+
+export { isUnconditionalPageOwner };
 
 export { pageState };
 
@@ -53,6 +70,11 @@ export type PageAcl = {
   invites?: Record<string, StoredInvite>;
   domainView?: DomainViewRecord | null;
   organizationAccess?: (OrganizationAccessRecord & { name?: string }) | null;
+  agentPolicy?: import("../shared/agent-policy.ts").AgentPolicy | null;
+  agentDefaultRole?: LinkRole | null;
+  agentRoleOverride?: AgentRoleOverride | null;
+  peopleDefaultRole?: import("../shared/agent-policy.ts").PeopleRole | null;
+  peopleRoleOverride?: import("../shared/agent-policy.ts").PeopleRole | null;
   receipts?: Record<string, SharingReceiptRecord>;
 };
 export type AccessMetadata = PageMetadataRecord & {
@@ -67,7 +89,7 @@ export type PageGrant = {
   generation: number | string;
 };
 export type PageAccessProjection = PageGrant & {
-  source?: "organization" | "domain" | "project" | "parent";
+  source?: "organization" | "domain" | "project";
   canRead: boolean;
   canWrite: boolean;
   canComment: boolean;
@@ -126,7 +148,15 @@ export function pageGrant(
   const revision = revisionOf(metadata);
   if (!metadata || pageState(metadata) === "deleted" || typeof principal !== "string")
     return { role: "none", revision, generation: 0 };
-  if (principal === metadata.owner) return { role: "owner", revision, generation: 0 };
+  const creatorPrincipal =
+    typeof metadata.creator?.principal === "string" && metadata.creator.principal.length > 0
+      ? metadata.creator.principal
+      : null;
+  if (
+    principal === metadata.owner &&
+    (!creatorPrincipal || creatorPrincipal === metadata.owner || !metadata.projectAccess)
+  )
+    return { role: "owner", revision, generation: 0 };
   const member = memberRow(metadata.acl?.members, principal);
   const rank: Record<MemberRole, number> = { none: 0, viewer: 1, commenter: 2, editor: 3 };
   const directRank = member ? rank[member.role] : 0;
@@ -137,54 +167,65 @@ export function pageGrant(
     projectRole = (["editor", "commenter", "viewer"] as readonly LinkRole[]).find((role) =>
       container.relations?.[role]?.some((subject) => subject.id === principal),
     );
+    const hasNonOwnerAccess =
+      Boolean(
+        container.organizationAccess &&
+        typeof container.organizationAccess.role === "string" &&
+        MEMBER_ROLES.includes(container.organizationAccess.role as LinkRole),
+      ) ||
+      Boolean(
+        container.relations?.editor?.length ||
+        container.relations?.commenter?.length ||
+        container.relations?.viewer?.length,
+      );
+    const containerPeopleRole: PeopleRole | null = isPeopleRole(container.people_default_role)
+      ? container.people_default_role
+      : typeof container.organizationAccess?.role === "string" &&
+          MEMBER_ROLES.includes(container.organizationAccess.role as LinkRole)
+        ? (container.organizationAccess.role as PeopleRole)
+        : ((["editor", "commenter", "viewer"] as readonly LinkRole[]).find((role) =>
+            container.relations?.[role]?.some((subject) => subject.type === "organization"),
+          ) ?? null);
+    const creatorHasControl =
+      creatorPrincipal !== null &&
+      (Boolean(
+        container.relations?.editor?.some(
+          (subject) => subject.type === "user" && subject.id === creatorPrincipal,
+        ),
+      ) ||
+        peopleRoleAllowsOwnPageEdit(containerPeopleRole));
+    if (
+      principal === metadata.owner &&
+      creatorPrincipal !== null &&
+      (!hasNonOwnerAccess || !creatorHasControl)
+    )
+      return { role: "owner", revision, generation: 0 };
+    if (
+      !projectRole &&
+      creatorPrincipal &&
+      container.relations?.owner?.some((subject) => subject.id === principal)
+    ) {
+      const orgFallback =
+        typeof container.organizationAccess?.role === "string" &&
+        MEMBER_ROLES.includes(container.organizationAccess.role as LinkRole)
+          ? (container.organizationAccess.role as LinkRole)
+          : null;
+      projectRole = orgFallback ?? "editor";
+    }
+    if (projectRole === "editor" && creatorPrincipal && principal === creatorPrincipal)
+      return { role: "owner", revision, generation: 0 };
+    if (projectRole && isPeopleRole(metadata.acl?.peopleRoleOverride))
+      projectRole = peopleRoleToLinkRole(metadata.acl.peopleRoleOverride);
   }
   const projectRank = projectRole ? rank[projectRole] : 0;
 
-  let bestAncestor: { id: string; role: LinkRole; memberGeneration: number } | null = null;
-  if (Array.isArray(metadata.parentAccess)) {
-    for (const ancestor of metadata.parentAccess) {
-      if (ancestor?.type !== "page") break;
-      if (ancestor.valid_until !== undefined && !(ancestor.valid_until > now)) break;
-      const ancestorRow = ancestor.members ? memberRow(ancestor.members, principal) : null;
-      const role =
-        ancestorRow && ancestorRow.role !== "none"
-          ? ancestorRow.role
-          : !ancestor.members
-            ? (["editor", "commenter", "viewer"] as readonly LinkRole[]).find((candidate) =>
-                ancestor.relations?.[candidate]?.some(
-                  (subject: { type?: string; id?: string | null }) =>
-                    subject.type === "user" && subject.id === principal,
-                ),
-              )
-            : undefined;
-      if (role && ancestor.id && (!bestAncestor || rank[role] > rank[bestAncestor.role])) {
-        bestAncestor = {
-          id: ancestor.id,
-          role,
-          memberGeneration: ancestorRow?.generation ?? 0,
-        };
-      }
-    }
-  }
-  const ancestorRank = bestAncestor ? rank[bestAncestor.role] : 0;
-
-  if (projectRole && projectRank > directRank && projectRank >= ancestorRank)
+  if (projectRole && projectRank > directRank)
     return {
       role: projectRole,
       revision,
       generation: projectGrantGeneration(
         container?.id ?? "",
         memberRow(container?.members, principal)?.generation ?? 0,
-        member?.generation ?? 0,
-      ),
-    };
-  if (bestAncestor && ancestorRank > directRank && ancestorRank > projectRank)
-    return {
-      role: bestAncestor.role,
-      revision,
-      generation: ancestorGrantGeneration(
-        bestAncestor.id,
-        bestAncestor.memberGeneration,
         member?.generation ?? 0,
       ),
     };
@@ -222,17 +263,12 @@ export function audienceEditUntil(
   const bare = { ...identity, domainAccess: undefined, organizations: undefined };
   if (pageAccess(metadata, bare, { now }).canWrite) return Infinity;
   const project = metadata?.projectAccess;
-  const parents = metadata?.parentAccess;
-  const resolved =
-    project || parents
-      ? {
-          ...metadata,
-          ...(project ? { projectAccess: { ...project, valid_until: undefined } } : {}),
-          ...(parents
-            ? { parentAccess: parents.map((ancestor) => ({ ...ancestor, valid_until: undefined })) }
-            : {}),
-        }
-      : metadata;
+  const resolved = project
+    ? {
+        ...metadata,
+        projectAccess: { ...project, valid_until: undefined },
+      }
+    : metadata;
   return pageDecision(resolved, identity, { now }).valid_until;
 }
 
@@ -260,10 +296,27 @@ export function pageAccess(
   options?: { now?: number },
 ): PageAccessProjection {
   const grant = pageGrant(metadata, identity?.principal, options?.now);
-  const decision = pageDecision(metadata, identity, options);
+  const object = pageObject(metadata, identity?.principal);
+  const principal = principalOf(identity);
+  const decision = decide(principal, NO_ACTOR_CHAIN, object, options?.now ?? Date.now());
 
   const can = (capability: Capability) => decision.capabilities.includes(capability);
-  const role = decision.basis.relation ?? "none";
+  let role: PageGrant["role"] = decision.basis.relation ?? "none";
+  // An agent never acts as the human owner; when an agent policy or per-Page
+  // override applies, clamp the reported role to the agent's effective cap so
+  // downstream checks (such as comment thread resolution) and listings reflect
+  // the agent's actual authority rather than its user's pre-cap relation.
+  const agentCap = effectiveAgentCap(principal, object);
+  if (agentCap !== null && role !== "none") {
+    const rank: Record<PageGrant["role"], number> = {
+      none: 0,
+      viewer: 1,
+      commenter: 2,
+      editor: 3,
+      owner: 4,
+    };
+    if (rank[agentCap.role] < rank[role]) role = agentCap.role;
+  }
   if (pageState(metadata) === "trashed") {
     // Only someone who may restore a trashed Page sees it, read-only. Members
     // keep their grant generation for restore, but have no current role.
@@ -291,7 +344,6 @@ export function pageAccess(
         : ("domain" as const),
     }),
     ...(decision.basis.via === "project" && { source: "project" as const }),
-    ...(decision.basis.via === "parent" && { source: "parent" as const }),
     canRead: can("read"),
     canWrite: can("edit"),
     canComment: can("comment"),
@@ -323,7 +375,8 @@ export function proposeAccessUpdate(
     throw new AccessError(400, "Invalid access update");
   const body = input as Record<string, unknown>;
   const principal = validateAccessPrincipal(body.principal);
-  if (principal === metadata.owner) throw new AccessError(400, "The Page owner cannot be changed");
+  if (principal === metadata.owner || principal === metadata.creator?.principal)
+    throw new AccessError(400, "The Page creator cannot be changed");
   if (
     body.role !== null &&
     (typeof body.role !== "string" || !MEMBER_ROLES.includes(body.role as LinkRole))
@@ -439,8 +492,98 @@ export function restrictAccessDuringCommit<T extends AccessMetadata>(
           },
         ),
       }),
+      ...((acl.agentRoleOverride || proposed.acl?.agentRoleOverride) && {
+        agentRoleOverride: stricterAgentOverride(
+          acl.agentRoleOverride,
+          proposed.acl?.agentRoleOverride,
+          previous.projectAccess
+            ? agentPolicyToPreset(
+                resolveAgentPolicy(
+                  previous.projectAccess.agent_policy,
+                  previous.projectAccess.agent_default_role,
+                ),
+              )
+            : undefined,
+          Boolean(previous.projectAccess),
+        ),
+      }),
+      ...((acl.peopleRoleOverride || proposed.acl?.peopleRoleOverride) && {
+        peopleRoleOverride: stricterPeopleOverride(
+          acl.peopleRoleOverride,
+          proposed.acl?.peopleRoleOverride,
+          projectPeopleDefault(previous.projectAccess),
+        ),
+      }),
     },
   };
+}
+
+function projectPeopleDefault(
+  container: AccessMetadata["projectAccess"],
+): PeopleRole | null | undefined {
+  if (!container) return undefined;
+  if (isPeopleRole(container.people_default_role)) return container.people_default_role;
+  const orgRole = container.organizationAccess?.role;
+  if (typeof orgRole === "string" && MEMBER_ROLES.includes(orgRole as LinkRole))
+    return orgRole as PeopleRole;
+  return null;
+}
+
+/** Tighter of two per-Page peopleRoleOverrides during the commit barrier.
+ * Never widens access before persistence commits: when transitioning to/from
+ * `null` (Project default), compares against the Project's People default. */
+function stricterPeopleOverride(
+  before: PeopleRole | null | undefined,
+  after: PeopleRole | null | undefined,
+  projectDefault?: PeopleRole | null,
+): PeopleRole | null {
+  const validBefore = isPeopleRole(before) ? before : null;
+  const validAfter = isPeopleRole(after) ? after : null;
+  if (validBefore && validAfter)
+    return peopleRoleRank(validAfter) < peopleRoleRank(validBefore) ? validAfter : validBefore;
+  if (!validBefore && validAfter) {
+    if (projectDefault)
+      return peopleRoleRank(validAfter) < peopleRoleRank(projectDefault) ? validAfter : null;
+    // Without a known Project default, only the strictest role ("viewer") is
+    // guaranteed not to widen access before persistence commits.
+    return validAfter === "viewer" ? "viewer" : null;
+  }
+  if (validBefore && !validAfter) {
+    if (projectDefault && peopleRoleRank(projectDefault) < peopleRoleRank(validBefore)) return null;
+    return validBefore;
+  }
+  return null;
+}
+
+/** Tighter of two per-Page agentRoleOverrides during the commit barrier.
+ * Never widens access before persistence commits: compares `null` against the
+ * Project's resolved agent preset (or unrestricted for a standalone Page). */
+function stricterAgentOverride(
+  before: AgentRoleOverride | null | undefined,
+  after: AgentRoleOverride | null | undefined,
+  projectPreset?: AgentPolicyPresetId | null,
+  inProject = false,
+): AgentRoleOverride | null {
+  const validBefore = isAgentRoleOverride(before) ? before : null;
+  const validAfter = isAgentRoleOverride(after) ? after : null;
+  if (validBefore && validAfter)
+    return agentRoleOverrideRank(validAfter) < agentRoleOverrideRank(validBefore)
+      ? validAfter
+      : validBefore;
+  if (!validBefore && validAfter) {
+    if (!inProject) return validAfter;
+    if (projectPreset)
+      return agentRoleOverrideRank(validAfter) < agentRoleOverrideRank(projectPreset)
+        ? validAfter
+        : null;
+    return agentRoleOverrideRank(validAfter) === 1 ? validAfter : null;
+  }
+  if (validBefore && !validAfter) {
+    if (projectPreset && agentRoleOverrideRank(projectPreset) < agentRoleOverrideRank(validBefore))
+      return null;
+    return validBefore;
+  }
+  return null;
 }
 
 /**

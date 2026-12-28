@@ -117,8 +117,8 @@ test("protected resource metadata names the Pages origin and authsu as the autho
   const f = await fixture(t);
   const expected = expectedMetadata(f);
   assert.deepEqual(oauthProtectedResourceMetadata(f.env), expected);
-  // A token may carry pages:share; the metadata doesn't invite a client to ask.
-  assert.deepEqual(AUTHSU_APP_SCOPES, ["pages:read", "pages:write", "pages:share"]);
+  // A token may carry pages:share or pages:policy; metadata doesn't invite clients to ask.
+  assert.deepEqual(AUTHSU_APP_SCOPES, ["pages:read", "pages:write", "pages:share", "pages:policy"]);
   const response = await handleOAuth(
     new Request(origin + "/.well-known/oauth-protected-resource"),
     f.env,
@@ -379,17 +379,25 @@ test("a bearer that isn't shaped like an authsu token is never sent to authsu", 
   assert.equal(f.authsu.introspections().length, 0);
 });
 
-test("scopes map to read, write and share", () => {
+test("scopes map to read, write, share and policy", () => {
   const holds = (...names) => new Set(names);
   assert.deepEqual(scopesFor(holds("pages:read")), {
     canRead: true,
     canWrite: false,
     canShare: false,
+    canManagePolicy: false,
   });
   assert.deepEqual(scopesFor(holds("pages:read", "pages:write", "pages:share")), {
     canRead: true,
     canWrite: true,
     canShare: true,
+    canManagePolicy: false,
+  });
+  assert.deepEqual(scopesFor(holds("pages:read", "pages:write", "pages:policy")), {
+    canRead: true,
+    canWrite: true,
+    canShare: false,
+    canManagePolicy: true,
   });
   // Write does not imply read.
   assert.equal(scopesFor(holds("pages:write")).canRead, false);
@@ -398,6 +406,7 @@ test("scopes map to read, write and share", () => {
     canRead: false,
     canWrite: false,
     canShare: false,
+    canManagePolicy: false,
   });
 });
 

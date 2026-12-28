@@ -21,6 +21,7 @@ export type Owner = {
 export type MenuAccount = Owner & {
   organizations?: string[];
   organizationRefs?: OrganizationProfileRef[];
+  defaultProjectVisibility?: "private" | "organization";
   picture?: string;
   links?: AccountLink[];
 };

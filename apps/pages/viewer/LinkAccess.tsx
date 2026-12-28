@@ -1,4 +1,5 @@
 import { useId } from "react";
+import { ChevronDown } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Notice } from "@/components/ui/notice";
 import { ROLE_LABELS } from "./sharing-roles.ts";
@@ -88,40 +89,50 @@ export function LinkAccess({
       <label id={id} htmlFor={`${id}-select`}>
         Link access
       </label>
-      <select
-        id={`${id}-select`}
-        value={linkAccess.selected}
-        disabled={busy}
-        onChange={(event) => choose(event.target.value)}
-      >
-        {linkAccess.options.map(({ value, label, disabled }) => (
-          <option key={value} value={value} disabled={disabled}>
-            {label}
-          </option>
-        ))}
-      </select>
+      <div className="relative">
+        <select
+          id={`${id}-select`}
+          value={linkAccess.selected}
+          disabled={busy}
+          onChange={(event) => choose(event.target.value)}
+        >
+          {linkAccess.options.map(({ value, label, disabled }) => (
+            <option key={value} value={value} disabled={disabled}>
+              {label}
+            </option>
+          ))}
+        </select>
+        <ChevronDown
+          className="pointer-events-none absolute right-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"
+          aria-hidden="true"
+        />
+      </div>
       {currentRole && (
         <>
-          <label htmlFor={`${id}-role`}>
-            {linkAccess.organization ? "Members can" : "People can"}
-          </label>
-          <select
-            id={`${id}-role`}
-            className="page-organization-role"
-            value={currentRole}
-            disabled={busy || (linkAccess.unverified && !linkAccess.narrowOnly)}
-            onChange={(event) => chooseRole(event.target.value)}
-          >
-            {Object.entries(ROLE_LABELS).map(([role, label], rank) => (
-              <option
-                key={role}
-                value={role}
-                disabled={linkAccess.narrowOnly && rank > ROLES.indexOf(currentRole)}
-              >
-                {label}
-              </option>
-            ))}
-          </select>
+          <label htmlFor={`${id}-role`}>People</label>
+          <div className="relative">
+            <select
+              id={`${id}-role`}
+              className="page-organization-role"
+              value={currentRole}
+              disabled={busy || (linkAccess.unverified && !linkAccess.narrowOnly)}
+              onChange={(event) => chooseRole(event.target.value)}
+            >
+              {Object.entries(ROLE_LABELS).map(([role, label], rank) => (
+                <option
+                  key={role}
+                  value={role}
+                  disabled={linkAccess.narrowOnly && rank > ROLES.indexOf(currentRole)}
+                >
+                  {label}
+                </option>
+              ))}
+            </select>
+            <ChevronDown
+              className="pointer-events-none absolute right-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"
+              aria-hidden="true"
+            />
+          </div>
         </>
       )}
       <p>

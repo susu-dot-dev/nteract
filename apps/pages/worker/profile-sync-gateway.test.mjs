@@ -34,6 +34,7 @@ const CAROL_ID = "33333333-3333-4333-8333-333333333333";
 const AGENT_UUID = "55555555-5555-4555-8555-555555555555";
 const OTHER_AGENT_UUID = "66666666-6666-4666-8666-666666666666";
 const ORG_ID = "77777777-7777-4777-8777-777777777777";
+const OTHER_ORG_ID = "88888888-8888-4888-8888-888888888888";
 
 const ADMIN_API_KEY = "authsu-admin-key-gateway-test-0123456789";
 const CLIENT_SECRET = "pages-authsu-client-secret-gateway-0123456789";
@@ -41,7 +42,12 @@ const SESSION_SECRET = "gateway-profile-sync-session-secret-0123456789abcdef";
 
 const ALICE = { id: ALICE_ID, name: "Alice Original", email: "alice@example.test", orgId: ORG_ID };
 const BOB = { id: BOB_ID, name: "Bob Reader", email: "bob@example.test", orgId: ORG_ID };
-const CAROL = { id: CAROL_ID, name: "Carol Outsider", email: "carol@example.test", orgId: ORG_ID };
+const CAROL = {
+  id: CAROL_ID,
+  name: "Carol Outsider",
+  email: "carol@example.test",
+  orgId: OTHER_ORG_ID,
+};
 
 const principalFor = (account) => `user:authsu:${encodeURIComponent(account.id)}`;
 const ALICE_PRINCIPAL = principalFor(ALICE);
@@ -187,7 +193,27 @@ test("gateway profile grants + in-band WS sync + live Authsu push + OIDC session
     displayName: "Bob Agent",
   });
 
-  // Create a Page owned by Alice and share with Bob (not Carol).
+  // Create a private Project + Page owned by Alice, then share the Project with Alice & Bob's org (not Carol's org).
+  const createProjRes = await worker.fetch(
+    new Request(`${fx.origin}/api/tools`, {
+      method: "POST",
+      headers: {
+        cookie: aliceCookie,
+        origin: fx.origin,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        operation: "create_project",
+        arguments: { title: "Profile Sync Project", visibility: "private", nonce: "n-proj-1" },
+      }),
+    }),
+    fx.env,
+  );
+  assert.equal(createProjRes.status, 200);
+  const createdProj = await createProjRes.json();
+  const projectId = createdProj.project_id ?? createdProj.result?.project_id;
+  assert.ok(projectId, JSON.stringify(createdProj));
+
   const createRes = await worker.fetch(
     new Request(`${fx.origin}/api/tools`, {
       method: "POST",
@@ -198,7 +224,12 @@ test("gateway profile grants + in-band WS sync + live Authsu push + OIDC session
       },
       body: JSON.stringify({
         operation: "create_page",
-        arguments: { title: "Profile Sync Page", nonce: "n-1", markdown: "Hello world" },
+        arguments: {
+          title: "Profile Sync Page",
+          project_id: projectId,
+          nonce: "n-1",
+          markdown: "Hello world",
+        },
       }),
     }),
     fx.env,
@@ -208,10 +239,18 @@ test("gateway profile grants + in-band WS sync + live Authsu push + OIDC session
   const pageId = created.page_id ?? created.result?.page_id;
   assert.ok(pageId, JSON.stringify(created));
 
-  const accessPath = `/api/access?page=${pageId}`;
   const accessRead = await worker.fetch(
-    new Request(`${fx.origin}${accessPath}`, {
-      headers: { cookie: aliceCookie, origin: fx.origin },
+    new Request(`${fx.origin}/api/tools`, {
+      method: "POST",
+      headers: {
+        cookie: aliceCookie,
+        origin: fx.origin,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        operation: "get_project_access",
+        arguments: { project_id: projectId },
+      }),
     }),
     fx.env,
   );
@@ -220,7 +259,7 @@ test("gateway profile grants + in-band WS sync + live Authsu push + OIDC session
 
   // The change commits and answers while Profiles is down.
   const shareRes = await worker.fetch(
-    new Request(`${fx.origin}${accessPath}`, {
+    new Request(`${fx.origin}/api/tools`, {
       method: "POST",
       headers: {
         cookie: aliceCookie,
@@ -228,11 +267,15 @@ test("gateway profile grants + in-band WS sync + live Authsu push + OIDC session
         "content-type": "application/json",
       },
       body: JSON.stringify({
-        action: "set_role",
-        principal: BOB_PRINCIPAL,
-        role: "viewer",
-        expected_revision: accessBody.access.revision,
-        nonce: "n-share-bob",
+        operation: "manage_project_access",
+        arguments: {
+          project_id: projectId,
+          action: "set_organization_access",
+          organization_id: ORG_ID,
+          role: "viewer",
+          expected_revision: accessBody.revision,
+          nonce: "n-share-org",
+        },
       }),
     }),
     {
@@ -247,7 +290,7 @@ test("gateway profile grants + in-band WS sync + live Authsu push + OIDC session
     },
   );
   assert.equal(shareRes.status, 200);
-  assert.deepEqual(await shareRes.json(), { revision: accessBody.access.revision + 1 });
+  assert.deepEqual(await shareRes.json(), { revision: accessBody.revision + 1 });
 
   // Carol (no Page access) gets 403 on profile-grants.
   const carolRes = await worker.fetch(

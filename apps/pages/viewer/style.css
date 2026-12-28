@@ -1740,20 +1740,25 @@ dialog::backdrop {
 .page-sharing-popover > .page-sharing-retry {
   margin: 0 16px 12px;
 }
-.page-domain-sharing {
+.page-domain-sharing,
+.share-role-section {
   display: grid;
   gap: 8px;
   padding: 16px;
   border-top: 1px solid var(--border);
 }
-.page-domain-sharing label {
+.page-domain-sharing label,
+.share-role-section label {
   font-size: 13px;
   font-weight: 600;
 }
-.page-domain-sharing select {
+.page-domain-sharing select,
+.share-role-section select {
   min-width: 0;
   width: 100%;
-  padding: 8px 10px;
+  appearance: none;
+  -webkit-appearance: none;
+  padding: 8px 34px 8px 10px;
   border: 1px solid var(--border);
   border-radius: 7px;
   background: var(--background);
@@ -1761,11 +1766,17 @@ dialog::backdrop {
   font: inherit;
   font-size: 13px;
 }
-.page-domain-sharing p {
+.page-domain-sharing p,
+.share-role-section p {
   margin: 0;
   font-size: 12px;
   line-height: 1.5;
   color: var(--muted-foreground);
+}
+.share-role-section a {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 .page-domain-sharing .page-domain-sharing-note p {
   color: inherit;
@@ -3228,7 +3239,7 @@ p.library-state {
   font-size: 0.875rem;
   font-weight: 500;
 }
-.container-field select {
+.container-field > select {
   width: 100%;
   min-height: 40px;
   padding: 0.55rem 0.7rem;

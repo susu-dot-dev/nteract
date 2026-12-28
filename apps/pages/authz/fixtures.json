@@ -644,7 +644,7 @@
       ]
     },
     {
-      "name": "sub-pages inherit direct, organization and multi-level ancestor grants without admin or create_items",
+      "name": "sub-pages do not inherit direct, organization or multi-level ancestor grants",
       "modes": ["built-in", "external"],
       "object": "page:grandchild",
       "lifecycle": "active",
@@ -686,64 +686,24 @@
           ],
           "basis": { "relation": "owner", "via": "direct" }
         },
-        {
-          "subject": "user:bob",
-          "credential": "write",
-          "capabilities": ["read", "comment", "edit"],
-          "basis": { "relation": "editor", "via": "parent" }
-        },
-        {
-          "subject": "user:bob",
-          "credential": "read",
-          "capabilities": ["read"],
-          "basis": { "relation": "editor", "via": "parent" }
-        },
-        {
-          "subject": "user:dana",
-          "credential": "write",
-          "capabilities": ["read", "comment"],
-          "basis": { "relation": "commenter", "via": "parent" }
-        },
-        {
-          "subject": "user:carol",
-          "credential": "write",
-          "capabilities": ["read"],
-          "basis": { "relation": "viewer", "via": "parent" }
-        },
-        {
-          "subject": "user:erin",
-          "credential": "write",
-          "capabilities": ["read", "comment", "edit"],
-          "basis": { "relation": "editor", "via": "parent" },
-          "valid_until": 4600000
-        },
-        {
-          "subject": "user:gail",
-          "credential": "write",
-          "capabilities": []
-        },
-        {
-          "subject": "user:hana",
-          "credential": "write",
-          "capabilities": ["read"],
-          "basis": { "relation": "viewer", "via": "parent" },
-          "valid_until": 4600000
-        },
+        { "subject": "user:bob", "credential": "write", "capabilities": [] },
+        { "subject": "user:bob", "credential": "read", "capabilities": [] },
+        { "subject": "user:dana", "credential": "write", "capabilities": [] },
+        { "subject": "user:carol", "credential": "write", "capabilities": [] },
+        { "subject": "user:erin", "credential": "write", "capabilities": [] },
+        { "subject": "user:gail", "credential": "write", "capabilities": [] },
+        { "subject": "user:hana", "credential": "write", "capabilities": [] },
         {
           "subject": "user:frank",
           "credential": "write",
           "capabilities": ["read"],
           "basis": { "relation": "viewer", "via": "direct" }
         },
-        {
-          "subject": "user:mallory",
-          "credential": "write",
-          "capabilities": []
-        }
+        { "subject": "user:mallory", "credential": "write", "capabilities": [] }
       ]
     },
     {
-      "name": "sub-page inside a Project combines Project roles with direct parent grants",
+      "name": "sub-page inside a Project uses only Project roles and ignores parent grants",
       "modes": ["built-in", "external"],
       "object": "page:project_child",
       "lifecycle": "active",
@@ -767,14 +727,10 @@
         {
           "subject": "user:carol",
           "credential": "write",
-          "capabilities": ["read", "comment", "edit"],
-          "basis": { "relation": "editor", "via": "parent" }
+          "capabilities": ["read"],
+          "basis": { "relation": "viewer", "via": "project" }
         },
-        {
-          "subject": "user:mallory",
-          "credential": "write",
-          "capabilities": []
-        }
+        { "subject": "user:mallory", "credential": "write", "capabilities": [] }
       ]
     },
     {

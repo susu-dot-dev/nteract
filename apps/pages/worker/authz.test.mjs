@@ -269,7 +269,7 @@ test("schema.zed declares the model decide() implements", () => {
     assert.deepEqual(capabilities.sort(), [...OBJECT_CAPABILITIES[type]].sort(), type);
   }
   assert.deepEqual(definitions.page.relations.project, ["project"]);
-  assert.deepEqual(definitions.page.relations.parent, ["page"]);
+  assert.equal(definitions.page.relations.parent, undefined);
   assert.deepEqual(definitions.page.relations.removed, ["user"]);
   assert.deepEqual(definitions.page.relations.commenter, shared);
   // The proposal's rewrites.
@@ -277,28 +277,13 @@ test("schema.zed declares the model decide() implements", () => {
   assert.equal(project.permissions.contribute, "owner + editor");
   assert.equal(project.permissions.comment_items, "contribute + commenter");
   assert.equal(project.permissions.read_items, "contribute + commenter + viewer");
-  assert.equal(page.permissions.inherited_edit, "(editor - removed) + parent->inherited_edit");
-  assert.equal(
-    page.permissions.inherited_comment,
-    "inherited_edit + (commenter - removed) + parent->inherited_comment",
-  );
-  assert.equal(
-    page.permissions.inherited_read,
-    "inherited_comment + (viewer - removed) + parent->inherited_read",
-  );
+  assert.equal(page.permissions.inherited_edit, undefined);
+  assert.equal(page.permissions.inherited_comment, undefined);
+  assert.equal(page.permissions.inherited_read, undefined);
   assert.equal(page.permissions.administer, "owner + project->administer");
-  assert.equal(
-    page.permissions.edit,
-    "administer + (editor - removed) + project->contribute + parent->inherited_edit",
-  );
-  assert.equal(
-    page.permissions.comment,
-    "edit + (commenter - removed) + project->comment_items + parent->inherited_comment",
-  );
-  assert.equal(
-    page.permissions.read,
-    "comment + (viewer - removed) + project->read_items + parent->inherited_read",
-  );
+  assert.equal(page.permissions.edit, "administer + (editor - removed) + project->contribute");
+  assert.equal(page.permissions.comment, "edit + (commenter - removed) + project->comment_items");
+  assert.equal(page.permissions.read, "comment + (viewer - removed) + project->read_items");
   assert.equal(page.permissions.share, "administer");
   assert.match(schema, /either a `project` or an `owner`, never both/);
 });

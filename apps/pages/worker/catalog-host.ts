@@ -15,7 +15,7 @@ import type {
 import type { AuthenticatedPagesIdentity } from "./auth.ts";
 import { prepareQueuedPagesSecrets, withPagesSecrets } from "./sts-secrets.ts";
 import type { DurableObjectState, DurableObjectStorage } from "@cloudflare/workers-types";
-import { subtreeOf, type LocationEntry } from "../model/location.ts";
+import type { LocationEntry } from "../model/location.ts";
 import { forwarded } from "./gateway-forward.ts";
 import { validateCreateInput } from "./page-request.ts";
 import * as A from "@automerge/automerge";
@@ -141,6 +141,9 @@ import { normalizeReadAgentId, type AgentId } from "../model/agent-id.ts";
 import { isAgentAuthor } from "../model/comment-actor.ts";
 import { agentProfileLabel, agentProfileSlug } from "../shared/agent-avatars.ts";
 import { lookupAgentAvatars } from "./agent-profiles-store.ts";
+import { requireCreateItems } from "./project-create.ts";
+import { projectPolicyUnavailable } from "./policy.ts";
+import type { ProjectRecord } from "./authz.ts";
 import { parseSubjectProfileRequest, resolveProfileDisplays } from "./profile-display.ts";
 import { lifecycleRoutes } from "./gateway.ts";
 import {
@@ -625,27 +628,6 @@ export class Catalog {
         else void push;
         return json({ ok: true, notified: pageIds.length });
       }
-      if (pathname === "/internal/page/access-changed") {
-        if (request.headers.has("authorization") || request.headers.has("cookie"))
-          throw new HttpError(403, "Host only");
-        const value = catalogFields(await readJson(request));
-        const pageId = requirePageIdArgument(value.page_id);
-        const { entries } = (await this.scans.read(this.storage)).scan;
-        const pageIds = subtreeOf(entries, pageId)
-          .filter(
-            ({ page_id }) =>
-              page_id !== pageId &&
-              entries.get(page_id)?.state !== "pending" &&
-              entries.get(page_id)?.state !== "trashed",
-          )
-          .map(({ page_id }) => page_id);
-        if (pageIds.length > 0) {
-          const push = notifyPagesAccessChanged(this.env, pageIds);
-          if (typeof this.ctx.waitUntil === "function") this.ctx.waitUntil(push);
-          else void push;
-        }
-        return json({ ok: true, notified: pageIds.length });
-      }
       if (pathname === "/internal/search-push" || pathname === "/internal/search-remove")
         return await this.searchWrite(request, pathname);
       if (
@@ -1109,6 +1091,46 @@ export class Catalog {
         const placement = staged
           ? undefined
           : await this.resolveLocation(request, registering ? {} : args);
+        // Every agent (including the Project owner's own agents) must satisfy
+        // the target Project's `agentPolicy.create` before creating a Page in it
+        // (whether targeted directly via `project_id` or nested under `parent_id`).
+        let targetSpaceId: string | null = null;
+        if (identity.actor?.id && placement) {
+          if ("space_id" in placement.location && typeof placement.location.space_id === "string") {
+            targetSpaceId = placement.location.space_id;
+          } else if (typeof placement.location.parent_id === "string") {
+            const { entries } = (await this.scans.read(this.storage)).scan;
+            targetSpaceId = projectOf(entries, placement.location.parent_id);
+          }
+        }
+        if (identity.actor?.id && typeof targetSpaceId === "string" && targetSpaceId.length > 0) {
+          if (!this.env.PROJECTS) throw projectPolicyUnavailable();
+          let policyResponse: Response;
+          try {
+            policyResponse = await this.env.PROJECTS.getByName(targetSpaceId).fetch(
+              new Request("https://pages.internal/internal/space/policy", {
+                method: "POST",
+                body: JSON.stringify({ space_id: targetSpaceId, owner: identity.principal }),
+              }),
+            );
+          } catch {
+            throw projectPolicyUnavailable();
+          }
+          if (policyResponse.status === 404) {
+            await policyResponse.body?.cancel?.();
+            throw new HttpError(404, "Project not found", "project_not_found");
+          }
+          if (!policyResponse.ok) {
+            await policyResponse.body?.cancel?.();
+            throw projectPolicyUnavailable();
+          }
+          const policyRecord = (await policyResponse.json()) as ProjectRecord;
+          requireCreateItems(
+            policyRecord,
+            identity,
+            () => new HttpError(404, "Project not found", "project_not_found"),
+          );
+        }
         intent = await reserveOperation(this.storage, { key, entry: intent });
         if (!placement) {
           // A staged starter has no parent or Project. Its journal holds the ID,

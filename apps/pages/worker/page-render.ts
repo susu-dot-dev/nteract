@@ -39,6 +39,7 @@ import type { HOST_SENDER_ID } from "./plain-sync.ts";
 import { DocumentPolicy } from "./policy.ts";
 import { pageState } from "./access.ts";
 import { CONTENT_ACTIVITY_KEY, type ContentActivity, acceptedTime } from "./content-activity.ts";
+import { isUnconditionalPageOwner } from "./access.ts";
 import { resolveInheritedAccess } from "./project-access.ts";
 import type { AfterQueue } from "./serial-queue.ts";
 import { requireView } from "./tool-reads.ts";
@@ -180,18 +181,16 @@ async function linkPreview(host: PageRenderHost, request: Request) {
   // boot refuses: refused here, without the boot.
   if (!stored || creation || host.pendingLifecycle || (!loaded && !recordAnswerable(stored)))
     throw linkUnavailable();
-  const inherited =
-    identity.principal === stored.owner
-      ? { project: null, parents: [] }
-      : await resolveInheritedAccess(host.env, stored).catch(() => ({
-          project: null,
-          parents: [],
-        }));
+  const hasActor = "actor" in identity && Boolean(identity.actor?.id);
+  const inherited = isUnconditionalPageOwner(stored, identity.principal, hasActor)
+    ? { project: null }
+    : await resolveInheritedAccess(host.env, stored).catch(() => ({
+        project: null,
+      }));
   const admit = (metadata: PageHostRecord) => {
     const effective = {
       ...metadata,
       projectAccess: inherited.project,
-      parentAccess: inherited.parents,
     };
     if (
       host.hiddenRefusal(identity, false, effective) ||

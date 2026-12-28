@@ -163,20 +163,20 @@ export function createItemsDecision(
   record: ProjectRecord | null | undefined,
   identity: Partial<PagesCompactIdentity>,
   now: number = Date.now(),
-): { allowed: boolean; role: HeldRelation } {
+): { allowed: boolean; readable: boolean; role: HeldRelation } {
   const object = projectObject(record);
+  const decision = decide(principalOf(identity), NO_ACTOR_CHAIN, object, now);
   return {
-    allowed: decide(principalOf(identity), NO_ACTOR_CHAIN, object, now).capabilities.includes(
-      "create_items",
-    ),
-    role: heldRelation(object, identity.principal),
+    allowed: decision.capabilities.includes("create_items"),
+    readable: decision.capabilities.includes("read"),
+    role: decision.basis.relation ?? heldRelation(object, identity.principal),
   };
 }
 
 /**
- * Refuse a caller who may not add Pages to the Project. A member without
- * create_items learns why; anyone else sees `notFound()`, as for a Project
- * they can't open.
+ * Refuse a caller who may not add Pages to the Project. Any caller who can
+ * read the Project (direct member or via organization access) learns why;
+ * anyone else sees `notFound()`, as for a Project they can't open.
  */
 export function requireCreateItems(
   record: ProjectRecord | null | undefined,
@@ -184,14 +184,20 @@ export function requireCreateItems(
   notFound: () => Error,
   now: number = Date.now(),
 ) {
-  const { allowed, role } = createItemsDecision(record, identity, now);
+  const { allowed, readable, role } = createItemsDecision(record, identity, now);
   if (allowed) return;
-  if (["viewer", "commenter", "editor", "owner"].includes(role))
+  if (readable || ["viewer", "commenter", "editor", "owner"].includes(role)) {
+    const blockedByAgentPolicy =
+      Boolean(identity.actor?.id) &&
+      createItemsDecision(record, { ...identity, actor: undefined }, now).allowed;
     throw new HttpError(
       403,
-      `Only a Project's owner and editors can add Pages to it; your role in this Project is ${role}.`,
+      blockedByAgentPolicy
+        ? "This Project's agent policy does not allow agents to create new Pages."
+        : `Only a Project's owner, editors and contractors can add Pages to it; your role in this Project is ${role}.`,
       "project_create_forbidden",
     );
+  }
   throw notFound();
 }
 

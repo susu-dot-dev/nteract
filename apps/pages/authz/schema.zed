@@ -109,8 +109,9 @@ definition project {
 /**
  * page is an item. An item has either a `project` or an `owner`, never both:
  * a personal item has an owner, an item in a project inherits the project's
- * roles. A move rewrites that one relation atomically. notebook, dashboard and
- * result items follow the same pattern when they arrive.
+ * roles. Sub-pages are a Catalog layout tree only and do not inherit or affect
+ * permissions. A move rewrites that one relation atomically. notebook,
+ * dashboard and result items follow the same pattern when they arrive.
  */
 definition page {
 	/** org is the tenant, when the host supplies one. Immutable. */
@@ -118,9 +119,6 @@ definition page {
 
 	/** project holds this item. Exclusive with owner. */
 	relation project: project
-
-	/** parent is the enclosing Page, when this Page is a sub-page. */
-	relation parent: page
 
 	/** owner is the person who owns this personal item. Exclusive with project. */
 	relation owner: user
@@ -143,33 +141,24 @@ definition page {
 	 */
 	relation removed: user
 
-	/**
-	 * inherited_* are the roles this Page passes down to its sub-pages: its own
-	 * direct and link grants (with its own removed subtracted) plus what it
-	 * inherited from its parent. Ownership, administer and Project roles travel
-	 * separately so parent inheritance never grants share, trash or create_items.
-	 */
-	permission inherited_edit = (editor - removed) + parent->inherited_edit
-	permission inherited_comment = inherited_edit + (commenter - removed) + parent->inherited_comment
-	permission inherited_read = inherited_comment + (viewer - removed) + parent->inherited_read
-
 	/** administer is the proposal's item.administer: owner + project.owner. */
 	permission administer = owner + project->administer
 
 	/**
-	 * edit is the proposal's item.edit: administer + editor + project.contribute
-	 * + parent->inherited_edit, with removed subtracted from the direct editor path.
+	 * edit is the proposal's item.edit: administer + editor + project.contribute,
+	 * with removed subtracted from the direct editor path.
+	 * Sub-pages do not inherit permissions from parent Pages.
 	 */
-	permission edit = administer + (editor - removed) + project->contribute + parent->inherited_edit
+	permission edit = administer + (editor - removed) + project->contribute
 
 	/**
 	 * comment writes the item's comments document: every editor, and
 	 * commenters. Editing the item itself stays with edit.
 	 */
-	permission comment = edit + (commenter - removed) + project->comment_items + parent->inherited_comment
+	permission comment = edit + (commenter - removed) + project->comment_items
 
 	/** read is the proposal's item.read, with removed subtracted from the direct viewer path. */
-	permission read = comment + (viewer - removed) + project->read_items + parent->inherited_read
+	permission read = comment + (viewer - removed) + project->read_items
 
 	/** share is the proposal's item.share: grant direct roles on this item. */
 	permission share = administer

@@ -20,7 +20,8 @@ import { PAGE_MODULE, SOURCES_MODULE } from "./document-modules.ts";
 import { type PlainSync, clearPrefixes, treeOf } from "./plain-sync.ts";
 import type { ProjectLease } from "./project-lease.ts";
 import { PAGE_DOC, fingerprint, operationKey, requireNonce } from "./mutations.ts";
-import { pageRelation, pageState } from "./access.ts";
+import { pageAccess, pageRelation, pageState, type AccessMetadata } from "./access.ts";
+import { projectPolicyUnavailable } from "./policy.ts";
 import { previewRecordKey } from "./image-assets.ts";
 import { catalogTitle } from "./catalog.ts";
 import type { ContentActivity } from "./content-activity.ts";
@@ -132,6 +133,8 @@ export interface PageLifecycleHost {
   documentIds(): string[];
   loadDocument(): Promise<unknown>;
   watchContent(): Promise<unknown>;
+  enforcedMetadata?(identity?: PageIdentity | null): AccessMetadata;
+  projectUnavailable?(identity?: PageIdentity | null): boolean;
   agentRefusal(caught: unknown): Promise<unknown>;
   commentsView(): ReturnType<HostHandle["doc"]> | undefined;
   initializeRepo(metadata?: PageHostRecord): Promise<unknown>;
@@ -193,6 +196,26 @@ export async function lifecycle(
   if (!owner) {
     const type = route === "purge" ? "purgeConfirm" : route;
     return lifecycleReply(host, pageLifecycle.step(lifecycleState(host), { type, actor }).response);
+  }
+  // Every agent (including the owner's own agents) is bound by Project
+  // `agentPolicy` and per-Page `agentRoleOverride` on lifecycle transitions.
+  if ("actor" in identity && identity.actor?.id) {
+    if (host.projectUnavailable?.(identity)) throw projectPolicyUnavailable();
+    const enforced = host.enforcedMetadata?.(identity) ?? host.metadata;
+    const access = pageAccess(enforced, identity);
+    const allowed =
+      route === "trash"
+        ? access.canDelete
+        : route === "restore"
+          ? access.canRestore
+          : access.canPurge;
+    if (!allowed) {
+      throw new HttpError(
+        403,
+        "Agent policy does not allow this lifecycle action on this Page",
+        "page_access_denied",
+      );
+    }
   }
   const args = await pageArguments(request);
   if (args.page_id !== loadedPageValue(host.metadata, "metadata").pageId)

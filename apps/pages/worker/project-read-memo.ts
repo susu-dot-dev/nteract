@@ -87,6 +87,7 @@ export function accessBasis(identity: PagesIdentity | null | undefined): string 
   const organizations = Array.isArray(identity?.organizations) ? identity.organizations : [];
   return JSON.stringify([
     !!identity?.canWrite,
+    identity?.actor?.id ?? null,
     identity?.namespace ?? null,
     domain ? [domain.namespace ?? null, domain.domain ?? null] : null,
     organizations.map((lease) => [lease?.namespace ?? null, lease?.id ?? null]).sort(),

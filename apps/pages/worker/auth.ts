@@ -15,6 +15,7 @@ import { kiloToken, kiloTokenAccount } from "./kilo-token.ts";
 import { authsuIdentity, clientProvenanceDisabled } from "./authsu-config.ts";
 import { requireActor } from "../model/author.ts";
 import {
+  AUTHSU_PAGES_POLICY_SCOPE,
   AUTHSU_PAGES_READ_SCOPE,
   AUTHSU_PAGES_SHARE_SCOPE,
   AuthsuActorInvalid,
@@ -55,6 +56,7 @@ export type AuthenticatedPagesIdentity = PagesIdentity & {
   displayName: string;
   accountDisplayName?: string | null;
   canShare?: boolean;
+  canManagePolicy?: boolean;
   grantId?: string;
   verifiedEmail?: string;
   verifiedEmailUntil?: number;
@@ -302,6 +304,17 @@ const SHARING_ROUTES = Object.freeze(["/internal/space/access", "/internal/acces
 export const SHARING_PERMISSION_REQUIRED =
   "Pages sharing permission is required. Ask the person to use the Share button in the browser, or to reconnect this client and allow sharing.";
 
+/** The refusal for an OAuth token without `pages:policy`. Policy governance is
+ * separated from `pages:share` so standard and sharing-scoped agents cannot
+ * alter Project or Page agent policies to elevate their own permissions. */
+export const POLICY_PERMISSION_REQUIRED =
+  "Pages policy permission (pages:policy) is required. Ask the person to change agent policy in the browser, or to grant this agent pages:policy.";
+
+/** Access mutation actions governed by `pages:policy` rather than `pages:share`. */
+export const POLICY_ACTIONS: ReadonlySet<string> = Object.freeze(
+  new Set(["set_agent_policy", "set_agent_role_override", "set_agent_default_role"]),
+);
+
 /** Whether this credential may read or change who has access. A browser session
  * is the person. An agent may only with an OAuth grant on which a person
  * allowed `pages:share`. Any other kind, such as an API key or a Kilo token,
@@ -309,6 +322,24 @@ export const SHARING_PERMISSION_REQUIRED =
 export const maySharePages = (identity: { credentialKind?: string; canShare?: boolean }): boolean =>
   identity.credentialKind === "oidc" ||
   (identity.credentialKind === "oauth" && identity.canShare === true);
+
+/** Whether this credential may manage agent access policies (`agentPolicy` /
+ * `agentRoleOverride`). A browser session is the person; an OAuth agent needs
+ * the dedicated `pages:policy` scope. */
+export const mayManagePolicy = (identity: {
+  credentialKind?: string;
+  canManagePolicy?: boolean;
+}): boolean =>
+  identity.credentialKind === "oidc" ||
+  (identity.credentialKind === "oauth" && identity.canManagePolicy === true);
+
+/** Whether this credential may inspect access settings (`get_access`), which
+ * both sharing (`pages:share`) and policy (`pages:policy`) credentials need. */
+export const mayInspectAccess = (identity: {
+  credentialKind?: string;
+  canShare?: boolean;
+  canManagePolicy?: boolean;
+}): boolean => maySharePages(identity) || mayManagePolicy(identity);
 
 /** The code a credential that may not share is refused with. Only OAuth can be
  * granted the scope, so only its refusal carries the scope code. */
@@ -327,11 +358,51 @@ export function requireSharing(identity: { credentialKind?: string; canShare?: b
   );
 }
 
+/** Refuses a credential that may not manage agent policies (mayManagePolicy). */
+export function requirePolicyManagement(identity: {
+  credentialKind?: string;
+  canManagePolicy?: boolean;
+}): void {
+  if (mayManagePolicy(identity)) return;
+  if (identity.credentialKind === "oauth")
+    throw new HttpError(403, POLICY_PERMISSION_REQUIRED, sharingRefusalCode(identity));
+  throw new HttpError(
+    403,
+    "This credential can't manage agent policy. Ask the person to change agent policy in the browser, or to connect this client with OAuth and pages:policy.",
+    sharingRefusalCode(identity),
+  );
+}
+
+/** Refuses a credential that holds neither `pages:share` nor `pages:policy`. */
+export function requireAccessInspection(identity: {
+  credentialKind?: string;
+  canShare?: boolean;
+  canManagePolicy?: boolean;
+}): void {
+  if (mayInspectAccess(identity)) return;
+  requireSharing(identity);
+}
+
+/** Enforces the scope required for one `manage_access` / `/api/access` action:
+ * `pages:policy` for agent policy mutations, `pages:share` for all other
+ * sharing mutations. */
+export function requireAccessActionScope(
+  identity: { credentialKind?: string; canShare?: boolean; canManagePolicy?: boolean },
+  action: unknown,
+): void {
+  if (typeof action === "string" && POLICY_ACTIONS.has(action)) {
+    requirePolicyManagement(identity);
+    return;
+  }
+  requireSharing(identity);
+}
+
 /** The scopes an authsu token needs on this request's route, for the `scope`
  * of an `insufficient_scope` challenge: `pages:share` on the sharing hops and
  * `pages:read` elsewhere (writing needs `pages:write`, which only the tool
  * knows). */
-export function authsuScopesNeeded(request: Request): string[] {
+export function authsuScopesNeeded(request: Request, action?: unknown): string[] {
+  if (typeof action === "string" && POLICY_ACTIONS.has(action)) return [AUTHSU_PAGES_POLICY_SCOPE];
   const { pathname } = new URL(request.url);
   return [SHARING_ROUTES.includes(pathname) ? AUTHSU_PAGES_SHARE_SCOPE : AUTHSU_PAGES_READ_SCOPE];
 }
@@ -410,8 +481,8 @@ async function authenticateAuthsuToken(
       "credential_invalid",
     );
   }
-  const { canRead, canWrite, canShare } = scopesFor(answer.scopes);
-  if (SHARING_ROUTES.includes(new URL(request.url).pathname) && !canShare)
+  const { canRead, canWrite, canShare, canManagePolicy } = scopesFor(answer.scopes);
+  if (SHARING_ROUTES.includes(new URL(request.url).pathname) && !canShare && !canManagePolicy)
     throw insufficientScope(SHARING_PERMISSION_REQUIRED);
   if (!canRead) throw insufficientScope("Pages read permission is required");
   const identity = authsuIdentity(
@@ -461,6 +532,7 @@ async function authenticateAuthsuToken(
       ...(await mcpSession(request, identity.principal)),
       canWrite,
       canShare,
+      canManagePolicy,
       credentialKind: "oauth",
       namespace: authsu.namespace,
       ...(answer.pageLimit !== undefined && { entitledPageLimit: answer.pageLimit }),
@@ -667,7 +739,8 @@ async function authenticateRequest(
       const scopes = new Set(grant.scope.split(" "));
       if (
         ["/internal/space/access", "/internal/access"].includes(new URL(request.url).pathname) &&
-        !scopes.has("pages:share")
+        !scopes.has("pages:share") &&
+        !scopes.has("pages:policy")
       )
         throw new HttpError(403, SHARING_PERMISSION_REQUIRED, "oauth_insufficient_scope");
       if (!scopes.has("pages:read"))
@@ -693,6 +766,7 @@ async function authenticateRequest(
           ...(await mcpSession(request, grant.identity.principal)),
           canWrite: scopes.has("pages:write"),
           canShare: scopes.has("pages:share"),
+          canManagePolicy: scopes.has("pages:policy"),
           credentialKind: "oauth",
           // Host-internal, like emailProof: an upload capability names its
           // grant so revoking the connection ends it (asset-uploads.ts).
@@ -956,6 +1030,8 @@ export const CLIENT_ERROR_CODES = Object.freeze([
   "oauth_invalid_token",
   "oauth_insufficient_scope",
   "sharing_not_allowed",
+  "individual_sharing_disabled",
+  "standalone_sharing_disabled",
   "nonce_conflict",
   "creation_conflict",
   "invalid_nonce",

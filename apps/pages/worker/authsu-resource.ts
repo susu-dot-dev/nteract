@@ -90,32 +90,36 @@ export const AUTHSU_INTROSPECT_PATH = "/oauth/introspect";
 export const AUTHSU_PAGES_READ_SCOPE = "pages:read";
 export const AUTHSU_PAGES_WRITE_SCOPE = "pages:write";
 export const AUTHSU_PAGES_SHARE_SCOPE = "pages:share";
+export const AUTHSU_PAGES_POLICY_SCOPE = "pages:policy";
 export const AUTHSU_APP_SCOPES: readonly string[] = Object.freeze([
   AUTHSU_PAGES_READ_SCOPE,
   AUTHSU_PAGES_WRITE_SCOPE,
   AUTHSU_PAGES_SHARE_SCOPE,
+  AUTHSU_PAGES_POLICY_SCOPE,
 ]);
 
 /** The scopes the resource metadata advertises. A client that asks for every
- * advertised scope must not ask for sharing, so `pages:share` is accepted from
- * a token but not advertised. */
+ * advertised scope must not ask for sharing or policy governance, so
+ * `pages:share` and `pages:policy` are accepted from a token but not advertised. */
 export const ADVERTISED_SCOPES: readonly string[] = Object.freeze([
   AUTHSU_PAGES_READ_SCOPE,
   AUTHSU_PAGES_WRITE_SCOPE,
 ]);
 
 /** What a token may do, from the scopes it carries: `{ canRead, canWrite,
- * canShare }`. Write does not imply read, as for a Pages OAuth grant: a token
- * with only `pages:write` reads nothing. */
+ * canShare, canManagePolicy }`. Write does not imply read, as for a Pages OAuth
+ * grant: a token with only `pages:write` reads nothing. */
 export function scopesFor(scopes: ReadonlySet<string>): {
   canRead: boolean;
   canWrite: boolean;
   canShare: boolean;
+  canManagePolicy: boolean;
 } {
   return {
     canRead: scopes.has(AUTHSU_PAGES_READ_SCOPE),
     canWrite: scopes.has(AUTHSU_PAGES_WRITE_SCOPE),
     canShare: scopes.has(AUTHSU_PAGES_SHARE_SCOPE),
+    canManagePolicy: scopes.has(AUTHSU_PAGES_POLICY_SCOPE),
   };
 }
 

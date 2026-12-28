@@ -40,7 +40,11 @@ const prepare = (attempt: WriteAttempt | null | undefined): WriteAttempt =>
  */
 export async function createProject(
   call: ToolCaller,
-  { title, description }: { title: string; description?: string | null },
+  {
+    title,
+    description,
+    visibility,
+  }: { title: string; description?: string | null; visibility?: "private" | "organization" },
   attempt: WriteAttempt | null = null,
 ): Promise<unknown> {
   const keyed = prepare(attempt);
@@ -48,6 +52,7 @@ export async function createProject(
     const receipt = await call("create_project", {
       title: title.trim(),
       ...(description?.trim() ? { description: description.trim() } : {}),
+      ...(visibility ? { visibility } : {}),
       ...keyed,
     });
     if (

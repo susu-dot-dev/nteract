@@ -279,7 +279,7 @@ test("Project component installs onto a Page, tracks local tailoring, and upgrad
   assert.equal(viewRes.status, 200, JSON.stringify(viewRes.body));
 
   // Direct Page share: an external viewer without Project access can still read the copied source.
-  const shared = await w.call("owner", "manage_page_access", {
+  const shared = await w.call("member", "manage_page_access", {
     page_id: pageId,
     action: "set_role",
     principal: "user:anaconda-fixture:stranger-user",

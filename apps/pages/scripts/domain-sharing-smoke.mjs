@@ -203,13 +203,11 @@ try {
   await consumer.goto(`${origin}/p/${outsiderPageId}`);
   await expect(content(consumer)).toContainText("Not company content");
   await consumer.getByRole("button", { name: "Share", exact: true }).click();
-  await consumer.getByRole("button", { name: /^Manage access/ }).click();
-  // The owner row appears only after the owner's access ledger has loaded.
+  // The Agents control renders only after the owner's access ledger has loaded.
   await expect(
-    consumer
-      .getByRole("region", { name: "Current Page access" })
-      .getByText("Owner", { exact: true }),
+    consumer.getByRole("combobox", { name: "Agents role on this Page", exact: true }),
   ).toBeVisible();
+  assert.equal(await consumer.getByRole("button", { name: /^Manage access/ }).count(), 0);
   assert.equal(
     await consumer.getByRole("combobox", { name: "Link access", exact: true }).count(),
     0,
@@ -325,7 +323,7 @@ try {
   await owner.reload();
   await expect(content(owner)).toContainText("shared garden");
   await openSharing();
-  const companyRole = owner.getByRole("combobox", { name: "People can", exact: true });
+  const companyRole = owner.getByRole("combobox", { name: "People", exact: true });
   await expect(companyRole).toHaveValue("viewer");
   await companyRole.selectOption("editor");
   await expect(companyRole).toHaveValue("editor");

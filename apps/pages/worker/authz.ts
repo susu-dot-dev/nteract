@@ -33,6 +33,19 @@
  * role a credential holds even when the ceiling removed every write.
  */
 
+import {
+  agentRoleOverrideToPreset,
+  classifyPageAuthor,
+  isAgentRoleOverride,
+  isPeopleRole,
+  peopleRoleAllowsOwnPageEdit,
+  presetToAgentPolicy,
+  resolveAgentPolicy,
+  type AgentPolicy,
+  type AgentRoleOverride,
+  type PeopleRole,
+} from "../shared/agent-policy.ts";
+
 export type Capability =
   | "read"
   | "comment"
@@ -51,7 +64,7 @@ export type Relation = "owner" | "editor" | "commenter" | "viewer";
 export type HeldRelation = Relation | "none";
 export type MemberRole = "viewer" | "commenter" | "editor" | "none";
 export type LinkRole = "viewer" | "commenter" | "editor";
-export type Via = "direct" | "project" | "parent" | "group" | "organization";
+export type Via = "direct" | "project" | "group" | "organization";
 export type PageLifecycle = "active" | "trashed" | "deleted" | "missing";
 export type Subject = { type: string; id: string | null | undefined };
 export type Membership = { type: string; id: string; expires_at: number };
@@ -60,11 +73,11 @@ export type AuthzPrincipal = {
   expires_at: number | undefined;
   can_write?: boolean;
   memberships?: readonly Membership[];
+  agent_id?: string | null;
 };
 export type AuthzRelations = {
   owner?: readonly Subject[];
   project?: readonly Subject[];
-  parent?: readonly Subject[];
   editor?: readonly Subject[];
   commenter?: readonly Subject[];
   viewer?: readonly Subject[];
@@ -77,18 +90,10 @@ export type AuthzContainer = {
   relations?: AuthzRelations;
   valid_until?: number;
   members?: Record<string, unknown>;
-};
-export type AuthzAncestor = {
-  type: "page";
-  id: string | null | undefined;
-  revision?: number;
-  relations?: AuthzRelations;
-  valid_until?: number;
-  members?: Record<string, unknown>;
-  invites?: Record<string, unknown>;
-  domainView?: DomainViewRecord | null;
   organizationAccess?: (OrganizationAccessRecord & { name?: string }) | null;
-  title?: string;
+  agent_policy?: AgentPolicy | null;
+  agent_default_role?: LinkRole | null;
+  people_default_role?: PeopleRole | null;
 };
 export type AuthzObject = {
   type: ObjectType;
@@ -97,7 +102,14 @@ export type AuthzObject = {
   lifecycle: PageLifecycle | string;
   relations?: AuthzRelations;
   container?: AuthzContainer | null;
-  ancestors?: readonly AuthzAncestor[] | null;
+  owner?: string | null;
+  creator_principal?: string | null;
+  creator_agent_id?: string | null;
+  agent_policy?: AgentPolicy | null;
+  agent_default_role?: LinkRole | null;
+  agent_role_override?: AgentRoleOverride | null;
+  people_default_role?: PeopleRole | null;
+  people_role_override?: PeopleRole | null;
 };
 export type DecisionBasis = { relation: Relation | null; via: Via | null };
 export type AuthzDecision = {
@@ -112,6 +124,8 @@ export type RelationPath = {
   relation: Relation;
   grants: readonly Capability[];
   via: Via;
+  /** Underlying reach kind on the Project when `via === "project"` (direct member vs org/group). */
+  projectVia?: Via;
   until: number;
 };
 export type MemberRow = { role: MemberRole; generation: number };
@@ -123,26 +137,25 @@ export type AclRecord = {
   invites?: Record<string, unknown>;
   domainView?: DomainViewRecord | null;
   organizationAccess?: OrganizationAccessRecord | null;
+  agentPolicy?: AgentPolicy | null;
+  agentDefaultRole?: LinkRole | null;
+  agentRoleOverride?: AgentRoleOverride | null;
+  peopleDefaultRole?: PeopleRole | null;
+  peopleRoleOverride?: PeopleRole | null;
 };
 export type PageMetadataRecord = {
   pageId?: string | null;
   owner?: string;
+  creator?: { principal?: string; agentId?: string | null } | null;
   deleted?: boolean;
   trash?: unknown;
   purged?: unknown;
   acl?: AclRecord | null;
   projectAccess?: AuthzContainer | null;
-  parentAccess?: readonly AuthzAncestor[] | null;
 };
 export type ProjectRecord = {
   space_id?: string | null;
   owner?: string;
-  acl?: AclRecord | null;
-};
-export type AncestorRecord = {
-  page_id?: string | null;
-  owner?: string;
-  title?: string;
   acl?: AclRecord | null;
 };
 export type PagesCompactIdentity = import("../types/pages.d.ts").PagesCompactIdentity;
@@ -232,16 +245,6 @@ const INHERITED: Record<Relation, readonly Capability[]> = {
 };
 
 /**
- * What an ancestor Page relation grants on a descendant: the
- * `parent->inherited_*` arrows in schema.zed's page definition.
- */
-const PARENT_INHERITED: Record<LinkRole, readonly Capability[]> = {
-  editor: ["read", "comment", "edit"],
-  commenter: ["read", "comment"],
-  viewer: ["read"],
-};
-
-/**
  * A trashed item keeps these, for principals who may restore it.
  */
 const TRASHED_KEEP: ReadonlySet<Capability> = new Set(["read", "administer", "restore", "purge"]);
@@ -251,9 +254,8 @@ const RANK: Record<Relation, number> = { owner: 4, editor: 3, commenter: 2, view
 const VIA_PREFERENCE: Record<Via, number> = {
   direct: 0,
   project: 1,
-  parent: 2,
-  group: 3,
-  organization: 4,
+  group: 2,
+  organization: 3,
 };
 
 const NO_BASIS: Readonly<DecisionBasis> = Object.freeze({ relation: null, via: null });
@@ -364,65 +366,240 @@ function relationPaths(
           relation,
           grants: INHERITED[relation],
           via: "project",
+          projectVia: path.via,
           until: Math.min(until, path.until),
         });
-  }
-  const parent = subjects(relations.parent)[0];
-  if (parent && Array.isArray(object.ancestors) && object.ancestors.length > 0) {
-    const first = object.ancestors[0];
-    if (first?.type === "page" && first.id === parent.id) {
-      for (const ancestor of object.ancestors) {
-        if (ancestor?.type !== "page") break;
-        if (ancestor.valid_until !== undefined && !(ancestor.valid_until > now)) break;
-        const until = ancestor.valid_until ?? Infinity;
-        const ancestorRemoved = subjects<Subject>(ancestor.relations?.removed).some(
-          (subject) => subject?.type === "user" && subject.id === principal.id,
-        );
-        for (const relation of ["editor", "commenter", "viewer"] as const)
-          for (const path of reach(principal, ancestor.relations?.[relation], now, {
-            exclude: ancestorRemoved,
-          }))
-            paths.push({
-              relation,
-              grants: PARENT_INHERITED[relation],
-              via: "parent",
-              until: Math.min(until, path.until),
-            });
-      }
-    }
   }
   return paths;
 }
 
+const AGENT_CAP_KEEP: Readonly<Record<LinkRole, ReadonlySet<Capability>>> = {
+  viewer: new Set(["read"]),
+  commenter: new Set(["read", "comment"]),
+  editor: new Set(CAPABILITIES),
+};
+
 /**
- * Steps 2 and 3 over a set of paths. Returns capabilities and the basis.
+ * Resolve the effective linked-actor agent role cap for `principal` on
+ * `object`, or null when no agent cap applies (human caller or unconfigured
+ * deployment). One-way rule: this only ever narrows capabilities.
+ *
+ * Precedence:
+ *  1. Page override (`agent_role_override`) replaces Project policy bucket.
+ *  2. Project live policy (`agent_policy`, mapped from legacy
+ *     `agent_default_role` when absent) looked up by `classifyPageAuthor`:
+ *     `self` -> `other_agent` -> `own_user` -> `other_user`.
+ */
+export function effectiveAgentCap(
+  principal: AuthzPrincipal,
+  object: AuthzObject,
+): { role: LinkRole; canCreate: boolean } | null {
+  const agentId = typeof principal.agent_id === "string" ? principal.agent_id : "";
+  if (!agentId) return null;
+  const policy = resolveAgentPolicy(object.agent_policy, object.agent_default_role);
+  const override = object.agent_role_override;
+  if (override && isAgentRoleOverride(override)) {
+    const presetId = agentRoleOverrideToPreset(override);
+    if (presetId === "read") return { role: "viewer", canCreate: false };
+    if (presetId === "comment") return { role: "commenter", canCreate: false };
+    if (presetId === "edit") return { role: "editor", canCreate: policy ? policy.create : true };
+    if (presetId) {
+      const overridePolicy = presetToAgentPolicy(presetId);
+      if (object.type === "project") {
+        return {
+          role: overridePolicy.create ? "editor" : overridePolicy.other_user,
+          canCreate: overridePolicy.create,
+        };
+      }
+      const bucket = classifyPageAuthor(principal.id, agentId, object);
+      return { role: overridePolicy[bucket], canCreate: overridePolicy.create };
+    }
+  }
+  if (!policy) return null;
+  if (object.type === "project") {
+    return {
+      role: policy.create ? "editor" : policy.other_user,
+      canCreate: policy.create,
+    };
+  }
+  const bucket = classifyPageAuthor(principal.id, agentId, object);
+  return { role: policy[bucket], canCreate: policy.create };
+}
+
+/** Effective People role configured on a Project container, or null when unshared. */
+function projectEffectivePeopleRole(container: AuthzContainer): PeopleRole | null {
+  if (isPeopleRole(container.people_default_role)) return container.people_default_role;
+  const orgRole = container.organizationAccess?.role;
+  if (typeof orgRole === "string" && LINK_ROLES.has(orgRole)) return orgRole as PeopleRole;
+  for (const role of ["editor", "commenter", "viewer"] as const) {
+    if (container.relations?.[role]?.some((subject) => subject.type === "organization"))
+      return role;
+  }
+  return null;
+}
+
+/** Whether a Project grants visibility to anyone other than its owner. */
+function projectHasNonOwnerAccess(container: AuthzContainer): boolean {
+  if (projectEffectivePeopleRole(container) !== null) return true;
+  const relations = container.relations;
+  return Boolean(
+    relations?.editor?.length || relations?.commenter?.length || relations?.viewer?.length,
+  );
+}
+
+/**
+ * Whether `creatorPrincipal` currently holds own-Page editing/management rights
+ * in `container` (direct editor membership, or org Contractor / Editor role).
+ * Under Reader or Reviewer Projects, creators are capped just like Agents.
+ */
+function creatorHasActiveProjectControl(
+  container: AuthzContainer,
+  creatorPrincipal: string,
+): boolean {
+  if (
+    container.relations?.editor?.some(
+      (subject) => subject.type === "user" && subject.id === creatorPrincipal,
+    )
+  )
+    return true;
+  return peopleRoleAllowsOwnPageEdit(projectEffectivePeopleRole(container));
+}
+
+function effectivePagePaths(
+  paths: readonly RelationPath[],
+  object: AuthzObject,
+  principal: AuthzPrincipal,
+): { paths: readonly RelationPath[]; creatorCapabilities: readonly Capability[] | null } {
+  if (object.type !== "page" || object.lifecycle !== "active" || paths.length === 0)
+    return { paths, creatorCapabilities: null };
+  const container = object.container;
+  if (!container) return { paths, creatorCapabilities: null };
+  const creatorPrincipal = object.creator_principal ?? null;
+  if (creatorPrincipal !== null && principal.id === creatorPrincipal) {
+    if (principal.id === object.owner) return { paths, creatorCapabilities: PAGE_CAPABILITIES };
+    // Non-owner creator gets own-Page edit + share rights only while their
+    // Project path grants own-Page editing (direct editor, org editor, or org
+    // contractor). Under Reader/Reviewer Projects, creators follow the Project
+    // role (and any Page peopleRoleOverride) just like Agents.
+    const creatorCanEditOwn = paths.some(
+      (path) =>
+        path.via === "project" &&
+        (path.relation === "editor" ||
+          (path.projectVia === "organization" && container.people_default_role === "contractor")),
+    );
+    if (creatorCanEditOwn)
+      return { paths, creatorCapabilities: ["read", "comment", "edit", "share"] };
+  }
+  const projectOwnerKeepsAdmin =
+    creatorPrincipal !== null &&
+    principal.id === object.owner &&
+    (!projectHasNonOwnerAccess(container) ||
+      !creatorHasActiveProjectControl(container, creatorPrincipal));
+  if (projectOwnerKeepsAdmin) return { paths, creatorCapabilities: PAGE_CAPABILITIES };
+
+  const hasOtherProjectPath = paths.some(
+    (path) => path.via === "project" && path.relation !== "owner",
+  );
+  const projectPeopleRole = projectEffectivePeopleRole(container);
+  const orgFallbackRole: LinkRole | null = projectPeopleRole
+    ? projectPeopleRole === "contractor"
+      ? "commenter"
+      : projectPeopleRole
+    : null;
+  let adjusted: RelationPath[] = paths.flatMap((path): RelationPath[] => {
+    if (path.via !== "project" || path.relation !== "owner" || creatorPrincipal === null)
+      return [path];
+    // Project ownership grants Project visibility only, not Page ownership,
+    // while the Page creator actively controls the Page. Never promote above
+    // the Project's org role if the owner's org lease expired.
+    if (hasOtherProjectPath) return [];
+    const fallbackRole = orgFallbackRole ?? "editor";
+    return [{ ...path, relation: fallbackRole, grants: INHERITED[fallbackRole] }];
+  });
+  const peopleOverride = object.people_role_override;
+  if (peopleOverride && isPeopleRole(peopleOverride)) {
+    const mapped: LinkRole = peopleOverride === "contractor" ? "commenter" : peopleOverride;
+    adjusted = adjusted.map((path) => {
+      if (path.via !== "project") return path;
+      const grants =
+        mapped === "editor"
+          ? path.grants.includes("create_items")
+            ? INHERITED.editor
+            : GRANTS.page.editor
+          : GRANTS.page[mapped];
+      return { ...path, relation: mapped, grants };
+    });
+  }
+  return { paths: adjusted, creatorCapabilities: null };
+}
+
+/**
+ * Steps 2, 3 and 4 over a set of paths. Returns capabilities and the basis.
  */
 function evaluate(
   paths: readonly RelationPath[],
   object: AuthzObject,
   principal: AuthzPrincipal,
 ): { capabilities: Capability[]; basis: Readonly<DecisionBasis> } {
-  let capabilities: Set<Capability> = new Set(paths.flatMap((path) => path.grants));
-  let basisPaths = paths;
+  const { paths: effectivePaths, creatorCapabilities } = effectivePagePaths(
+    paths,
+    object,
+    principal,
+  );
+  let capabilities: Set<Capability> = new Set([
+    ...effectivePaths.flatMap((path) => path.grants),
+    ...(creatorCapabilities ?? []),
+  ]);
+  if (
+    object.type === "project" &&
+    object.lifecycle === "active" &&
+    object.people_default_role === "contractor" &&
+    effectivePaths.some((path) => path.via === "organization")
+  ) {
+    capabilities.add("create_items");
+  }
+  let basisPaths: readonly RelationPath[] = effectivePaths;
   if (object.lifecycle === "trashed") {
     if (!capabilities.has("restore")) capabilities = new Set();
     else capabilities = new Set([...capabilities].filter((name) => TRASHED_KEEP.has(name)));
-    basisPaths = capabilities.size ? paths.filter((path) => path.grants.includes("restore")) : [];
+    basisPaths = capabilities.size
+      ? effectivePaths.filter((path) => path.grants.includes("restore"))
+      : [];
   } else if (object.lifecycle !== "active") {
     capabilities = new Set();
     basisPaths = [];
   }
-  const basis = basisPaths.reduce(
-    (best, path) =>
-      !best.relation ||
-      !best.via ||
-      RANK[path.relation] > RANK[best.relation] ||
-      (RANK[path.relation] === RANK[best.relation] &&
-        VIA_PREFERENCE[path.via] < VIA_PREFERENCE[best.via])
-        ? { relation: path.relation, via: path.via }
-        : best,
-    NO_BASIS,
-  );
+  const basis = creatorCapabilities
+    ? ({ relation: "owner", via: "direct" } as const)
+    : basisPaths.reduce(
+        (best, path) =>
+          !best.relation ||
+          !best.via ||
+          RANK[path.relation] > RANK[best.relation] ||
+          (RANK[path.relation] === RANK[best.relation] &&
+            VIA_PREFERENCE[path.via] < VIA_PREFERENCE[best.via])
+            ? { relation: path.relation, via: path.via }
+            : best,
+        NO_BASIS,
+      );
+  const agentCap = effectiveAgentCap(principal, object);
+  if (agentCap !== null) {
+    const keep = AGENT_CAP_KEEP[agentCap.role];
+    // Administrative access/policy mutations are gated separately at the
+    // credential scope layer (`pages:share` for sharing, `pages:policy` for
+    // agent policy), so owner/creator-scoped administrative capabilities remain
+    // reachable for explicitly authorized agents while content and destructive
+    // capabilities (`edit`, `comment`, `create_items`, `trash`, `restore`,
+    // `purge`, `move_*`) are strictly capped by `agentCap`.
+    const ownerAdmin =
+      basis.relation === "owner" && principal.id === object.owner
+        ? new Set<Capability>(["share", "manage_members", "administer"])
+        : null;
+    capabilities = new Set(
+      [...capabilities].filter((name) => keep.has(name) || ownerAdmin?.has(name)),
+    );
+    if (!agentCap.canCreate) capabilities.delete("create_items");
+  }
   if (principal.can_write !== true)
     capabilities = new Set([...capabilities].filter((name) => name === "read"));
   const order = OBJECT_CAPABILITIES[object.type];
@@ -628,18 +805,40 @@ function scopedPageRelations(
 }
 
 /**
+ * Whether `principal` (with `hasActor` indicating a linked agent) holds
+ * unconditional Page ownership without needing Project access resolved.
+ * Any agent must resolve Project access (so Project `agentPolicy` applies
+ * uniformly), and a Project owner who did not create a delegated Page must
+ * resolve Project access so creator ownership and `peopleRoleOverride` apply
+ * consistently across cold and warm reads.
+ */
+export function isUnconditionalPageOwner(
+  metadata: PageMetadataRecord | null | undefined,
+  principal: string | null | undefined,
+  hasActor = false,
+): boolean {
+  if (!metadata || typeof principal !== "string" || principal !== metadata.owner) return false;
+  if (hasActor) return false;
+  const creatorPrincipal =
+    typeof metadata.creator?.principal === "string" && metadata.creator.principal.length > 0
+      ? metadata.creator.principal
+      : null;
+  return !creatorPrincipal || creatorPrincipal === metadata.owner;
+}
+
+/**
  * decide()'s object for a Page record, scoped to one principal.
  *
  * The relations hold the owner, the company domain grant and the
  * organization grant each in the relation its role names, and only the
- * principal's own member row, so
- * building one costs a single member lookup however many grants and
- * tombstones the ACL has collected. A viewer, commenter or editor row grants.
- * Any other row (a removal tombstone or an unreadable row) becomes `removed`,
- * which blocks the company domain and organization grants at every role, not
- * Project or ancestor Page grants. The optional transient
- * projectAccess and parentAccess come only from the owner's Catalog placement.
- * The immutable Page owner retains direct authority even when leases expire.
+ * principal's own member row, so building one costs a single member lookup
+ * however many grants and tombstones the ACL has collected. A viewer,
+ * commenter or editor row grants. Any other row (a removal tombstone or an
+ * unreadable row) becomes `removed`, which blocks the company domain and
+ * organization grants at every role, not Project grants. The optional
+ * transient projectAccess comes only from the owner's Catalog placement.
+ * Sub-pages never inherit or affect permissions. The immutable Page owner
+ * retains direct authority even when leases expire.
  */
 export function pageObject(
   metadata: PageMetadataRecord | null | undefined,
@@ -647,32 +846,24 @@ export function pageObject(
 ): AuthzObject {
   const lifecycle = pageState(metadata);
   const { editor, commenter, viewer, removed } = scopedPageRelations(metadata?.acl, principal);
-  const isOwner = principal === metadata?.owner;
-  const container = isOwner ? null : metadata?.projectAccess;
-  const rawAncestors = isOwner ? null : metadata?.parentAccess;
-  const ancestors =
-    Array.isArray(rawAncestors) && rawAncestors.length > 0
-      ? rawAncestors.map((ancestor) => {
-          const hasAclFields =
-            ancestor.members !== undefined ||
-            ancestor.domainView !== undefined ||
-            ancestor.organizationAccess !== undefined;
-          return hasAclFields
-            ? {
-                ...ancestor,
-                relations: scopedPageRelations(
-                  {
-                    members: ancestor.members,
-                    domainView: ancestor.domainView,
-                    organizationAccess: ancestor.organizationAccess,
-                  },
-                  principal,
-                ),
-              }
-            : ancestor;
-        })
+  const creatorPrincipal =
+    typeof metadata?.creator?.principal === "string" && metadata.creator.principal.length > 0
+      ? metadata.creator.principal
       : null;
-  const firstParent = ancestors?.[0]?.id;
+  const isOwner = isUnconditionalPageOwner(metadata, principal, false);
+  const container = isOwner ? null : metadata?.projectAccess;
+  const agentPolicy = resolveAgentPolicy(
+    metadata?.projectAccess?.agent_policy,
+    metadata?.projectAccess?.agent_default_role,
+  );
+  const rawAgentOverride = metadata?.acl?.agentRoleOverride ?? null;
+  const agentRoleOverride = isAgentRoleOverride(rawAgentOverride) ? rawAgentOverride : null;
+  const rawPeopleOverride = metadata?.acl?.peopleRoleOverride ?? null;
+  const peopleRoleOverride = isPeopleRole(rawPeopleOverride) ? rawPeopleOverride : null;
+  const creatorAgentId =
+    typeof metadata?.creator?.agentId === "string" && metadata.creator.agentId.length > 0
+      ? metadata.creator.agentId
+      : null;
   return {
     type: "page",
     id: metadata?.pageId ?? null,
@@ -681,62 +872,18 @@ export function pageObject(
     relations: {
       owner: container ? [] : [user(metadata?.owner)],
       project: container ? [{ type: "project", id: container.id }] : [],
-      ...(firstParent ? { parent: [{ type: "page", id: firstParent }] } : {}),
       editor,
       commenter,
       viewer,
       removed,
     },
     container: container ?? null,
-    ...(ancestors ? { ancestors } : {}),
-  };
-}
-
-/**
- * decide()'s ancestor snapshot for a parent Page policy record: its member
- * rows, removal tombstones, domain/organization link grants and pending invites.
- * Descendant Pages reach these through their `parent` chain.
- */
-export function ancestorObject(record: AncestorRecord | null | undefined): AuthzAncestor {
-  const relations: {
-    editor: Subject[];
-    commenter: Subject[];
-    viewer: Subject[];
-    removed: Subject[];
-  } = {
-    editor: [],
-    commenter: [],
-    viewer: [],
-    removed: [],
-  };
-  const members = record?.acl?.members;
-  for (const principal of Object.keys(members ?? {})) {
-    const row = memberRow(members, principal);
-    if (row && row.role !== "none") relations[row.role].push(user(principal));
-    else relations.removed.push(user(principal));
-  }
-  const domainView = record?.acl?.domainView;
-  const companyRole = domainViewRole(domainView);
-  const company = companyRole && companyOrganization(domainView?.namespace, domainView?.domain);
-  if (company && companyRole) relations[companyRole].push({ type: "organization", id: company });
-  const shared = record?.acl?.organizationAccess;
-  const sharedRole =
-    typeof shared?.role === "string" && LINK_ROLES.has(shared.role)
-      ? (shared.role as LinkRole)
-      : null;
-  const organization = sharedRole && accountOrganization(shared?.namespace, shared?.id);
-  if (organization && sharedRole)
-    relations[sharedRole].push({ type: "organization", id: organization });
-  return {
-    type: "page",
-    id: record?.page_id ?? null,
-    revision: record?.acl?.revision ?? 0,
-    relations,
-    ...(members ? { members } : {}),
-    ...(record?.acl?.invites ? { invites: record.acl.invites } : {}),
-    ...(domainView ? { domainView } : {}),
-    ...(shared ? { organizationAccess: shared } : {}),
-    ...(typeof record?.title === "string" ? { title: record.title } : {}),
+    ...(metadata?.owner ? { owner: metadata.owner } : {}),
+    ...(creatorPrincipal ? { creator_principal: creatorPrincipal } : {}),
+    ...(creatorAgentId ? { creator_agent_id: creatorAgentId } : {}),
+    ...(agentPolicy ? { agent_policy: agentPolicy } : {}),
+    ...(agentRoleOverride ? { agent_role_override: agentRoleOverride } : {}),
+    ...(peopleRoleOverride ? { people_role_override: peopleRoleOverride } : {}),
   };
 }
 
@@ -774,6 +921,10 @@ export function projectObject(
   const organization = sharedRole && accountOrganization(shared?.namespace, shared?.id);
   if (organization && sharedRole)
     relations[sharedRole].push({ type: "organization", id: organization });
+  const agentPolicy = resolveAgentPolicy(record?.acl?.agentPolicy, record?.acl?.agentDefaultRole);
+  const peopleDefaultRole = isPeopleRole(record?.acl?.peopleDefaultRole)
+    ? record.acl.peopleDefaultRole
+    : null;
   return {
     type: "project",
     id: record?.space_id ?? null,
@@ -781,6 +932,8 @@ export function projectObject(
     lifecycle: record ? "active" : "missing",
     relations,
     container: null,
+    ...(agentPolicy ? { agent_policy: agentPolicy } : {}),
+    ...(peopleDefaultRole ? { people_default_role: peopleDefaultRole } : {}),
   };
 }
 
@@ -814,11 +967,14 @@ export function principalOf(
     if (organization && typeof leaseExpiresAt === "number")
       memberships.push({ type: "organization", id: organization, expires_at: leaseExpiresAt });
   }
+  const rawActor = (identity as { actor?: { id?: unknown } | null } | null | undefined)?.actor;
+  const agentId = typeof rawActor?.id === "string" && rawActor.id.length > 0 ? rawActor.id : null;
   return {
     id: identity?.principal,
     expires_at: identity?.expiresAt,
     can_write: !!identity?.canWrite,
     memberships,
+    ...(agentId ? { agent_id: agentId } : {}),
   };
 }
 

@@ -1,4 +1,5 @@
 import type { DurableObjectState, DurableObjectStorage } from "@cloudflare/workers-types";
+import { identityProvider } from "../identity-provider.ts";
 import { titleLengthWarning } from "../model/title-length-warning.ts";
 import type { AuthenticatedPagesIdentity } from "./auth.ts";
 import { HttpError, json, logFailure } from "./auth.ts";
@@ -28,6 +29,8 @@ import {
   spaceIndexSource,
   withTimeout,
 } from "./catalog-index.ts";
+import { orgSpaceCandidates } from "./org-space-index.ts";
+import { organizationLeases } from "./organization-memberships.ts";
 import { placedCounts, projectHoldsPages } from "./catalog-location.ts";
 import type { locationScanMemo } from "./catalog-scan-memo.ts";
 import { catalogTitle, lifecycleIndexItem, projectLifecycle } from "./catalog.ts";
@@ -112,15 +115,17 @@ export function hasCreationId(entry: OperationEntry): entry is Creation {
   );
 }
 
+export type SpaceAudience = { namespace: string; key: string; role: string };
+
 export type CatalogSpaceEntry = Pick<
   SpaceRecord,
   "space_id" | "title" | "description" | "document_id" | "created_at" | "updated_at" | "pending"
-> & { deletion?: string };
+> & { deletion?: string; audience?: SpaceAudience | null };
 
 export type ProjectMetadata = Pick<
   SpaceRecord,
   "space_id" | "title" | "description" | "created_at" | "updated_at"
->;
+> & { audience?: SpaceAudience | null };
 
 export function isProjectMetadata(value: unknown): value is ProjectMetadata {
   return (
@@ -140,6 +145,7 @@ export type ProjectCreation = Creation & {
   title?: string;
   contentTitle?: string;
   description?: string;
+  visibility?: "private" | "organization";
   createdAt: string;
 };
 
@@ -170,6 +176,9 @@ export function projectCreation(entry: OperationEntry): entry is ProjectCreation
     (entry.space === undefined || isProjectMetadata(entry.space)) &&
     (entry.contentTitle === undefined || typeof entry.contentTitle === "string") &&
     (entry.description === undefined || typeof entry.description === "string") &&
+    (entry.visibility === undefined ||
+      entry.visibility === "private" ||
+      entry.visibility === "organization") &&
     (entry.title === undefined || typeof entry.title === "string") &&
     typeof entry.spaceId === "string" &&
     typeof entry.createdAt === "string" &&
@@ -223,6 +232,14 @@ export async function createSpace(
 ) {
   const storage = host.storage;
   const { title, description } = validateSpaceInput(args, { creating: true });
+  const rawVisibility = args.visibility;
+  if (
+    rawVisibility !== undefined &&
+    rawVisibility !== "private" &&
+    rawVisibility !== "organization"
+  )
+    throw new HttpError(400, "Choose private or organization visibility");
+  const visibility = rawVisibility;
   // Input is sound: the shape pass runs first, as for every queued write.
   await host.locationShape();
   const key = await operationKey(args, identity, "catalog");
@@ -257,6 +274,7 @@ export async function createSpace(
         createdAt,
         title,
         description: description ?? "",
+        ...(visibility !== undefined ? { visibility } : {}),
       },
     });
     // The intent, the Space entry and the content document's quota slot
@@ -307,6 +325,7 @@ export async function completeSpaceCreation(
           title: intent.title,
           description: intent.description,
           document_id: intent.pageId,
+          ...(intent.visibility !== undefined ? { visibility: intent.visibility } : {}),
         }),
       );
       if (!response.ok) return response;
@@ -1047,8 +1066,62 @@ export async function listSpaces(
     prefix: "project-discovery/",
   });
   const opened = await openedProjects(storage);
+  const orgCandidates: { space_id: string }[] = [];
+  if (
+    identityProvider(host.env).orgProjectDiscovery &&
+    host.env.DB &&
+    identity.organizations &&
+    identity.organizations.length > 0
+  ) {
+    try {
+      const leases = await organizationLeases(host.env, identity, Date.now());
+      if (leases.length > 0) {
+        const rows = await orgSpaceCandidates(
+          host.env,
+          leases.map(({ namespace, id }) => ({ namespace, key: id })),
+          identity.principal,
+          SPACE_LIMIT * 2,
+        );
+        for (const row of rows) orgCandidates.push({ space_id: row.space_id });
+      }
+    } catch (error) {
+      logFailure(error, "org-space-index");
+    }
+  }
+  // One-time best-effort backfill of this owner's pre-existing Projects into
+  // `pages_org_spaces`, so teammates discover legacy org-shared Projects once
+  // the owner lists Projects (complements Space lazy sync & operator backfill).
+  if (host.env.DB && host.env.PROJECTS && !(await storage.get("org-spaces/backfill-v1"))) {
+    const owned = [
+      ...(await storage.list<CatalogSpaceEntry>({ prefix: "space/" })).values(),
+    ].filter((entry) => !entry.pending && !entry.deletion);
+    const backfill = (async () => {
+      try {
+        let ok = true;
+        await boundedMap(owned, projectReadBounds.concurrency, async (entry) => {
+          try {
+            const res = await host.env.PROJECTS.getByName(entry.space_id).fetch(
+              new Request("https://pages.internal/internal/space/sync-org-index", {
+                method: "POST",
+                body: JSON.stringify({ space_id: entry.space_id }),
+              }),
+            );
+            await res.body?.cancel?.();
+            if (!res.ok) ok = false;
+          } catch {
+            ok = false;
+          }
+        });
+        if (ok) await storage.put("org-spaces/backfill-v1", true);
+      } catch {
+        /* retries on next listing */
+      }
+    })();
+    if (typeof host.ctx.waitUntil === "function") host.ctx.waitUntil(backfill);
+    else void backfill;
+  }
   endDiscovery();
-  const hasHints = discovered.size > 0 || opened.length > 0;
+  const hasHints = discovered.size > 0 || opened.length > 0 || orgCandidates.length > 0;
   // Both paths repair the owner's projection. With hints the Project hosts
   // supply the list, so a clean index needn't open D1. An index failure,
   // including a failed dirty check, must never prevent listing from the hosts.
@@ -1084,6 +1157,7 @@ export async function listSpaces(
       ...(await storage.list<CatalogSpaceEntry>({ prefix: "space/" })).values(),
       ...discovered.values(),
       ...opened,
+      ...orgCandidates,
     ])
       if (!candidates.has(candidate.space_id)) candidates.set(candidate.space_id, candidate);
     // Each candidate's answer is remembered for 30 seconds

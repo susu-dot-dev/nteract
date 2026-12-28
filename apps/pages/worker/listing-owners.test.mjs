@@ -445,7 +445,7 @@ test("rows a Project owner's Catalog delegates carry the same owner and role as 
   }
 });
 
-test("a grant on an ancestor Page shows under that Page, and a Project's listing claims no role", async (t) => {
+test("a grant on an ancestor Page does not escalate a child's Project role, and a Project's listing claims no role", async (t) => {
   for (const env of [{}, MEMBER_LISTINGS]) {
     const w = await world(t);
     Object.assign(w.env, env);
@@ -463,7 +463,7 @@ test("a grant on an ancestor Page shows under that Page, and a Project's listing
       const under = await w.call("member", "list_pages", { parent_id: root });
       assert.deepEqual(
         under.body.pages.map((page) => [page.page_id, page.role]),
-        [[child, "editor"]],
+        [[child, "viewer"]],
         pass,
       );
       await w.settle();
@@ -471,7 +471,7 @@ test("a grant on an ancestor Page shows under that Page, and a Project's listing
   }
 });
 
-test("a role decided while an ancestor Page's policy is unread is not listed", async (t) => {
+test("a child's listed role uses its own grant even when its parent Page's policy is unread", async (t) => {
   const w = await world(t);
   await seedUserProfile(w.env, { principal: w.owner, displayName: "Fixture Person" });
   const root = (await w.createPage({ title: "Root" })).body.page_id;
@@ -479,10 +479,9 @@ test("a role decided while an ancestor Page's policy is unread is not listed", a
   await setRole(w, { page_id: child }, w.member, "viewer");
   await setRole(w, { page_id: root }, w.member, "editor");
   await w.settle();
-  // The child's own check, with no parent listing to carry the ancestors.
   const row = async () => (await shared(w)).find((page) => page.page_id === child);
-  assert.equal((await row()).role, "editor");
-  // The child's read of its parent's policy fails; its own grant still admits.
+  assert.equal((await row()).role, "viewer");
+  // Even during a parent outage, the child's own role is unaffected.
   let outage = true;
   const getByName = w.env.PAGES.getByName;
   w.env.PAGES.getByName = (name) => {
@@ -494,12 +493,11 @@ test("a role decided while an ancestor Page's policy is unread is not listed", a
           : stub.fetch(request, init),
     };
   };
-  const partial = await row();
-  assert.ok(partial, "the Page's own grant still lists it");
-  assert.equal("role" in partial, false, "a floor is not shown as the role");
-  assert.equal(partial.owner.name, "Fixture Person");
+  const duringOutage = await row();
+  assert.equal(duringOutage.role, "viewer");
+  assert.equal(duringOutage.owner.name, "Fixture Person");
   outage = false;
-  assert.equal((await row()).role, "editor");
+  assert.equal((await row()).role, "viewer");
 });
 
 test("a delegated row with no Profiles DO name lists without an owner", async (t) => {

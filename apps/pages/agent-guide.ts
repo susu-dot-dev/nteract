@@ -372,7 +372,7 @@ function errorsGuide({ origin, part, authsuOAuth }: GuideContext) {
 A refusal's \`code\` is stable; its message is not. JSON puts \`code\` beside \`error\`; MCP puts it in the result with \`result.isError: true\` (check \`isError\` even when HTTP succeeds). Branch on code, not on the error message:
 
 ${part.authErrorItems}
-- oauth_invalid_token (401), oauth_insufficient_scope (403): grant gone or lacks \`pages:read\`/\`pages:write\`/\`pages:share\`. Reconnect. For sharing, ask the person to use the Share button, or to reconnect and allow sharing.
+- oauth_invalid_token (401), oauth_insufficient_scope (403): grant gone or lacks \`pages:read\`/\`pages:write\`/\`pages:share\`/\`pages:policy\`. Reconnect. For sharing, ask the person to use the Share button, or to reconnect and allow sharing; for agent policy changes, use the browser or grant \`pages:policy\`.
 - sharing_not_allowed (403): an API key or Kilo token can't share. Ask the person to use the Share button.
 - tool_renamed, argument_renamed: retired name; error names the current one.
 - unknown_tool (MCP), unknown_operation, invalid_arguments: unknown tool/op, invalid JSON/args, or both \`page_id\` and \`project_id\` passed.
@@ -401,7 +401,7 @@ ${authsuOAuth ? "" : "- invalid_agent_label (400): `X-Pages-Agent` >80 chars or 
 - operation_pending (409), operation_receipt_capacity / pending_operation_capacity (429): retry same nonce and payload shortly.
 - page_quota_exceeded, trash_capacity: account limit reached (\`limit\`, \`count\`); tell the person.
 - Projects: project_not_found (404), project_pending (retry same nonce/payload), project_capacity, project_revision_conflict (reread \`list_projects\`), project_not_empty (empty before \`delete_project\`), project_id_as_page_id, page_id_as_project_id, project_create_forbidden (403), project_owner_quota_exceeded (409), project_access_changed (409, retry).
-- Placement & \`move_page\`: placement_mismatch, parent_unavailable, nesting_depth_exceeded (>9 levels), placement_cycle, project_content_protected, not_page_owner, oauth_insufficient_scope or sharing_not_allowed (403; moving or restoring into a shared Project or parent shares it), move_destination_required, invalid_position, position_sibling_unknown, move_policy_unavailable (503, retryable:true), move_unconfirmed (503, retryable:true; retry same nonce/payload).
+- Placement & \`move_page\`: placement_mismatch, parent_unavailable, nesting_depth_exceeded (>9 levels), placement_cycle, project_content_protected, not_page_owner, page_access_denied (403; agent policy blocks lifecycle or move on this Page), oauth_insufficient_scope or sharing_not_allowed (403; moving or restoring into a shared Project or parent shares it), move_destination_required, invalid_position, position_sibling_unknown, move_policy_unavailable (503, retryable:true), move_unconfirmed (503, retryable:true; retry same nonce/payload).
 - Trash: page_trashed, page_not_in_trash, page_has_children, purge_preview_required, purge_preview_invalid, lifecycle_unsettled (retry shortly).
 - Comments: comment_access_denied, comment_not_author, comment_too_many_lines (400; exceeds rich-text line limit, split into replies or move table to document).
 - Agent profiles: agent_not_found, agent_profile_limit, invalid_agent_slug, invalid_agent_icon, invalid_avatar, avatar_too_large, avatar_not_found, avatar_conflict.
@@ -418,7 +418,7 @@ ${authsuOAuth ? "" : "- invalid_agent_label (400): `X-Pages-Agent` >80 chars or 
 - Sources & views: invalid_source (400; JSON >1 MiB can 413), source_not_found (404), stale_source (409, returns current \`source_revision\`), modified_source (409, local edits; pass \`replace_modified: true\` to replace), invalid_view, unknown_source, unknown_source_revision, view_limit (400), view_not_found (404), stale_view (409), unknown_view (400), view_unavailable (503, retryable:true), document_conflict (409).
 - Uploads: unsupported_file_download_host (400), invalid_file_download_url (400; see \`/llms/assets-and-sources.txt\`), unsupported_media_type (415), request_canceled (408), upload_capability_expired (401), upload_capability_invalid (401), upload_mismatch (400).
 - Reads: invalid_read_selector, invalid_change_selector, read_target_not_found, ambiguous_section, comment_not_found, read_revision_changed, read_budget_exceeded, changes_budget_exceeded, read_metadata_budget_exceeded, mcp_request_id_too_large (413), search_unavailable (404, search off), search_scope_unavailable (404, Project not owned).
-- Sharing: company_email_proof_required (403), organization_proof_required (403), member_search_unavailable (404/503), member_not_found (404), link_audience_set (409).
+- Sharing: company_email_proof_required (403), organization_proof_required (403), individual_sharing_disabled (403), standalone_sharing_disabled (403), member_search_unavailable (404/503), member_not_found (404), link_audience_set (409).
 - Availability & retries: page_recovery_blocked (tell person), shared_page_unavailable (503, retryable:true), project_policy_unavailable (503, retryable:true), profile_unavailable (503, retryable:true), page_busy (503, retryable:true; wait \`retry_after_ms\` + backoff), page_transient_failure (503), request_timeout (60s), read_failed (retryable:true), outcome_unknown (with nonce + \`retryable:true\`, retry exact nonce/payload; otherwise read and reconcile).
 - HTTP status fallbacks: invalid_request (400), unauthenticated (401), access_denied (403), not_found (404), conflict (409), gone (410), request_too_large (413), rate_limited (429), server_error (5xx; treat writes like \`outcome_unknown\`), request_refused.
 
@@ -836,12 +836,11 @@ function sharingGuide({ origin, provider, part, emailInviteNote }: GuideContext)
 Share a whole Project or an individual Page through manage_access (passing
 project_id or page_id, never both). Project membership covers the Project's content and
 its Pages at every depth. Sharing a Page grants read, comment or edit access to that
-Page and every active sub-page beneath it (additive with Project and direct sub-page
-grants; owner-only actions such as sharing, moving and trashing do not inherit).
-Grants stay independent per resource: removing Project membership does not remove a
-direct Page grant; removing a direct grant does not remove Project or parent-inherited
-access. Existing live sync access from Project or parent inheritance can remain valid
-for up to 60 seconds if a push is missed, though revocations and moves push immediately.
+Page alone: sub-pages are a layout tree only and do not inherit permissions from their
+parent Page. Grants stay independent per resource: removing Project membership does not
+remove a direct Page grant; removing a direct grant does not remove Project-inherited
+access. Existing live sync access from Project inheritance can remain valid for up to
+60 seconds if a push is missed, though revocations and moves push immediately.
 
 ${part.sharingScopeParagraph}${emailInviteNote}
 
@@ -1205,8 +1204,8 @@ descendants, and never grants access to its Project or sibling Pages.
   its Project or Your items, or across them: Your items into a Project, a
   Project out to Your items, one Project to another. Its sub-pages move with
   it, trashed ones included, counted as descendants and trashed_descendants.
-  Inherited access follows the new location: moving into a shared Project or
-  under a shared parent grants that access to the moved subtree (refused
+  Inherited access follows the new Project: moving into a shared Project
+  grants that Project's access to the moved subtree (refused
   for a client that can't share), and moving
   out ends previously inherited access while direct Page grants stay. The Page keeps its ID, URL,
   content, comments, direct sharing and revision; only the owner's catalog changes, and

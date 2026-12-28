@@ -271,6 +271,7 @@ function Controls({
     },
   }));
   const projectTool = tool as ProjectSharingTool;
+  const moveAction = actions.find((action) => action.key === "move");
   const sharing = project ? (
     <ProjectSharing
       key={`project:${project.project_id}:${session.identity?.principal}:${!!session.authRequired}`}
@@ -292,6 +293,14 @@ function Controls({
       trigger={!shown.phone}
       open={shown.view === "share"}
       onOpenChange={(open) => dispatch({ type: "share", open })}
+      onMoveToProject={
+        moveAction
+          ? () => {
+              dispatch({ type: "share", open: false });
+              moveAction.run();
+            }
+          : undefined
+      }
       returnFocus={button}
       panelRef={sharePanel}
       triggerRef={shareTrigger}

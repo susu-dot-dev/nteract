@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -66,12 +66,14 @@ test("a local host reaches loopback, binds vars verbatim and keeps state across 
   const links = '[{"from":"a \\"quoted\\" name","to":"b"}]';
   const origin = `http://127.0.0.1:${port}`;
   const answers = [];
+  const sizes = [];
   for (let run = 0; run < 2; run++) {
     const { command, args, env } = await localWorkerd({
       project,
       port,
       vars: { LINKS: links, LOOPBACK: `http://127.0.0.1:${loopbackPort}` },
     });
+    sizes.push((await stat(path.join(project, "workerd.local.bin"))).size);
     const host = spawn(command, args, { env, stdio: "ignore" });
     const exited = new Promise((resolve) => host.once("exit", resolve));
     try {
@@ -90,6 +92,7 @@ test("a local host reaches loopback, binds vars verbatim and keeps state across 
     { ...answer, count: "1", rows: 1 },
     { ...answer, count: "2", rows: 2 },
   ]);
+  assert.equal(sizes[1], sizes[0], "workerd.local.bin must not grow across restarts");
   assert.ok(!(await readdir(project)).includes("wrangler.local.json"));
 });
 

@@ -53,6 +53,7 @@ export type BrowserAccountMenuResult = {
   accountMenu?: {
     links?: AccountLink[];
     organizations?: string[];
+    defaultProjectVisibility?: "private" | "organization";
     email?: string;
     picture?: string;
   };
@@ -306,6 +307,14 @@ export async function browserAccountMenu(
     return name && name !== org.id && !name.includes("@") ? [name] : [];
   });
   const menu: NonNullable<BrowserAccountMenuResult["accountMenu"]> = {};
+  const provider = identityProvider(env);
+  if (
+    provider.organizations &&
+    provider.defaultOrganizationShare !== null &&
+    (identity.organizations?.length ?? 0) > 0
+  ) {
+    menu.defaultProjectVisibility = "organization";
+  }
   const links = configuredLinks(env.PAGES_ACCOUNT_LINKS);
   if (links.length) menu.links = links;
   if (profile?.pictureUrl) menu.picture = profile.pictureUrl;

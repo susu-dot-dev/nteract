@@ -79,8 +79,7 @@ export async function prepareLocalPageReload(
         const order = compareGrantGenerations(previous.access?.generation, access.generation);
         if (
           order === 1 ||
-          (order === null && before?.source === "project" && after?.project === before.project) ||
-          (order === null && before?.source === "ancestor" && after?.ancestor === before.ancestor)
+          (order === null && before?.source === "project" && after?.project === before.project)
         )
           throw accessChanged();
         if ((previous.access?.revision ?? 0) > access.revision) throw accessChanged();

@@ -150,6 +150,7 @@ test("organization link access offers only proven organizations, keyed so no dom
       label: "Anyone in Acme Research with the link",
       disabled: false,
       id: acme.id,
+      name: acme.name,
     },
   ]);
   assert.equal(

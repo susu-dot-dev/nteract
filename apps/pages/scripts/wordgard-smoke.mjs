@@ -1286,9 +1286,6 @@ try {
   await expect(expanded.locator(".diagram-viewer-stage")).toBeFocused();
   const expandedDiagram = expanded.locator("svg.pele");
   await expect(expandedDiagram).toContainText("Warehouse");
-  // The owner's preview action shrinks the stage. ResizeObserver refits the SVG
-  // on a later frame, so wait for the whole diagram before measuring its bounds.
-  await expect(expanded.getByRole("button", { name: "Use as link preview" })).toBeVisible();
   await expect(expandedDiagram).toBeInViewport({ ratio: 1 });
   {
     const stageBox = await expanded.locator(".diagram-viewer-stage").boundingBox();

@@ -64,7 +64,7 @@ test("tool schemas use only the JSON Schema subset clients forward as written", 
 // does not edit this line. Raise it only as a decision about what agents pay.
 // Connections a person granted sharing carry two more tools and pay for them.
 const TOOL_CATALOG_BUDGET = 20_500;
-const SHARING_CATALOG_BUDGET = 21_500;
+const SHARING_CATALOG_BUDGET = 21_800;
 const INSTRUCTIONS_BUDGET = 1_400;
 
 test("the tool catalog and instructions fit their budgets", async () => {
@@ -547,8 +547,49 @@ test("sharing tools preserve access guards and require separate OAuth consent", 
   }
   assert.deepEqual(descriptor.inputSchema.properties.action, {
     type: "string",
-    enum: ["invite", "set_role", "revoke_invite", "set_domain_view", "set_organization_access"],
+    enum: [
+      "invite",
+      "set_role",
+      "revoke_invite",
+      "set_domain_view",
+      "set_organization_access",
+      "set_agent_policy",
+      "set_agent_role_override",
+      "set_people_role_override",
+    ],
   });
+
+  // Policy actions without pages:policy challenge specifically for pages:policy.
+  const policyReq = request("tools/call", {
+    name: "manage_access",
+    arguments: {
+      project_id: "prj_fixture",
+      action: "set_agent_policy",
+      preset: "read",
+      expected_revision: 0,
+      nonce: "policy-nonce",
+    },
+  });
+  policyReq.headers.set("authorization", "Bearer pages_at_fixture");
+  const policyRes = await handleMcp(
+    policyReq,
+    async () =>
+      Response.json(
+        {
+          code: "oauth_insufficient_scope",
+          error: "Pages policy permission (pages:policy) is required",
+        },
+        { status: 403 },
+      ),
+    {},
+    { canShare: true, canManagePolicy: false },
+  );
+  const policyResult = (await policyRes.json()).result;
+  assert.equal(policyResult.isError, true);
+  assert.match(
+    policyResult._meta["mcp/www_authenticate"][0],
+    /scope="pages:read pages:write pages:policy"/,
+  );
 });
 
 test("Project discovery descriptions distinguish claim reads from Page listings", () => {

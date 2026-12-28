@@ -247,7 +247,9 @@ export async function enrichAccessProfiles(
   const options = Array.isArray(body.organizationOptions) ? body.organizationOptions : [];
   const organization = isMap(body.organizationAccess) ? body.organizationAccess : null;
   const organizationAccess = isMap(body.organization_access) ? body.organization_access : null;
-  const inheritedFrom = Array.isArray(body.inheritedFrom) ? body.inheritedFrom : null;
+  const projectOrganizationAccess = isMap(body.projectOrganizationAccess)
+    ? body.projectOrganizationAccess
+    : null;
   const ids = [
     ...new Set([
       ...options.flatMap((option) =>
@@ -259,14 +261,10 @@ export async function enrichAccessProfiles(
       ...(typeof organizationAccess?.id === "string" && organizationAccess.id.length > 0
         ? [organizationAccess.id]
         : []),
-      ...(inheritedFrom ?? []).flatMap((source) =>
-        isMap(source) &&
-        isMap(source.organizationAccess) &&
-        typeof source.organizationAccess.id === "string" &&
-        source.organizationAccess.id.length > 0
-          ? [source.organizationAccess.id]
-          : [],
-      ),
+      ...(typeof projectOrganizationAccess?.id === "string" &&
+      projectOrganizationAccess.id.length > 0
+        ? [projectOrganizationAccess.id]
+        : []),
     ]),
   ];
   let userProfiles: ProfileReadResult["users"];
@@ -342,12 +340,7 @@ export async function enrichAccessProfiles(
     body.organizationOptions = options.map((option) => (isMap(option) ? org(option) : option));
   if (organization) body.organizationAccess = org(organization);
   if (organizationAccess) body.organization_access = org(organizationAccess);
-  if (inheritedFrom)
-    body.inheritedFrom = inheritedFrom.map((source) =>
-      isMap(source) && isMap(source.organizationAccess)
-        ? { ...source, organizationAccess: org(source.organizationAccess) }
-        : source,
-    );
+  if (projectOrganizationAccess) body.projectOrganizationAccess = org(projectOrganizationAccess);
   const headers = new Headers(response.headers);
   headers.delete("content-length");
   return new Response(JSON.stringify(body), {

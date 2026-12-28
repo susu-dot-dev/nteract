@@ -886,11 +886,13 @@ export function Library({
   const awaitingStarted = !!getStarted && !GetStarted && startedState.name !== "failed";
   // A request for another view: the bar runs and the rows it replaces dim.
   const pending = view.loading || view.searching;
-  // The host allows only the Project owner and editors to add Pages to a Project.
+  // The host allows the Project owner, editors, and contractors to add Pages to a Project.
   const canCreateInActiveProject =
     !!activeProject &&
     !!onCreateInProject &&
-    (activeProject.role === "owner" || activeProject.role === "editor");
+    (activeProject.role === "owner" ||
+      activeProject.role === "editor" ||
+      activeProject.can_create_pages === true);
   // What the list's head says (LibraryList.tsx ListHeader): the list's name,
   // or "Search results" over a query with the list it searched. The count
   // shows once it is known: list_pages totals Loose Pages alone, so every

@@ -87,7 +87,13 @@ export const AUTH_ACTIONS = Object.freeze([
 export const REVOKED_BY = Object.freeze(["user", "rfc7009", "system"]);
 const CREDENTIALS = ["oidc", "oauth", "api-key", "kilo-token"];
 const GRANT_TYPES = ["authorization_code", "refresh_token"];
-const SCOPES = new Set(["pages:read", "pages:write", "pages:share", "offline_access"]);
+const SCOPES = new Set([
+  "pages:read",
+  "pages:write",
+  "pages:share",
+  "pages:policy",
+  "offline_access",
+]);
 const API_KEY_SCOPES = ["editor", "viewer"];
 const ROLES = ["viewer", "commenter", "editor"];
 const REF = /^[0-9a-f]{12}$/;

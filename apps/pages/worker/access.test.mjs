@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { audienceEditUntil, pageAccess, pageGrant, proposeAccessUpdate } from "./access.ts";
-import { ancestorObject } from "./authz.ts";
+import {
+  audienceEditUntil,
+  pageAccess,
+  pageGrant,
+  proposeAccessUpdate,
+  restrictAccessDuringCommit,
+} from "./access.ts";
+import { projectObject } from "./authz.ts";
+import { presetToAgentPolicy } from "../shared/agent-policy.ts";
 
 const owner = { principal: "user:owner", canWrite: true, expiresAt: 10000 };
 const editor = { ...owner, principal: "user:editor" };
@@ -169,99 +176,79 @@ test("100 active member limit permits revocation and retains generations for reg
   assert.throws(() => update(doc, owner, "user:0", "viewer"), status(409));
 });
 
-test("parentAccess inherits member, domain and org roles, respects tombstones, and bounds audienceEditUntil", () => {
-  const parentId = "00000000-0000-4000-8000-0000000000a1";
-  const rootId = "00000000-0000-4000-8000-0000000000a2";
-  const parent = {
-    ...ancestorObject({
-      page_id: parentId,
+test("restrictAccessDuringCommit never widens peopleRoleOverride or agentRoleOverride before persistence commits", () => {
+  const viewerReadProject = {
+    ...projectObject({
+      space_id: "prj_00000000-0000-4000-8000-000000000009",
       owner: owner.principal,
       acl: {
-        revision: 3,
-        members: {
-          "user:commenter": { role: "commenter", generation: 2 },
-          "user:removed-on-parent": { role: "none", generation: 1 },
-        },
-        domainView: { domain: "anaconda.com", namespace: "ns", role: "viewer" },
+        revision: 1,
+        organizationAccess: { id: "org_1", namespace: "ns", role: "viewer" },
+        agentPolicy: presetToAgentPolicy("read"),
       },
     }),
+    organizationAccess: { id: "org_1", namespace: "ns", role: "viewer" },
     valid_until: 5000,
   };
-  const root = {
-    ...ancestorObject({
-      page_id: rootId,
+  const editorEditProject = {
+    ...projectObject({
+      space_id: "prj_00000000-0000-4000-8000-00000000000a",
       owner: owner.principal,
       acl: {
-        revision: 5,
-        members: {
-          "user:editor": { role: "editor", generation: 4 },
-        },
+        revision: 1,
         organizationAccess: { id: "org_1", namespace: "ns", role: "editor" },
+        agentPolicy: presetToAgentPolicy("edit"),
       },
     }),
+    organizationAccess: { id: "org_1", namespace: "ns", role: "editor" },
     valid_until: 5000,
   };
-  const child = {
-    pageId: "00000000-0000-4000-8000-0000000000a3",
-    owner: owner.principal,
-    acl: {
-      revision: 1,
-      members: {
-        "user:removed-on-child": { role: "none", generation: 1 },
-      },
+
+  // Widening from null (Project default: viewer / read) to editor / edit must stay null during commit.
+  const widening = restrictAccessDuringCommit(
+    { owner: owner.principal, acl: { revision: 1 }, projectAccess: viewerReadProject },
+    {
+      owner: owner.principal,
+      acl: { revision: 2, peopleRoleOverride: "editor", agentRoleOverride: "edit" },
+      projectAccess: viewerReadProject,
     },
-    parentAccess: [parent, root],
-  };
+  );
+  assert.equal(widening.acl.peopleRoleOverride, null);
+  assert.equal(widening.acl.agentRoleOverride, null);
 
-  // Grandparent direct editor inherits with ancestor grant generation.
-  const ed = pageAccess(child, editor, options);
-  assert.equal(ed.role, "editor");
-  assert.equal(ed.source, "parent");
-  assert.equal(ed.canWrite, true);
-  assert.equal(ed.canManageAccess, false);
-  assert.equal(ed.generation, `ancestor:${rootId}:4:0`);
-  assert.equal(audienceEditUntil(child, editor, options), Infinity);
+  // Narrowing from null (Project default: editor / edit) to viewer / read installs immediately.
+  const narrowing = restrictAccessDuringCommit(
+    { owner: owner.principal, acl: { revision: 1 }, projectAccess: editorEditProject },
+    {
+      owner: owner.principal,
+      acl: { revision: 2, peopleRoleOverride: "viewer", agentRoleOverride: "read" },
+      projectAccess: editorEditProject,
+    },
+  );
+  assert.equal(narrowing.acl.peopleRoleOverride, "viewer");
+  assert.equal(narrowing.acl.agentRoleOverride, "read");
 
-  // Parent direct commenter inherits comment without edit.
-  const comm = pageAccess(child, { ...owner, principal: "user:commenter" }, options);
-  assert.equal(comm.role, "commenter");
-  assert.equal(comm.source, "parent");
-  assert.equal(comm.canComment, true);
-  assert.equal(comm.canWrite, false);
-  assert.equal(comm.generation, `ancestor:${parentId}:2:0`);
+  // Resetting a widened override (editor / edit) back to null (Project default: viewer / read) narrows immediately.
+  const resetNarrow = restrictAccessDuringCommit(
+    {
+      owner: owner.principal,
+      acl: { revision: 1, peopleRoleOverride: "editor", agentRoleOverride: "edit" },
+      projectAccess: viewerReadProject,
+    },
+    { owner: owner.principal, acl: { revision: 2 }, projectAccess: viewerReadProject },
+  );
+  assert.equal(resetNarrow.acl.peopleRoleOverride, null);
+  assert.equal(resetNarrow.acl.agentRoleOverride, null);
 
-  // Ancestor org editor inherits and audienceEditUntil returns the org lease expiry (not host lease 5000).
-  const orgMember = {
-    ...owner,
-    principal: "user:org-member",
-    namespace: "ns",
-    organizations: [{ id: "org_1", namespace: "ns", expiresAt: 7000 }],
-  };
-  const orgAccess = pageAccess(child, orgMember, options);
-  assert.equal(orgAccess.role, "editor");
-  assert.equal(orgAccess.source, "parent");
-  assert.equal(orgAccess.canWrite, true);
-  assert.equal(audienceEditUntil(child, orgMember, options), 7000);
-
-  // Tombstone on parent blocks parent's domain link; tombstone on child does NOT block parent's domain link.
-  const removedOnParent = {
-    ...owner,
-    principal: "user:removed-on-parent",
-    namespace: "ns",
-    domainAccess: { domain: "anaconda.com", namespace: "ns", expiresAt: 8000 },
-  };
-  assert.equal(pageAccess(child, removedOnParent, options).canRead, false);
-
-  const removedOnChild = {
-    ...owner,
-    principal: "user:removed-on-child",
-    namespace: "ns",
-    domainAccess: { domain: "anaconda.com", namespace: "ns", expiresAt: 8000 },
-  };
-  assert.equal(pageAccess(child, removedOnChild, options).canRead, true);
-  assert.equal(pageAccess(child, removedOnChild, options).source, "parent");
-
-  // Expired ancestor lease fails inherited access closed.
-  assert.equal(pageAccess(child, editor, { now: 5000 }).canRead, false);
-  assert.equal(pageAccess(child, owner, { now: 5000 }).canWrite, true);
+  // Resetting a narrowed override (viewer / read) back to null (Project default: editor / edit) stays narrowed during commit.
+  const resetWiden = restrictAccessDuringCommit(
+    {
+      owner: owner.principal,
+      acl: { revision: 1, peopleRoleOverride: "viewer", agentRoleOverride: "read" },
+      projectAccess: editorEditProject,
+    },
+    { owner: owner.principal, acl: { revision: 2 }, projectAccess: editorEditProject },
+  );
+  assert.equal(resetWiden.acl.peopleRoleOverride, "viewer");
+  assert.equal(resetWiden.acl.agentRoleOverride, "read");
 });

@@ -2297,14 +2297,19 @@ function App() {
   );
   const projectWalkState = projectWalkSnapshot.state;
   const facts = useMemo(() => goToFacts(projects), [projects]);
-  // The open Page's Project role, from get_project or list_projects.
-  const placementRole = placement?.project_id
-    ? (projectDetails.value?.project_id === placement.project_id && projectDetails.value.role) ||
-      projects.find((project) => project.project_id === placement.project_id)?.role ||
-      null
-    : null;
-  // The Project's owner and editors add Pages to it; a Page an editor adds
-  // belongs to the Project owner. Viewers and commenters read the tree.
+  // The open Page's Project role and create permission, from get_project or list_projects.
+  const placementProjectRecord = placement?.project_id
+    ? projectDetails.value?.project_id === placement.project_id
+      ? projectDetails.value
+      : projects.find((project) => project.project_id === placement.project_id)
+    : undefined;
+  const placementRole = placementProjectRecord?.role ?? null;
+  const placementCanCreate =
+    placementRole === "owner" ||
+    placementRole === "editor" ||
+    placementProjectRecord?.can_create_pages === true;
+  // The Project's owner, editors, and contractors add Pages to it; a Page they
+  // add belongs to the Project owner. Viewers and commenters read the tree.
   // Moving and trashing stay with the owner (session.canDelete).
   const addsToProject =
     !!placement?.project_id &&
@@ -2312,8 +2317,7 @@ function App() {
     !session.authRequired &&
     session.pageId === host.current?.pageId &&
     session.identity?.principal === authentication.current?.identity?.principal &&
-    (!!session.canDelete ||
-      (!!session.canWrite && (placementRole === "owner" || placementRole === "editor")));
+    (!!session.canDelete || ((!!session.canWrite || !!session.canComment) && placementCanCreate));
   const placementProject = placement?.project_id
     ? (projects.find((project) => project.project_id === placement.project_id) ??
       placement.breadcrumbs.find((crumb) => crumb.kind === "project"))
@@ -2888,6 +2892,10 @@ function App() {
                   : null,
             }}
             dialog={containerDialog}
+            defaultProjectVisibility={
+              menuAccount?.defaultProjectVisibility ??
+              (menuAccount?.organizations?.length ? "private" : undefined)
+            }
             returnFocus={pageMenuButton}
             onCloseDialog={() => setContainerDialog(null)}
             onCreated={projectCreated}
@@ -3034,6 +3042,10 @@ function App() {
                 key={index.visit}
                 tool={tool}
                 principal={index.principal}
+                defaultProjectVisibility={
+                  menuAccount?.defaultProjectVisibility ??
+                  (menuAccount?.organizations?.length ? "private" : undefined)
+                }
                 requestProjects={() => projectList.request(index.principal)}
                 onNavigate={navigateIndex}
                 onOpenProject={(id) => openProject(id)}

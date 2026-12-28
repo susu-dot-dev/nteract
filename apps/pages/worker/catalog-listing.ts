@@ -262,10 +262,13 @@ export async function listPages(
         );
         sharedChildren = children;
         // A delegated child has no grants of its own, so the caller holds on
-        // it exactly what the parent's check just reported.
+        // it the Project member role (never the parent Page's own grant).
         memberRows = delegated && {
           ...delegated,
-          role: shared.page.role_partial ? undefined : shared.page.role,
+          role:
+            shared.page.listing?.member && shared.page.listing.member.role !== "none"
+              ? shared.page.listing.member.role
+              : undefined,
         };
         const uncached = sharedChildren.some((id) => !memberRows?.rows.has(id));
         // The same immutable owner scan placed the parent on both sides
@@ -651,8 +654,7 @@ export async function listSharedProjectPages(
         ))
     )
       throw spaceNotFound();
-    if (policy)
-      listing = listingProject({ ...policy, scan: stamp }, identity.principal, { parents: [] });
+    if (policy) listing = listingProject({ ...policy, scan: stamp }, identity.principal);
   }
   if (listing && !(await currentScan(host, listing)))
     return listSharedProjectPages(host, request, identity, options, false);
@@ -670,7 +672,7 @@ export async function listSharedProjectPages(
       listing,
       memberRows,
       // A batched check and a delegated row know the Project's grant alone,
-      // which a grant on an ancestor Page or through an organization can
+      // which a direct grant on the Page or through an organization can
       // exceed. No row here claims a role.
       partialAccess: true,
       // Filtered after each Page's access check, never before it.

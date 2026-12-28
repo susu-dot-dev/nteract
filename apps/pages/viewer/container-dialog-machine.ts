@@ -44,7 +44,11 @@
 
 export type ContainerDialogStateName = "editing" | "submitting" | "done";
 export type DialogAttempt = import("./container-actions.ts").WriteAttempt;
-export type CreateProjectForm = { title: string; description: string };
+export type CreateProjectForm = {
+  title: string;
+  description: string;
+  visibility?: "private" | "organization";
+};
 export type MovePageForm = { target: string | null; parent_id: string | null };
 export type MoveParentsState = {
   status: "loading" | "ready" | "failed";
