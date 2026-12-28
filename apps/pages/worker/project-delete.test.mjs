@@ -11,6 +11,7 @@ import { imageAssetKey } from "./image-assets.ts";
 import { identityProvider } from "../identity-provider.ts";
 import { seedOrganizationProfile, seedUserProfile } from "./profiles-fixture.mjs";
 import { world } from "./projects-fixture.mjs";
+import { deliverProjectHint } from "./catalog-recipients.ts";
 
 /** Private asset storage that lists and deletes like R2. */
 class Bucket {
@@ -67,25 +68,22 @@ async function sharedProject(t) {
   const w = await world(t);
   t.mock.method(console, "info", () => {});
   w.env.PAGES_ASSETS = new Bucket();
+  await w.arrive("member");
   const project = await w.createProject("Retiring", "Old plans.");
-  const share = (args) =>
-    w.call("owner", "manage_project_access", {
-      project_id: project.project_id,
-      nonce: w.key(),
-      ...args,
-    });
-  assert.equal(
-    (await share({ action: "set_role", principal: w.member, role: "editor", expected_revision: 0 }))
-      .status,
-    200,
-  );
-  const invited = await share({
-    action: "invite",
-    email: "someone@example.invalid",
-    role: "viewer",
-    expected_revision: 1,
-  });
-  assert.equal(invited.status, 200, JSON.stringify(invited.body));
+  await w.seedProjectMember(project.project_id, w.member, "editor");
+  const spaceStorage = w.projects.get(project.project_id).ctx.storage;
+  const record = await spaceStorage.get("space/record");
+  record.acl.invites = {
+    "legacy-invite": {
+      id: "legacy-invite",
+      email: "someone@example.invalid",
+      namespace: "user:anaconda-fixture",
+      role: "viewer",
+      expiresAt: Date.now() + 3_600_000,
+    },
+  };
+  await spaceStorage.put("space/record", record);
+  await deliverProjectHint(w.env, w.member, { space_id: project.project_id, owner: w.owner });
   await w.env.PAGES_ASSETS.put(
     imageAssetKey(project.document_id, "a".repeat(64)),
     new Uint8Array(3),
@@ -166,12 +164,10 @@ test("the owner deletes an empty Project, and every read answers as for one that
   assert.equal(await owned.get(`page/${documentId}`), undefined);
   assert.equal(await owned.get(`host/deleted/${documentId}`), true);
   assert.equal(await w.catalogStorage(w.member).get(`project-discovery/${projectId}`), undefined);
-  // D1 holds neither its invitation nor its listing row. The Space removed
-  // the invitation rows; the listing row went when the owner's list_projects
-  // above rewrote pages_catalog_spaces from the Catalog's entries, as the
-  // deletion marked them dirty.
+  // D1 no longer holds its listing row once the owner's list_projects above
+  // rewrote pages_catalog_spaces from the Catalog's entries, as the deletion
+  // marked them dirty.
   const rows = async (sql) => (await w.db.prepare(sql).bind(projectId).all()).results;
-  assert.deepEqual(await rows("SELECT * FROM pages_project_invitations WHERE project_id = ?"), []);
   assert.deepEqual(await rows("SELECT * FROM pages_catalog_spaces WHERE space_id = ?"), []);
 
   // The content and comments documents, and the content's upload, are gone.
@@ -810,15 +806,7 @@ test("purge_page preview enriches collaborator display names from Profiles DO", 
   const created = await w.call("owner", "create_page", { title: "Standalone", nonce: "p-create" });
   assert.equal(created.status, 200, JSON.stringify(created.body));
   const pageId = created.body.page_id;
-  const grant = await w.call("owner", "manage_page_access", {
-    page_id: pageId,
-    action: "set_role",
-    principal: w.member,
-    role: "editor",
-    expected_revision: 0,
-    nonce: "p-grant",
-  });
-  assert.equal(grant.status, 200, JSON.stringify(grant.body));
+  await w.seedPageMember(pageId, w.member, "editor");
   const pageHost = w.pages.get(pageId);
   pageHost.metadata.acl.members[w.member] = {
     ...pageHost.metadata.acl.members[w.member],
@@ -936,15 +924,9 @@ test("delete_project reconciles D1 pages_catalog_spaces even when the owner has 
   });
   assert.equal(otherCreated.status, 200, JSON.stringify(otherCreated.body));
   const other = otherCreated.body;
-  const share = await w.call("member", "manage_project_access", {
-    project_id: other.project_id,
-    action: "set_role",
-    principal: w.owner,
-    role: "viewer",
-    expected_revision: 0,
-    nonce: w.key(),
-  });
-  assert.equal(share.status, 200, JSON.stringify(share.body));
+  await w.arrive("owner");
+  await w.seedProjectMember(other.project_id, w.owner, "viewer");
+  await deliverProjectHint(w.env, w.owner, { space_id: other.project_id, owner: w.member });
   assert.equal(
     (await w.call("owner", "get_project", { project_id: other.project_id })).status,
     200,

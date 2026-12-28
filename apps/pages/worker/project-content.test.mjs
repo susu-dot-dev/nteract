@@ -41,15 +41,22 @@ const alias = (args, projectId) =>
       key === "page_id" ? ["project_id", projectId] : [key, value],
     ),
   );
-const grant = (w, project, role, direct = false, expected_revision = 0) =>
-  w.call("owner", direct ? "manage_page_access" : "manage_project_access", {
+const grant = async (w, project, role, direct = false, expected_revision = 0) => {
+  if (role !== null) {
+    const revision = direct
+      ? await w.seedPageMember(project.document_id, w.member, role)
+      : await w.seedProjectMember(project.project_id, w.member, role);
+    return { status: 200, body: { revision } };
+  }
+  return w.call("owner", direct ? "manage_page_access" : "manage_project_access", {
     ...(direct ? { page_id: project.document_id } : { project_id: project.project_id }),
     action: "set_role",
     principal: w.member,
-    role,
+    role: null,
     expected_revision,
     nonce: w.key(),
   });
+};
 
 test("content descriptors accept exactly one selector without changing placement tools", () => {
   for (const tool of tools) {
@@ -195,44 +202,6 @@ for (const direct of [false, true])
         403,
       );
     });
-
-test("Project lookup neither claims invitations nor creates discovery hints", async (t) => {
-  const w = await world(t);
-  const project = await w.createProject();
-  assert.equal((await grant(w, project, "viewer", true)).status, 200);
-  assert.equal(
-    (
-      await w.call("owner", "manage_project_access", {
-        project_id: project.project_id,
-        action: "invite",
-        email: "fixture@example.invalid",
-        role: "editor",
-        expected_revision: 0,
-        nonce: w.key(),
-      })
-    ).status,
-    200,
-  );
-  const storage = w.projects.get(project.project_id).ctx.storage;
-  const before = await storage.get("space/record");
-  const discovery = await w.catalogStorage(w.member).list({ prefix: "project-discovery/" });
-  // A direct grant plus an unclaimed invitation is not Project read access,
-  // and the selector check never claims the invitation.
-  const selected = await w.call("member", "read_page", { project_id: project.project_id });
-  assert.equal(selected.status, 404, JSON.stringify(selected.body));
-  assert.deepEqual(await storage.get("space/record"), before);
-  assert.deepEqual(
-    await w.catalogStorage(w.member).list({ prefix: "project-discovery/" }),
-    discovery,
-  );
-  // An invitation alone is not a content grant.
-  assert.equal((await grant(w, project, null, true, 1)).status, 200);
-  assert.equal(
-    (await w.call("member", "read_page", { project_id: project.project_id })).status,
-    404,
-  );
-  assert.deepEqual(await storage.get("space/record"), before);
-});
 
 test("alias edits replay the physical journal and keep the stale-revision fence", async (t) => {
   const w = await world(t);
@@ -474,7 +443,7 @@ test("content mapping endpoints reject caller credentials and public HTTP routes
   for (const [host, path, body] of paths) {
     const request = new Request(`https://pages.invalid${path}`, {
       method: "POST",
-      headers: { authorization: `Bearer ${w.auth.apiKey()}` },
+      headers: { authorization: `Bearer ${w.auth.token()}` },
       body: JSON.stringify(body),
     });
     assert.equal((await host.fetch(request.clone())).status, 404, path);
@@ -611,32 +580,6 @@ test("membership removal never removes an independent direct content grant", asy
 
 test("reply_page_comment takes the content selector too", () => {
   assert.ok(PROJECT_CONTENT_OPERATIONS.has("reply_page_comment"));
-});
-
-test("reading content by project_id never claims a member's pending invitation", async (t) => {
-  const w = await world(t);
-  const project = await w.createProject();
-  assert.equal((await grant(w, project, "viewer")).status, 200);
-  const invited = await w.call("owner", "manage_project_access", {
-    project_id: project.project_id,
-    action: "invite",
-    email: "fixture@example.invalid",
-    role: "editor",
-    expected_revision: 1,
-    nonce: w.key(),
-  });
-  assert.equal(invited.status, 200, JSON.stringify(invited.body));
-  const storage = w.projects.get(project.project_id).ctx.storage;
-  const before = await storage.get("space/record");
-  for (const address of [{ project_id: project.project_id }, { page_id: project.document_id }]) {
-    const read = await w.call("member", "read_page", address);
-    assert.equal(read.status, 200, JSON.stringify(read.body));
-    assert.equal(read.body.kind, "project");
-  }
-  // The explicit Project read can fill the existing viewer grant's name.
-  // The pending editor invitation, role, revision and generation all survive.
-  before.acl.members[w.member].displayName = "Fixture Person";
-  assert.deepEqual(await storage.get("space/record"), before);
 });
 
 test("renaming Project content updates list_projects, get_project, D1 space index and breadcrumbs", async (t) => {

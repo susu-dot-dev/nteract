@@ -240,146 +240,22 @@
   color: var(--foreground);
 }
 
-.member-picker {
-  display: grid;
-  gap: 8px;
-  padding: 16px;
-  border-top: 1px solid var(--border);
-}
-.member-picker label {
-  font-size: 13px;
-  font-weight: 600;
-}
-.member-picker input,
-.member-picker select {
-  min-width: 0;
-  padding: 8px 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: var(--background);
-  color: inherit;
-  font: inherit;
-  font-size: 13px;
-}
-.member-picker-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 8px;
-}
-.member-picker-status {
-  margin: 0;
-  min-height: 1.5em;
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--muted-foreground);
-}
-.member-picker-results {
-  display: grid;
-  gap: 2px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-.member-picker-results:empty {
-  display: none;
-}
-.member-picker-results li {
-  display: grid;
-  grid-template-columns: 28px minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-  padding: 6px 0;
-}
-.member-picker-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.member-picker-results button {
-  min-height: 36px;
-  padding: 6px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  font-size: 13px;
-  text-align: center;
-  cursor: pointer;
-}
-.member-picker-results button:hover:not(:disabled),
-.member-picker-results button:focus-visible {
-  background: var(--accent);
-}
-.member-picker-results button:disabled {
-  cursor: default;
-  opacity: 0.6;
-}
-.member-picker-avatar {
-  width: 28px;
-  height: 28px;
-  border-radius: 50%;
-  object-fit: cover;
-}
-.member-picker-initials {
-  display: grid;
-  place-items: center;
-  background: var(--border);
-  font-size: 11px;
-  font-weight: 600;
-}
-.member-picker-name {
-  font-size: 14px;
-  font-weight: 500;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.member-picker-account {
-  display: block;
-  white-space: normal;
-  overflow-wrap: anywhere;
-  color: var(--muted-foreground);
-}
 @media (max-width: 520px) {
-  .member-picker :is(input, select, button),
   .page-sharing-popover .sharing-panel [data-sharing-badges] select {
     min-height: 40px;
   }
-  .member-picker-results li {
-    row-gap: 6px;
-    grid-template-columns: 28px minmax(0, 1fr);
-  }
-  .member-picker-results li + li {
-    border-top: 1px solid var(--border);
-    padding-top: 10px;
-  }
-  .member-picker-actions {
-    grid-column: 2;
-  }
-  .member-picker-actions select {
-    flex: 1;
-  }
 }
 
-.page-sharing-popover .sharing-panel select:disabled,
-.member-picker select:disabled {
+.page-sharing-popover .sharing-panel select:disabled {
   opacity: 0.5;
   cursor: default;
 }
 
 /* Page overview. The roster keeps the shared panel's row styles. */
-.share-heading,
-.share-agent,
-.add-person-label,
-.add-person-field {
+.share-heading {
   display: flex;
   align-items: center;
   gap: 10px;
-}
-.share-heading,
-.share-agent {
   padding: 14px 16px;
   font-size: 13px;
 }
@@ -390,26 +266,11 @@
   margin: 0 6px 0 0;
 }
 .share-heading span,
-.share-heading p,
-.share-agent p,
-.add-person-label span {
+.share-heading p {
   margin: 2px 0 0;
   color: var(--muted-foreground);
   font-size: 12.5px;
   line-height: 1.45;
-}
-.share-agent {
-  border-block: 1px solid var(--border);
-  align-items: flex-start;
-}
-.share-agent svg {
-  margin-top: 2px;
-  flex-shrink: 0;
-}
-.share-agent a {
-  color: var(--foreground);
-  text-decoration: underline;
-  text-underline-offset: 3px;
 }
 .page-sharing-popover .share-primary {
   display: inline-flex;
@@ -456,90 +317,6 @@
 .page-sharing-popover .share-overview [role="alert"],
 .page-sharing-popover > [role="alert"] {
   color: var(--destructive);
-}
-.add-person {
-  border: 0;
-  grid-template-columns: minmax(0, 1fr);
-  font-size: 13px;
-  margin: 0;
-  padding: 12px 16px;
-}
-.add-person-label {
-  justify-content: space-between;
-}
-.add-person-label :is(span, select) {
-  max-width: 60%;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  overflow: hidden;
-}
-.add-person-label select {
-  padding: 5px 8px;
-}
-.add-person-field {
-  border: 1px solid var(--input);
-  border-radius: var(--radius-md);
-  min-height: 40px;
-  padding: 0 10px;
-}
-.add-person-field:focus-within {
-  outline: 1px solid var(--ring);
-}
-.add-person-field svg {
-  color: var(--muted-foreground);
-  flex-shrink: 0;
-}
-.add-person-field input {
-  flex: 1;
-  border: 0;
-  background: transparent;
-  padding-inline: 0;
-  outline: none;
-}
-.add-person-field .member-picker-name {
-  flex: 1;
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-.add-person-field button {
-  display: grid;
-  place-items: center;
-  border: 0;
-  padding: 4px;
-  background: transparent;
-}
-.add-person .member-picker-status:empty {
-  display: none;
-}
-.add-person .member-picker-status {
-  text-wrap: balance;
-}
-.add-person .member-picker-results {
-  max-height: min(30dvh, 240px);
-  overflow: auto;
-}
-.add-person .member-picker-results li {
-  display: block;
-  padding: 0;
-}
-.add-person .member-picker-results button {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  width: 100%;
-  text-align: left;
-  align-items: center;
-  gap: 10px;
-  padding: 8px 4px;
-  border: 0;
-}
-.add-person .member-picker-actions {
-  grid-column: 1;
-}
-.add-person .member-picker-actions select {
-  flex: 1;
-}
-.add-person .member-picker-actions button {
-  min-width: 88px;
 }
 .project-visibility {
   padding: 14px 16px;
@@ -841,12 +618,6 @@
   border-top: 1px solid var(--border);
 }
 @media (max-width: 520px) {
-  .add-person .member-picker-actions select {
-    height: 42px;
-  }
-  .add-person-field input {
-    font-size: 16px;
-  }
   .page-sharing-popover .share-primary {
     min-height: 42px;
   }

@@ -219,36 +219,14 @@ test("gateway /api/connect?project=<prj_id> returns preview for authorized reade
   );
   assert.equal(browserSameSite.status, 404);
 
-  // Unclaimed invitee is refused with 404 without claiming the invite;
-  // once they accept, they receive the preview as a member.
-  const accessBefore = await w.call("owner", "get_project_access", {
-    project_id: project.project_id,
-  });
-  assert.equal(accessBefore.status, 200, JSON.stringify(accessBefore.body));
-  const invited = await w.call("owner", "manage_project_access", {
-    project_id: project.project_id,
-    action: "invite",
-    email: "fixture@example.invalid",
-    role: "viewer",
-    expected_revision: accessBefore.body.revision,
-    nonce: w.key(),
-  });
-  assert.equal(invited.status, 200, JSON.stringify(invited.body));
-
-  const unclaimedConnect = await w.rest(
+  // A non-member is refused with 404; once granted Project membership, they receive 200 + preview.
+  const beforeMember = await w.rest(
     "member",
     "GET",
     `/api/connect?project=${project.project_id}&sync=automerge&preview=1`,
   );
-  assert.equal(unclaimedConnect.status, 404, JSON.stringify(unclaimedConnect.body));
-  const accessStillPending = await w.call("owner", "get_project_access", {
-    project_id: project.project_id,
-  });
-  assert.equal(accessStillPending.body.invites.length, 1);
-
-  // Claim the invite via get_project, then member gets 200 + preview.
-  const claimed = await w.call("member", "get_project", { project_id: project.project_id });
-  assert.equal(claimed.status, 200, JSON.stringify(claimed.body));
+  assert.equal(beforeMember.status, 404, JSON.stringify(beforeMember.body));
+  await w.seedProjectMember(project.project_id, w.member, "viewer");
   const memberConnect = await w.rest(
     "member",
     "GET",

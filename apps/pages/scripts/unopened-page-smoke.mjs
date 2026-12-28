@@ -17,6 +17,7 @@ import {
   createStepLogger,
   launchSmokeBrowser,
   restartHost,
+  sharePageViaProject,
   signIn as signInLocal,
   smokeEnv,
   tool,
@@ -143,15 +144,7 @@ try {
   const openId = await create(owner, openTitle, "Open in a tab when its host stops it.");
   const keptId = await create(owner, `Kept ${stamp}`, "Stays in the library.");
   report.pageIds = [pageId, openId, keptId];
-  const current = await api(owner, `/api/access?page=${pageId}`);
-  const invite = await api(owner, `/api/access?page=${pageId}`, {
-    action: "invite",
-    email: "alice@localhost",
-    role: "editor",
-    expected_revision: current.body.access.revision,
-    nonce: crypto.randomUUID(),
-  });
-  assert.equal(invite.status, 200, JSON.stringify(invite.body));
+  await sharePageViaProject(owner, pageId, { role: "editor", title: "Unopened shared" });
   await editor.goto(`${origin}/p/${pageId}`);
   await expect(editor.locator("wg-content")).toContainText("Stored in a format from elsewhere.");
   // Its durability receipts never answer, so its copy keeps an edit the

@@ -13,10 +13,9 @@
  * or an organization, never both. */
 import { identityProvider } from "../identity-provider.ts";
 import { MEMBER_ROLES } from "./access.ts";
-import { configuredDomainView } from "./domain-access.ts";
 import { organizationDirectory } from "./organization-memberships.ts";
 
-export type DomainAccessEnv = import("./domain-access.ts").DomainAccessEnv;
+export type DomainAccessEnv = import("../types/pages.d.ts").PagesEnv;
 export type PagesCompactIdentity = import("../types/pages.d.ts").PagesCompactIdentity;
 export type AccessMetadata = import("./access.ts").AccessMetadata;
 export type PageAccessProjection = import("./access.ts").PageAccessProjection;
@@ -65,42 +64,36 @@ export function pageAudience(
   env: DomainAccessEnv,
 ): { key: string; role: LinkRole } | null {
   const organization = configuredOrganizationAccess(metadata, env);
-  if (organization)
-    return { key: organizationAudienceKey(organization.id), role: organization.role };
-  const domain = configuredDomainView(metadata, env);
-  return domain ? { key: domain.domain, role: domain.role } : null;
+  return organization
+    ? { key: organizationAudienceKey(organization.id), role: organization.role }
+    : null;
 }
 
 /**
  * The audience key a reader opened the Page through, from its access
- * (`pageAccess`): its company domain, or the Page's organization grant. Null
- * for an owner, a member or a Project member.
+ * (`pageAccess`): the Page's organization grant. Null for an owner, a member or
+ * a Project member.
  */
 export function openedAudienceKey(
   metadata: AccessMetadata | null | undefined,
-  identity: Partial<PagesCompactIdentity> | null | undefined,
+  _identity: Partial<PagesCompactIdentity> | null | undefined,
   access: Pick<PageAccessProjection, "source">,
 ): string | null {
   if (access.source === "organization") {
     const id = metadata?.acl?.organizationAccess?.id;
     return typeof id === "string" ? organizationAudienceKey(id) : null;
   }
-  if (access.source === "domain") return identity?.domainAccess?.domain ?? null;
   return null;
 }
 
 /**
- * Every audience key `identity` holds a current lease for: its company
- * domain and each of its organizations.
+ * Every audience key `identity` holds a current lease for (its organizations).
  */
 export function identityAudienceKeys(
   identity: Partial<PagesCompactIdentity> | null | undefined,
   now: number = Date.now(),
 ): string[] {
   const keys: string[] = [];
-  const domain = identity?.domainAccess;
-  if (domain && typeof domain.expiresAt === "number" && domain.expiresAt > now)
-    keys.push(domain.domain);
   for (const lease of identity?.organizations ?? [])
     if (typeof lease.expiresAt === "number" && lease.expiresAt > now)
       keys.push(organizationAudienceKey(lease.id));

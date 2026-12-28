@@ -35,6 +35,8 @@ import {
   createStepLogger,
   launchSmokeBrowser,
   restartHost as restartHostIpc,
+  setProjectOrgRole,
+  sharePageViaProject,
   signIn as signInLocal,
   smokeEnv,
   tool as browserTool,
@@ -103,17 +105,18 @@ async function create(title, markdown) {
     .page_id;
 }
 
-let revision = 0;
-async function setRole(pageId, principal, role) {
-  const answer = await share("manage_page_access", {
-    page_id: pageId,
-    action: "set_role",
-    principal,
-    role,
-    expected_revision: revision,
-    nonce: crypto.randomUUID(),
-  });
-  revision = answer.access?.revision ?? answer.revision ?? revision + 1;
+let sharedProjectId;
+async function setRole(pageId, role) {
+  if (!sharedProjectId) {
+    assert.ok(role !== null, "Cannot revoke before sharing");
+    const shared = await sharePageViaProject(share, pageId, {
+      role,
+      title: "Search shared",
+    });
+    sharedProjectId = shared.projectId;
+    return;
+  }
+  await setProjectOrgRole(share, sharedProjectId, role);
 }
 
 /** A browser signed in as `email` through the local OIDC flow, on the
@@ -194,14 +197,33 @@ try {
   // The second account's principal, from its own (empty) search.
   const viewer = (await search("viewer", "kingfisher")).principal;
   assert.ok(viewer, "search_pages names the caller's principal");
-  await setRole(pageId, viewer, "viewer");
-  const shared = await until("the shared Page", "viewer", "heron", has(pageId));
-  assert.equal(shared.answer.results.find((result) => result.page_id === pageId).source, "shared");
-  report.timings.share_to_searchable_ms = shared.ms;
-  complete("a viewer finds a Page shared with them");
-  await setRole(pageId, viewer, null);
+  // Sharing via an org-shared Project grants read access to org members, while
+  // body-text search excludes Project-only/org-shared Pages (use list_pages).
+  await setRole(pageId, "viewer");
+  const viewerRead = await tool("viewer", "read_page", {
+    page_id: pageId,
+    include_content: false,
+    comments: "none",
+  });
+  assert.equal(viewerRead.status, 200, JSON.stringify(viewerRead.body));
+  await until(
+    "org-shared Project Page excluded from search_pages",
+    "viewer",
+    "heron",
+    lacks(pageId),
+  );
+  complete(
+    "a viewer reads a Page shared via an org Project while search_pages excludes Project-only access",
+  );
+  await setRole(pageId, null);
+  const revokedRead = await tool("viewer", "read_page", {
+    page_id: pageId,
+    include_content: false,
+    comments: "none",
+  });
+  assert.equal(revokedRead.status, 403, JSON.stringify(revokedRead.body));
   await until("the revoked Page", "viewer", "heron", lacks(pageId));
-  complete("a revoked viewer no longer finds the Page");
+  complete("a revoked viewer loses access and cannot find the Page");
 
   await ok("owner", "delete_page", { page_id: pageId, nonce: crypto.randomUUID() });
   await until("the trashed Page", "owner", "kingfisher", lacks(pageId));
@@ -225,8 +247,6 @@ try {
   });
   assert.equal(survey.status, 200, JSON.stringify(survey.body));
   const surveyId = survey.body.page_id;
-  // A Page the owner shares with the reader and edits, so it has a content
-  // time: a shared match with its chip and time.
   const readerPrincipal = (await browserTool(reader.page, "search_pages", { query: "sandpiper" }))
     .body.principal;
   assert.notEqual(readerPrincipal, (await search("owner", "sandpiper")).principal);
@@ -234,14 +254,7 @@ try {
     `Estuary notes ${Date.now()}`,
     "## Mudflats\n\nA sandpiper fed beside the channel.",
   );
-  await share("manage_page_access", {
-    page_id: estuaryId,
-    action: "set_role",
-    principal: readerPrincipal,
-    role: "viewer",
-    expected_revision: 0,
-    nonce: crypto.randomUUID(),
-  });
+  await sharePageViaProject(share, estuaryId, { role: "viewer", title: "Estuary shared" });
   const estuary = await ok("owner", "read_page", { page_id: estuaryId, comments: "none" });
   await ok("owner", "edit_page", {
     page_id: estuaryId,
@@ -253,8 +266,7 @@ try {
   for (let started = Date.now(), found; ; await sleep(200)) {
     found = await browserTool(reader.page, "search_pages", { query: "sandpiper" });
     match = found.body.results?.find((result) => result.page_id === surveyId);
-    const shared = found.body.results?.find((result) => result.page_id === estuaryId);
-    if (match && shared?.source === "shared" && shared.content_updated_at) break;
+    if (match) break;
     if (Date.now() - started >= DEADLINE_MS)
       throw Error(`the reader's Pages never became searchable: ${JSON.stringify(found.body)}`);
   }
@@ -265,7 +277,6 @@ try {
   const textSection = reader.page.getByRole("region", { name: "In the text" });
   await expect(textSection).toBeVisible({ timeout: 15000 });
   await expect(textSection.locator("mark").first()).toHaveText(/sandpiper/i);
-  await expect(textSection.getByText("Shared with you")).toBeVisible();
   const surveyHit = textSection.locator(".library-text-result", { hasText: "Survey log" });
   await expect(surveyHit.locator(".library-text-trail")).toHaveText("Shoreline › Wading birds");
   await shoot(reader.page, WIDE, "search-results-1280.png");

@@ -12,8 +12,6 @@ import {
   type PageOutlineItem,
 } from "../model/page-outline.ts";
 import { anchorFragment, writeRoute } from "../shared/routes.ts";
-import { AgentIcon, agentIconFor } from "./AgentIcon.tsx";
-import { AgentMark, agentMarkFor, markHasTile } from "./AgentMark.tsx";
 import { ProfilePicture } from "./ProfilePicture.tsx";
 import type { SubjectProfiles } from "./comment-author-pictures.ts";
 import { anchorFromHash, headingElement } from "./heading-links.ts";
@@ -81,28 +79,13 @@ export function OutlinePresencePips({
               ? profiles?.users[p.principal]?.pictureUrl
               : null;
         const avatar = rawAvatar && !failedAvatars.has(rawAvatar) ? rawAvatar : null;
-        const fallbackIcon = p.kind === "agent" ? agentIconFor(p.icon) : null;
-        const fallbackMark =
-          p.kind === "agent" || p.driver
-            ? (agentMarkFor(p.driver) ?? agentMarkFor(p.agentName))
-            : null;
-        const icon = avatar ? null : fallbackIcon;
-        const mark = avatar || icon ? null : fallbackMark;
-        const isAgent = p.kind === "agent" || fallbackMark !== null;
-        const pipFallback = fallbackIcon ? (
-          <AgentIcon icon={fallbackIcon} size={10} strokeWidth={2.2} />
-        ) : fallbackMark ? (
-          <AgentMark mark={fallbackMark} size={markHasTile(fallbackMark) ? 14 : 10} />
-        ) : (
-          p.initials.slice(0, 2)
-        );
+        const isAgent = p.kind === "agent";
+        const pipFallback = p.initials.slice(0, 2);
         const pip = {
           className: [
             "page-outline-pip",
             isAgent ? "is-agent" : "",
             avatar ? "has-avatar" : "",
-            mark ? "has-mark" : "",
-            mark && markHasTile(mark) ? "has-own-tile" : "",
             isFollowing ? "is-following" : "",
           ]
             .filter(Boolean)
@@ -128,12 +111,8 @@ export function OutlinePresencePips({
                   })
                 }
               />
-            ) : icon ? (
-              <AgentIcon icon={icon} size={10} strokeWidth={2.2} />
-            ) : mark ? (
-              <AgentMark mark={mark} size={markHasTile(mark) ? 14 : 10} />
             ) : (
-              p.initials.slice(0, 2)
+              pipFallback
             )}
           </>
         );

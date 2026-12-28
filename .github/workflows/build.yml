@@ -199,7 +199,6 @@ jobs:
               - ".github/workflows/authenticated-automerge-spike.yml"
               - "apps/pages/**"
               - "packages/identity/**"
-              - "packages/local-oidc/**"
               - "packages/mermaid-renderer/**"
               - "packages/output-frame/**"
               - "packages/session/**"

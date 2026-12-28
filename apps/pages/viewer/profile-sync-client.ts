@@ -21,11 +21,6 @@ import {
   type ProfileRecord,
   type ProfileSnapshotMessage,
 } from "../model/profile-subject.ts";
-import {
-  agentPictureKey,
-  agentProfileSlug,
-  normalizeAgentAvatarPath,
-} from "../shared/agent-avatars.ts";
 import { admissionCloseOutcome } from "../shared/admission.ts";
 import { LocalStore } from "./local-store.ts";
 import {
@@ -63,11 +58,9 @@ export const EMPTY_SUBJECT_PROFILES: SubjectProfiles = Object.freeze({
 });
 
 export type ProfileActorTarget = { principal: string; actorId: string };
-export type ProfileAgentTarget = { principal: string; agent: string };
 export type ProfileTargets = {
   principals: readonly string[];
   actors: readonly ProfileActorTarget[];
-  agents?: readonly ProfileAgentTarget[];
 };
 
 export type ProfileSocketLike = {
@@ -131,12 +124,9 @@ type PageGrantResponse = {
   };
   readerPrincipal: string;
   admittedActors: Array<{ principal: string; actorId: string }>;
-  admittedAgents?: Array<{ principal: string; agent: string }>;
-  agentAvatars?: Record<string, string>;
   notAdmitted?: {
     principals?: string[];
     actors?: Array<{ principal: string; actorId: string }>;
-    agents?: Array<{ principal: string; agent: string }>;
   };
 };
 
@@ -771,7 +761,6 @@ export class ProfileSyncClient {
   // Target sets & forward indices from subjects to opaque 32-hex subject keys.
   #wantedPrincipals: Set<string> = new Set();
   #wantedActors: Map<string, { principal: string; actorId: AgentId }> = new Map();
-  #wantedAgents: Map<string, { principal: string; agent: string }> = new Map();
 
   #principalToKey: Map<string, string> = new Map();
   #actorPairToKey: Map<string, string> = new Map();
@@ -780,11 +769,8 @@ export class ProfileSyncClient {
   // Admission state.
   #admittedPrincipals: Set<string> = new Set();
   #admittedActorPairs: Set<string> = new Set();
-  #admittedAgentKeys: Set<string> = new Set();
-  #agentAvatars: Map<string, string> = new Map();
   #notAdmittedPrincipals: Map<string, number> = new Map();
   #notAdmittedActors: Map<string, number> = new Map();
-  #notAdmittedAgents: Map<string, number> = new Map();
 
   // Live & cached records keyed by opaque subjectKey, with per-record store epoch.
   #records: Map<string, ProfileRecord> = new Map();
@@ -852,7 +838,6 @@ export class ProfileSyncClient {
   get notAdmitted(): {
     principals: string[];
     actors: Array<{ principal: string; actorId: string }>;
-    agents: Array<{ principal: string; agent: string }>;
   } {
     const now = this.#now();
     const principals = [...this.#notAdmittedPrincipals.entries()]
@@ -865,14 +850,7 @@ export class ProfileSyncClient {
         const [principal, actorId] = JSON.parse(pair) as [string, string];
         return { principal, actorId };
       });
-    const agents = [...this.#notAdmittedAgents.entries()]
-      .filter(([, exp]) => exp > now)
-      .map(([key]) => {
-        const target = this.#wantedAgents.get(key);
-        return target ?? { principal: "", agent: key };
-      })
-      .filter((a) => a.principal.length > 0);
-    return { principals, actors, agents };
+    return { principals, actors };
   }
 
   shardState(shard: string = DEFAULT_PROFILE_SHARD): ProfileShardState {
@@ -1015,8 +993,6 @@ export class ProfileSyncClient {
     this.#admittedPrincipals.clear();
     if (this.#includeSelf) this.#admittedPrincipals.add(this.readerPrincipal);
     this.#admittedActorPairs.clear();
-    this.#admittedAgentKeys.clear();
-    this.#agentAvatars.clear();
     if (unsubscribeOnShards && pageKeys.length > 0) {
       for (const shard of this.#shards.values()) shard.unsubscribeKeys(pageKeys);
     }
@@ -1043,10 +1019,8 @@ export class ProfileSyncClient {
     this.#clearPageAdmissions(true);
     this.#wantedPrincipals.clear();
     this.#wantedActors.clear();
-    this.#wantedAgents.clear();
     this.#notAdmittedPrincipals.clear();
     this.#notAdmittedActors.clear();
-    this.#notAdmittedAgents.clear();
     this.#grantScope = nextScope;
 
     const anyAuthFatal = [...this.#shards.values()].some(
@@ -1081,10 +1055,6 @@ export class ProfileSyncClient {
     }
     for (const pair of this.#wantedActors.keys()) {
       const exp = this.#notAdmittedActors.get(pair);
-      if (exp !== undefined && exp > now && exp < earliest) earliest = exp;
-    }
-    for (const key of this.#wantedAgents.keys()) {
-      const exp = this.#notAdmittedAgents.get(key);
       if (exp !== undefined && exp > now && exp < earliest) earliest = exp;
     }
     if (!Number.isFinite(earliest)) return;
@@ -1134,7 +1104,6 @@ export class ProfileSyncClient {
       // Coming online clears negative admission cache so offline-authored comments can resolve.
       this.#notAdmittedPrincipals.clear();
       this.#notAdmittedActors.clear();
-      this.#notAdmittedAgents.clear();
       if (this.#grantState.status === "retrying") {
         this.#dispatchGrant({ type: "online" });
       } else if (this.#hasUnadmittedTargets()) {
@@ -1207,21 +1176,11 @@ export class ProfileSyncClient {
       nextActors.set(actorPairKey(a.principal, actorId), { principal: a.principal, actorId });
     }
 
-    const nextAgents = new Map<string, { principal: string; agent: string }>();
-    for (const a of targets.agents ?? []) {
-      if (typeof a?.principal !== "string" || !a.principal) continue;
-      const slug = agentProfileSlug(a.agent);
-      const key = slug ? agentPictureKey(a.principal, slug) : null;
-      if (slug && key) nextAgents.set(key, { principal: a.principal, agent: slug });
-    }
-
     const changed =
       nextPrincipals.size !== this.#wantedPrincipals.size ||
       nextActors.size !== this.#wantedActors.size ||
-      nextAgents.size !== this.#wantedAgents.size ||
       [...nextPrincipals].some((p) => !this.#wantedPrincipals.has(p)) ||
-      [...nextActors.keys()].some((k) => !this.#wantedActors.has(k)) ||
-      [...nextAgents.keys()].some((k) => !this.#wantedAgents.has(k));
+      [...nextActors.keys()].some((k) => !this.#wantedActors.has(k));
 
     if (!changed) return;
 
@@ -1242,16 +1201,9 @@ export class ProfileSyncClient {
       const key = this.#actorPairToKey.get(pair);
       if (key) candidateDroppedKeys.add(key);
     }
-    for (const key of this.#wantedAgents.keys()) {
-      if (nextAgents.has(key)) continue;
-      this.#admittedAgentKeys.delete(key);
-      this.#agentAvatars.delete(key);
-      this.#notAdmittedAgents.delete(key);
-    }
 
     this.#wantedPrincipals = nextPrincipals;
     this.#wantedActors = nextActors;
-    this.#wantedAgents = nextAgents;
 
     if (candidateDroppedKeys.size > 0) {
       const stillReferenced = this.#activeReferencedKeys();
@@ -1270,7 +1222,6 @@ export class ProfileSyncClient {
     // Clear negative admission entries when targets evolve so new evidence is re-checked.
     this.#notAdmittedPrincipals.clear();
     this.#notAdmittedActors.clear();
-    this.#notAdmittedAgents.clear();
     this.#cancelNegativeRetry();
 
     if (!this.#started) return;
@@ -1282,9 +1233,7 @@ export class ProfileSyncClient {
   }
 
   #hasAnyTargets(): boolean {
-    return (
-      this.#wantedPrincipals.size > 0 || this.#wantedActors.size > 0 || this.#wantedAgents.size > 0
-    );
+    return this.#wantedPrincipals.size > 0 || this.#wantedActors.size > 0;
   }
 
   #hasUnadmittedTargets(): boolean {
@@ -1296,11 +1245,6 @@ export class ProfileSyncClient {
     }
     for (const pair of this.#wantedActors.keys()) {
       if (!this.#admittedActorPairs.has(pair) && (this.#notAdmittedActors.get(pair) ?? 0) <= now) {
-        return true;
-      }
-    }
-    for (const key of this.#wantedAgents.keys()) {
-      if (!this.#admittedAgentKeys.has(key) && (this.#notAdmittedAgents.get(key) ?? 0) <= now) {
         return true;
       }
     }
@@ -1576,7 +1520,6 @@ export class ProfileSyncClient {
 
     const skippedNegPrincipals: string[] = [];
     const skippedNegActors: string[] = [];
-    const skippedNegAgents: string[] = [];
 
     const principals = [...this.#wantedPrincipals]
       .filter((p) => {
@@ -1602,20 +1545,8 @@ export class ProfileSyncClient {
         return true;
       })
       .map(([, ref]) => ref);
-    const agents = [...this.#wantedAgents.entries()]
-      .filter(([key]) => {
-        if (effectiveRenewAll) return true;
-        if (this.#admittedAgentKeys.has(key)) return false;
-        const negExp = this.#notAdmittedAgents.get(key) ?? 0;
-        if (negExp > startNow) {
-          skippedNegAgents.push(key);
-          return false;
-        }
-        return true;
-      })
-      .map(([, ref]) => ref);
 
-    if (principals.length === 0 && actors.length === 0 && agents.length === 0) {
+    if (principals.length === 0 && actors.length === 0) {
       this.#dispatchGrant({ type: "admitted", exp: this.#earliestActiveGrantExp() });
       this.#scheduleNegativeRetry();
       return;
@@ -1624,7 +1555,6 @@ export class ProfileSyncClient {
     const totalBatches = Math.max(
       Math.ceil(principals.length / PROFILE_GRANT_BATCH),
       Math.ceil(actors.length / PROFILE_GRANT_BATCH),
-      Math.ceil(agents.length / PROFILE_GRANT_BATCH),
       1,
     );
 
@@ -1638,7 +1568,6 @@ export class ProfileSyncClient {
         (i + 1) * PROFILE_GRANT_BATCH,
       );
       const batchActors = actors.slice(i * PROFILE_GRANT_BATCH, (i + 1) * PROFILE_GRANT_BATCH);
-      const batchAgents = agents.slice(i * PROFILE_GRANT_BATCH, (i + 1) * PROFILE_GRANT_BATCH);
 
       const grantPath =
         scope.kind === "inbox"
@@ -1662,7 +1591,6 @@ export class ProfileSyncClient {
               expectedPrincipal: this.readerPrincipal,
               principals: batchPrincipals,
               actors: batchActors,
-              ...(batchAgents.length > 0 && { agents: batchAgents }),
             }),
             signal: controller.signal,
           });
@@ -1749,21 +1677,6 @@ export class ProfileSyncClient {
           grantedKeys.push(key);
         }
       }
-      for (const agent of parsed.admittedAgents ?? []) {
-        const key = agentPictureKey(agent.principal, agent.agent);
-        if (key && this.#wantedAgents.has(key)) {
-          this.#admittedAgentKeys.add(key);
-          this.#notAdmittedAgents.delete(key);
-        }
-      }
-      if (parsed.agentAvatars) {
-        for (const [key, avatarPath] of Object.entries(parsed.agentAvatars)) {
-          if (!this.#wantedAgents.has(key)) continue;
-          const safe = normalizeAgentAvatarPath(avatarPath);
-          if (safe) this.#agentAvatars.set(key, safe);
-        }
-      }
-
       const negativeUntil = this.#now() + this.#negativeAdmissionTtlMs;
       const revokedKeys = new Set<string>();
       for (const p of parsed.notAdmitted?.principals ?? []) {
@@ -1784,14 +1697,6 @@ export class ProfileSyncClient {
             if (key) revokedKeys.add(key);
           }
           if (this.#wantedActors.has(pair)) this.#notAdmittedActors.set(pair, negativeUntil);
-        }
-      }
-      for (const a of parsed.notAdmitted?.agents ?? []) {
-        const key = agentPictureKey(a.principal, a.agent);
-        if (key) {
-          this.#admittedAgentKeys.delete(key);
-          this.#agentAvatars.delete(key);
-          if (this.#wantedAgents.has(key)) this.#notAdmittedAgents.set(key, negativeUntil);
         }
       }
       if (revokedKeys.size > 0) {
@@ -1837,12 +1742,6 @@ export class ProfileSyncClient {
           this.#wantedActors.has(pair) &&
           !this.#admittedActorPairs.has(pair) &&
           (this.#notAdmittedActors.get(pair) ?? 0) <= endNow,
-      ) ||
-      skippedNegAgents.some(
-        (key) =>
-          this.#wantedAgents.has(key) &&
-          !this.#admittedAgentKeys.has(key) &&
-          (this.#notAdmittedAgents.get(key) ?? 0) <= endNow,
       );
 
     const activeExp = this.#earliestActiveGrantExp();
@@ -1919,30 +1818,10 @@ export class ProfileSyncClient {
       };
     }
 
-    const agentAvatars: Record<string, string> = Object.create(null);
-    let hasAgentAvatars = false;
-    if (!pageRevoked) {
-      for (const key of this.#wantedAgents.keys()) {
-        if ((this.#notAdmittedAgents.get(key) ?? 0) > now) continue;
-        const avatar = this.#agentAvatars.get(key);
-        if (avatar) {
-          agentAvatars[key] = avatar;
-          hasAgentAvatars = true;
-        }
-      }
-    }
-
     const hasOrgs = Object.keys(organizations).length > 0;
     const prev = this.#profiles$.value;
     if (
-      this.#snapshotsEqual(
-        prev,
-        users,
-        agents,
-        agentPairs,
-        hasAgentAvatars ? agentAvatars : undefined,
-        hasOrgs ? organizations : undefined,
-      )
+      this.#snapshotsEqual(prev, users, agents, agentPairs, hasOrgs ? organizations : undefined)
     ) {
       return;
     }
@@ -1951,7 +1830,6 @@ export class ProfileSyncClient {
       users,
       agents,
       agentPairs,
-      ...(hasAgentAvatars && { agentAvatars }),
       ...(hasOrgs && { organizations }),
     };
     this.#profiles$.next(next);
@@ -1962,7 +1840,6 @@ export class ProfileSyncClient {
     users: Record<string, SubjectProfile>,
     agents: Record<string, SubjectProfile>,
     agentPairs: Record<string, SubjectProfile>,
-    agentAvatars: Record<string, string> | undefined,
     organizations: Record<string, SubjectProfile> | undefined,
   ): boolean {
     const compareMaps = (
@@ -1983,15 +1860,6 @@ export class ProfileSyncClient {
     if (!compareMaps(prev.agents, agents)) return false;
     if (!compareMaps(prev.agentPairs, agentPairs)) return false;
     if (!compareMaps(prev.organizations, organizations)) return false;
-    const prevAvatars = prev.agentAvatars;
-    if (!prevAvatars && !agentAvatars) return true;
-    if (!prevAvatars || !agentAvatars) return false;
-    const prevKeys = Object.keys(prevAvatars);
-    const nextKeys = Object.keys(agentAvatars);
-    if (prevKeys.length !== nextKeys.length) return false;
-    for (const k of nextKeys) {
-      if (prevAvatars[k] !== agentAvatars[k]) return false;
-    }
     return true;
   }
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import worker from "./index.ts";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import {
@@ -213,9 +213,9 @@ test("MCP clientInfo round-trips through the session id within the session id sh
 });
 
 test("MCP clientInfo from initialize is carried onto tool-call usage events", async (t) => {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
-  const token = auth.apiKey();
+  const token = auth.token();
   const env = auth.env;
   env.PAGES_USAGE = sqliteD1(t).open();
   const holds = [];
@@ -372,9 +372,9 @@ test("MCP clientInfo from initialize is carried onto tool-call usage events", as
 });
 
 test("a refused edit's reason and operation reach the caller over HTTP and MCP, and its failure row", async (t) => {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
-  const token = auth.apiKey();
+  const token = auth.token();
   const env = auth.env;
   env.PAGES_USAGE = sqliteD1(t).open();
   env.NOTEBOOK_CLOUD_PUBLIC_ORIGIN ??= "https://pages.invalid";
@@ -525,10 +525,10 @@ test("phasesOf keeps metric names and whole milliseconds, nothing else", () => {
 });
 
 test("a gateway response never awaits a hung or failed usage database", async (t) => {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   t.mock.method(console, "info", () => {});
-  const token = auth.apiKey();
+  const token = auth.token();
   const pageId = "44444444-4444-4444-8444-444444444444";
   for (const mode of ["hang", "fail"]) {
     const db = sqliteD1(t).open();

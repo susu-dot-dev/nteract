@@ -9,7 +9,12 @@
 //
 // Each check waits on what the reader sees (a heading's position, the address,
 // a loaded image), never on a fixed delay.
-import { smokeOutput, localSmokeOrigin, launchSmokeBrowser } from "./smoke-harness.ts";
+import {
+  smokeOutput,
+  localSmokeOrigin,
+  launchSmokeBrowser,
+  sharePageViaProject,
+} from "./smoke-harness.ts";
 import assert from "node:assert/strict";
 import { expect } from "@playwright/test";
 import { pageAddress } from "./page-address.mjs";
@@ -230,14 +235,10 @@ try {
   // The address names the same heading with or without the title's slug.
   const targetAddress = (anchor) => pageAddress(origin, pageId, `#${encodeURIComponent(anchor)}`);
 
-  // alice reads the target Page as a viewer.
-  const access = await api(owner.page, `/api/access?page=${pageId}`);
-  await api(owner.page, `/api/access?page=${pageId}`, {
-    action: "invite",
-    email: "alice@localhost",
+  // alice reads the target Page as a viewer through an org-shared Project.
+  await sharePageViaProject(owner.page, pageId, {
     role: "viewer",
-    expected_revision: access.access.revision,
-    nonce: key(),
+    title: "Heading anchors shared",
   });
 
   stage = "read_page outline anchors";

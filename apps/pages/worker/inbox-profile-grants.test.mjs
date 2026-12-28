@@ -10,8 +10,6 @@ import {
   userProfileKey,
 } from "../model/profile-subject.ts";
 import { startLocalAuthsu } from "../scripts/fixtures/local-authsu.mjs";
-import { agentPictureKey } from "../shared/agent-avatars.ts";
-import { readyAgentProfiles } from "./agent-profiles-store.ts";
 import { authsuClientDocument, authsuSignIn, AUTHSU_CLIENT_PATH } from "./authsu-config.ts";
 import { handleAuthsuSignIn } from "./authsu-signin.ts";
 import { SqlStorage } from "./catalog-fixture.mjs";
@@ -374,16 +372,6 @@ test("POST /api/inbox/profile-grants admits owned and confirmed shared inbox sub
     displayName: "Bob Bot",
   });
 
-  // Seed an unverified custom D1 avatar for Carol's Claude agent.
-  await readyAgentProfiles(fx.env.DB);
-  const avatarId = "av_1234567890123456789012";
-  await fx.env.DB.prepare(
-    `INSERT INTO pages_agent_profiles (principal, slug, display_name, avatar_id, avatar_mime, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?)`,
-  )
-    .bind(CAROL_PRINCIPAL, "claude", "Claude", avatarId, "image/png", Date.now())
-    .run();
-
   // Create Page 1 (owned by Bob), Page 2 (owned by Alice in an org-shared Project -> Bob has access),
   // and Page 3 (owned by Alice in an org-shared Project -> revoked before grant mint).
   const bobOwned = await fx.toolCall(bobCookie, "create_page", {
@@ -471,7 +459,7 @@ test("POST /api/inbox/profile-grants admits owned and confirmed shared inbox sub
   // Revoke Bob's access to revokedPageId (leave stale shared row in inbox to simulate lapsed access).
   await fx.revokeOrgProject(aliceCookie, revokedProjectId, "share-p3-revoke");
 
-  // Request inbox grants as Bob using `{ users, actors, agents, shard }`.
+  // Request inbox grants as Bob using `{ users, actors, shard }`.
   const grantRes = await fx.postInboxGrants(bobCookie, {
     expectedPrincipal: BOB_PRINCIPAL,
     users: [ALICE_PRINCIPAL, CAROL_PRINCIPAL, DAVE_PRINCIPAL],
@@ -480,7 +468,6 @@ test("POST /api/inbox/profile-grants admits owned and confirmed shared inbox sub
       { principal: ALICE_PRINCIPAL, actorId: BOB_AGENT_ID }, // owner mismatch!
       { principal: ALICE_PRINCIPAL, actorId: MISSING_AGENT_ID }, // missing in Profiles DO!
     ],
-    agents: [{ principal: CAROL_PRINCIPAL, agent: "claude" }],
     shard: DEFAULT_PROFILE_SHARD,
   });
 
@@ -510,13 +497,8 @@ test("POST /api/inbox/profile-grants admits owned and confirmed shared inbox sub
     { principal: ALICE_PRINCIPAL, actorId: BOB_AGENT_ID },
     { principal: ALICE_PRINCIPAL, actorId: MISSING_AGENT_ID },
   ]);
-
-  // Admitted unverified registered agent avatar from D1.
-  assert.deepEqual(grantRes.body.admittedAgents, [{ principal: CAROL_PRINCIPAL, agent: "claude" }]);
-  assert.equal(
-    grantRes.body.agentAvatars[agentPictureKey(CAROL_PRINCIPAL, "claude")],
-    `/api/agent-avatars/${avatarId}`,
-  );
+  assert.equal(grantRes.body.admittedAgents, undefined);
+  assert.equal(grantRes.body.agentAvatars, undefined);
 
   // Verify the signed ppg1 grant claims.
   const claims = await verifyProfileGrant(fx.env, grantRes.body.grant, BOB_PRINCIPAL);

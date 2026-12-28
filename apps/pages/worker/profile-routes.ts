@@ -13,8 +13,6 @@ import { identityProvider } from "../identity-provider.ts";
 import { normalizeReadAgentId, type AgentId } from "../model/agent-id.ts";
 import { agentProfileKey, userProfileKey } from "../model/profile-subject.ts";
 import { isMap } from "../model/view-record.ts";
-import { agentPictureKey, agentProfileSlug } from "../shared/agent-avatars.ts";
-import { lookupAgentAvatars } from "./agent-profiles-store.ts";
 import {
   authenticate,
   extractOidcSessionCheck,
@@ -112,7 +110,6 @@ async function mintSubjectProfileGrants({
     internalRequest: {
       principals: string[];
       actors: Array<{ principal: string; actorId: string }>;
-      agents?: Array<{ principal: string; agent: string }>;
     },
   ) => Promise<Response | null>;
 }): Promise<Response> {
@@ -153,14 +150,12 @@ async function mintSubjectProfileGrants({
       ? {
           principals: rawPrincipals,
           actors: body.actors ?? [],
-          ...(body.agents !== undefined && { agents: body.agents }),
         }
       : body,
   );
   const internalRequest = {
     principals: parsed.principals,
     actors: parsed.actors,
-    ...(parsed.agents.length > 0 && { agents: parsed.agents }),
   };
 
   if (!profilesStub(env, shard)) return profilesUnavailableResponse();
@@ -194,13 +189,7 @@ async function mintSubjectProfileGrants({
     !result.actors.every(
       (a: unknown): a is { principal: string; actorId: string } =>
         isMap(a) && typeof a.principal === "string" && typeof a.actorId === "string",
-    ) ||
-    (result.agents !== undefined &&
-      (!Array.isArray(result.agents) ||
-        !result.agents.every(
-          (a: unknown): a is { principal: string; agent: string } =>
-            isMap(a) && typeof a.principal === "string" && typeof a.agent === "string",
-        )))
+    )
   ) {
     return profilesUnavailableResponse();
   }
@@ -219,35 +208,6 @@ async function mintSubjectProfileGrants({
       (a.principal < b.principal ? -1 : a.principal > b.principal ? 1 : 0) ||
       (a.actorId < b.actorId ? -1 : a.actorId > b.actorId ? 1 : 0),
   );
-
-  const requestedAgents = new Map<string, { principal: string; agent: string }>();
-  for (const a of parsed.agents) {
-    const slug = agentProfileSlug(a.agent);
-    const key = slug ? agentPictureKey(a.principal, slug) : null;
-    if (slug && key) requestedAgents.set(key, { principal: a.principal, agent: slug });
-  }
-  const sortedRequestedAgents = [...requestedAgents.values()].sort(
-    (a, b) =>
-      (a.principal < b.principal ? -1 : a.principal > b.principal ? 1 : 0) ||
-      (a.agent < b.agent ? -1 : a.agent > b.agent ? 1 : 0),
-  );
-  const admittedAgentKeys = new Set<string>();
-  for (const a of result.agents ?? []) {
-    const slug = agentProfileSlug(a.agent);
-    const key = slug ? agentPictureKey(a.principal, slug) : null;
-    if (key) admittedAgentKeys.add(key);
-  }
-  const admittedAgents: Array<{ principal: string; agent: string }> = [];
-  const notAdmittedAgents: Array<{ principal: string; agent: string }> = [];
-  for (const a of sortedRequestedAgents) {
-    const key = agentPictureKey(a.principal, a.agent);
-    if (key && admittedAgentKeys.has(key)) admittedAgents.push(a);
-    else notAdmittedAgents.push(a);
-  }
-  const agentAvatars =
-    admittedAgents.length > 0
-      ? Object.fromEntries(await lookupAgentAvatars(env.DB, admittedAgents))
-      : {};
 
   const admittedUsers = new Set(result.principals);
   const admittedPairs = new Set<string>();
@@ -343,14 +303,9 @@ async function mintSubjectProfileGrants({
     keys,
     readerPrincipal: identity.principal,
     admittedActors,
-    ...(sortedRequestedAgents.length > 0 && {
-      admittedAgents,
-      agentAvatars,
-    }),
     notAdmitted: {
       principals: requestedUsers.filter((p) => !admittedUsers.has(p)),
       actors: notAdmittedActors,
-      ...(sortedRequestedAgents.length > 0 && { agents: notAdmittedAgents }),
     },
   });
 }

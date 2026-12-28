@@ -44,7 +44,7 @@ async function fixture(t) {
   assert.equal(created.status, 200, JSON.stringify(created.body));
   const id = created.body.page_id;
   await w.env.PAGES_ASSETS.put(imageAssetKey(id, asset), image);
-  const token = w.auth.apiKey();
+  const token = w.auth.token();
   const send = (path, options = {}) => worker.fetch(new Request(origin + path, options), w.env);
   const manage = (body, credential = token) =>
     send(`/api/link-preview?page=${id}`, {
@@ -71,8 +71,8 @@ test("private Pages get generic OG; only the owner can publish an independent sn
   assert.doesNotMatch(html, /Secret actual title/);
   assert.equal((await send(`/p/${id}/preview.json`)).status, 404);
   assert.equal((await manage(command(), null)).status, 401);
-  assert.equal((await manage(command(), w.auth.apiKey({ userId: "stranger" }))).status, 403);
-  assert.equal((await manage(command(), w.auth.apiKey({ scopes: ["cloud:read"] }))).status, 403);
+  assert.equal((await manage(command(), w.auth.token({ userId: "stranger" }))).status, 403);
+  assert.equal((await manage(command(), w.auth.token({ scopes: ["pages:read"] }))).status, 403);
   const result = await manage(command());
   assert.equal(result.status, 200, await result.clone().text());
   const settings = await result.json();
@@ -430,7 +430,7 @@ test("Project previews resolve through host mappings without leaking document_id
 
   // Publish a snapshot on the Project's content Page.
   await w.env.PAGES_ASSETS.put(imageAssetKey(pageId, asset), image);
-  const token = w.auth.apiKey();
+  const token = w.auth.token();
   const manageProject = (body) =>
     send(`/api/link-preview?page=${pageId}`, {
       ...(body && { method: "POST", body: JSON.stringify(body) }),

@@ -5,20 +5,16 @@ import { placeCatalog } from "./catalog-recipients.ts";
 import assert from "node:assert/strict";
 import * as A from "@automerge/automerge";
 import { readRevision } from "./operation-journal.ts";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import worker, { Catalog, Page, Space } from "./index.ts";
 import { DocumentPolicy } from "./policy.ts";
 import { plainStub } from "./plain-stub.mjs";
 import { createProfilesFixture } from "./profiles-fixture.mjs";
+import { recordOrganizationMemberships, resetMembershipCache } from "./organization-memberships.ts";
 import { operationKey } from "./mutations.ts";
 import { browserSession, SESSION_SECRET, sharesAsPerson } from "./browser-session-fixture.mjs";
 import { LOCATION_SHAPE_KEY, shapeState } from "./location-shape.ts";
-import { startLocalKiloHandoff } from "../scripts/fixtures/local-kilo-handoff.mjs";
-import { resetMembershipCache } from "./organization-memberships.ts";
-
-const KILO_AUDIENCE = "pages-projects-test";
-const KILO_SECRET = "kilo-projects-fixture-secret-0123456789";
 
 /** A response as a Durable Object stub returns it on Cloudflare Workers: its
  * headers refuse writes. Node's own responses allow them, so code that sets a
@@ -96,67 +92,30 @@ export async function world(
   {
     index = "1",
     storage: newStorage = () => new Storage(),
-    kilo: kiloPeople,
+    organizations: initialOrganizations,
+    kilo: legacyOrganizations,
     authsu,
-    memberSearch = false,
-    capabilities,
+    memberSearch: _memberSearch = false,
+    capabilities: _capabilities,
     search = false,
   } = {},
 ) {
-  const auth = await createAuthFixture();
-  const kilo = kiloPeople
-    ? await startLocalKiloHandoff({
-        deployments: { [KILO_AUDIENCE]: "https://pages.invalid" },
-        secret: KILO_SECRET,
-        memberSearch,
-        ...(capabilities !== undefined && { capabilities }),
-      })
-    : null;
-  if (kilo) {
-    t.after(() => kilo.close());
-    resetMembershipCache();
-    const send = globalThis.fetch;
-    t.mock.method(globalThis, "fetch", (input, init) =>
-      String(input?.url ?? input).startsWith(kilo.origin)
-        ? send(input, init)
-        : auth.fetch(input, init),
-    );
-  } else if (!authsu) t.mock.method(globalThis, "fetch", auth.fetch);
-  const owner = kilo ? "user:kilo:owner-person" : `user:anaconda-fixture:${auth.subject}`;
-  const member = kilo ? "user:kilo:member-person" : "user:anaconda-fixture:member-user";
-  let minted = 0;
-  const kiloToken = (who, organizations) =>
-    kilo.mintToken(
-      {
-        id: `${who}-person`,
-        name: `${who[0].toUpperCase()}${who.slice(1)} Person`,
-        organizations: organizations.map((organization) => ({ ...organization, role: "member" })),
-      },
-      { audience: KILO_AUDIENCE, claims: { n: ++minted } },
-    );
-  const tokens = kilo
-    ? Object.fromEntries(
-        ["owner", "member", "stranger"].map((who) => [who, kiloToken(who, kiloPeople[who] ?? [])]),
-      )
-    : {
-        owner: auth.apiKey(),
-        member: auth.apiKey({ userId: "member-user" }),
-        stranger: auth.apiKey({ userId: "stranger-user" }),
-        reader: auth.apiKey({ scopes: ["cloud:read"] }),
-      };
-  const organizations = (who, list) => {
-    tokens[who] = kiloToken(who, list);
+  const auth = createAuthsuFixture();
+  const kilo = null;
+  if (!authsu) t.mock.method(globalThis, "fetch", auth.fetch);
+  const owner = `user:anaconda-fixture:${auth.subject}`;
+  const member = "user:anaconda-fixture:member-user";
+  const stranger = "user:anaconda-fixture:stranger-user";
+  const principals = { owner, member, stranger };
+  const tokens = {
+    owner: auth.token(),
+    member: auth.token({ userId: "member-user" }),
+    stranger: auth.token({ userId: "stranger-user" }),
+    reader: auth.token({ scopes: ["pages:read"] }),
   };
   const db = sqliteD1(t).open();
   const providerEnv = {
     ...(authsu ?? auth.env),
-    ...(kilo && {
-      NOTEBOOK_CLOUD_PUBLIC_ORIGIN: "https://pages.invalid",
-      NOTEBOOK_CLOUD_LOCAL_OIDC: "true",
-      PAGES_KILO_APP_URL: kilo.origin,
-      PAGES_KILO_AUDIENCE: KILO_AUDIENCE,
-      PAGES_KILO_EXCHANGE_SECRET: KILO_SECRET,
-    }),
   };
   const profiles = createProfilesFixture(t, {
     env: providerEnv,
@@ -261,15 +220,18 @@ export async function world(
     pages.set(id, page);
     return page;
   }
-  const principals = {
-    owner,
-    member,
-    stranger: kilo ? "user:kilo:stranger-person" : "user:anaconda-fixture:stranger-user",
+  const organizations = async (who, list, observedAt = Date.now()) => {
+    resetMembershipCache();
+    await recordOrganizationMemberships(env, principals[who], list, observedAt);
   };
-  // The name the session carries is the one the agent credential carries.
-  const names = kilo
-    ? { owner: "Owner Person", member: "Member Person", stranger: "Stranger Person" }
-    : { owner: "Fixture Person", member: "Fixture Person", stranger: "Fixture Person" };
+  const orgSeed = initialOrganizations ?? legacyOrganizations;
+  if (orgSeed) {
+    resetMembershipCache();
+    const now = Date.now();
+    for (const [who, list] of Object.entries(orgSeed))
+      if (principals[who]) await recordOrganizationMemberships(env, principals[who], list, now);
+  }
+  const names = { owner: "Fixture Person", member: "Fixture Person", stranger: "Fixture Person" };
   const sessions = new Map();
   /** What `who` signs a call with: their agent credential, or for sharing
    * their browser session. The `reader` is only a read-scoped API key. */
@@ -363,14 +325,48 @@ export async function world(
   };
   let keys = 0;
   const key = () => `projects-test-${++keys}-${crypto.randomUUID()}`;
-  const createProject = async (title = "Launch", description) => {
+  const createProject = async (title = "Launch", descriptionOrExtra) => {
+    const extra =
+      typeof descriptionOrExtra === "string"
+        ? { description: descriptionOrExtra }
+        : (descriptionOrExtra ?? {});
     const created = await call("owner", "create_project", {
       title,
-      ...(description !== undefined && { description }),
+      ...extra,
       nonce: key(),
     });
     assert.equal(created.status, 200, JSON.stringify(created.body));
     return created.body;
+  };
+  const seedProjectMember = async (projectId, principal, role) => {
+    const space = projects.get(projectId);
+    const record = await space.ctx.storage.get("space/record");
+    const acl = structuredClone(record.acl ?? { revision: 0, members: {}, invites: {} });
+    acl.revision = (acl.revision ?? 0) + 1;
+    acl.members ??= {};
+    const previous = acl.members[principal];
+    acl.members[principal] = {
+      role,
+      generation: (previous?.generation ?? 0) + 1,
+      changedAtRevision: acl.revision,
+    };
+    await space.ctx.storage.put("space/record", { ...record, acl });
+    return acl.revision;
+  };
+  const seedPageMember = async (pageId, principal, role) => {
+    const page = pages.get(pageId);
+    const acl = structuredClone(page.metadata.acl ?? { revision: 0, members: {}, invites: {} });
+    acl.revision = (acl.revision ?? 0) + 1;
+    acl.members ??= {};
+    const previous = acl.members[principal];
+    acl.members[principal] = {
+      role,
+      generation: (previous?.generation ?? 0) + 1,
+      changedAtRevision: acl.revision,
+      ...(previous?.displayName && { displayName: previous.displayName }),
+    };
+    await page.installAccess({ ...page.metadata, acl });
+    return acl.revision;
   };
   const createPage = async (args, who = "owner") => {
     const created = await call(who, "create_page", {
@@ -431,6 +427,8 @@ export async function world(
     mcp,
     key,
     createProject,
+    seedProjectMember,
+    seedPageMember,
     createPage,
     heads,
     revision,

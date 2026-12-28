@@ -26,7 +26,7 @@ export function leaseExpiryError(
   identity: Partial<PagesCompactIdentity>,
   deadline: number,
 ): Error & { status: number; code: string } {
-  const evidence = [identity.domainAccess, ...(identity.organizations ?? [])];
+  const evidence = identity.organizations ?? [];
   return typeof identity.expiresAt === "number" &&
     deadline < identity.expiresAt &&
     !evidence.some((lease) => lease?.expiresAt === deadline)

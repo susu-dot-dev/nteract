@@ -34,15 +34,20 @@ async function projectPage(t) {
   return { w, project, pageId: created.body.page_id };
 }
 
-const setProjectRole = (w, project, role, expected_revision) =>
-  w.call("owner", "manage_project_access", {
+const setProjectRole = async (w, project, role, expected_revision) => {
+  if (role !== null) {
+    const revision = await w.seedProjectMember(project.project_id, w.member, role);
+    return { status: 200, body: { revision } };
+  }
+  return w.call("owner", "manage_project_access", {
     project_id: project.project_id,
     action: "set_role",
     principal: w.member,
-    role,
+    role: null,
     expected_revision,
     nonce: w.key(),
   });
+};
 
 const read = (w, who, pageId) => w.call(who, "read_page", { page_id: pageId });
 
@@ -92,15 +97,7 @@ test("a host with no settled Project snapshot refuses a member as for a stranger
 
 test("a direct Page grant still opens a Project Page while the Project can't be read", async (t) => {
   const { w, pageId } = await projectPage(t);
-  const shared = await w.call("owner", "manage_page_access", {
-    page_id: pageId,
-    action: "set_role",
-    principal: w.member,
-    role: "viewer",
-    expected_revision: 0,
-    nonce: w.key(),
-  });
-  assert.equal(shared.status, 200, JSON.stringify(shared.body));
+  await w.seedPageMember(pageId, w.member, "viewer");
   const outage = projectOutage(t, w);
   outage.failing = true;
   const admitted = await read(w, "member", pageId);

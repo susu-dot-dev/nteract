@@ -98,8 +98,8 @@ browser E2E runs in `pages-browser-e2e.yml`.
     cleared and rebuilt; its code never invents data. The `pages_catalog_`
     prefix means this kind.
   - **Normative in D1.** The D1 table is the only copy, with no Durable Object
-    behind it (Page tags in `page_tags`, quota rules, memberships,
-    invitations, sessions and OAuth grants). Never name it `pages_catalog_*`,
+    behind it (Page tags in `page_tags`, quota rules, organization memberships,
+    browser sessions, authsu user grants, and backfill checkpoints). Never name it `pages_catalog_*`,
     and no reconcile pass, repair or migration may clear or rewrite its rows.
     The exception is a quota schema migration, which may copy existing rules into a replacement
     table in one transaction. Test that limits and operator notes survive.
@@ -117,14 +117,14 @@ browser E2E runs in `pages-browser-e2e.yml`.
 
 Pages is in the root pnpm workspace (`@nteract/pages`) and declares shared
 workspace packages (`@nteract/identity`, `@nteract/session`,
-`@nteract/local-oidc`, `@nteract/output-frame`, `@nteract/sharing-panel`,
+`@nteract/output-frame`, `@nteract/sharing-panel`,
 `@nteract/mermaid-renderer`) as `workspace:*` dependencies.
 Editors and CI read `tsconfig.json` to check workspace source and the renderer
 packages’ declarations. esbuild and tsx extend it with `tsconfig.runtime.json`
 to load the renderer packages’ JavaScript entry points.
 
 - Import a shared package by name: `@nteract/identity`, `@nteract/session`,
-  `@nteract/local-oidc`, `@nteract/output-frame`, `@nteract/sharing-panel`,
+  `@nteract/output-frame`, `@nteract/sharing-panel`,
   `@nteract/mermaid-renderer`. Don't add a relative import
   that leaves `apps/pages`, and don't reach into `apps/notebook-cloud/src`.
   When Pages needs shared code, move it into a package under `packages/` first
@@ -190,8 +190,8 @@ units, labels and selection.
 
 Install workspace dependencies from the repository root (`pnpm install`), then
 run the Pages build from `apps/pages`
-([Run locally](README.md#run-locally)). Pages uses a pinned workerd and a loopback OIDC
-issuer; `cargo xtask dev` doesn't start it.
+([Run locally](README.md#run-locally)). Pages uses a pinned workerd and a loopback authsu
+fixture; `cargo xtask dev` doesn't start it.
 
 1. Run the narrow tests for the contract you changed.
 2. Run `pnpm run typecheck`, `pnpm test`, and `pnpm run build`. TypeScript checks Pages runtime

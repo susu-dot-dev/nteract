@@ -39,8 +39,10 @@ const op = (fields = {}) => ({
   ...fields,
 });
 const AT = "2026-11-12T10:00:00.000Z";
-const writer = (principal, agent) =>
-  authorOf({ principal, displayName: "Owner", driver: "MCP" }, agent);
+const writer = (principal, agent) => ({
+  ...authorOf({ principal, displayName: "Owner", driver: "MCP" }),
+  ...(agent && { agent }),
+});
 const OWNER = writer("user:test:owner");
 const write = (doc, operations, by = OWNER, at = AT) =>
   A.change(doc, (draft) => {
@@ -277,10 +279,13 @@ test("a writer's display name is cut to its bound; over-long driver and agent la
   ])
     assert.throws(() => write(A.clone(doc), [op({ source_revision: "2" })], by), /writer and time/);
   // At their bounds they are stored.
-  const widest = authorOf(
-    { principal: "p", displayName: "d", driver: "D".repeat(WRITER_LIMITS.driver) },
-    { name: "N".repeat(WRITER_LIMITS.agentName), model: "M".repeat(WRITER_LIMITS.agentModel) },
-  );
+  const widest = {
+    ...authorOf({ principal: "p", displayName: "d", driver: "D".repeat(WRITER_LIMITS.driver) }),
+    agent: {
+      name: "N".repeat(WRITER_LIMITS.agentName),
+      model: "M".repeat(WRITER_LIMITS.agentModel),
+    },
+  };
   doc = write(doc, [op({ source_revision: "2" })], widest);
   assert.deepEqual(readSource(doc, "usage").producer.by, widest);
   // A stored label over its bound is not one a host write stores.

@@ -4,6 +4,7 @@ import * as A from "@automerge/automerge";
 import { outlineItemForBlock, pageOutline } from "../model/page-outline.ts";
 import { richFromSource } from "../model/richtext-test-support.mjs";
 import { FOLLOW_MODE_IDLE, presenceParticipants, stepFollowMode } from "./follow-mode-machine.ts";
+import { presenceColor } from "./presence-color.ts";
 
 test("stepFollowMode covers idle state across every event", () => {
   assert.deepEqual(
@@ -254,14 +255,17 @@ test("presenceParticipants resolves live Automerge cursor text targets without a
 
   assert.equal(list.length, 1);
   assert.equal(list[0].caretOffset, second.offset + 5);
-  assert.equal(list[0].color.background, "#D97757");
+  assert.equal(
+    list[0].color.background,
+    presenceColor("user:kilo:kyle", "Claude Code", null, null).background,
+  );
   assert.equal(
     outlineItemForBlock(outline, ["b1"], list[0].blockId, { caretOffset: list[0].caretOffset }),
     second.id,
   );
 });
 
-test("presenceParticipants uses brand primary colors for single-session agents and hashes duplicates", () => {
+test("presenceParticipants assigns deterministic colors via presenceColor for single and duplicate agents", () => {
   const singles = presenceParticipants({
     peers: [],
     agents: [
@@ -272,7 +276,11 @@ test("presenceParticipants uses brand primary colors for single-session agents a
   });
   assert.deepEqual(
     singles.map((p) => p.color.background),
-    ["#D97757", "#EAB308", "#4285F4"],
+    [
+      presenceColor("a1", "Claude Code", null, null).background,
+      presenceColor("a2", "Kilo", null, null).background,
+      presenceColor("a3", "Gemini CLI", null, null).background,
+    ],
   );
 
   const dupes = presenceParticipants({
@@ -282,11 +290,10 @@ test("presenceParticipants uses brand primary colors for single-session agents a
       { key: "c2", driver: "Claude Code", agent: "Two", progress: [] },
     ],
   });
-  assert.notEqual(dupes[0].color.background, "#D97757");
   assert.notEqual(dupes[0].color.background, dupes[1].color.background);
 });
 
-test("presenceParticipants carries custom agent icon and avatar and suppresses icons for peers and verified actors", () => {
+test("presenceParticipants passes through verified avatars and suppresses custom agent icons", () => {
   const validAvatar = `/api/agent-avatars/av_${"A".repeat(22)}`;
   const participants = presenceParticipants({
     peers: [{ id: "p1", displayName: "Kyle" }],
@@ -311,7 +318,7 @@ test("presenceParticipants carries custom agent icon and avatar and suppresses i
   });
   assert.equal(participants.find((p) => p.key === "peer:p1").icon, null);
   assert.equal(participants.find((p) => p.key === "peer:p1").avatar, null);
-  assert.equal(participants.find((p) => p.key === "agent:a1").icon, "mic");
+  assert.equal(participants.find((p) => p.key === "agent:a1").icon, null);
   assert.equal(participants.find((p) => p.key === "agent:a1").avatar, validAvatar);
   assert.equal(participants.find((p) => p.key === "agent:a2").icon, null);
   assert.equal(participants.find((p) => p.key === "agent:a2").avatar, validAvatar);

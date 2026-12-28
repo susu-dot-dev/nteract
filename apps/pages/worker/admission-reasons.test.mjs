@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { ADMISSION_OUTCOMES, admissionCloseOutcome } from "../shared/admission.ts";
 import {
   ADMISSION_CODES,
@@ -152,7 +152,7 @@ async function disclosureFixture(auth, metadata) {
   const tokens = Object.fromEntries(
     ["owner", "viewer", "never-granted", "removed", "stranger"].map((who) => [
       who,
-      who === "owner" ? auth.apiKey() : auth.apiKey({ userId: who }),
+      who === "owner" ? auth.token() : auth.token({ userId: who }),
     ]),
   );
   const call = async (who, path = "/api/connect") => {
@@ -186,7 +186,7 @@ const deniedResponse = {
 };
 
 test("admission routes answer missing, unreadable and hidden-deleted Pages identically", async (t) => {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   t.mock.method(console, "warn", () => {});
   const missing = await disclosureFixture(auth, undefined);
@@ -222,7 +222,7 @@ test("admission routes answer missing, unreadable and hidden-deleted Pages ident
 });
 
 test("a never-created draft answers its owner with the unified 403", async (t) => {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   t.mock.method(console, "warn", () => {});
   // viewer/session.ts reconcileExpiredRegistration renews the registration
@@ -233,7 +233,7 @@ test("a never-created draft answers its owner with the unified 403", async (t) =
 });
 
 test("gateway admission denials carry a client code and log a bounded reason", async (t) => {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   const lines = [];
   t.mock.method(console, "warn", (line) => lines.push(JSON.parse(line)));
@@ -258,19 +258,19 @@ test("gateway admission denials carry a client code and log a bounded reason", a
   assert.equal((await send({ authorization: "Basic abc" })).body.code, "sign_in_required");
   assert.equal(lines.at(-1).reason, "credential_invalid");
   assert.equal(
-    (await send({ authorization: `Bearer ${auth.apiKey()}` }, "?page=bad")).body.code,
+    (await send({ authorization: `Bearer ${auth.token()}` }, "?page=bad")).body.code,
     "request_rejected",
   );
   assert.equal(lines.at(-1).reason, "invalid_request");
-  assert.equal(lines.at(-1).credential, "api-key");
+  assert.equal(lines.at(-1).credential, "oauth");
   // A provider that cannot be reached is not a credential verdict.
-  const unavailable = await send({ authorization: "Bearer unreachable.provider.fixture" });
+  const unavailable = await send({ authorization: `Bearer ${auth.token({ status: 503 })}` });
   assert.equal(unavailable.body.code, "temporarily_unavailable");
   assert.equal(lines.at(-1).reason, "credential_unverified");
   await assert.rejects(
     authenticate(
       new Request("https://pages.invalid/api/sync", {
-        headers: { authorization: "Bearer pages_x" },
+        headers: { authorization: `Bearer ${auth.token({ scopes: [] })}` },
       }),
       env,
     ),

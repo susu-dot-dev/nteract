@@ -10,7 +10,7 @@ import {
   serverSessionContext,
   serverSessionId,
 } from "@nteract/session";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { MEMBER_FORMATS } from "../model/document-types.ts";
 import worker, { Page } from "../worker/index.ts";
 import { DocumentPolicy } from "../worker/policy.ts";
@@ -82,7 +82,7 @@ class Bucket {
 }
 
 async function fixture(t) {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   const sqlite = new DatabaseSync(":memory:");
   t.after(() => sqlite.close());
@@ -170,7 +170,7 @@ async function fixture(t) {
       };
     },
   };
-  const bearer = `Bearer ${auth.apiKey()}`,
+  const bearer = `Bearer ${auth.token()}`,
     cookie = `${SERVER_SESSION_COOKIE}=${token}`;
   return {
     env,
@@ -347,7 +347,7 @@ test("ACL and credential ceilings apply before storage, and revocation blocks su
   assert.equal(
     (
       await run(f, {
-        headers: { authorization: `Bearer ${f.auth.apiKey({ scopes: ["cloud:read"] })}` },
+        headers: { authorization: `Bearer ${f.auth.token({ scopes: ["pages:read"] })}` },
       })
     ).status,
     403,
@@ -377,7 +377,7 @@ test("served asset bytes are immutable in the reader's cache; every refusal is u
     "bad reference": await run(f, { asset: "not-a-hash" }),
     "wrong method": await run(f, { asset: image.asset_id, method: "DELETE" }),
   };
-  const unrelated = { authorization: `Bearer ${f.auth.apiKey({ userId: "unrelated-person" })}` };
+  const unrelated = { authorization: `Bearer ${f.auth.token({ userId: "unrelated-person" })}` };
   refusals["no access"] = await run(f, { asset: image.asset_id, headers: unrelated });
   f.pages.get(pageId).metadata.deleted = true;
   refusals["deleted Page"] = await run(f, { asset: image.asset_id });
@@ -396,7 +396,7 @@ test("Page deletion and unrelated principals cannot read or overwrite an existin
   const f = await fixture(t),
     image = await upload(f);
   const before = f.env.PAGES_ASSETS.calls.length;
-  const headers = { authorization: `Bearer ${f.auth.apiKey({ userId: "unrelated-person" })}` };
+  const headers = { authorization: `Bearer ${f.auth.token({ userId: "unrelated-person" })}` };
   assert.equal((await run(f, { asset: image.asset_id, headers })).status, 403);
   assert.equal((await run(f, { headers })).status, 403);
   f.pages.get(pageId).metadata.deleted = true;
@@ -821,7 +821,7 @@ test("a copy needs edit access to the destination and read access to the source"
   // A read-only credential can't copy, even for the owner of both Pages.
   for (const id of [pageId, otherId]) f.pages.get(id).metadata.owner = f.principal;
   const readOnly = await copyRequest(f, dataset.asset_id, {
-    headers: { authorization: `Bearer ${f.auth.apiKey({ scopes: ["cloud:read"] })}` },
+    headers: { authorization: `Bearer ${f.auth.token({ scopes: ["pages:read"] })}` },
   });
   assert.equal(readOnly.status, 403);
   // Neither does an upload capability, which authorizes only a byte upload.
@@ -830,60 +830,6 @@ test("a copy needs edit access to the destination and read access to the source"
   });
   assert.equal(capability.status, 401);
   assert.equal((await capability.json()).code, "upload_capability_invalid");
-});
-
-test("a company domain grant copies as its role: an editor into the destination, any role out of the source", async (t) => {
-  const f = await fixture(t),
-    dataset = await sourceDataset(f);
-  f.env.PAGES_COMPANY_VIEW_DOMAINS = "anaconda.com";
-  const companyKey = `Bearer ${f.auth.apiKey({ email: "person@anaconda.com" })}`;
-  const shareWithCompany = (id, role) => {
-    const page = f.pages.get(id);
-    page.metadata.owner = "user:someone-else";
-    page.metadata.acl = {
-      revision: 1,
-      members: {},
-      invites: {},
-      domainView: { domain: "anaconda.com", namespace: "user:anaconda-fixture", role },
-    };
-  };
-  const cases = [
-    // [destination role, source role, status]
-    ["viewer", "editor", 403],
-    ["commenter", "editor", 403],
-    ["editor", "viewer", 201],
-    ["editor", "commenter", 200],
-    ["editor", "editor", 200],
-  ];
-  for (const [target, source, status] of cases) {
-    shareWithCompany(pageId, target);
-    shareWithCompany(otherId, source);
-    const before = puts(f);
-    const response = await copyRequest(f, dataset.asset_id, {
-      headers: { authorization: companyKey },
-    });
-    assert.equal(
-      response.status,
-      status,
-      `${target} → ${source}: ${await response.clone().text()}`,
-    );
-    // The copy answers with the asset alone; it hands out no capability.
-    if (status !== 403)
-      assert.deepEqual(Object.keys(await response.json()).sort(), [
-        "asset_id",
-        "asset_url",
-        "insert",
-        "mime_type",
-        "size",
-        "url",
-      ]);
-    else assert.equal(puts(f), before, `${target}/${source}`);
-  }
-  // The same grants give an account without a company email nothing.
-  const outsider = await copyRequest(f, "0".repeat(64), {
-    headers: { authorization: `Bearer ${f.auth.apiKey({ email: "person@gmail.com" })}` },
-  });
-  assert.equal(outsider.status, 403);
 });
 
 test("a source the caller can't read answers the same whether the dataset is there", async (t) => {

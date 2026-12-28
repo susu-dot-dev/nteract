@@ -7,12 +7,6 @@ declare global {
   const __PAGES_AUTOMERGE_WASM_URL__: string | undefined;
 }
 
-export interface PagesDomainAccess {
-  domain: string;
-  namespace?: string;
-  expiresAt?: number;
-}
-
 export interface PagesOrganizationLease {
   id: string;
   role?: string;
@@ -38,11 +32,9 @@ export interface PagesCompactIdentity {
   credentialKind?: string;
   driver?: string;
   actor?: PagesActor;
-  agent?: string;
   session?: string;
   canWrite: boolean;
   expiresAt?: number;
-  domainAccess?: PagesDomainAccess;
   organizations?: readonly PagesOrganizationLease[];
 }
 

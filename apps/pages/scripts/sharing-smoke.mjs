@@ -1,14 +1,22 @@
-// Three distinct local OIDC accounts exercise the real Worker and native sockets.
+// Four distinct local authsu accounts exercise the real Worker and native sockets:
+// owner, editor, and viewer share org-e2e; outsider is in org-outsider.
 import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import { expect } from "@playwright/test";
-import { expectPendingInvite } from "./sharing-rows.mjs";
-import { api, launchSmokeBrowser, smokeEnv, tool } from "./smoke-harness.ts";
+import {
+  api,
+  launchSmokeBrowser,
+  setPagePeopleRoleOverride,
+  setProjectOrgRole,
+  sharePageViaProject,
+  smokeEnv,
+  tool,
+} from "./smoke-harness.ts";
 
 const { origin, output, keys } = await smokeEnv({ defaultOutput: "/tmp/pages-sharing-browser" });
 const browser = await launchSmokeBrowser();
 const report = { completed: [], errors: [] };
-let pageId, owner, editor, viewer;
+let pageId, sharedProjectId, owner, editor, viewer, outsider;
 async function access(action) {
   const current = await api(owner, `/api/access?page=${pageId}`);
   assert.equal(current.status, 200);
@@ -124,7 +132,12 @@ async function leaveUnedited(person) {
 }
 try {
   const people = [];
-  for (const email of ["dev@localhost", "alice@localhost", "bob@localhost"]) {
+  for (const email of [
+    "dev@localhost",
+    "alice@localhost",
+    "bob@localhost",
+    "outsider@personal.test",
+  ]) {
     const ctx = await browser.newContext();
     const page = await ctx.newPage();
     page.on("pageerror", (error) => report.errors.push(error.message));
@@ -139,11 +152,11 @@ try {
     });
     people.push(page);
   }
-  [owner, editor, viewer] = people;
+  [owner, editor, viewer, outsider] = people;
   const identities = await Promise.all(
-    [owner, editor, viewer].map((page) => api(page, "/api/auth/session")),
+    [owner, editor, viewer, outsider].map((page) => api(page, "/api/auth/session")),
   );
-  assert.equal(new Set(identities.map((r) => r.body.identity.principal)).size, 3);
+  assert.equal(new Set(identities.map((r) => r.body.identity.principal)).size, 4);
   const created = await tool(owner, "create_page", {
     title: "Sharing fixture " + Date.now(),
     markdown: "A shared garden.",
@@ -154,12 +167,14 @@ try {
   assert.equal(created.status, 200);
   assert.equal((await api(editor, `/api/connect?page=${pageId}`)).status, 403);
   assert.equal((await api(viewer, `/api/connect?page=${pageId}`)).status, 403);
+  assert.equal((await api(outsider, `/api/connect?page=${pageId}`)).status, 403);
   if (keys) {
     for (const [name, index] of [
       ["owner", 0],
       ["editor", 1],
       ["reader", 1],
       ["viewer", 2],
+      ["consumer", 3],
     ]) {
       const session = await keyRequest(keys[name], "/api/auth/session");
       assert.equal(session.status, 200);
@@ -188,56 +203,78 @@ try {
     );
     await mcp("editor", "read_page", { page_id: pageId }, false);
     await mcp("viewer", "read_page", { page_id: pageId }, false);
+    await mcp("consumer", "read_page", { page_id: pageId }, false);
     report.completed.push(
       "Synthetic API keys use verified provider identities; invalid/unscoped keys and private reads denied",
     );
   }
+  // Standalone Pages are private; individual sharing (invite / non-null set_role)
+  // and standalone org sharing are rejected server-side.
+  const blockedInvite = await access({ action: "invite", email: "bob@localhost", role: "viewer" });
+  assert.equal(blockedInvite.status, 403);
+  assert.equal(blockedInvite.body.code, "individual_sharing_disabled");
+  const blockedRole = await access({
+    action: "set_role",
+    principal: identities[1].body.identity.principal,
+    role: "editor",
+  });
+  assert.equal(blockedRole.status, 403);
+  assert.equal(blockedRole.body.code, "individual_sharing_disabled");
+  const blockedStandalone = await access({
+    action: "set_organization_access",
+    organization_id: "org-e2e",
+    role: "viewer",
+  });
+  assert.equal(blockedStandalone.status, 403);
+  assert.equal(blockedStandalone.body.code, "standalone_sharing_disabled");
+
   await owner.goto(`${origin}/p/${pageId}`);
   await expect(content(owner)).toContainText("shared garden");
   await owner.getByRole("button", { name: "Share", exact: true }).click();
-  await expect(
-    owner.getByRole("dialog", { name: "Share Page" }).getByLabel("Add a person"),
-  ).toBeVisible();
-  await owner.getByLabel("Add a person").fill("alice@localhost");
-  await owner.getByLabel("Access", { exact: true }).selectOption("editor");
-  await owner.getByRole("button", { name: "Add", exact: true }).click();
-  await expectPendingInvite(
-    owner.getByRole("dialog", { name: "Share Page" }),
-    "alice@localhost",
-    "editor",
-  );
-  await owner.screenshot({ path: `${output}/sharing-wide.png` });
-  assert.equal(
-    (await access({ action: "invite", email: "bob@localhost", role: "viewer" })).status,
-    200,
-  );
+  const standaloneDialog = owner.getByRole("dialog", { name: "Share Page" });
+  await expect(standaloneDialog).toContainText("This page is private.");
+  await expect(standaloneDialog.getByLabel("Add a person")).toHaveCount(0);
+  await owner.keyboard.press("Escape");
+
+  // Share the Page through an org-shared Project at editor role.
+  ({ projectId: sharedProjectId } = await sharePageViaProject(owner, pageId, {
+    role: "editor",
+    title: "Sharing fixture project",
+  }));
+  // An outsider in org-outsider remains denied.
+  assert.equal((await api(outsider, `/api/connect?page=${pageId}`)).status, 403);
+  if (keys) await mcp("consumer", "read_page", { page_id: pageId }, false);
+
   await editor.goto(`${origin}/p/${pageId}`);
   await viewer.goto(`${origin}/p/${pageId}`);
   await expect(content(editor)).toContainText("shared garden");
   await expect(content(viewer)).toContainText("shared garden");
-  // Refresh the owner's ledger after the invitations have been claimed.
+
+  // Owner adjusts the Page's People role override from the simplified Share panel.
   await owner.reload();
+  await expect(content(owner)).toContainText("shared garden");
   await owner.getByRole("button", { name: "Share", exact: true }).click();
-  await owner.getByRole("button", { name: /^Manage access/ }).click();
-  const editorName = identities[1].body.identity.displayName;
-  const editorRole = owner.getByLabel(`Role for ${editorName}`, { exact: true });
-  await expect(editorRole).toHaveValue("editor");
-  await editorRole.selectOption("commenter");
-  await expect(editorRole).toBeEnabled();
-  assert.equal((await api(editor, `/api/connect?page=${pageId}`)).body.access.role, "commenter");
-  await editorRole.selectOption("editor");
-  await expect(editorRole).toBeEnabled();
+  const shareDialog = owner.getByRole("dialog", { name: "Share Page" });
+  const peopleRole = shareDialog.getByLabel("People role on this Page");
+  await expect(peopleRole).toBeVisible();
+  await peopleRole.selectOption("commenter");
+  await expect
+    .poll(async () => (await api(editor, `/api/connect?page=${pageId}`)).body.access.role)
+    .toBe("commenter");
+  await owner.screenshot({ path: `${output}/sharing-wide.png` });
+  await peopleRole.selectOption("");
+  await expect
+    .poll(async () => (await api(editor, `/api/connect?page=${pageId}`)).body.access.role)
+    .toBe("editor");
+  await owner.keyboard.press("Escape");
   report.completed.push(
-    "Owner changes a collaborator's role in Current access without searching again",
+    "Owner changes the Page People override in the simplified Share panel without inviting individuals",
   );
-  const editorAccess = await api(editor, `/api/connect?page=${pageId}`),
-    viewerAccess = await api(viewer, `/api/connect?page=${pageId}`);
+  const editorAccess = await api(editor, `/api/connect?page=${pageId}`);
   assert.equal(editorAccess.body.access.role, "editor");
-  assert.equal(viewerAccess.body.access.role, "viewer");
   await expect(content(editor)).toHaveAttribute("contenteditable", "true", { timeout: 15000 });
-  await expect(content(viewer)).not.toHaveAttribute("contenteditable", "true");
   report.completed.push(
-    "Distinct OIDC accounts; private defaults; owner invite UI; viewer/editor admission",
+    "Distinct authsu accounts; private defaults; blocked individual sharing; org-shared Project admission",
   );
   // The owner's and the viewer's open tabs stay open beside these.
   await leaveUnedited(viewer);
@@ -293,10 +330,9 @@ try {
     "Unedited copies never pending; an edit stays marked pending past a tab that ends before its receipt, until reopened",
   );
   const denied = {
-    action: "set_role",
-    principal: identities[2].body.identity.principal,
+    action: "set_people_role_override",
     role: "editor",
-    expected_revision: viewerAccess.body.access.revision,
+    expected_revision: editorAccess.body.access.revision,
     nonce: crypto.randomUUID(),
   };
   assert.equal((await api(editor, `/api/access?page=${pageId}`, denied)).status, 403);
@@ -304,7 +340,7 @@ try {
   const read = (await tool(owner, "read_page", { page_id: pageId })).body;
   assert.equal(
     (
-      await tool(viewer, "edit_page", {
+      await tool(outsider, "edit_page", {
         page_id: pageId,
         revision: read.revision,
         nonce: crypto.randomUUID(),
@@ -324,18 +360,18 @@ try {
     403,
   );
   report.completed.push(
-    "Viewer writes, collaborator ACL changes, and editor deletion rejected server-side",
+    "Outsider writes, collaborator ACL changes, and editor deletion rejected server-side",
   );
   if (keys) {
     assert.equal((await mcp("reader", "read_page", { page_id: pageId })).page_id, pageId);
     await agentEdit("reader", "shared garden", "should not write", false);
-    await agentEdit("viewer", "shared garden", "should not write", false);
+    await agentEdit("consumer", "shared garden", "should not write", false);
     await agentEdit("editor", "shared garden", "shared garden for people and agents");
     await expect(content(owner)).toContainText("people and agents");
     await expect(content(editor)).toContainText("people and agents");
     await expect(content(viewer)).toContainText("people and agents");
     report.completed.push(
-      "MCP edits reach all live browsers; credential scopes and Page role both limit writes",
+      "MCP edits reach all live browsers; credential scopes and org membership both limit writes",
     );
   }
   await content(editor).focus();
@@ -358,47 +394,40 @@ try {
   await expect(content(owner)).toContainText("After viewer reload.");
   report.completed.push("Cached viewer reopen receives subsequent native deltas");
   await expect(editor.getByRole("status").filter({ hasText: /Saved/ }).first()).toBeVisible();
-  assert.equal(
-    (
-      await access({
-        action: "set_role",
-        principal: identities[1].body.identity.principal,
-        role: "viewer",
-      })
-    ).status,
-    200,
-  );
+  // Downgrade org access on the Project to viewer: open writers become read-only
+  // without re-login, and viewer/editor HTTP & MCP writes are refused.
+  await setProjectOrgRole(owner, sharedProjectId, "viewer");
   await expect(content(editor)).not.toHaveAttribute("contenteditable", "true", { timeout: 15000 });
-  if (keys) await agentEdit("editor", "shared garden", "should not write", false);
-  report.completed.push("Open native writer downgraded without re-login; MCP write denied too");
+  await expect(content(viewer)).not.toHaveAttribute("contenteditable", "true", { timeout: 15000 });
+  const readWhileViewer = (await tool(owner, "read_page", { page_id: pageId })).body;
   assert.equal(
     (
-      await access({
-        action: "set_role",
-        principal: identities[1].body.identity.principal,
-        role: "editor",
+      await tool(viewer, "edit_page", {
+        page_id: pageId,
+        revision: readWhileViewer.revision,
+        nonce: crypto.randomUUID(),
+        operations: [],
       })
     ).status,
-    200,
+    403,
   );
+  if (keys) {
+    await agentEdit("editor", "shared garden", "should not write", false);
+    await agentEdit("viewer", "shared garden", "should not write", false);
+  }
+  report.completed.push(
+    "Open native writers downgraded to viewer without re-login; MCP write denied too",
+  );
+  // Re-grant editor via Page People override, then verify fresh native edits & MCP writes.
+  await setPagePeopleRoleOverride(owner, pageId, "editor");
   await expect(content(editor)).toHaveAttribute("contenteditable", "true", { timeout: 15000 });
+  await expect(content(viewer)).toHaveAttribute("contenteditable", "true", { timeout: 15000 });
   await content(editor).focus();
   await editor.keyboard.press("ControlOrMeta+End");
   await editor.keyboard.insertText(" New grant writes.");
   await expect(content(owner)).toContainText("New grant writes.");
   await expect(content(viewer)).toContainText("New grant writes.");
   report.completed.push("Regrant uses a fresh native signer and delivers edits");
-  assert.equal(
-    (
-      await access({
-        action: "set_role",
-        principal: identities[2].body.identity.principal,
-        role: "editor",
-      })
-    ).status,
-    200,
-  );
-  await expect(content(viewer)).toHaveAttribute("contenteditable", "true", { timeout: 15000 });
   if (keys) {
     await agentEdit("viewer", "shared garden", "collaborative garden");
     await expect(content(owner)).toContainText("collaborative garden");
@@ -406,18 +435,9 @@ try {
     await expect(content(viewer)).toContainText("collaborative garden");
   }
   report.completed.push(
-    "Initially read-only person promoted to editor; existing API key gains Page write access",
+    "Promoted org member gains Page write access on existing browser session and API key",
   );
-  assert.equal(
-    (
-      await access({
-        action: "set_role",
-        principal: identities[2].body.identity.principal,
-        role: null,
-      })
-    ).status,
-    200,
-  );
+  await setProjectOrgRole(owner, sharedProjectId, null);
   await expect(viewer.getByText(/no longer have access/i).first()).toBeVisible({ timeout: 15000 });
   assert.equal((await tool(viewer, "read_page", { page_id: pageId })).status, 403);
   assert.ok(!(await tool(viewer, "list_pages")).body.pages.some((p) => p.page_id === pageId));
@@ -448,6 +468,7 @@ try {
     ["owner", owner],
     ["editor", editor],
     ["viewer", viewer],
+    ["outsider", outsider],
   ])
     if (page) {
       report[name] = await page

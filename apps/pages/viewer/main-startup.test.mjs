@@ -757,7 +757,7 @@ test("Home has header search, Inbox corner and links to the lists, and leaves th
   );
 });
 
-test("compact Home moves list links beside Jump back in, and header Connect agent tracks session grants", async () => {
+test("compact Home moves list links beside Jump back in", async () => {
   const listing = {
     ...catalog,
     list_pages: {
@@ -782,7 +782,6 @@ test("compact Home moves list links beside Jump back in, and header Connect agen
       listeners.get(query)?.delete(fn);
     },
   });
-  let connected = false;
   history.replaceState(null, "", "/");
   try {
     await boot(
@@ -790,8 +789,6 @@ test("compact Home moves list links beside Jump back in, and header Connect agen
         Response.json({
           identity: { principal: "one", displayName: "One" },
           canWrite: true,
-          accountControls: true,
-          hasConnectedAgent: connected,
         }),
       listing,
     );
@@ -805,10 +802,7 @@ test("compact Home moves list links beside Jump back in, and header Connect agen
       document.querySelector("main .home-recent-head nav.home-lists"),
       "compact viewports tuck list links beside Jump back in",
     );
-    const connect = document.querySelector("header a.header-connect-link");
-    assert.ok(connect, "Connect agent shows when no agent grant is active");
-    assert.equal(connect.getAttribute("href"), "/connect");
-    assert.equal(connect.getAttribute("target"), "_blank");
+    assert.equal(document.querySelector("header a.header-connect-link"), null);
 
     // Expanding past the breakpoint moves list links back into the header.
     compact = false;
@@ -817,13 +811,6 @@ test("compact Home moves list links beside Jump back in, and header Connect agen
     });
     assert.ok(document.querySelector("header nav.home-lists"));
     assert.equal(document.querySelector("main nav.home-lists"), null);
-
-    // Once the account connects an agent and returns to the tab, the header CTA hides.
-    connected = true;
-    Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
-    await act(() => document.dispatchEvent(new window.Event("visibilitychange")));
-    await until(() => document.querySelector("header a.header-connect-link") === null);
-    assert.equal(document.querySelector("header a.header-connect-link"), null);
   } finally {
     globalThis.matchMedia = previousMatchMedia;
   }
@@ -2131,7 +2118,6 @@ test("a refused Project shows this session's organizations and links back throug
     () =>
       Response.json({
         identity: { principal: "one", displayName: "Kyle" },
-        accountControls: true,
         accountMenu: { organizations: ["Kilo", "Example Labs"] },
       }),
     {
@@ -2276,7 +2262,7 @@ test("retrying Project access updates only the installed content document's shar
   globalThis.__openPage = async (id) => fakeSession(id, "one", "Project content");
   history.replaceState(null, "", `/p/${ROADMAP}`);
   let fail = true;
-  const app = await boot(signedIn, {
+  await boot(signedIn, {
     ...catalog,
     read_page: { page_id: ROADMAP, kind: "project", project_id: PROJECT, breadcrumbs: [] },
     get_project: () =>
@@ -2565,19 +2551,6 @@ test("sign-out forgets the rows remembered for the account", async (t) => {
   await settle();
 });
 
-const withAccountControls = () =>
-  Response.json({
-    identity: { principal: "one", displayName: "Kyle" },
-    canWrite: true,
-    accountControls: true,
-  });
-const accountMenuItems = () =>
-  [
-    ...document.querySelectorAll(
-      ".account-actions .menu-popover > button, .account-actions .menu-popover > a",
-    ),
-  ].map((node) => node.textContent.trim());
-
 test("the account menu shows memberships and keeps a personal email in the name's hover title", async (t) => {
   cleanUp(t);
   history.replaceState(null, "", "/pages");
@@ -2652,136 +2625,6 @@ test("the account menu shows memberships and keeps a personal email in the name'
   await settle();
   assert.equal(name().querySelector(".account-organizations").textContent, "Fresh Org");
   assert.equal(document.querySelector(".account-actions summary img").src, accountMenu.picture);
-});
-
-test("a host that doesn't advertise account controls offers no Connected agents", async (t) => {
-  cleanUp(t);
-  history.replaceState(null, "", "/pages");
-  const app = await boot(signedIn, catalog);
-  await settle();
-  assert.equal(
-    accountMenuItems().some((text) => text.includes("Connected agents")),
-    false,
-  );
-  assert.ok(accountMenuItems().some((text) => text.includes("Sign out")));
-  assert.equal(app.requests.includes("/api/auth/grants"), false);
-});
-
-test("a 404 from the account routes hides Connected agents without an error", async (t) => {
-  cleanUp(t);
-  history.replaceState(null, "", "/pages");
-  // What an ingress without the account routes answers: a proxy's HTML 404.
-  const app = await boot(withAccountControls, catalog, {
-    paths: {
-      "/api/auth/grants": () =>
-        new Response("<h1>Not Found</h1>", {
-          status: 404,
-          headers: { "content-type": "text/html" },
-        }),
-    },
-  });
-  await settle();
-  const entry = () =>
-    [...document.querySelectorAll(".account-actions button")].find((button) =>
-      button.textContent.includes("Connected agents"),
-    );
-  await click(entry());
-  await settle();
-  const dialog = document.querySelector(".connected-agents-dialog");
-  assert.match(dialog.textContent, /aren't available on this server yet/);
-  assert.equal(dialog.querySelector("[role=alert]"), null);
-  assert.equal(
-    [...dialog.querySelectorAll("button")].some((b) =>
-      b.textContent.includes("Sign out everywhere"),
-    ),
-    false,
-  );
-  assert.deepEqual(app.banners(), []);
-  await click(dialog.querySelector('[aria-label="Close Connected agents"]'));
-  await settle();
-  assert.equal(document.querySelector(".connected-agents-dialog"), null);
-  assert.equal(entry(), undefined, "the menu stops offering it");
-  assert.equal(app.requests.includes("/api/auth/logout-all"), false);
-});
-
-test("the account menu lists connected agents, disconnects one and signs out everywhere", async (t) => {
-  cleanUp(t);
-  history.replaceState(null, "", "/pages");
-  const handle = (n) => String(n).repeat(43);
-  const agents = [
-    {
-      id: handle(1),
-      name: "Kilo",
-      reconnect_recommended: true,
-      scope: "pages:read pages:write",
-      created_at: "2026-11-01T12:00:00.000Z",
-      expires_at: "2026-12-01T12:00:00.000Z",
-    },
-    {
-      id: handle(2),
-      name: "ChatGPT",
-      scope: "pages:read",
-      created_at: null,
-      expires_at: "2026-12-01T12:00:00.000Z",
-    },
-  ];
-  const gate = {};
-  const app = await boot(withAccountControls, gatedCatalog(gate), {
-    paths: {
-      "/api/auth/grants": () => Response.json({ agents }),
-      [`/api/auth/grants/${handle(1)}/revoke`]: () => Response.json({ revoked: true }),
-      "/api/auth/logout-all": () => Response.json({ ok: true, sessions: 2, agents: 1 }),
-    },
-  });
-  await settle();
-  assert.deepEqual(rows(), ["Roadmap"]);
-  const menuButton = (text) =>
-    [...document.querySelectorAll(".account-actions button")].find((button) =>
-      button.textContent.includes(text),
-    );
-  const dialogButton = (text) =>
-    [...document.querySelectorAll(".connected-agents-dialog button")].find((button) =>
-      button.textContent.includes(text),
-    );
-  const listed = () =>
-    [...document.querySelectorAll(".connected-agents li strong")].map((node) => node.textContent);
-  await click(menuButton("Connected agents"));
-  await settle();
-  assert.deepEqual(listed(), ["Kilo", "ChatGPT"]);
-  const migration = document.querySelector('.connected-agents-dialog a[href="/connect"]');
-  assert.equal(migration?.textContent, "reconnect through the new sign-in");
-  // The list and the sign-out action cover grants approved through Pages.
-  const copy = document.querySelector(".connected-agents-dialog").textContent;
-  assert.match(copy, /permissions you approved through Pages sign-in/);
-  assert.match(copy, /disconnect every agent connected through Pages sign-in/);
-  assert.match(
-    document.querySelector(".connected-agents").textContent,
-    /Read and edit.*Connected earlier · Read only/,
-  );
-  await click(document.querySelector(`[aria-label="Disconnect Kilo"]`));
-  await settle();
-  assert.deepEqual(listed(), ["ChatGPT"]);
-  assert.equal(document.querySelector('.connected-agents-dialog a[href="/connect"]'), null);
-  assert.ok(app.requests.includes(`/api/auth/grants/${handle(1)}/revoke`));
-
-  // Sign out everywhere asks first, and Cancel goes back.
-  await click(dialogButton("Sign out everywhere"));
-  assert.ok(dialogButton("Cancel"));
-  assert.equal(app.requests.includes("/api/auth/logout-all"), false);
-  await click(dialogButton("Cancel"));
-  assert.equal(dialogButton("Cancel"), undefined);
-  await click(dialogButton("Sign out everywhere"));
-  await click(dialogButton("Sign out everywhere"));
-  await settle();
-  assert.equal(app.requests.filter((path) => path === "/api/auth/logout-all").length, 1);
-  // Like Sign out, nothing remembered for the account paints afterwards.
-  await leaveForPage(PLAN);
-  Object.assign(gate, closed());
-  history.back();
-  await settle();
-  assert.deepEqual(rows(), [], "nothing paints from before the sign-out");
-  gate.release();
-  await settle();
 });
 
 test("a tool call refused as signed out forgets the rows, checks the session and asks for the Projects again", async (t) => {

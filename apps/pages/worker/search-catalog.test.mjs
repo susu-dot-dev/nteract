@@ -17,7 +17,7 @@ const OTHER_PROJECT = "prj_00000000-0000-4000-8000-000000000002";
 async function searchWorld(t, { gate = true } = {}) {
   const f = await catalogFixture(t, { sql: true });
   if (!gate) f.env.PAGES_SEARCH_INDEX = "false";
-  const tokens = { [owner]: f.auth.apiKey(), [member]: f.auth.apiKey({ userId: "member" }) };
+  const tokens = { [owner]: f.auth.token(), [member]: f.auth.token({ userId: "member" }) };
   /** A host-to-host request to `principal`'s Catalog. */
   const host = async (principal, path, body, headers = {}) => {
     const response = await f.catalog(principal).fetch(

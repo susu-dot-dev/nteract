@@ -172,7 +172,7 @@ test("a cards-lane request records no queue phase; a queued one does", async (t)
       new Request("https://pages.invalid/internal/catalog", {
         method: "POST",
         headers: {
-          authorization: `Bearer ${w.auth.apiKey()}`,
+          authorization: `Bearer ${w.auth.token()}`,
           [TIMING_REQUEST_HEADER]: "1",
           ...headers,
         },
@@ -205,7 +205,7 @@ test("the cards lane answers only page_cards", async (t) => {
         new Request("https://pages.invalid/internal/catalog", {
           method: "POST",
           headers: {
-            authorization: `Bearer ${w.auth.apiKey()}`,
+            authorization: `Bearer ${w.auth.token()}`,
             [CARDS_LANE_HEADER]: CARDS_LANE,
           },
           body: JSON.stringify({ operation, arguments: {} }),
@@ -228,7 +228,7 @@ test("the search lane answers no other operation and never waits for the queue",
         new Request("https://pages.invalid/internal/catalog", {
           method: "POST",
           headers: {
-            authorization: `Bearer ${w.auth.apiKey()}`,
+            authorization: `Bearer ${w.auth.token()}`,
             [CATALOG_LANE_HEADER]: SEARCH_LANE,
           },
           body: JSON.stringify({ operation, arguments: {} }),

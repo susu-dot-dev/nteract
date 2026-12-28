@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as A from "@automerge/automerge";
 import { generateAutomergeUrl, interpretAsDocumentId } from "../shared/automerge-url.ts";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { BUILD_FORMATS } from "../model/document-types.ts";
 import { createPageData, initializePage } from "../model/page.ts";
 import { BUILD_FEATURES } from "../model/schema-features.ts";
@@ -93,7 +93,7 @@ async function flushMicrotasks() {
 
 async function setupProjectPage(t) {
   installWebSocketPair(t);
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: Date.now() });
   t.mock.method(globalThis, "fetch", auth.fetch);
   const owner = "user:anaconda-fixture:owner";
@@ -148,9 +148,9 @@ async function setupProjectPage(t) {
   const doc = A.change(A.from(createPageData({ pageId, title: "Project Page" })), (draft) =>
     initializePage(draft, "Shared through a Project"),
   );
-  const ownerToken = auth.apiKey({ userId: "owner" });
-  const memberToken = auth.apiKey({ userId: "member" });
-  const member2Token = auth.apiKey({ userId: "member-2" });
+  const ownerToken = auth.token({ userId: "owner" });
+  const memberToken = auth.token({ userId: "member" });
+  const member2Token = auth.token({ userId: "member-2" });
   const registered = await page.fetch(
     new Request("https://pages.invalid/internal/register", {
       method: "POST",

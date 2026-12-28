@@ -29,12 +29,8 @@ export const SHARING_FRESH_MS = 30_000;
 // A missing company-email or organization proof refuses one sharing change; it
 // is not a loss of Page access, so the owner's ledger stays and is reloaded
 // with the new proof state.
-export const COMPANY_PROOF_REQUIRED = "company_email_proof_required";
 export const ORGANIZATION_PROOF_REQUIRED = "organization_proof_required";
-const PROOF_REQUIRED = [COMPANY_PROOF_REQUIRED, ORGANIZATION_PROOF_REQUIRED];
-// A picked colleague Kilo no longer lists, or a search Kilo can't run, refuses
-// one pick (worker/organization-members.ts); the Page's access is unchanged.
-const PICK_REFUSED = ["member_not_found", "member_search_unavailable"];
+const PROOF_REQUIRED = [ORGANIZATION_PROOF_REQUIRED];
 
 const accessError = (error: unknown) => {
   const err =
@@ -43,11 +39,7 @@ const accessError = (error: unknown) => {
       : null;
   const status = typeof err?.status === "number" ? err.status : -1;
   const code = typeof err?.code === "string" ? err.code : "";
-  return (
-    [401, 403, 404].includes(status) &&
-    !PROOF_REQUIRED.includes(code) &&
-    !PICK_REFUSED.includes(code)
-  );
+  return [401, 403, 404].includes(status) && !PROOF_REQUIRED.includes(code);
 };
 
 export function sharingAvailable(session: SharingSessionLike): boolean {
@@ -218,7 +210,7 @@ export function createSharingAccess(
           : null;
       if (err?.status === 409 && current())
         await read({ force: true, preserveError: true }).catch(() => {});
-      // The reloaded ledger carries domainProof or organizationProof, which
+      // The reloaded ledger carries organizationProof, which
       // explains the refusal.
       else if (typeof err?.code === "string" && PROOF_REQUIRED.includes(err.code) && current())
         await read({ force: true }).catch(() => {});

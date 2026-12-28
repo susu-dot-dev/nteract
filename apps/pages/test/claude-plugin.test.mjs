@@ -64,8 +64,8 @@ const authsuEnv = {
   PAGES_AUTHSU_URL: "https://auth.quill.pub",
 };
 
-test("claudePluginEnabled follows CIMD and authsu OAuth availability", () => {
-  assert.equal(claudePluginEnabled({ NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin }), false);
+test("claudePluginEnabled is always enabled under authsu", () => {
+  assert.equal(claudePluginEnabled({ NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin }), true);
   assert.equal(claudePluginEnabled(cimdEnv), true);
   assert.equal(claudePluginEnabled(authsuEnv), true);
 });
@@ -189,27 +189,9 @@ test("claudePluginArchive adopts deployment brand name, skips default icon on cu
   assert.equal("documentationUrl" in loopbackManifest, false);
 });
 
-test("claudePluginArchive adds Kilo directory legal and support URLs only on Kilo deployments", () => {
-  for (const extra of [{}, { PAGES_BRAND_NAME: "Kilo Pages" }]) {
-    const kiloEntries = unzipEntries(
-      claudePluginArchive({
-        ...cimdEnv,
-        PAGES_KILO_APP_URL: "https://app.kilo.ai",
-        ...extra,
-      }).bytes,
-    );
-    const kiloManifest = JSON.parse(kiloEntries[".claude-plugin/plugin.json"]);
-    assert.equal(kiloManifest.supportUrl, "https://kilo.ai/support");
-    assert.equal(kiloManifest.privacyPolicyUrl, "https://kilo.ai/privacy");
-    assert.equal(kiloManifest.termsOfServiceUrl, "https://kilo.ai/terms");
-  }
-
-  for (const nonKiloEnv of [
-    authsuEnv,
-    { ...cimdEnv, PAGES_TAILSCALE_LOGINS: "true" },
-    { ...cimdEnv, NOTEBOOK_CLOUD_OIDC_ISSUER: "https://oidc.example.test" },
-  ]) {
-    const entries = unzipEntries(claudePluginArchive(nonKiloEnv).bytes);
+test("claudePluginArchive omits legal and support URLs under authsu", () => {
+  for (const deploymentEnv of [authsuEnv, cimdEnv]) {
+    const entries = unzipEntries(claudePluginArchive(deploymentEnv).bytes);
     const manifest = JSON.parse(entries[".claude-plugin/plugin.json"]);
     assert.equal("supportUrl" in manifest, false);
     assert.equal("privacyPolicyUrl" in manifest, false);
@@ -241,11 +223,6 @@ test("claudePluginResponse handles GET, HEAD, disabled deployments, and disallow
   assert.equal(headRes.status, 200);
   assert.equal((await headRes.arrayBuffer()).byteLength, 0);
   assert.equal(Number(headRes.headers.get("content-length")), body.byteLength);
-
-  const disabledRes = claudePluginResponse(new Request(origin + CLAUDE_PLUGIN_PATH), {
-    NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
-  });
-  assert.equal(disabledRes.status, 404);
 
   const postRes = claudePluginResponse(
     new Request(origin + CLAUDE_PLUGIN_PATH, { method: "POST" }),

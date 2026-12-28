@@ -1,7 +1,7 @@
 // TEST-ONLY ENTRY: build.mjs never imports this file. Only the local E2E runner
 // bundles it in temporary storage without a deployable build receipt.
 import worker from "../../worker/index.ts";
-import { fixtureFetch } from "./local-api-keys.mjs";
+import { fixtureAuthsuFetch } from "./local-authsu-fetch.mjs";
 import { fixtureImageFetch } from "./local-mcp-images.mjs";
 export { Page, Catalog, PageRecords, Space, Profiles } from "../../worker/index.ts";
 
@@ -11,12 +11,22 @@ const origin = PAGES_E2E_ORIGIN;
 let isolateId;
 const isolate = () => (isolateId ??= crypto.randomUUID());
 const realFetch = globalThis.fetch.bind(globalThis);
-globalThis.fetch = fixtureImageFetch(fixtureFetch(origin, PAGES_E2E_RESPONSES, realFetch), {
-  source: PAGES_E2E_IMAGE_SOURCE,
-  identity: PAGES_E2E_FIXTURE_ID,
-  isolate,
-  realFetch,
-});
+globalThis.fetch = fixtureImageFetch(
+  fixtureAuthsuFetch(
+    origin,
+    PAGES_E2E_AUTHSU_ORIGIN,
+    PAGES_E2E_AUTHSU_CLIENT_SECRET,
+    PAGES_E2E_RESPONSES,
+    realFetch,
+    { forwardUnknown: true },
+  ),
+  {
+    source: PAGES_E2E_IMAGE_SOURCE,
+    identity: PAGES_E2E_FIXTURE_ID,
+    isolate,
+    realFetch,
+  },
+);
 export default {
   fetch(request, env, ctx) {
     const url = new URL(request.url);

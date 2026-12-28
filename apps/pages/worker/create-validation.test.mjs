@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { Catalog, Page } from "./index.ts";
 import { plainStub } from "./plain-stub.mjs";
 import { operationKey } from "./mutations.ts";
@@ -37,9 +37,9 @@ const invalidInputs = [
   { markdown: {} },
 ];
 async function fixture(t) {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
-  const token = auth.apiKey();
+  const token = auth.token();
   const request = (path, body) =>
     new Request(`https://pages.invalid${path}`, {
       method: "POST",

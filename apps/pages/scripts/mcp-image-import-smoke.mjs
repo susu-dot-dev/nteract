@@ -2,7 +2,13 @@
 // Only the external file download is synthetic: the test Worker forwards it to
 // a loopback image source this smoke owns, which counts every download.
 // This does not establish that ChatGPT forwards generated-image artifacts.
-import { smokeOutput, localSmokeOrigin, launchSmokeBrowser } from "./smoke-harness.ts";
+import {
+  smokeOutput,
+  localSmokeOrigin,
+  launchSmokeBrowser,
+  setProjectOrgRole,
+  sharePageViaProject,
+} from "./smoke-harness.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
@@ -210,16 +216,6 @@ async function grant(page, scope) {
     { timeout: 30000 },
   );
   return { client, provider };
-}
-async function access(action) {
-  const current = await sessionApi(owner, `/api/access?page=${pageId}`);
-  assert.equal(current.status, 200);
-  const updated = await sessionApi(owner, `/api/access?page=${pageId}`, {
-    ...action,
-    expected_revision: current.body.access.revision,
-    nonce: crypto.randomUUID(),
-  });
-  assert.equal(updated.status, 200, JSON.stringify(updated.body));
 }
 
 try {
@@ -430,9 +426,11 @@ try {
   );
   assert.equal(deniedInsert.code, "oauth_insufficient_scope");
   const editor = await signIn("alice@localhost");
-  const identity = (await sessionApi(editor, "/api/auth/session")).body.identity;
   const editorGrant = await grant(editor, fullScope);
-  await access({ action: "invite", email: "alice@localhost", role: "editor" });
+  const shared = await sharePageViaProject(owner, pageId, {
+    role: "editor",
+    title: "MCP image import shared",
+  });
   const editorImage = imageFile();
   assert.deepEqual(await importImage(editorGrant.client, editorImage), asset);
   assert.equal(source.downloads(editorImage.token), 1);
@@ -444,12 +442,12 @@ try {
     operations: [{ op: "insert_image", asset_id: asset.asset_id, alt: "Revoked editor" }],
   };
   assert.equal((await editor.context().request.get(origin + asset.asset_url)).status(), 200);
-  await access({ action: "set_role", principal: identity.principal, role: "viewer" });
+  await setProjectOrgRole(owner, shared.projectId, "viewer");
   const deniedAcl = await refusedImport(editorGrant.client);
   assert.notEqual(deniedAcl.code, "oauth_insufficient_scope");
   await call(editorGrant.client, "edit_page", pendingEditorInsert, false);
   assert.equal((await editor.context().request.get(origin + asset.asset_url)).status(), 200);
-  await access({ action: "set_role", principal: identity.principal, role: null });
+  await setProjectOrgRole(owner, shared.projectId, null);
   await refusedImport(editorGrant.client);
   await call(editorGrant.client, "edit_page", pendingEditorInsert, false);
   assert.equal((await editor.context().request.get(origin + asset.asset_url)).status(), 403);

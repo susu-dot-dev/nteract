@@ -63,7 +63,6 @@ import { identityProvider } from "../identity-provider.ts";
 import { migrateSchema } from "./d1-schema.ts";
 import { isolateSetup } from "./isolate-setup.ts";
 import { authsuDirectory } from "./authsu-directory.ts";
-import { kiloDirectory } from "./kilo-directory.ts";
 import { knownCapabilities } from "./organization-directory.ts";
 
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
@@ -109,43 +108,10 @@ export const MAX_CACHED = 1000;
 export function organizationDirectory(env: PagesEnv): OrganizationDirectoryAdapter | null {
   const provider = identityProvider(env);
   if (!provider.organizations) return null;
-  if (provider.id === "authsu") return authsuDirectory(env) as OrganizationDirectoryAdapter;
-  return provider.id === "kilo" ? kiloDirectory(env) : null;
+  return provider.id === "authsu" ? (authsuDirectory(env) as OrganizationDirectoryAdapter) : null;
 }
 
-/** `kilo_memberships` as Kilo deployments built it, kept so the copy below
- * always reads it in its last shape. Statements as they shipped. */
-const LEGACY_MIGRATIONS = Object.freeze([
-  Object.freeze({
-    version: 1,
-    name: "memberships",
-    statements: Object.freeze([
-      `CREATE TABLE IF NOT EXISTS kilo_memberships (
-        principal TEXT PRIMARY KEY,
-        organizations TEXT NOT NULL,
-        verified_at INTEGER NOT NULL
-      )`,
-    ]),
-  }),
-  Object.freeze({
-    version: 2,
-    name: "memberships_by_millisecond",
-    statements: Object.freeze([
-      "DROP TABLE IF EXISTS kilo_memberships",
-      `CREATE TABLE kilo_memberships (
-        principal TEXT PRIMARY KEY,
-        organizations TEXT NOT NULL,
-        verified_at_ms INTEGER NOT NULL
-      )`,
-    ]),
-  }),
-]);
-
 const MIGRATIONS = Object.freeze([
-  // Every statement is safe to run again, and an older build keeps reading
-  // and writing `kilo_memberships`, which this copies from and never
-  // rewrites. A row an older build writes after the copy stays only there;
-  // `evidenceRow` reads both tables, so it counts.
   Object.freeze({
     version: 1,
     name: "organization_memberships",
@@ -157,10 +123,6 @@ const MIGRATIONS = Object.freeze([
         verified_at_ms INTEGER NOT NULL,
         directory_credential TEXT
       )`,
-      `INSERT INTO pages_organization_memberships
-        (principal, provider, organizations, verified_at_ms)
-      SELECT principal, 'kilo', organizations, verified_at_ms FROM kilo_memberships WHERE true
-      ON CONFLICT (principal) DO NOTHING`,
     ]),
   }),
   // What the directory advertised with that exchange, as a JSON array of
@@ -181,8 +143,6 @@ const MIGRATIONS = Object.freeze([
 ]);
 /** The schema check every read and write here waits for. Sign-in starts it early. */
 export const membershipsReady = isolateSetup(async (db: PagesD1Database) => {
-  // In this order: the second schema's first migration reads the legacy rows.
-  await migrateSchema(db, { table: "kilo_membership_schema", migrations: LEGACY_MIGRATIONS });
   await migrateSchema(db, { table: "pages_organization_schema", migrations: MIGRATIONS });
 });
 
@@ -303,30 +263,16 @@ const onePrincipal = (principal: string): PrincipalSql => ({ sql: "?", values: [
 async function evidenceRow(
   env: PagesEnv,
   who: PrincipalSql,
-  directory: OrganizationDirectoryAdapter,
+  _directory: OrganizationDirectoryAdapter,
 ): Promise<EvidenceRow | null> {
   const db = env.DB as PagesD1Database;
-  if (directory.provider !== "kilo")
-    return db
-      .prepare(
-        `SELECT organizations, verified_at_ms, provider, directory_credential, capabilities,
-        principal
-      FROM pages_organization_memberships WHERE principal = ${who.sql}`,
-      )
-      .bind(...who.values)
-      .first() as Promise<EvidenceRow | null>;
   return db
     .prepare(
       `SELECT organizations, verified_at_ms, provider, directory_credential, capabilities,
-      principal, 0 AS legacy
-    FROM pages_organization_memberships WHERE principal = ${who.sql}
-    UNION ALL
-    SELECT organizations, verified_at_ms, 'kilo', NULL, '[]', principal, 1
-    FROM kilo_memberships WHERE principal = ${who.sql}
-    ORDER BY verified_at_ms DESC, legacy ASC
-    LIMIT 1`,
+      principal
+    FROM pages_organization_memberships WHERE principal = ${who.sql}`,
     )
-    .bind(...who.values, ...who.values)
+    .bind(...who.values)
     .first() as Promise<EvidenceRow | null>;
 }
 
@@ -500,32 +446,6 @@ async function write(
       typeof credential === "string" && credential ? credential : null,
       capabilities,
     )
-    .run();
-  if (provider === "kilo") await writeLegacy(env, principal, stored, sentAt);
-}
-
-/**
- * The same evidence, without the credential, in `kilo_memberships`, under
- * the statement earlier builds use: a build rolled back to, or an older
- * isolate still running, reads current evidence there, so removing someone
- * from an organization holds across a rollback. A later build stops this
- * write when it drops the table.
- */
-async function writeLegacy(env: PagesEnv, principal: string, stored: string, sentAt: number) {
-  const db = env.DB as PagesD1Database;
-  await db
-    .prepare(
-      `INSERT INTO kilo_memberships (principal, organizations, verified_at_ms) VALUES (?, ?, ?)
-    ON CONFLICT (principal) DO UPDATE SET
-      organizations = CASE
-        WHEN excluded.verified_at_ms > kilo_memberships.verified_at_ms THEN excluded.organizations
-        WHEN excluded.organizations = kilo_memberships.organizations THEN kilo_memberships.organizations
-        ELSE '[]'
-      END,
-      verified_at_ms = excluded.verified_at_ms
-    WHERE excluded.verified_at_ms >= kilo_memberships.verified_at_ms`,
-    )
-    .bind(principal, stored, Math.floor(sentAt))
     .run();
 }
 

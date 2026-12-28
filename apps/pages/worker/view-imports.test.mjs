@@ -3,7 +3,7 @@
 // written, and the other findings reach the edit receipt as warnings.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { LIBRARY_CATALOG_REVISION } from "../shared/library-catalog.ts";
 import { lexModuleImports } from "../shared/module-imports.ts";
 import { validateViewOperation } from "../model/view-doc.ts";
@@ -26,7 +26,7 @@ const LIBRARIES = `one of the host's libraries (${standardImports.join(", ")})`;
  * catalog or frame configuration: its libraries come with its build.
  * `settings` joins the host's env, such as `PAGES_RENDER_LINKS`. */
 async function importsHost(t, settings = {}) {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   t.mock.method(console, "error", () => {});
   const code = new Map();
@@ -54,7 +54,7 @@ async function importsHost(t, settings = {}) {
   };
   assert.equal(env.PAGES_WIDGET_CATALOG_REVISION, undefined);
   assert.equal(env.PAGES_OUTPUT_FRAME_URL, undefined);
-  const token = auth.apiKey();
+  const token = auth.token();
   const hosts = [];
   t.after(async () => {
     for (const host of hosts) await host.plain?.close();

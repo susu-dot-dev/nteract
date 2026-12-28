@@ -7,7 +7,6 @@ import { oidcDatabase } from "@nteract/session";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import { migrateSchema } from "./d1-schema.ts";
 import worker from "./index.ts";
-import { invitedProjects } from "./project-invitations.ts";
 
 /** `db` as a binding that lists the SQL of every call in `sent`. */
 function recorded(db) {
@@ -71,40 +70,6 @@ test("a D1 outage fails the schema check instead of passing for a new database",
   );
   db.mode = "ok";
   assert.deepEqual(db.rows("SELECT name FROM sqlite_master"), []);
-});
-
-const invitee = {
-  principal: "user:anaconda:one",
-  namespace: "user:anaconda",
-  verifiedEmail: "one@example.com",
-};
-
-test("listing Projects reads invitations without writing a schema", async (t) => {
-  const file = sqliteD1(t);
-  const setup = file.open();
-  assert.deepEqual(await invitedProjects({ DB: setup }, invitee), []);
-  setup.sqlite
-    .prepare("INSERT INTO pages_project_invitations VALUES (?, ?, ?, ?, ?)")
-    .run("prj_1", "invite-1", invitee.verifiedEmail, invitee.namespace, Date.now() + 60_000);
-
-  const DB = recorded(file.open());
-  assert.deepEqual(await invitedProjects({ DB }, invitee), ["prj_1"]);
-  assert.equal(DB.sent.length, 2, "a new isolate checks the version, then reads");
-  assert.deepEqual(await invitedProjects({ DB }, invitee), ["prj_1"]);
-  assert.equal(DB.sent.length, 3, "later listings only read");
-  assert.ok(reads(DB.sent));
-});
-
-test("an invitations table from before the version table keeps its rows", async (t) => {
-  const db = sqliteD1(t).open();
-  db.sqlite.exec(`CREATE TABLE pages_project_invitations (
-    project_id TEXT NOT NULL, invite_id TEXT NOT NULL, email TEXT NOT NULL,
-    namespace TEXT NOT NULL, expires_at INTEGER NOT NULL,
-    PRIMARY KEY (project_id, invite_id))`);
-  db.sqlite
-    .prepare("INSERT INTO pages_project_invitations VALUES (?, ?, ?, ?, ?)")
-    .run("prj_1", "invite-1", invitee.verifiedEmail, invitee.namespace, Date.now() + 60_000);
-  assert.deepEqual(await invitedProjects({ DB: db }, invitee), ["prj_1"]);
 });
 
 const sessionEnv = {

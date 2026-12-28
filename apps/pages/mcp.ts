@@ -19,8 +19,6 @@ import { INLINE_SOURCE_MEDIA_TYPES } from "./shared/sources.ts";
 import { DATAFRAME_MEDIA_TYPES } from "./shared/dataset-assets.ts";
 import { RENAMED_TOOLS, refusalCode, withBrowserLinks } from "./worker/project-api.ts";
 import { mcpSessionId, usageDropped } from "./worker/usage.ts";
-import { normalizeAgentAssertions } from "./shared/client-provenance.ts";
-import { clientProvenanceDisabled } from "./worker/authsu-config.ts";
 import { PROJECT_CONTENT_OPERATIONS } from "./worker/project-content.ts";
 import { fitActiveNodes } from "./worker/active-nodes-fit.ts";
 import { searchIndexEnabled } from "./worker/search-gate.ts";
@@ -80,7 +78,6 @@ export type McpToolDescriptor = {
 };
 export type McpInvokeOptions = {
   kind?: "tool" | "resource" | "event";
-  agent?: ReturnType<typeof normalizeAgentAssertions>;
   client?: Record<string, unknown> | null;
 };
 export type McpInvokeFn = (
@@ -383,7 +380,7 @@ const tool = (
 export const tools: McpToolDescriptor[] = [
   tool(
     "get_access",
-    "Read Page/Project access, sharing revision, members, invites, policy, domain/org options (pages:share|pages:policy). Pass page_id or project_id.",
+    "Read Page/Project access, sharing revision, members, invites, policy, org options (pages:share|pages:policy). Pass page_id or project_id.",
     {
       page_id: page,
       project_id: project,
@@ -402,7 +399,6 @@ export const tools: McpToolDescriptor[] = [
         "invite",
         "set_role",
         "revoke_invite",
-        "set_domain_view",
         "set_organization_access",
         "set_agent_policy",
         "set_agent_role_override",
@@ -412,7 +408,6 @@ export const tools: McpToolDescriptor[] = [
       principal: accessPrincipal,
       role: accessRole,
       invite_id: string,
-      domain: nullableString,
       organization_id: nullableString,
       preset: choice("read", "comment", "own_pages", "user_pages", "edit"),
       policy: { type: "object" },
@@ -529,7 +524,7 @@ export const tools: McpToolDescriptor[] = [
   {
     ...tool(
       ASSET_UPLOAD_OPERATION,
-      "Request upload URL (never send your own API key) or import client-attached file. Pass page_id or project_id, never both. Prefer a view (/llms/views.txt) or Mermaid over images; /llms/assets-and-sources.txt.",
+      "Request upload URL (never send your own OAuth token) or import client-attached file. Pass page_id or project_id, never both. Prefer a view (/llms/views.txt) or Mermaid over images; /llms/assets-and-sources.txt.",
       {
         page_id: page,
         content_type: choice(...ASSET_UPLOAD_TYPES),
@@ -1306,18 +1301,6 @@ export async function handleMcp(
       }
       if (!descriptor) return failed({ error: "Unknown tool", code: "unknown_tool" });
 
-      let agent: ReturnType<typeof normalizeAgentAssertions>;
-      try {
-        // Where authsu verifies agents, `_meta.agent` is not read, so a
-        // malformed one cannot fail the call either (clientProvenanceDisabled).
-        agent = clientProvenanceDisabled(env)
-          ? undefined
-          : normalizeAgentAssertions(params._meta?.["agent"]);
-      } catch (error) {
-        const err = error as Error & { code?: string };
-        return failed({ error: err.message, code: err.code });
-      }
-
       const policyAction =
         params.name === "manage_access" &&
         typeof params.arguments?.["action"] === "string" &&
@@ -1349,7 +1332,7 @@ export async function handleMcp(
         const result = await invoke(
           dispatched.operation,
           dispatched.args,
-          withClient(agent ? { agent } : undefined, ctx),
+          withClient(undefined, ctx),
         );
         const received = await result.json();
         const images =
@@ -1376,8 +1359,7 @@ export async function handleMcp(
         // ACL denial cannot be repaired by granting broader OAuth scopes.
         const authHeader = request.headers.get("authorization") ?? "";
         const oauthError =
-          (/^Bearer pages_\S+$/i.test(authHeader) ||
-            /^Bearer susu_at_[A-Za-z0-9_-]{43}$/i.test(authHeader)) &&
+          /^Bearer susu_at_[A-Za-z0-9_-]{43}$/i.test(authHeader) &&
           (result.status === 401 && body["code"] === "oauth_invalid_token"
             ? "invalid_token"
             : result.status === 403 && body["code"] === "oauth_insufficient_scope"

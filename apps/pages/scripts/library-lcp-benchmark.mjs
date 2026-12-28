@@ -226,20 +226,29 @@ try {
     authorize.searchParams.set("login_hint", email);
     await reader.goto(authorize.href);
     await expect(reader.locator(".account-actions")).toBeVisible();
+    const sharedProject = await tool(owner, "manage_project", {
+      action: "create",
+      title: "Library LCP shared",
+      nonce: crypto.randomUUID(),
+    });
+    const projectAccess = await tool(owner, "get_project_access", {
+      project_id: sharedProject.project_id,
+    });
+    const orgId = projectAccess.organizationOptions?.[0]?.id ?? "org-e2e";
+    await tool(owner, "manage_project_access", {
+      project_id: sharedProject.project_id,
+      action: "set_organization_access",
+      organization_id: orgId,
+      role: "viewer",
+      expected_revision: projectAccess.revision ?? 0,
+      nonce: crypto.randomUUID(),
+    });
     for (const id of ids) {
-      const url = origin + "/api/access?page=" + id;
-      const { access } = await (await owner.request.get(url)).json();
-      const invite = await owner.request.post(url, {
-        headers: { Origin: origin },
-        data: {
-          action: "invite",
-          email,
-          role: "viewer",
-          expected_revision: access.revision,
-          nonce: crypto.randomUUID(),
-        },
+      await tool(owner, "move_page", {
+        page_id: id,
+        project_id: sharedProject.project_id,
+        nonce: crypto.randomUUID(),
       });
-      assert.equal(invite.status(), 200, await invite.text());
       await tool(reader, "read_page", { page_id: id, include_content: false, comments: "none" });
     }
     const listing = await tool(reader, "list_pages", {});

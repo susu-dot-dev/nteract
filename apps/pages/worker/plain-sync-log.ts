@@ -57,7 +57,7 @@ const SERVICE = "nteract-pages-native";
 const REASON = /^[a-z0-9_]{1,64}$/;
 // The kinds a Page host serves, from its type modules.
 const KINDS = new Set(PAGE_FAMILY.keys());
-const CREDENTIALS = new Set(["oidc", "api-key", "oauth", "session"]);
+const CREDENTIALS = new Set(["oidc", "oauth", "session"]);
 
 const pageIdOf = (value: unknown): string | undefined =>
   validPageId(value) ? (value as string) : undefined;

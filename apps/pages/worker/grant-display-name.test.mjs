@@ -114,22 +114,31 @@ for (const resource of ["page", "project"]) {
         ? (await w.createPage({ title: "Shared" })).body.page_id
         : (await w.createProject("Shared")).project_id;
     const address = { [`${resource}_id`]: id };
-    const change = (role, expected_revision) =>
-      w.call("owner", `manage_${resource}_access`, {
+    const change = async (role, expected_revision) => {
+      if (role !== null) {
+        const revision =
+          resource === "page"
+            ? await w.seedPageMember(id, w.member, role)
+            : await w.seedProjectMember(id, w.member, role);
+        return { status: 200, body: { revision } };
+      }
+      return w.call("owner", `manage_${resource}_access`, {
         ...address,
         action: "set_role",
         principal: w.member,
-        role,
+        role: null,
         expected_revision,
         nonce: w.key(),
       });
+    };
     const roster = async () => (await w.call("owner", `get_${resource}_access`, address)).body;
     const memberOf = (value) =>
       resource === "page"
         ? value.members.find((m) => m.principal === w.member)
         : value.members[w.member];
     const revision = (value) => value.revision ?? value.access.revision;
-    const open = () => w.call("member", resource === "page" ? "read_page" : "get_project", address);
+    const open = () =>
+      w.asPerson("member", resource === "page" ? "read_page" : "get_project", address);
     assert.equal((await change("viewer", 0)).status, 200);
     assert.equal(
       (await w.call("member", resource === "page" ? "list_pages" : "list_projects")).status,
@@ -162,15 +171,23 @@ for (const resource of ["page", "project"]) {
         ? (await w.createPage({ title: "Shared" })).body.page_id
         : (await w.createProject("Shared")).project_id;
     const address = { [`${resource}_id`]: id };
-    const update = (role, expected_revision) =>
-      w.call("owner", `manage_${resource}_access`, {
+    const update = async (role, expected_revision) => {
+      if (role !== null) {
+        const revision =
+          resource === "page"
+            ? await w.seedPageMember(id, w.member, role)
+            : await w.seedProjectMember(id, w.member, role);
+        return { status: 200, body: { revision } };
+      }
+      return w.call("owner", `manage_${resource}_access`, {
         ...address,
         action: "set_role",
         principal: w.member,
-        role,
+        role: null,
         expected_revision,
         nonce: w.key(),
       });
+    };
     assert.equal((await update("viewer", 0)).status, 200);
     const host = resource === "page" ? w.page(id) : w.projects.get(id);
     const storage = host.ctx.storage;
@@ -187,10 +204,7 @@ for (const resource of ["page", "project"]) {
       }
       return original(key, record);
     });
-    const open =
-      resource === "page"
-        ? w.rest("member", "GET", `/api/connect?page=${id}&sync=automerge`)
-        : w.call("member", "read_page", address);
+    const open = w.asPerson("member", "read_page", address);
     // A refused open must fail this test rather than leave the gate waiting.
     await Promise.race([
       started.promise,

@@ -688,7 +688,7 @@ test("comment activity supports structured states, short messages, stale/expiry,
   assert.equal(activity.read(f.doc).participants[0].typing_thread_id, undefined);
 });
 
-test("agent presence, progress, and comment activity publish canonical icons and suppress them for verified actors", (t) => {
+test("agent presence, progress, and comment activity normalize verified actors and never publish legacy icons or avatars", (t) => {
   const f = fixture(t);
   const { activity } = f;
   const commentsDoc = {
@@ -706,152 +706,37 @@ test("agent presence, progress, and comment activity publish canonical icons and
     driver: "Voice Scribe",
     agent: "Voice Scribe",
     agentIcon: "Microphone",
-    credentialKind: "api-key",
+    agentAvatar: `/api/agent-avatars/av_${"A".repeat(22)}`,
+    credentialKind: "oauth",
   });
   assert.equal(activity.agentEvent(scribe, "read", [{ kind: "block", block_id: "b1" }]), true);
-  assert.equal(activity.snapshot().agents[0].icon, "mic");
+  assert.equal("icon" in activity.snapshot().agents[0], false);
+  assert.equal("avatar" in activity.snapshot().agents[0], false);
 
   const prog = activity.report(f.doc, scribe, { page_id: pageId, message: "Transcribing" });
-  assert.equal(prog.icon, "mic");
+  assert.equal("icon" in prog, false);
+  assert.equal("avatar" in prog, false);
 
   const cact = activity.reportCommentActivity(commentsDoc, scribe, {
     page_id: pageId,
     thread_id: "thread-1",
     state: "thinking",
   });
-  assert.equal(cact.icon, "mic");
-
-  // Unknown icons are omitted, and verified actors suppress asserted icons.
-  const bogus = identity({
-    driver: "Custom",
-    agent: "BadIcon",
-    agentIcon: "not-an-icon",
-    credentialKind: "api-key",
-  });
-  assert.equal(activity.agentEvent(bogus, "read", [{ kind: "block", block_id: "b1" }]), true);
-  assert.equal("icon" in activity.snapshot().agents.find((a) => a.agent === "BadIcon"), false);
+  assert.equal("icon" in cact, false);
+  assert.equal("avatar" in cact, false);
 
   const verified = identity({
     driver: "Agent",
     actor: { id: "agent-7" },
     agentIcon: "mic",
+    agentAvatar: `/api/agent-avatars/av_${"A".repeat(22)}`,
     credentialKind: "oauth",
   });
   assert.equal(activity.agentEvent(verified, "read", [{ kind: "block", block_id: "b1" }]), true);
   const verifiedEntry = activity
     .snapshot()
     .agents.find((a) => a.actor?.id === "agent:authsu:agent-7");
+  assert.ok(verifiedEntry);
   assert.equal("icon" in verifiedEntry, false);
-
-  // Browser OIDC sessions never publish an asserted agent icon.
-  const browser = identity({
-    driver: "Browser",
-    agentIcon: "mic",
-    credentialKind: "oidc",
-  });
-  assert.equal(
-    "icon" in activity.report(f.doc, browser, { page_id: pageId, message: "Hi" }),
-    false,
-  );
-
-  // Changing an active session's icon republishes even when targets are empty.
-  const updatedScribe = { ...scribe, agentIcon: "audio-lines" };
-  assert.equal(activity.agentEvent(updatedScribe, "read", []), true);
-  assert.equal(
-    activity.snapshot().agents.find((a) => a.agent === "Voice Scribe").icon,
-    "audio-lines",
-  );
-});
-
-test("agent presence, progress, and comment activity publish registered same-origin avatars and suppress them for browser and verified actors", (t) => {
-  const f2 = fixture(t);
-  const commentsDoc = {
-    threads: {
-      "thread-1": {
-        target: { kind: "block", blockId: "b1" },
-        author: { principal: "user:owner", displayName: "Alice", driver: "Browser" },
-        createdAt: "2026-01-01T00:00:00.000Z",
-        status: { value: "open", at: "2026-01-01T00:00:00.000Z" },
-        messages: {},
-      },
-    },
-  };
-  const updatedScribe = identity({
-    driver: "Voice Scribe",
-    agent: "Voice Scribe",
-    agentIcon: "audio-lines",
-    credentialKind: "api-key",
-  });
-  const verified = identity({
-    driver: "Agent",
-    actor: { id: "agent-7" },
-    credentialKind: "oauth",
-  });
-  const browser = identity({
-    driver: "Browser",
-    credentialKind: "oidc",
-  });
-  const avatarA = `/api/agent-avatars/av_${"A".repeat(22)}`;
-  const avatarB = `/api/agent-avatars/av_${"B".repeat(22)}`;
-  assert.equal(
-    f2.activity.agentEvent({ ...updatedScribe, agentAvatar: avatarA }, "read", [
-      { kind: "block", block_id: "b1" },
-    ]),
-    true,
-  );
-  assert.equal(
-    f2.activity.snapshot().agents.find((a) => a.agent === "Voice Scribe").avatar,
-    avatarA,
-  );
-  assert.equal(
-    f2.activity.report(
-      f2.doc,
-      { ...updatedScribe, agentAvatar: avatarA },
-      { page_id: pageId, message: "Hi" },
-    ).avatar,
-    avatarA,
-  );
-  assert.equal(
-    f2.activity.reportCommentActivity(
-      commentsDoc,
-      { ...updatedScribe, agentAvatar: avatarA },
-      { page_id: pageId, thread_id: "thread-1", state: "thinking" },
-    ).avatar,
-    avatarA,
-  );
-  assert.equal(
-    f2.activity.agentEvent({ ...updatedScribe, agentAvatar: avatarB }, "read", []),
-    true,
-  );
-  assert.equal(
-    f2.activity.snapshot().agents.find((a) => a.agent === "Voice Scribe").avatar,
-    avatarB,
-  );
-  assert.equal(
-    "avatar" in
-      f2.activity.report(
-        f2.doc,
-        { ...updatedScribe, agentAvatar: "https://evil.example/a.png" },
-        { page_id: pageId, message: "Bad" },
-      ),
-    false,
-  );
-  assert.equal(
-    "avatar" in
-      f2.activity.report(
-        f2.doc,
-        { ...verified, agentAvatar: avatarA },
-        { page_id: pageId, message: "Actor" },
-      ),
-    false,
-  );
-  assert.equal(
-    "avatar" in
-      f2.activity.report(
-        f2.doc,
-        { ...browser, agentAvatar: avatarA },
-        { page_id: pageId, message: "Browser" },
-      ),
-    false,
-  );
+  assert.equal("avatar" in verifiedEntry, false);
 });

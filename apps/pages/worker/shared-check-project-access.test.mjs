@@ -77,7 +77,7 @@ async function check(t, w, pageId, who) {
   const response = await host.fetch(
     new Request("https://pages.invalid/internal/catalog", {
       method: "POST",
-      headers: { authorization: `Bearer ${w.auth.apiKey(USERS[who])}` },
+      headers: { authorization: `Bearer ${w.auth.token(USERS[who])}` },
       body: "{}",
     }),
   );
@@ -99,15 +99,20 @@ async function projectPage(t) {
   return { w, project, pageId: created.body.page_id };
 }
 
-const setProjectRole = (w, project, role, expected_revision) =>
-  w.call("owner", "manage_project_access", {
+const setProjectRole = async (w, project, role, expected_revision) => {
+  if (role !== null) {
+    const revision = await w.seedProjectMember(project.project_id, w.member, role);
+    return { status: 200, body: { revision } };
+  }
+  return w.call("owner", "manage_project_access", {
     project_id: project.project_id,
     action: "set_role",
     principal: w.member,
-    role,
+    role: null,
     expected_revision,
     nonce: w.key(),
   });
+};
 
 test("a shared check from the record resolves Project access once", async (t) => {
   const { w, project, pageId } = await projectPage(t);
@@ -182,15 +187,7 @@ test("a direct Page member outside any Project resolves once", async (t) => {
   const created = await w.createPage({ title: "Direct" });
   assert.equal(created.status, 200, JSON.stringify(created.body));
   const pageId = created.body.page_id;
-  const shared = await w.call("owner", "manage_page_access", {
-    page_id: pageId,
-    action: "set_role",
-    principal: w.member,
-    role: "viewer",
-    expected_revision: 0,
-    nonce: w.key(),
-  });
-  assert.equal(shared.status, 200, JSON.stringify(shared.body));
+  await w.seedPageMember(pageId, w.member, "viewer");
   await w.settle();
   const resolutions = countResolutions(t, w);
   const member = await check(t, w, pageId, "member");

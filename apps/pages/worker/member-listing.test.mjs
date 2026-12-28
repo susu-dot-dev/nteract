@@ -19,6 +19,12 @@ const STRANGER = "user:anaconda-fixture:stranger-user";
 
 async function setRole(w, target, principal, role) {
   const isProject = Boolean(target.project_id && !target.page_id);
+  if (role !== null) {
+    const revision = isProject
+      ? await w.seedProjectMember(target.project_id, principal, role)
+      : await w.seedPageMember(target.page_id, principal, role);
+    return { revision };
+  }
   const access = await w.call(
     "owner",
     isProject ? "get_project_access" : "get_page_access",
@@ -30,7 +36,7 @@ async function setRole(w, target, principal, role) {
     ...target,
     action: "set_role",
     principal,
-    role,
+    role: null,
     expected_revision,
     nonce: w.key("role"),
   });
@@ -551,31 +557,6 @@ test("concurrent move during cold batched listing aborts offer delivery", async 
   // the unbatched retry only offered the remaining pages (never children[1]).
   assert.equal(ownerCatalog.delegations.rows.has(children[1]), false);
   assert.equal(offersSent <= 1, true);
-});
-
-test("pending Project invitations bypass delegated rows so claim runs", async (t) => {
-  const { w, project_id } = await tree(t, 2);
-  await warm(w, { project_id });
-  const access = await w.call("owner", "get_project_access", { project_id });
-  assert.equal(
-    (
-      await w.call("owner", "manage_project_access", {
-        project_id,
-        action: "invite",
-        email: "invitee@example.com",
-        role: "viewer",
-        expected_revision: access.body.revision,
-        nonce: "inv-stranger",
-      })
-    ).status,
-    200,
-  );
-  const calls = countFetches(t, w);
-  assert.equal((await w.call("member", "list_pages", { project_id })).status, 200);
-  assert.equal(
-    calls.filter(([kind, , path]) => kind === "page" && path === "/internal/catalog").length,
-    3,
-  );
 });
 
 test("failed policy lookup cannot reuse a previous member decision", async (t) => {

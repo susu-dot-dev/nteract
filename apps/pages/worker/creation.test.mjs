@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as A from "@automerge/automerge";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { initializePage } from "../model/page.ts";
 import { nodeAddresses } from "../model/addresses.ts";
 import { Page } from "./index.ts";
@@ -51,7 +51,7 @@ const title = "Launch plan for Pages: scope, owners, and the open decisions we h
 
 for (const fault of ["metadata", "flush", "final-sync"]) {
   test(`create retries ${fault} failure before returning its original receipt`, async (t) => {
-    const auth = await createAuthFixture();
+    const auth = createAuthsuFixture();
     t.mock.method(globalThis, "fetch", auth.fetch);
     const storage = new Storage();
     storage.fault = fault;
@@ -79,7 +79,7 @@ for (const fault of ["metadata", "flush", "final-sync"]) {
         return plainStub(this.repo);
       },
     });
-    const token = auth.apiKey();
+    const token = auth.token();
     const request = () =>
       new Request("https://pages.invalid/internal/create", {
         method: "POST",

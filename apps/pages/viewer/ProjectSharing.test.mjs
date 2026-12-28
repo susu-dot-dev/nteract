@@ -114,12 +114,12 @@ test("owner shares Project by email with revision fencing; members never fetch t
         }),
       ),
     );
-    assert.match(document.body.textContent, /No email is sent/);
+    assert.match(document.body.textContent, /Changes reach open Pages within 60 seconds\./);
     assert.ok(
       document.querySelector(".page-sharing-popover.project-sharing-panel"),
       "Project sharing uses the shell's viewport-constrained popover",
     );
-    assert.equal(document.querySelector("input").type, "email");
+    assert.equal(document.querySelector('input[type="email"]'), null);
     assert.equal(
       document.querySelector(".page-sharing > button").getAttribute("aria-haspopup"),
       "dialog",
@@ -169,34 +169,6 @@ test("owner shares Project by email with revision fencing; members never fetch t
     );
     assert.equal(lastChange()[1].action, "revoke_invite");
     assert.equal(lastChange()[1].invite_id, "pending");
-    const input = document.querySelector("input");
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value").set.call(
-        input,
-        "person@example.com",
-      );
-      input.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
-    });
-    // React's event delegation was loaded before jsdom; change through its
-    // controlled handler as the other shell fixtures do.
-    const props = input[Object.keys(input).find((key) => key.startsWith("__reactProps"))];
-    await act(async () => props.onChange({ target: { value: "person@example.com" } }));
-    await act(async () =>
-      document
-        .querySelector("form")
-        .dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true })),
-    );
-    assert.equal(lastChange()[1].action, "invite");
-    assert.equal(lastChange()[1].email, "person@example.com");
-    assert.equal(lastChange()[1].principal, undefined);
-    const beforeInvalid = calls.length;
-    await act(async () => props.onChange({ target: { value: "not-an-email" } }));
-    await act(async () =>
-      document
-        .querySelector("form")
-        .dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true })),
-    );
-    assert.equal(calls.length, beforeInvalid, "invalid email never reaches sharing API");
     const memberRole = document.querySelector('select[aria-label="Role for Account 79b9bdec"]');
     await act(async () => {
       memberRole.value = "commenter";
@@ -315,10 +287,6 @@ test("owner shares Project by email with revision fencing; members never fetch t
         }),
       ),
     );
-    const draftInput = document.querySelector("input");
-    const draftProps =
-      draftInput[Object.keys(draftInput).find((key) => key.startsWith("__reactProps"))];
-    await act(async () => draftProps.onChange({ target: { value: "draft@example.com" } }));
     await act(async () =>
       root.render(
         createElement(ProjectSharing, {
@@ -330,8 +298,7 @@ test("owner shares Project by email with revision fencing; members never fetch t
         }),
       ),
     );
-    assert.equal(document.querySelector("input"), draftInput);
-    assert.equal(draftInput.value, "draft@example.com");
+    assert.ok(document.querySelector(".project-sharing-panel"));
   } finally {
     await act(async () => root.unmount());
     dom.window.close();
@@ -523,72 +490,6 @@ test("an applied Project change says so when the members can't be read again", a
 test("a Project owner in no organization sees no link access row", async (t) => {
   await ownerPanel(t, async () => projectLedger(null, { proof: "missing" }));
   assert.equal(document.querySelector(".page-domain-sharing"), null);
-});
-
-test("a Project's owner adds a colleague found by name; the grant names only the picked id", async (t) => {
-  const searches = [];
-  t.mock.method(globalThis, "fetch", async (url, options) => {
-    searches.push([String(url), JSON.parse(options.body)]);
-    return Response.json({
-      members: [{ id: "jesse-person", name: "Jesse Doe", image_url: null }],
-    });
-  });
-  const calls = [];
-  const lastChange = () => calls.findLast(([name]) => name === "manage_project_access");
-  let current = { ...projectLedger(null), memberSearch: true };
-  await ownerPanel(t, async (name, args) => {
-    calls.push([name, args]);
-    if (name === "manage_project_access")
-      current = {
-        ...current,
-        revision: current.revision + 1,
-        members: { "user:kilo:jesse-person": { role: args.role, displayName: "Jesse Doe" } },
-      };
-    return current;
-  });
-  const input = document.querySelector(".member-picker input");
-  assert.ok(input, "the picker shows");
-  // React DOM loaded before this test's DOM existed and doesn't see input
-  // events here, so the change goes to the field's handler directly.
-  const props = Object.entries(input).find(([key]) => key.startsWith("__reactProps$"))[1];
-  await act(async () => props.onChange({ target: { value: "jes" } }));
-  await act(() => new Promise((resolve) => setTimeout(resolve, 320)));
-  assert.deepEqual(searches, [
-    ["/api/organization-members", { organization_id: acme.id, query: "jes" }],
-  ]);
-  await act(async () => document.querySelector(".member-picker-results button").click());
-  await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
-  const [name, args] = lastChange();
-  assert.equal(name, "manage_project_access");
-  assert.deepEqual(
-    { ...args, nonce: undefined },
-    {
-      project_id: "prj_3b160b47-6df1-4983-81eb-489ca5a26812",
-      action: "grant_organization_member",
-      organization_id: acme.id,
-      member_id: "jesse-person",
-      role: "viewer",
-      expected_revision: 1,
-      nonce: undefined,
-    },
-  );
-  assert.match(document.body.textContent, /Jesse Doe/);
-  assert.equal(document.querySelector(".member-picker input").value, "");
-});
-
-test("a Project owner without member search sees no picker", async (t) => {
-  await ownerPanel(t, async () => ({ ...projectLedger(null), memberSearch: false }));
-  assert.equal(document.querySelector(".member-picker"), null);
-});
-
-test("a Project owner sees the sign-in service's email invitation limitation", async (t) => {
-  await ownerPanel(t, async () => ({
-    ...projectLedger(null, { proof: "missing" }),
-    emailInvitationsClaimable: false,
-  }));
-  assert.match(document.body.textContent, /Email invitations cannot be claimed here/);
-  assert.doesNotMatch(document.body.textContent, /choose a role under Link access/);
-  assert.ok(document.querySelector('input[type="email"]'));
 });
 
 test("Project sharing hides account IDs for unique named members and keeps them for duplicates and bare grants", async (t) => {

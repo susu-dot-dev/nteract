@@ -63,11 +63,10 @@ test("fingerprint follows imported auth source and ignores output and unrelated 
   };
   for (const name of ["package.json", "UPSTREAM.md"])
     write("apps/pages/" + name, name.endsWith(".json") ? "{}" : "");
-  write("apps/pages/worker.mjs", 'import "@nteract/session"; import "@nteract/local-oidc";');
+  write("apps/pages/worker.mjs", 'import "@nteract/session";');
   // The build writes .output-dist. An import into it has no file to follow
   // before a build, and the fingerprint neither follows nor needs it.
   write("apps/pages/output/worker.ts", 'import "../.output-dist/frame-html.mjs";');
-  write("packages/local-oidc/src/index.ts", "export const local = true;");
   write("packages/identity/src/index.ts", 'export * from "./scope-capabilities";');
   write("packages/identity/src/scope-capabilities.ts", "export const scopes = ['reader'];");
   write(

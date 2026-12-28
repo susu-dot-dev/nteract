@@ -41,10 +41,10 @@ export const MIN_SECRET_BYTES = 32;
 const DAY_SECONDS = 24 * 60 * 60;
 /** `SERVER_SESSION_ABSOLUTE_SECONDS` in packages/session/src/oidc-session-store.ts. */
 export const SESSION_OVERLAP_DAYS = 7;
-/** `OAUTH_REFRESH_SECONDS` in shared/oauth-grant.ts, in days. A test keeps
- * them equal, so this file needs no imports beyond builtins. */
+/** Sealed authsu user grants (`authsu_user_grants`) outlive individual browser
+ * sessions; 30 days gives active grants time to re-seal under the new key. */
 export const OAUTH_OVERLAP_DAYS = 30;
-/** Where the overlap isn't given, assume OAuth grants hold proofs. */
+/** Default overlap before retiring a rotated session key. */
 export const DEFAULT_OVERLAP_DAYS = OAUTH_OVERLAP_DAYS;
 /** The on-disk operator format. The running session package parses its keys into an ordered list.
  * @typedef {{ active: string; keys: Record<string, string>; activated_at?: Record<string, string> }} StoredKeyring

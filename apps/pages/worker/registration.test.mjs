@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { randomBytes } from "node:crypto";
 import * as A from "@automerge/automerge";
 import { generateAutomergeUrl, interpretAsDocumentId } from "../shared/automerge-url.ts";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { createPageData, initializePage } from "../model/page.ts";
 import { setRichMarkdown } from "../model/richtext-page.ts";
 import {
@@ -62,7 +62,7 @@ function registration(overrides = {}) {
   return { args, doc };
 }
 async function fixture(t) {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   const catalogs = new Map(),
     pages = new Map();
@@ -136,7 +136,7 @@ async function fixture(t) {
       },
     },
   };
-  const token = auth.apiKey();
+  const token = auth.token();
   const send = (args, { key = token, path = "/api/pages/register", headers = {} } = {}) =>
     worker.fetch(
       new Request(`https://pages.invalid${path}`, {
@@ -277,7 +277,7 @@ test("foreign account registration cannot claim a Page or consume its own catalo
   const before = f.page().page.metadata;
   const response = await f.send(
     { ...args, expected_principal: "user:anaconda-fixture:another-user" },
-    { key: f.auth.apiKey({ userId: "another-user" }) },
+    { key: f.auth.token({ userId: "another-user" }) },
   );
   assert.equal(response.status, 403);
   assert.deepEqual(f.page().page.metadata, before);
@@ -420,10 +420,7 @@ test("a draft two tabs merged into unmarked text or a container with no marker r
 test("registration obeys account quota, same-origin and credential write gates", async (t) => {
   const f = await fixture(t),
     { args } = registration();
-  assert.equal(
-    (await f.send(args, { key: f.auth.apiKey({ scopes: ["cloud:read"] }) })).status,
-    403,
-  );
+  assert.equal((await f.send(args, { key: f.auth.token({ scopes: ["pages:read"] }) })).status, 403);
   assert.equal(
     (await f.send(args, { headers: { origin: "https://foreign.invalid" } })).status,
     403,
@@ -463,11 +460,11 @@ test("ordinary create_page is unchanged and registration is not exposed as an op
 });
 
 test("a restart replays registration without replacing later persisted history", async (t) => {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   const storage = new Storage(),
     { args, doc } = registration();
-  const token = auth.apiKey();
+  const token = auth.token();
   const ctx = () => ({
     id: { name: pageId },
     storage,
@@ -590,7 +587,7 @@ test("an account changed after local creation cannot register the draft under th
     { args } = registration();
   // The local draft retains A's assertion while the browser now sends B's
   // verified credential, as when another tab signs into a different account.
-  const changed = await f.send(args, { key: f.auth.apiKey({ userId: "another-user" }) });
+  const changed = await f.send(args, { key: f.auth.token({ userId: "another-user" }) });
   assert.equal(changed.status, 403);
   assert.equal((await f.catalog("another-user").storage.list({ prefix: "page/" })).size, 0);
   assert.equal(
@@ -609,7 +606,7 @@ test("Page independently rejects a mismatched account assertion before its creat
   const response = await p.page.fetch(
     new Request("https://pages.invalid/internal/register", {
       method: "POST",
-      headers: { authorization: `Bearer ${f.auth.apiKey({ userId: "another-user" })}` },
+      headers: { authorization: `Bearer ${f.auth.token({ userId: "another-user" })}` },
       body: JSON.stringify(args),
     }),
   );
@@ -632,7 +629,7 @@ test("a changed account cannot cancel an unknown local draft in the wrong catalo
   };
   const changed = await f.send(removal, {
     path: "/api/tools",
-    key: f.auth.apiKey({ userId: "another-user" }),
+    key: f.auth.token({ userId: "another-user" }),
   });
   assert.equal(changed.status, 403);
   assert.equal((await f.catalog("another-user").storage.list({ prefix: "page/" })).size, 0);

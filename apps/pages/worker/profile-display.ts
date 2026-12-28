@@ -2,7 +2,6 @@ import { identityProvider } from "../identity-provider.ts";
 import { actorPairKey, ACTOR_ID_LIMIT, type AgentId } from "../model/agent-id.ts";
 import type { ProfileValues, UserProfile } from "../model/profile-subject.ts";
 import { isMap } from "../model/view-record.ts";
-import { agentProfileSlug } from "../shared/agent-avatars.ts";
 import { HttpError, json, logFailure } from "./auth.ts";
 import {
   emptyProfileReadResult,
@@ -16,7 +15,6 @@ import {
 type PagesEnv = import("../types/pages.d.ts").PagesEnv;
 export type { ProfilesEnv } from "./profiles-client.ts";
 export type SubjectActorRef = { principal: string; actorId: string };
-export type SubjectRegisteredAgentRef = { principal: string; agent: string };
 export const PROFILE_READ_TIMEOUT_MS = 2_500;
 export const SUBJECT_PROFILE_LIMIT = 50;
 const SUBJECT_PRINCIPAL_LIMIT = 512;
@@ -27,7 +25,6 @@ export { actorPairKey };
 export function parseSubjectProfileRequest(body: unknown): {
   principals: string[];
   actors: SubjectActorRef[];
-  agents: SubjectRegisteredAgentRef[];
 } {
   if (
     !isMap(body) ||
@@ -47,20 +44,7 @@ export function parseSubjectProfileRequest(body: unknown): {
         typeof a.actorId === "string" &&
         a.actorId.length > 0 &&
         a.actorId.length <= ACTOR_ID_LIMIT,
-    ) ||
-    (body.agents !== undefined &&
-      (!Array.isArray(body.agents) ||
-        body.agents.length > SUBJECT_PROFILE_LIMIT ||
-        !body.agents.every(
-          (a: unknown) =>
-            isMap(a) &&
-            typeof a.principal === "string" &&
-            a.principal.length > 0 &&
-            a.principal.length <= SUBJECT_PRINCIPAL_LIMIT &&
-            typeof a.agent === "string" &&
-            a.agent.length > 0 &&
-            a.agent.length <= ACTOR_ID_LIMIT,
-        )))
+    )
   ) {
     throw new HttpError(
       400,
@@ -68,17 +52,9 @@ export function parseSubjectProfileRequest(body: unknown): {
       "invalid_arguments",
     );
   }
-  const agents: SubjectRegisteredAgentRef[] = [];
-  if (Array.isArray(body.agents)) {
-    for (const entry of body.agents as SubjectRegisteredAgentRef[]) {
-      const slug = agentProfileSlug(entry.agent);
-      if (slug) agents.push({ principal: entry.principal, agent: slug });
-    }
-  }
   return {
     principals: body.principals as string[],
     actors: body.actors as SubjectActorRef[],
-    agents,
   };
 }
 

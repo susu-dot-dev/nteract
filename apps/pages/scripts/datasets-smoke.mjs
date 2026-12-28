@@ -4,9 +4,9 @@ import { writeFile } from "node:fs/promises";
 import { expect } from "@playwright/test";
 import { purgeTrashedFixture } from "./purge-fixture.mjs";
 import {
-  api,
   createStepLogger,
   launchSmokeBrowser,
+  sharePageViaProject,
   signIn as signInLocal,
   smokeEnv,
   tool,
@@ -100,15 +100,7 @@ try {
   pageId = createdPage.body.page_id;
   created.push(pageId);
   report.pageId = pageId;
-  const current = await api(owner, `/api/access?page=${pageId}`);
-  const invited = await api(owner, `/api/access?page=${pageId}`, {
-    action: "invite",
-    email: "bob@localhost",
-    role: "viewer",
-    expected_revision: current.body.access.revision,
-    nonce: crypto.randomUUID(),
-  });
-  assert.equal(invited.status, 200, JSON.stringify(invited.body));
+  await sharePageViaProject(owner, pageId, { role: "viewer", title: "Datasets shared" });
   complete("Owner and viewer sessions on a new Page");
 
   // An agent's path: raw bytes with an API key, then insert_node.

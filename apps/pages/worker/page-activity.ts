@@ -16,8 +16,6 @@ import { nodeAt } from "../model/addresses.ts";
 import { AGENT_PRESENCE, expiry, idleAt, markedNode, transition } from "../model/agent-presence.ts";
 import { normalizeReadAgentId } from "../model/agent-id.ts";
 import { requireActor } from "../model/author.ts";
-import { normalizeIconName } from "../model/icon-catalog.ts";
-import { normalizeAgentAvatarPath } from "../shared/agent-avatars.ts";
 
 export type PageDoc = import("../types/pages.d.ts").PageDoc;
 export type CommentsDoc = import("../model/comments-doc.ts").CommentsDoc;
@@ -36,8 +34,6 @@ export type ActivityIdentity = {
   namespace?: string;
   actor?: { id: string };
   agent?: string;
-  agentIcon?: string;
-  agentAvatar?: string;
   session?: string;
   expiresAt?: number;
   [key: string]: unknown;
@@ -156,33 +152,7 @@ const actorView = (identity: ActivityIdentity) => {
   return id ? { actor: { id } } : {};
 };
 
-const AGENT_CREDENTIAL_KINDS = new Set(["oauth", "api-key", "kilo-token"]);
-
-/** The curated Lucide persona glyph declared by an unverified harness, or nothing.
- * Suppressed for browser sessions and whenever a verified actor is present. */
-const iconView = (identity: ActivityIdentity) => {
-  if (
-    identity.actor?.id ||
-    !identity.credentialKind ||
-    !AGENT_CREDENTIAL_KINDS.has(identity.credentialKind)
-  )
-    return {};
-  const icon = normalizeIconName(identity.agentIcon);
-  return icon ? { icon } : {};
-};
-
-/** Same-origin `/api/agent-avatars/av_…` path for a registered agent profile, or nothing.
- * Suppressed for browser sessions and whenever a verified actor is present. */
-const avatarView = (identity: ActivityIdentity) => {
-  if (
-    identity.actor?.id ||
-    !identity.credentialKind ||
-    !AGENT_CREDENTIAL_KINDS.has(identity.credentialKind)
-  )
-    return {};
-  const avatar = normalizeAgentAvatarPath(identity.agentAvatar);
-  return avatar ? { avatar } : {};
-};
+const AGENT_CREDENTIAL_KINDS = new Set(["oauth"]);
 
 const publicProgress = ({
   progress_id,
@@ -195,8 +165,6 @@ const publicProgress = ({
   progress_id,
   ...identityView(identity),
   ...actorView(identity),
-  ...iconView(identity),
-  ...avatarView(identity),
   agent: identity.agent ?? null,
   session: identity.session ?? null,
   message,
@@ -220,8 +188,6 @@ const publicAgent = ({ agent_id, identity, record }: AgentEntry) => {
     displayName: identity.displayName,
     driver: identity.driver,
     ...actorView(identity),
-    ...iconView(identity),
-    ...avatarView(identity),
     agent: identity.agent ?? null,
     session: identity.session ?? null,
     state: record.state,
@@ -247,8 +213,6 @@ const publicCommentActivity = ({
   thread_id,
   ...identityView(identity),
   ...actorView(identity),
-  ...iconView(identity),
-  ...avatarView(identity),
   agent: identity.agent ?? null,
   session: identity.session ?? null,
   state,
@@ -477,15 +441,7 @@ export class PageActivity {
       at: now,
       targets: targets.slice(0, AGENT_PRESENCE.maxTargets),
     }) as AgentPresenceRecord | null;
-    const iconChanged =
-      !!previous &&
-      (normalizeIconName(previous.identity.agentIcon) ?? null) !==
-        (normalizeIconName(identity.agentIcon) ?? null);
-    const avatarChanged =
-      !!previous &&
-      normalizeAgentAvatarPath(previous.identity.agentAvatar) !==
-        normalizeAgentAvatarPath(identity.agentAvatar);
-    if (!record || (record === previous?.record && !iconChanged && !avatarChanged)) return false;
+    if (!record || record === previous?.record) return false;
     const candidate = new Map(this.agents);
     candidate.set(key, {
       agent_id: previous?.agent_id ?? crypto.randomUUID(),

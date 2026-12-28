@@ -72,22 +72,6 @@
     0 0 0 1.5px var(--background);
 }
 
-.agent-icon {
-  display: block;
-  flex-shrink: 0;
-}
-
-.presence-avatar.has-own-tile {
-  background: transparent;
-  box-shadow: 0 0 0 1.5px var(--background);
-  overflow: visible;
-}
-
-.presence-avatar.has-own-tile .agent-mark-kilo {
-  border-radius: 22%;
-  background: var(--card);
-}
-
 .presence-avatar.is-following {
   z-index: 7;
   box-shadow:

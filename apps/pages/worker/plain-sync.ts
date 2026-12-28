@@ -724,17 +724,17 @@ export class PlainSync {
   }
 
   /**
-   * A successful credential renewal. Access must be unchanged. An API key's
-   * lease moves to the renewed credential's deadline, and so does a render
-   * capability's: its leases are derived again, and its own `expiresAt`
-   * still bounds them. OIDC keeps its original absolute deadline.
+   * A successful credential renewal. Access must be unchanged. A render
+   * capability's lease moves to the renewed credential's deadline: its leases
+   * are derived again, and its own `expiresAt` still bounds them. OIDC keeps
+   * its original absolute deadline.
    */
   renew(conn: PlainConnection, renewed: Partial<PagesCompactIdentity>) {
     const access = accessShape(this.policy.account(renewed));
     if (!conn.access || accessChanged(access, conn.access))
       throw new PermissionDenied("Page access changed during renewal", "native_access_changed");
     const kind = conn.identity?.credentialKind;
-    if (kind === "api-key" || kind === RENDER_CREDENTIAL) {
+    if (kind === RENDER_CREDENTIAL) {
       conn.identity = renewed;
       conn.expiresAt = this.policy.leaseExpiresAt(renewed) ?? undefined;
     }

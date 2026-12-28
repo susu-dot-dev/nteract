@@ -10,7 +10,6 @@
  * secret. */
 
 import { issuerProfilePicture, parseOidcSigningAlgorithms } from "@nteract/session";
-import { identityProvider } from "../identity-provider.ts";
 import { serverMisconfiguredResponse } from "./error-page.ts";
 import { isLoopbackHost } from "./http-safety.ts";
 import { validPageLimit } from "./quota-rule-match.ts";
@@ -90,7 +89,7 @@ export class AuthsuConfigError extends Error {}
  */
 export function authsuIssuer(env: PagesEnv | null | undefined): string | null {
   const configured = env?.PAGES_AUTHSU_URL;
-  if (!configured || identityProvider(env ?? {}).id !== "authsu") return null;
+  if (!configured) return null;
   let issuer;
   try {
     issuer = new URL(String(configured));
@@ -108,73 +107,20 @@ export function authsuIssuer(env: PagesEnv | null | undefined): string | null {
   return issuer.origin;
 }
 
-export type AuthsuOAuthMode = "authsu" | "pages" | "transition";
-
-/** Which OAuth authorization server handles agent grants when browser sign-in
- * uses authsu. Unset, empty, or `authsu` uses authsu only; `pages` keeps Pages
- * as the agent OAuth server; `transition` advertises authsu for new clients
- * while keeping refresh and revocation available for existing Pages grants. */
-export function authsuOAuthMode(env: PagesEnv | null | undefined): AuthsuOAuthMode {
-  const raw = env?.PAGES_AUTHSU_OAUTH_MODE;
-  if (raw === undefined) return "authsu";
-  if (typeof raw !== "string")
-    throw new AuthsuConfigError("PAGES_AUTHSU_OAUTH_MODE must be authsu, pages, or transition");
-  const mode = raw.trim();
-  if (!mode || mode === "authsu") return "authsu";
-  if (mode === "pages" || mode === "transition") return mode;
-  throw new AuthsuConfigError("PAGES_AUTHSU_OAUTH_MODE must be authsu, pages, or transition");
-}
-
-/**
- * Whether what a client says about itself (X-Pages-Driver, X-Pages-Agent,
- * X-Pages-Agent-Icon, X-Pages-Client, X-Pages-Model, `?driver=`, `?agent=` and
- * MCP `_meta.agent`) is ignored, so that only the actor authsu verified
- * (`act.sub`, authsu-resource.ts) can name an agent.
- *
- * It is true where authsu is the identity provider and verifies agents: authsu
- * sign-in is on and agent OAuth is not left with Pages. With
- * `PAGES_AUTHSU_OAUTH_MODE=pages` agents hold Pages-issued grants that carry no
- * verified actor, so client labels are the only attribution they have, and
- * dropping them would make every agent write look like the person's own. That
- * mode keeps them, as does every deployment without authsu. `transition`
- * ignores them too: its remaining Pages-issued grants name no verified agent
- * either, and are admitted as the person alone until they expire.
- *
- * It is exactly `authsuResource(env, request) !== null`, read from `env`
- * alone, so a gateway, Catalog or host hop that re-authenticates the original
- * credential decides the same way.
- */
-export function clientProvenanceDisabled(env: PagesEnv | null | undefined): boolean {
-  return authsuIssuer(env) !== null && authsuOAuthMode(env) !== "pages";
-}
-
-/** Everything a client can say about itself in a header. */
 const CLIENT_LABEL_HEADERS = [
   "x-pages-driver",
   "x-pages-agent",
   "x-pages-agent-icon",
   "x-pages-client",
   "x-pages-model",
-  // Nothing reads this one; an agent id is the verified actor's alone.
   "x-pages-actor",
-  // Only the gateway sets this one, on its forward to a host (`forwarded()`).
   "x-pages-internal-request-agent",
 ];
-/** ... and in the address. */
 const CLIENT_LABEL_PARAMETERS = ["driver", "agent"];
 
-/**
- * `request` as the gateway reads it: where `clientProvenanceDisabled`, with the
- * X-Pages-Driver, -Agent, -Agent-Icon, -Client and -Model headers and the
- * `?driver=` and `?agent=` parameters removed, so nothing below the gateway's
- * entry (the credential check, the forwards to a host, usage records,
- * presence) can attribute a write to a claim. Elsewhere, and when the request
- * carries none, the same request. A request body is not touched: it is moved
- * to the new request, never read. `Mcp-Session-Id` stays; it only keeps one
- * account's sessions apart and names nobody.
- */
-export function withoutClientLabels(request: Request, env: PagesEnv | null | undefined): Request {
-  if (!clientProvenanceDisabled(env)) return request;
+/** Strip self-declared client label headers and query parameters so only verified
+ * authsu identity and actor claims reach downstream handlers and usage logs. */
+export function withoutClientLabels(request: Request, _env?: PagesEnv | null): Request {
   const url = new URL(request.url);
   const params = CLIENT_LABEL_PARAMETERS.filter((name) => url.searchParams.has(name));
   const named = CLIENT_LABEL_HEADERS.filter((name) => request.headers.has(name));
@@ -183,11 +129,6 @@ export function withoutClientLabels(request: Request, env: PagesEnv | null | und
   const headers = new Headers(request.headers);
   for (const name of named) headers.delete(name);
   return new Request(url, new Request(request, { headers }));
-}
-
-/** Allow a deployment switching to authsu to drain its existing Pages grants. */
-export function authsuLegacyGrantsEnabled(env: PagesEnv): boolean {
-  return authsuIssuer(env) !== null && authsuOAuthMode(env) === "transition";
 }
 
 /**
@@ -256,21 +197,12 @@ export function authsuSignIn(
 
 /**
  * A 500 for every request past the library route while `PAGES_AUTHSU_URL` is
- * unusable, while `PAGES_AUTHSU_OAUTH_MODE` or `PAGES_AUTHSU_SIGNING_ALGORITHMS`
- * is invalid, or while `PAGES_AUTHSU_RESOURCE` differs from
- * `NOTEBOOK_CLOUD_PUBLIC_ORIGIN`; null otherwise, including for a deployment
- * without authsu. It reads `env` alone,
- * as `sessionKeysFailure` does: a deployment that takes its origin from each
- * request has no single origin to compare, so its resource is checked only by
- * the sign-in that meets it. Checking here turns a bad setting into a failed
- * health check, and the log names the setting. An error other than
- * `AuthsuConfigError` (two sign-in providers, an unparseable public origin) is
- * left to the request that meets it.
+ * unusable, while `PAGES_AUTHSU_SIGNING_ALGORITHMS` is invalid, or while
+ * `PAGES_AUTHSU_RESOURCE` differs from `NOTEBOOK_CLOUD_PUBLIC_ORIGIN`.
  */
 export function authsuConfigFailure(env: PagesEnv, request?: Request): Response | null {
   try {
     if (!authsuIssuer(env)) return null;
-    authsuOAuthMode(env);
     authsuSigningAlgorithms(env);
     const rawOrigin = env.NOTEBOOK_CLOUD_PUBLIC_ORIGIN;
     const publicOrigin = typeof rawOrigin === "string" ? rawOrigin.trim() : "";

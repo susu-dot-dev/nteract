@@ -250,9 +250,11 @@ harness.
 
 ### Identity
 
-An agent signs in as the account it works for. The account is verified. The
-driver and the agent's name and model are what the client said about itself
-([client-provenance.ts](../../apps/pages/shared/client-provenance.ts)).
+An agent signs in as the account it works for. The account is verified. At the
+time of this design, the driver and the agent's name and model were what the
+client said about itself (in the removed `apps/pages/shared/client-provenance.ts`);
+unverified client assertions were later dropped in favor of verified `actor`
+identities ([author.ts](../../apps/pages/model/author.ts)).
 
 That is enough here, because an agent label routes and never authorizes. An
 agent can already read every thread its account can. The label only decides

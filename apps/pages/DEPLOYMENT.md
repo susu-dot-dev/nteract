@@ -38,8 +38,8 @@ state, find out which kind it is.
 | Normative, in a Durable Object | The `mcp_event_*` tables and `catalog_alarms` in a Catalog object's SQLite | [MCP Events](REFERENCE.md#mcp-events): webhook subscriptions with their signing secrets, messages on their way, checked callbacks, the order Pages changed in, and when each alarm job runs. Written once the account polls or subscribes; `catalog_alarms` also holds the search backfill's time | Subscriptions end, and a client subscribes again at its next refresh |
 | Normative, in a Durable Object | `host/render-link/<jti>` in a Page host | The render links spent on the Page that have not expired, so each opens once. Written only while `PAGES_RENDER_LINKS` is `true` | Backup only. Losing a record lets its link open again until it expires, ten minutes at most |
 | Normative, in a Durable Object | `Profiles` object (`PROFILES` binding, `v4` migration `new_sqlite_classes: ["Profiles"]`): `users`, `agents`, `organizations`, `profiles_meta`, and `profile_subscriptions` SQLite tables (versioned in `profiles_schema`) | Versioned per-subject profile rows ([profile-subject.ts](model/profile-subject.ts)) holding display name, picture URL, removal state, verified-agent owner, monotonic `version`, and `store_epoch` for batched HTTP/MCP reads and in-band JSON WebSocket delta sync; ephemeral per-socket subscriptions | Backup only for profile rows (providers without a push feed also upsert on sign-in); `profile_subscriptions` rows are ephemeral per open WebSocket. After restoring a backup/rollback, rotate `profiles_meta.store_epoch` (delete or replace the `store_epoch` row) so cached browser profiles refresh cleanly |
-| Normative, in D1 only | `pages_quota_rules`, `pages_organization_memberships`, `pages_project_invitations`, `pages_placed_catalogs`, `pages_project_holds`, and the session and `pages_oauth_*` tables | Quota overrides, organization evidence, invitations, which accounts have a Catalog, Projects held for those that don't, sign-in sessions and OAuth grants | Backup. Sessions, grants and memberships also renew when the person signs in again; deleting session or grant rows signs people out or revokes agents |
-| Normative, in D1 only | `authsu_user_grants` | Each authsu person's one grant: the sealed refresh and access tokens, a generation counter, the refresh lease and the cached authsu API token. Only on authsu deployments | Backup. Nothing can rebuild a row. Deleting one ends that person's sessions at their next renewal and member search until they sign in again |
+| Normative, in D1 only | `pages_quota_rules`, `pages_organization_memberships`, `pages_placed_catalogs`, `pages_project_holds`, and the browser session tables (`oidc_server_sessions`, `authsu_login_transactions`) | Quota overrides, organization evidence, which accounts have a Catalog, Projects held for those that don't, and sign-in sessions | Backup. Sessions and memberships also renew when the person signs in again; deleting session rows signs people out |
+| Normative, in D1 only | `authsu_user_grants` | Each authsu person's one grant: the sealed refresh and access tokens, a generation counter, the refresh lease and the cached authsu API token | Backup. Nothing can rebuild a row. Deleting one ends that person's sessions at their next renewal until they sign in again |
 | Normative, in D1 only | `pages_authsu_backfill` | The one-time authsu profile scan's progress, pending IDs, and completion per issuer and principal namespace | Backup. Losing it starts the scan again and loses any unprocessed IDs held only by the pending page |
 
 For the first two rows the Durable Object is the source of truth and D1 is kept
@@ -231,7 +231,7 @@ Render links are off by default
 
 - **What turning it on allows.** A member's agent can open a Page it can
   read in a browser that has not signed in, for up to ten minutes per link.
-  That includes a Page limited to an organization or a company domain. An
+  That includes a Page limited to an organization. An
   operator who needs every reader signed in leaves the flag off.
 - **On.** `edit_page` `set_view` answers for eligible agent credentials on
   Pages include `preview: { url, expires_at, hint }` for that view.
@@ -257,11 +257,9 @@ Render links are off by default
 The source includes a single-workspace app endpoint at `/api/slack/events`.
 It is disabled (404) unless the host supplies all of
 `PAGES_SLACK_SIGNING_SECRET`, `PAGES_SLACK_BOT_TOKEN`, and
-`PAGES_SLACK_TEAM_ID`. A deployment that binds `STS` reads the signing secret
-and bot token from the bundle ([Runtime secrets from
-STS](#runtime-secrets-from-sts)); any other deployment keeps them in the
-host's secret configuration, not source or generated artifacts. The public
-origin must be set to the deployment's HTTPS URL.
+`PAGES_SLACK_TEAM_ID`. Keep the signing secret and bot token in the Worker's
+secret configuration (e.g., `wrangler secret put`), not source or generated
+artifacts. The public origin must be set to the deployment's HTTPS URL.
 
 The operator owns the Slack app. Create it from this manifest
 (api.slack.com/apps, Create New App, From a manifest), with the deployment's
@@ -443,7 +441,7 @@ move it, change the version, then run the unit tests and the browser E2E.
 with the local variables, adds the `internet` service in
 [local-internet.capnp](scripts/local-internet.capnp), and serves the result on
 127.0.0.1. That service lets the Worker fetch private addresses, which the
-loopback OIDC issuer needs and which a Wrangler config can't allow yet
+loopback authsu fixture needs and which a Wrangler config can't allow yet
 ([cloudflare/workerd#9021](https://github.com/cloudflare/workerd/issues/9021)).
 It is for local development and tests only: never serve a deployment with it.
 D1, R2, crons and the Cache API need workerd's `--experimental` flag.
@@ -458,7 +456,7 @@ After a deploy, verify:
 
 - Exact release/build hashes (`/health` reports `build` equal to the manifest's
   `build_receipt.build_id`).
-- Anonymous denial, real OIDC sign-in, MCP/API-key operations, live peers, and
+- Anonymous denial, real authsu sign-in, MCP OAuth operations, live peers, and
   durable receipts.
 - Reconnect and restart recovery using disposable QA Pages. A process restart
   does not prove power-loss or object-store failover recovery.
@@ -530,12 +528,11 @@ Turning it off can take up to 24 hours to reach every replica.
 | Read | Copy | Why |
 | --- | --- | --- |
 | Schema versions | Replica, if it says the schema is current | Versions only grow. Otherwise the primary decides |
-| Project invitations | Any | Candidates only: the Project host checks and claims the invitation. A new one can appear late |
 | Quota rules | Any | Already cached for five minutes. The replica's lag adds to that ([Page quotas](#page-quotas)) |
 | Listing index, when one query returns the whole list | Any copy that has reached the account's saved bookmark | A new Page must list at once ([Catalog index](REFERENCE.md#catalog-index)) |
 | Page listings with more pages to read | Primary | Rows change places as Pages are edited, so mixing copies can repeat or skip one |
 | Tags, and listings with a `tags` filter | Primary | Tag writes don't save a bookmark |
-| Sessions, organization memberships, OAuth grants | Primary | A stale answer could keep access that was taken away, and refill a cache with it |
+| Sessions, authsu user grants, organization memberships | Primary | A stale answer could keep access that was taken away, and refill a cache with it |
 
 Every write goes to the primary. A replica that fails is not an outage: the
 primary answers, or the listing reads the Catalog.
@@ -815,7 +812,7 @@ same number in Trash. `PAGES_DEFAULT_PAGE_QUOTA` sets the deployment's default.
 Without the variable the Worker uses 250. Changing the default needs a deploy
 with the new value.
 
-Rules in D1 override the default for one account or one email domain:
+Rules in D1 override the default for one account (`principal`):
 
 ```sql
 CREATE TABLE pages_quota_rules (
@@ -828,33 +825,35 @@ CREATE TABLE pages_quota_rules (
 );
 ```
 
-| Precedence | Rule | Example |
+The schema retains `email` and `domain` in its `CHECK` constraint for backward
+compatibility with existing tables, but the Worker matches `principal` rules
+only (legacy `email` and `domain` rows are ignored).
+
+| Precedence | Source | Example |
 | --- | --- | --- |
-| 1 | `principal` equal to the authenticated account ID | `('principal', 'user:example:Member42', 1000)` |
-| 2 | `email` equal to the account's server-verified email | `('email', 'someone@example.com', 1000)` |
-| 3 | `domain` equal to that email's domain, lowercased | `('domain', 'anaconda.com', 500)` |
-| 4 | the deployment default | `PAGES_DEFAULT_PAGE_QUOTA` |
+| 1 | `principal` rule equal to the authenticated account ID | `('principal', 'user:authsu:usr_...', 1000)` |
+| 2 | `entitlement` from authsu's optional `pages_page_limit` claim | `pages_page_limit: 500` |
+| 3 | the deployment default | `PAGES_DEFAULT_PAGE_QUOTA` |
 
 A rule replaces the default and may be lower. Setting `0` pauses the account:
 it cannot create, restore, or add sub-pages or Projects, while existing Pages
-stay readable and movable to Trash. With no matching rule, every account gets
-the default.
+stay readable and movable to Trash. With no matching rule or entitlement, every
+account gets the default.
 
-- **Normalization.** Store emails lowercased and trimmed, and domains
-  lowercased without `@`; the resolver normalizes the same way and ignores
-  values that cannot match. For a principal rule, copy the exact case-sensitive
-  `principal` from the account’s `list_pages` result. It applies across credentials,
-  including older OAuth grants without verified email. A Project editor adding
-  a Page uses the owner's current principal rule, even while the owner is offline.
+- **Principal matching.** Copy the exact case-sensitive `principal` from the
+  account's `list_pages` result (`user:authsu:...`). It applies across both
+  browser sessions and authsu OAuth bearer tokens. A Project editor adding a
+  Page uses the owner's current principal rule, even while the owner is offline.
 - **Caching and D1 failures.** The Worker creates the table on first use (via
   its own `pages_quota_schema` version table) and refreshes it once per isolate
   every 5 minutes, so changes take up to 5 minutes to apply. With
   [read replicas](#read-replicas) on, add the replica's lag, which D1 doesn't
   bound: a refresh from a replica without the change keeps the old rules for
-  another 5 minutes. If D1 fails,
-  accounts get the default and the Worker logs a `page-quota` failure; failed
-  reads retry after 30 seconds, and a hanging schema setup is abandoned after
-  30 seconds so a recovered D1 resumes applying rules without a restart.
+  another 5 minutes. If D1 fails, resolution falls back to the deployment default
+  (preserving any lower authsu entitlement such as a `0` freeze) and the Worker
+  logs a `page-quota` failure; failed reads retry after 30 seconds, and a hanging
+  schema setup is abandoned after 30 seconds so a recovered D1 resumes applying
+  rules without a restart.
 
 A listing that finds a Catalog's stored Page counts wrong rewrites them and logs
 one line without the account:
@@ -876,13 +875,11 @@ tooling, such as `wrangler d1 execute` for a Cloudflare deployment.
 ```bash
 node scripts/quota-rules.mjs check      # tables, schema version, rule count
 node scripts/quota-rules.mjs list
-node scripts/quota-rules.mjs get    email someone@example.com
-node scripts/quota-rules.mjs set    principal user:example:Member42 1000
-node scripts/quota-rules.mjs set    email someone@example.com 1000 --note "design partner"
-node scripts/quota-rules.mjs set    domain example.com 500
-node scripts/quota-rules.mjs set    email paused@example.com 0
-node scripts/quota-rules.mjs delete domain example.com
-node scripts/quota-rules.mjs delete domain example.com --rows preflight.json
+node scripts/quota-rules.mjs get    principal user:authsu:usr_123
+node scripts/quota-rules.mjs set    principal user:authsu:usr_123 1000 --note "design partner"
+node scripts/quota-rules.mjs set    principal user:authsu:usr_456 0
+node scripts/quota-rules.mjs delete principal user:authsu:usr_123
+node scripts/quota-rules.mjs delete principal user:authsu:usr_123 --rows preflight.json
 ```
 
 | Option | Meaning |
@@ -893,17 +890,16 @@ node scripts/quota-rules.mjs delete domain example.com --rows preflight.json
 `check`, `list` and `get` print one read-only statement each. `set` and
 `delete` print a `-- preflight` statement and a `-- write` statement apart.
 Run the preflight first and run the write only if the preflight shows both
-`pages_quota_rules` and `pages_quota_schema` and a schema version the script
-knows (1 or 2; principal rules need 2). A `set` also needs fewer than 1,000
+`pages_quota_rules` and `pages_quota_schema` and schema version 2. A `set` also needs fewer than 1,000
 rules or a stored row for the rule. The script prints these conditions under
 the write.
 
-- **Values.** The script never accepts SQL. The kind is `principal`, `email`,
-  or `domain`. Values are normalized as the Worker normalizes them
-  (`worker/quota-rule-match.ts`, shared by both), and a value no account could
-  match is refused. The limit is a whole number from 0 to 10,000. Values and
-  notes reach the SQL only as `CAST(X'<hex>' AS TEXT)`. Run it with Node 22.18
-  or later, which loads that module's TypeScript import without a build step.
+- **Values.** The script never accepts SQL. The kind is `principal`. Values are
+  validated by `worker/quota-rule-match.ts` (shared with the Worker), and a
+  value no account could match is refused. The limit is a whole number from 0 to
+  10,000. Values and notes reach the SQL only as `CAST(X'<hex>' AS TEXT)`. Run
+  it with Node 22.18 or later, which loads that module's TypeScript import
+  without a build step.
 - **Limit 0** pauses Page creation for the match: the account can't create or
   restore Pages, or add sub-pages or Projects. It keeps its Pages, can read
   them, and can still move them to Trash.
@@ -911,17 +907,13 @@ the write.
   write reads the row back in the same transaction. It adds no new rule when
   the table already holds 1,000, because past that the Worker ignores every
   rule.
-- **Stored spellings.** The Worker normalizes stored values again, so a row
-  written by hand as `Example.COM` still matches `example.com`. The preflight
-  reads every stored row of the rule's kind. `set` writes the canonical form;
-  an older spelling stays stored but no longer applies.
 - **`delete` needs the preflight's rows.** Without `--rows`, `delete` prints
   only the preflight. Save its rows as JSON, either an array of rows or the
   result sets that hold them in `results`, and pass the file with `--rows`.
-  The script then prints the write, which removes every stored row the Worker
-  reads as the named rule, however it is spelled, and lists those rows. Each
-  row is deleted only if its `updated_at` still matches the preflight, so a row
-  changed since then survives and shows up in the write's read-back.
+  The script then prints the write, which removes every matching stored row and
+  lists those rows. Each row is deleted only if its `updated_at` still matches
+  the preflight, so a row changed since then survives and shows up in the
+  write's read-back.
 - **The Worker owns the tables.** The script never creates a table. After
   deploying a quota build, call `list_pages` once before the first rule.
 - **Five-minute cache.** Each Worker isolate reads the rule table at most once
@@ -935,67 +927,27 @@ the write.
 
 ## Identity provider
 
-The standard Pages deployment uses Anaconda. Other deployments can use one of these sign-in methods:
+Pages uses [authsu](https://github.com/susu-dot-dev/authsu) as its sole
+identity provider ([identity-provider.ts](identity-provider.ts)).
 
-- A pre-registered OIDC client can use [server OIDC sign-in](#server-oidc-sign-in).
-- `PAGES_AUTHSU_URL` enables [authsu passkey sign-in](#authsu-passkey-sign-in).
-- `PAGES_KILO_APP_URL` enables [Kilo redirect sign-in](worker/kilo-handoff.ts).
-- `PAGES_TAILSCALE_LOGINS` enables [Tailscale sign-in](#tailscale-sign-in) on a tailnet.
-
-The [provider registry](worker/custom-providers.ts) connects these sign-ins
-to the gateway. The [identity profile](identity-provider.ts) describes the
-credentials and sharing capabilities available to people and agents.
-
-With any provider, each isolate remembers a browser session it read from
-D1 for at most 10 seconds, and never past the session's expiry
+Each isolate remembers a browser session it read from D1 for at most 10 seconds,
+and never past the session's expiry
 ([session-memo.ts](worker/session-memo.ts)). Signing out forgets it in the
 isolate that handles the sign-out. After sign-out or sign out everywhere,
 another isolate may accept the session for up to 10 seconds. The bound is a
 constant, not a setting.
 
-### Server OIDC sign-in
-
-Register the Pages origin's `/oidc` callback with the issuer. Set
-`NOTEBOOK_CLOUD_OIDC_FLOW=server`, `NOTEBOOK_CLOUD_PUBLIC_ORIGIN`,
-`NOTEBOOK_CLOUD_OIDC_ISSUER` and `NOTEBOOK_CLOUD_OIDC_CLIENT_ID`. Set
-`NOTEBOOK_CLOUD_OIDC_PRINCIPAL_NAMESPACE` to a stable value unique to that
-account directory before creating documents. Pages uses it with the subject
-to identify the owner. Configure the deployment's D1 binding and session
-signing key as for other browser sessions.
-
-The server flow uses authorization code with PKCE. It validates the ID token
-and a signed JWT access token whose audience includes the Pages client ID
-or a configured `NOTEBOOK_CLOUD_OIDC_AUDIENCE`. A confidential client also
-needs `NOTEBOOK_CLOUD_OIDC_CLIENT_SECRET` as a deployment secret.
-For a Keycloak public client, enable the standard authorization-code flow
-and PKCE S256, and register the exact callback URI. Make the realm's
-`offline_access` role available to the user and the `offline_access` client
-scope available to the client. Pages requests it to renew sessions. Add an
-audience mapper that includes the Pages client ID in the **access token**.
-The ID token already names the client.
-
-The [authsu adapter](#authsu-passkey-sign-in) supports authsu's public client
-metadata, opaque access token and organization claim.
-
-With a registered issuer and no Anaconda key verifier, Pages offers agent
-connections through OAuth. Email invitations require verified address
-evidence. The issuer supplies no Pages organization directory. Company-domain
-sharing is off by default. Existing OIDC deployments that explicitly enable
-`anaconda.com`, the reviewed company domain, and set their principal
-namespace retain their domain grants. The standard
-Anaconda deployment configures its key verifier explicitly.
-
 ### authsu passkey sign-in
 
-authsu is a standard OAuth 2.1 and OpenID Connect provider. For sign-in, Pages
-is a public client of [authsu](https://github.com/susu-dot-dev/authsu): it
-identifies itself by the URL of its client metadata document and holds no
-secret. The organization directory uses a second, confidential identity, the
-app client, through [token exchange](#authsu-directory-token-exchange) below.
-People register a passkey and sign in on the issuer's frontend. Pages opens its
-own browser session after the authorization code exchange. MCP clients connect
-to the Pages OAuth server at the Pages origin and receive a Pages token for
-the scopes the person approves.
+authsu is a standard OAuth 2.1 and OpenID Connect provider. For browser sign-in,
+Pages is a public client of [authsu](https://github.com/susu-dot-dev/authsu): it
+identifies itself by the URL of its client metadata document
+(`GET /oauth/client.json`) and holds no secret. People register a passkey and
+sign in on the issuer's frontend, and Pages opens its own browser session after
+the authorization code exchange. For MCP and REST clients, Pages is an OAuth 2.1
+Resource Server only ([authsu OAuth resource server](#authsu-oauth-resource-server)):
+clients authorize directly with authsu and present `susu_at_...` bearer tokens,
+which Pages introspects live using `PAGES_AUTHSU_CLIENT_SECRET`.
 
 For a Pages site at `https://pages.example.org`, configure these Pages variables:
 
@@ -1010,25 +962,25 @@ For a Pages site at `https://pages.example.org`, configure these Pages variables
 public origin (`NOTEBOOK_CLOUD_PUBLIC_ORIGIN`) as the RFC 8707 `resource` on
 the authorize request and on the code and refresh exchanges, because authsu
 issues Pages a grant only for that app resource. Leave `PAGES_AUTHSU_RESOURCE`
-unset. Any value other than the Pages origin (including a trailing slash or a
-path) makes every request answer 500 `server_misconfigured`, health checks
-included, and logs `config.authsu_invalid` naming the setting, until it is
-removed. A malformed `PAGES_AUTHSU_URL` fails the same way. A deployment that
-leaves `NOTEBOOK_CLOUD_PUBLIC_ORIGIN` unset has no origin to compare at
-startup, so a wrong resource there fails only sign-in and renewal. Keep the existing Pages
-D1 binding, migrations and [session signing key](#session-key-rotation).
-Pages issues principals under `user:authsu` by default. An installation can
-set `PAGES_AUTHSU_PRINCIPAL_NAMESPACE` before onboarding. Keep that namespace
-and issuer paired with the same accounts to preserve document ownership. A
-different issuer needs a distinct principal namespace.
+unset (or set it to the exact Pages public origin). Any value other than the
+Pages origin (including a trailing slash or a path) makes every request answer
+500 `server_misconfigured`, health checks included, and logs
+`config.authsu_invalid` naming the setting, until it is removed. A malformed
+`PAGES_AUTHSU_URL` fails the same way. A deployment that leaves
+`NOTEBOOK_CLOUD_PUBLIC_ORIGIN` unset has no origin to compare at startup, so a
+wrong resource there fails only sign-in and renewal. Keep the existing Pages D1
+binding, migrations and [session signing key](#session-key-rotation). Pages
+issues principals under `user:authsu` by default. An installation can set
+`PAGES_AUTHSU_PRINCIPAL_NAMESPACE` before onboarding. Keep that namespace and
+issuer paired with the same accounts to preserve document ownership. A different
+issuer needs a distinct principal namespace.
 
 Authsu can supply an optional issuer-hosted `picture` URL in a profile-scoped
-ID token and in organization directory entries. Pages uses the sign-in picture
-to initialize a missing user profile, and the directory picture in member
-search. Existing profiles are updated by the authsu profile-change queue, not
-by later sign-ins. Without a working queue, existing profile pictures and names
-can become stale. Readers see profiles for subjects admitted by the Page host;
-if an image is unavailable, the viewer uses a fallback.
+ID token. Pages uses the sign-in picture to initialize a missing user profile.
+Existing profiles are updated by the authsu profile-change queue, not by later
+sign-ins. Without a working queue, existing profile pictures and names can
+become stale. Readers see profiles for subjects admitted by the Page host; if an
+image is unavailable, the viewer uses a fallback.
 
 User, verified-agent, and organization profiles live normatively in the
 `Profiles` Durable Object (`PROFILES` binding, `v4` SQLite migration
@@ -1040,17 +992,9 @@ Use a single Worker cutover: an older Worker running alongside the new version
 writes to the retired D1 tables, and older browser builds cannot use the new
 profile-sync routes.
 
-When upgrading from the initial authsu adapter, switch traffic to the new
-version in one cutover. Users sign in once after the cutover. During a
-split rollout the two versions can clear each other's session cookies. Rolling
-back to the old version also requires signing in again.
-New authsu sessions are bound to the issuer, Pages origin, app resource
-and namespace. Changing one requires signing in again. Pages OAuth agent
-grants have their own lifetime. Before switching account directories, each
-account can revoke its grants and sessions on the old deployment through
-**Connected agents → Sign out everywhere**. See the
-[account revocation procedure](REFERENCE.md#authentication-and-sharing). Signing in again preserves document ownership under the same
-issuer and namespace.
+Authsu browser sessions are bound to the issuer, Pages origin, app resource
+and namespace. Changing one requires signing in again. Signing in again
+preserves document ownership under the same issuer and namespace.
 
 Separate tabs have independent sign-in attempts, but authsu permits only one
 live grant for the same account, client, and resource. If the newer grant is
@@ -1083,11 +1027,10 @@ lease lapses. If authsu answers `invalid_grant` (a revoked agent or account),
 Pages deletes the row and every session of that person ends at its next
 renewal. If authsu is only unreachable, the row stays and the request retries.
 
-Signing out, or **Sign out everywhere**, ends Pages sessions only. The grant
-stays, because it belongs to the person and not to a browser: member search for
-their agents keeps working, and the next sign-in replaces it. Sessions created
-before this change still carry their own refresh token. The first renewal adopts
-it as the person's grant if none exists, and the renewed session drops it.
+Signing out (`POST /api/auth/logout`) ends only the current browser session.
+**Sign out everywhere** (`POST /api/auth/logout-all`) revokes every browser
+session for the account and deletes its `authsu_user_grants` row. Agent bearer
+tokens are managed and revoked directly in authsu.
 
 Configure the issuer and its passkey UI as well:
 
@@ -1097,24 +1040,25 @@ Configure the issuer and its passkey UI as well:
    Changing that hostname requires people to register new passkeys. Follow the
    [authsu operator runbook](https://github.com/susu-dot-dev/authsu/blob/8829b3eb72423946c138a8aa9aa5de0550633af4/docs/runbook.md)
    to initialize the issuer and authorize registrations.
-2. Register the Pages origin as the **app resource** and the exact URL
-   `https://pages.example.org/oauth/client.json` as its trusted client. In
-   authsu these are reviewed entries in its audience table
+2. Register the Pages origin as the **app resource** (and `<origin>/mcp` as the
+   MCP resource) and the exact URL
+   `https://pages.example.org/oauth/client.json` as its trusted public client.
+   In authsu these are reviewed entries in its audience table
    (`internal/audience`), and the app resource is compared whole against the
-   `resource` Pages sends. Update the table for your deployment and deploy
-   that issuer. Pages requests `openid email profile offline_access`. The app
-   resource defines `pages:*` and `mcp:*` scopes of its own, and authsu's own
-   scopes (such as `directory:read`) are `invalid_scope` there. Pages reaches
-   them only by the [token exchange](#authsu-directory-token-exchange) below.
+   `resource` Pages sends. Update the table for your deployment and deploy that
+   issuer. Browser sign-in requests `openid email profile offline_access`. The
+   app and MCP resources define `pages:read`, `pages:write`, `pages:share`, and
+   `pages:policy`.
 3. Check the issuer's `/.well-known/openid-configuration` returns its exact
    issuer origin. The issuer must be able to fetch the public Pages client
    document. Check that the document lists `https://pages.example.org/oidc`
    as its redirect URI and `none` for token endpoint authentication.
-4. Visit `https://pages.example.org/api/auth/login`. Sign in with a passkey
+4. Set `PAGES_AUTHSU_CLIENT_SECRET` (see [authsu OAuth resource server](#authsu-oauth-resource-server))
+   so Pages can introspect MCP and REST bearer tokens at `<issuer>/oauth/introspect`.
+5. Visit `https://pages.example.org/api/auth/login`. Sign in with a passkey
    on the issuer's UI and confirm the browser returns to Pages and opens the
-   library. To connect an agent, open `/connect` on the Pages site, approve
-   the client's OAuth request in the browser and call `list_pages`. For clients
-   with a public metadata document, configure [outbound HTTPS](#outbound-requests).
+   library. To connect an agent, open `/connect` on the Pages site, authorize
+   the client with authsu, and call `list_pages`.
 
 The optional Pages variable `PAGES_SIGNED_OUT_HOME=sign-in` sends guests who
 open `/` in a browser straight to sign-in, then to `/pages`. With an existing
@@ -1124,13 +1068,6 @@ Closing the device's passkey prompt leaves the sign-in attempt with the
 issuer's frontend. If the issuer returns an OAuth error to the Pages callback,
 Pages shows **Try again**. A cancelled sign-in creates no Pages session.
 
-The issuer can supply an organization ID, which Pages can offer under **Link
-access** on Pages and Projects. authsu supplies no verified email address for
-claiming email invitations. Tokens authsu issues are bound to the audience
-they were issued for (the Pages app, or authsu's own API) and are not accepted
-by the Pages MCP endpoint. Agents connect with the OAuth credentials Pages
-issues.
-
 #### authsu profile sync
 
 The Pages Worker can consume authsu's profile-change queue and write updates
@@ -1138,8 +1075,8 @@ into the `Profiles` Durable Object (`PROFILES` binding), storing subject rows
 in SQLite and fanning changes out to subscribed browsers over
 `GET /api/profiles/sync`. Set the Worker secret `PAGES_AUTHSU_ADMIN_API_KEY` to
 an unsandboxed platform administrator key with `user:read`, `agent:read`, and
-`org:read` scopes. This is separate from the client secret used for directory
-token exchange. Pages uses it to read the current subject after receiving a
+`org:read` scopes. This is separate from `PAGES_AUTHSU_CLIENT_SECRET` used for
+token introspection. Pages uses it to read the current subject after receiving a
 signed change notification.
 
 The consumer accepts signed version 2 `authsu.change` messages, checking
@@ -1174,509 +1111,92 @@ dead-letter queue, Cloudflare discards them after the retry limit. Set
 of 3 spans under 4 minutes. Nothing replays the dead-letter queue: a subject
 whose message lands there stays stale until authsu next reports a change to it. The Worker does not create the key or the queues.
 
-#### authsu directory token exchange
-
-Searching an authsu organization for people to share with needs a credential
-for authsu's own API, and the sign-in token is for the Pages app resource. Pages
-trades that token for one by [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693)
-token exchange, as authsu's one confidential client. Set the Worker secret
-`PAGES_AUTHSU_CLIENT_SECRET` to the value of authsu's `APP_CLIENT_SECRET`
-(32 to 256 visible ASCII characters, no spaces; authsu's `make
-config-set-app-client-secret` generates one and prints it once):
-
-```bash
-wrangler secret put PAGES_AUTHSU_CLIENT_SECRET
-```
-
-When a search needs it, Pages posts to `<issuer>/oauth/token`
-with `grant_type=urn:ietf:params:oauth:grant-type:token-exchange`, the person's
-grant access token (refreshed first if it is stale, see
-[authsu grants and sessions](#authsu-grants-and-sessions)) as the
-`subject_token`, the issuer origin as the `audience`, and
-`scope=org:read directory:read`. It authenticates with HTTP Basic only: the
-client id `app.susu.dev` (authsu's name for the app, not the Pages client
-document URL) and the secret, each form-urlencoded and then base64 encoded. It
-sends no `client_secret` or `client_assertion` parameter. The token authsu
-issues lasts five minutes and has no refresh token. Pages caches it sealed in
-the person's grant row for as long as it has more than 30 seconds left, and
-discards it when the grant is refreshed or replaced, or when the directory
-answers 401 or 403. Sign-in makes no exchange.
-
-Because the exchange starts from the stored grant, member search does not
-depend on a browser session renewing: an agent's request an hour after the last
-browser renewal can still search. The credential kept in the organization
-evidence is only the constant marker `authsu-grant:v1`, meaning "member search
-is available for this person"; it is not a secret and no token is kept there.
-
-Without the secret, or with one that is not 32 to 256 visible ASCII characters,
-Pages makes no exchange and the record offers no member search. A wrong or
-rotated secret is answered `invalid_client`, and an issuer without the secret
-configured answers 503. In every case people still sign in, sessions still
-renew and **Link access** by organization stays available; only the member
-search in the **Share** menu fails until the secret is right. After rotating
-`APP_CLIENT_SECRET` in authsu, set the same value here. A set but malformed
-secret logs a `pages.authsu.directory_credential` line with `state: "disabled"`
-and `reason: "client_secret_unusable"` each time an organization is recorded
-(sign-in, renewal, agent request), and nothing else. An unset or empty secret
-logs nothing.
-
 #### authsu OAuth resource server
 
-When `PAGES_AUTHSU_URL` is set, Pages acts as an OAuth resource server of
-authsu rather than running its own `/oauth/*` authorization server:
+Pages acts strictly as an OAuth 2.1 Resource Server of authsu, not an
+Authorization Server:
 
 - `/.well-known/oauth-protected-resource` advertises `resource: <origin>` and
   `/.well-known/oauth-protected-resource/mcp` advertises
   `resource: <origin>/mcp`, both pointing `authorization_servers` at authsu
   with scopes `pages:read` and `pages:write`. Pages also accepts `pages:share`
-  from a token but doesn't advertise it, so a client that requests every
-  advertised scope doesn't ask for sharing.
-- `/oauth/authorize` and `/.well-known/oauth-authorization-server` return
-  `404`. The token and revocation endpoints also return `404` by default.
-- Set `PAGES_AUTHSU_OAUTH_MODE=pages` to retain Pages-issued agent OAuth
-  while using authsu for browser sign-in. This lets a deployment upgrade
-  before its issuer accepts the Pages MCP resource.
-- When the issuer is ready, set `PAGES_AUTHSU_OAUTH_MODE=transition`. New
-  clients discover and authorize with authsu. The old `/oauth/token` stays
-  available for refresh and `/oauth/revoke` for revocation of existing
-  Pages-issued grants. Their original expiration dates still apply, and
-  Connected agents links people with an older grant to the reconnection
-  guide. Remove the variable (or set `PAGES_AUTHSU_OAUTH_MODE=authsu`) once
-  those grants are retired. Any other value fails closed with `500`
-  `server_misconfigured`.
+  and `pages:policy` when present on a token, without advertising them, so a
+  client that requests every advertised scope doesn't ask for sharing or agent
+  policy governance.
+- `GET /oauth/client.json` serves Pages' own public client metadata document for
+  browser sign-in.
+- `/.well-known/oauth-authorization-server`, `/oauth/authorize`, `/oauth/token`,
+  and `/oauth/revoke` always return `404`.
+- Set the Worker secret `PAGES_AUTHSU_CLIENT_SECRET` to authsu's
+  `APP_CLIENT_SECRET` (32 to 256 visible ASCII characters, no spaces; authsu's
+  `make config-set-app-client-secret` generates one and prints it once):
+
+  ```bash
+  wrangler secret put PAGES_AUTHSU_CLIENT_SECRET
+  ```
+
 - `Authorization: Bearer susu_at_...` tokens on `/mcp`, `/api/tools`,
   `/api/pages`, page tag routes, and `GET /whoami` are introspected live
-  against `<issuer>/oauth/introspect` using the same HTTP Basic credential
-  (`app.susu.dev` + `PAGES_AUTHSU_CLIENT_SECRET`). Without a usable secret,
-  bearer tokens are never accepted and return a retryable `503`.
+  against `<issuer>/oauth/introspect` using HTTP Basic (`app.susu.dev` +
+  `PAGES_AUTHSU_CLIENT_SECRET`). Without a usable secret, bearer tokens are
+  never accepted and return a retryable `503`. Any non-authsu bearer token
+  (including API keys) is refused with `401 oauth_invalid_token`.
 - When authsu includes an RFC 8693 `act.sub` claim, Pages records it as a
-  verified `actor: { id }` on edits, comments, sources, and presence instead of
-  client-asserted headers.
-- On such a deployment client-asserted attribution is switched off, not just
-  outranked: `X-Pages-Driver`, `X-Pages-Agent`, `X-Pages-Agent-Icon`,
-  `X-Pages-Client` and `X-Pages-Model`, the `driver` and `agent` query
-  parameters and MCP `_meta.agent` are removed at the gateway, so a browser
-  session or a token that names no agent stays the person alone, and no
-  client label reaches stored attribution, presence or usage telemetry. This
-  holds in `authsu` and `transition` modes. With
-  `PAGES_AUTHSU_OAUTH_MODE=pages`, agents hold Pages-issued grants that carry no
-  verified actor, so their labels remain the only attribution and are still read.
+  verified `actor: { id }` (`agent:authsu:...`, synced into the `Profiles` DO)
+  on edits, comments, sources, and presence.
+- Client-asserted attribution is disabled: `X-Pages-Driver`, `X-Pages-Agent`,
+  `X-Pages-Agent-Icon`, `X-Pages-Client`, `X-Pages-Model`, `X-Pages-Actor`, the
+  `driver` and `agent` query parameters, and MCP `_meta.agent` are stripped or
+  ignored at the gateway (`withoutClientLabels` in `worker/authsu-config.ts`),
+  so a browser session or a token without `act.sub` stays the person alone.
 
-### Kilo sign-in
+#### authsu organization sharing
 
-A Kilo deployment needs two more settings, and refuses to sign anyone in
-without them:
-
-- `PAGES_KILO_AUDIENCE`, a plain variable: the name Kilo holds this deployment
-  under, such as `pages-dev`. Pages sends it in place of its own address, and
-  Kilo sends the browser back to the address it holds for that name.
-- `PAGES_KILO_EXCHANGE_SECRET`, a Worker secret of 32 characters or more: what
-  Kilo checks when Pages trades a sign-in code or an agent token, and when it
-  searches an organization's members. On a deployment that binds `STS`, the
-  bundle supplies it. The name is optional there: a bundle that omits it
-  leaves the deployment with no shared secret, and Pages proves every Kilo
-  call with an STS service token instead. Dropping the name from the grant is
-  how the secret is retired; sign-in, agent tokens and member search keep
-  working. A secret that is set but unusable is a misconfiguration, never a
-  silent switch to scoped calls.
-
-Two optional variables move Pages' server-to-server calls from that shared
-secret to short-lived STS service tokens. A call is scoped when its flag is
-enabled, or when the deployment has no shared secret at all; either way it
-requires the `STS` binding, and if minting is unavailable the call fails rather
-than falling back to the shared secret. Leave both flags unset to keep every
-call on the shared secret.
-
-- `PAGES_KILO_SCOPED_EXCHANGE=true`: the browser code exchange and the agent
-  token exchange send a token for `web:pages-auth.exchange`. The browser
-  callback also sends its `origin` and the `verifier` that matches the
-  `challenge` Kilo recorded at sign-in, and its state is prefixed `s1_`.
-- `PAGES_KILO_SCOPED_DIRECTORY=true`: member search and resolve send a token
-  for `web:pages-auth.organization-members.read` instead of the secret. The
-  searcher's proof is unchanged.
-
-Each flag is independent, and Kilo's receiver must admit the matching scope
-before a flag is turned on.
-
-A Kilo deployment differs in three ways:
-
-- It has no API keys. The agent guide (`/llms.txt`) and the connect page
-  (`/connect`) describe OAuth, and agents connect their MCP client by OAuth.
-  A Kilo agent without a browser sends a Kilo agent token instead (below).
-- A bearer that does not have the form of a credential Pages issues (an OAuth
-  access token or an upload capability) and is not a Kilo agent token for this
-  deployment is refused with `api_keys_unsupported` (401) before the Worker
-  makes any outbound request. A Kilo credential is never forwarded anywhere
-  but Kilo's own exchange.
-- A person can accept an email invitation only when Kilo vouches for their
-  address. Kilo's exchange answers `{"user": {"id", "name", "verified_email"?}}`
-  and sends `verified_email`, the account's primary address, only when it
-  holds proof the account controls it. Pages keeps it only when an invitation
-  could name it (the check inviting by email uses); any other value is
-  treated as absent and the sign-in still succeeds. The exception is size:
-  Pages refuses any exchange answer over 32 KiB before reading a field, so an
-  answer made that large by `verified_email` fails the browser sign-in
-  (`kilo_protocol_error`) and the token exchange (503
-  `sign_in_unavailable`). Without a usable address, invitations by email
-  can't be accepted and email quota rules don't apply.
-
-Pages keeps signed email proof for invitations. It also encrypts the verified
-address in the server session for the browser account menu. That menu shows
-Kilo organization names when available. Otherwise, hovering the account name
-reveals the address. The invitation proof is good for 6 hours from sign-in
-(`NOTEBOOK_CLOUD_IDENTITY_PROOF_MAX_AGE_SECONDS`), so a Kilo session claims
-invitations for the first 6 of its 8 hours; after that the person signs in
-again.
-
-Kilo sign-in and member resolution initialize missing Pages profiles in the
-`Profiles` Durable Object (`PROFILES` binding); they do not replace an existing
-profile. Earlier builds cached pictures in D1 (`pages_profile_pictures`), which
-is no longer read or written; use a single Worker cutover so older Workers do
-not continue reading or writing the retired table.
-
-Claiming an invitation keeps the invitation's address with the claimant. The
-member entry stores the principal, the display name and that address, and
-the owner sees the three together in Page sharing, Project sharing and the
-list of collaborators who lose access when a Page or Project is deleted. That
-entry stays after the proof expires and after the session ends, until the
-owner removes the member; it is the address the owner invited, as Kilo
-verified it at the claim.
-
-An OAuth client connected from that session keeps the same proof, and
-claims invitations until 6 hours after the sign-in that approved it, whatever
-its own grant's lifetime. Quota rules read the proof at its own verification
-time, so they apply for the session's whole life and the grant's. A Kilo
-agent token (below) carries the address for its lease and claims
-invitations with it; quota rules read only API-key addresses and browser or
-OAuth proof. A Kilo token gets its principal quota or the deployment default. Company-domain view
-stays off on a Kilo deployment whatever Kilo sends: the Kilo provider
-reviews no company domains.
-
-### Kilo agent tokens
-
-Kilo's agent harness (a CLI or cloud agent with a Kilo session and no browser)
-gets a token from Kilo (`POST /api/auth/resource-token` with this deployment's
-audience) and sends it as `Authorization: Bearer <token>`. The token is an
-HS256 JWT that Kilo signs with a key Pages never holds. It lives five minutes,
-is at most 16,384 characters, and its claims are `version`, `kiloUserId`, `env`,
-`aud` (the deployment's audience), `iat`, `exp`,
-`tokenPurpose: "delegated-workload"` and `credentialExchange: false`. The
-classifier also forwards UTS `at+jwt` tokens whose `aud` is
-`PAGES_KILO_AUDIENCE`, whose `scope` is `<PAGES_KILO_AUDIENCE>:tools.use`, and
-whose protected header `alg` is in `EdDSA`, `ML-DSA-65`, or `ML-DSA-87`.
-
-A deployment needs nothing new: the same three `PAGES_KILO_*` settings. Pages
-treats a bearer as a Kilo token when it is a three-part JWT whose unverified
-`aud` is `PAGES_KILO_AUDIENCE` and either its `tokenPurpose` is
-`delegated-workload` or it is a UTS `at+jwt` with `<PAGES_KILO_AUDIENCE>:tools.use`
-([worker/kilo-token.ts](worker/kilo-token.ts)). Those
-claims only choose the check; they never become identity. Pages trades the
-token at Kilo's exchange, the same call the browser sign-in makes, with the
-shared secret, or with a service token for `web:pages-auth.exchange` when the
-deployment has no secret or `PAGES_KILO_SCOPED_EXCHANGE=true`:
-
-```http
-POST <PAGES_KILO_APP_URL>/api/pages-auth/exchange
-Authorization: Bearer <PAGES_KILO_EXCHANGE_SECRET or the STS service token>
-Content-Type: application/json
-
-{"token": "<token>", "audience": "<PAGES_KILO_AUDIENCE>"}
-```
-
-Kilo answers `200 {"user": {"id", "name", "verified_email"?}, "organizations": [...]}`,
-and the person is `<PAGES_KILO_PRINCIPAL_NAMESPACE or user:kilo>:<user.id>`, the
-principal the browser sign-in gives them. The call times out after 10 seconds.
-The token reaches `/mcp`, `/api/tools`, `GET /whoami` and the internal hops
-they forward to, with the reach an API key has there. Every other route
-refuses it with 403 before Kilo is asked.
-
-| Kilo's answer | Caller gets |
-| --- | --- |
-| `400` with `{"error":"invalid_token"}` | 401 `invalid_kilo_token`: mint a new token for this deployment. Kept five minutes |
-| `403` with `{"error":"account_unavailable"}` | 403 `account_unavailable`. Kept 30 seconds |
-| `401 invalid_client` (wrong secret or audience) | 503 `sign_in_unavailable`, `retryable: true` |
-| Anything else: `400 invalid_request`, a 403 with another body, 404, 408, 429, 5xx, a 3xx, a timeout, a body over 16 KB, or a 200 that isn't the documented shape | 503 `sign_in_unavailable`, `retryable: true` |
-
-Pages reads Kilo's error body, within the 16 KB limit, only to pick among
-these rows; the caller and the logs never see it. A 503 is never kept, so the
-next request with the token asks Kilo again. The browser code exchange keeps
-its own mapping by status alone.
-
-Each refusal and each request turned away by a bound below logs one
-`kilo_token.refused` auth line whose `reason` names the cause, never the
-token or the secret. A 503 also produces the gateway's generic
-`request.failed` line, which carries only the code `sign_in_unavailable`.
-
-Each Worker isolate leases accepted tokens, keyed by SHA-256, so a token costs
-one exchange per isolate rather than one per call
-([worker/kilo-token-lease.ts](worker/kilo-token-lease.ts)):
-
-- **Lease lifetime.** Because Pages cannot read Kilo's clock, a lease ends at
-  the earliest of: `exp` (by Pages' clock) minus 30 seconds, the token's whole
-  lifetime (`exp - iat`) after the exchange was sent, or 15 minutes.
-- **Unleased tokens.** If Kilo accepts a token inside that 30-second allowance,
-  or whose `iat` and `exp` are not whole seconds at most 15 minutes apart, it
-  gets no lease. It still authorizes its own request with an identity valid for
-  30 seconds from Kilo's answer, and the next request exchanges it again.
-- **Serialization and 15-second bound.** Exchanges for a given token run one at
-  a time: concurrent requests for a leasable token share one exchange, while an
-  unleased token is exchanged by each request in turn. A transient failure
-  returns 503 only to the request that ran the exchange; other requests use the
-  next exchange's result. Every request answers within 15 seconds of arriving;
-  if a waiting request times out, the in-flight exchange keeps running and
-  populates the lease, kept refusal, or nothing for subsequent requests.
-
-Isolates also cache explicit refusals and bound concurrency and memory:
-
-- **Kept refusals.** `invalid_kilo_token` is cached for 5 minutes (an invalid
-  token cannot become valid); `account_unavailable` is cached for 30 seconds.
-- **Concurrency cap (8 slots).** An isolate starts no new exchange while 8 are
-  in flight. An exchange occupies a slot from start until it answers, or for 15
-  seconds if it never answers, whether or not the calling request is still
-  waiting.
-- **Capacity cap (1,000 tokens).** An isolate tracks at most 1,000 tokens. It
-  evicts kept refusals first, then expired entries; a running exchange or live
-  lease never leaves early.
-- **Limit behavior.** Past either bound, a new token gets 503
-  `sign_in_unavailable` without an exchange while already-leased tokens keep
-  working. Eight forged, well-shaped tokens can therefore occupy every exchange
-  slot in an isolate for up to the 10-second exchange timeout each, causing
-  retryable 503s for new legitimate tokens on that isolate while leased tokens
-  continue.
-
-An upload capability issued under a Kilo token ends at the earlier of that
-identity's validity (the lease end, or 30 seconds after Kilo's answer for an
-unleased token) and the upload's own lifetime.
-
-The lease is the limit of this design: an account Kilo blocks keeps working
-here until its lease ends. A lease can outlast the token by the clock
-difference between Pages and Kilo, and never by more than the token's whole
-lifetime.
-
-### Kilo organizations
-
-Both exchanges, the browser code and the agent token, answer with the
-account's `organizations`. Pages keeps each entry's `id` and `name` (Kilo's
-`role` is not read), at most 50, and drops malformed entries and repeated ids;
-an answer without a usable list counts as no organizations and never fails a
-sign-in ([worker/kilo-exchange.ts](worker/kilo-exchange.ts)).
-
-Every successful exchange writes the principal's membership record to D1
-(`pages_organization_memberships`, migrated through
+authsu reports the account's organization ID in the `oid` claim of ID tokens
+and introspection responses. Pages records the principal's membership evidence
+in D1 (`pages_organization_memberships`, migrated through
 `pages_organization_schema`,
-[worker/organization-memberships.ts](worker/organization-memberships.ts)):
+[worker/organization-memberships.ts](worker/organization-memberships.ts)), valid
+for 8 hours (`AUTHSU_MEMBERSHIP_SECONDS`) from `verified_at_ms` and cached per
+isolate for up to 30 seconds. Both browser sessions and authsu OAuth bearer
+tokens read this evidence by principal, yielding an organization lease bounded
+by the earlier of the credential's expiry and the evidence window.
 
-- **Row shape and ordering.** Each row stores the organization directory's
-  `provider` (`kilo`), the organizations, `verified_at_ms` (when Pages sent the
-  exchange, in milliseconds by its own clock), the directory's opaque
-  `directory_credential`, and the `capabilities` it advertised with that
-  exchange. One statement orders writes against the stored row so
-  the newest answer wins across isolates and `verified_at_ms` never moves
-  backward. A record written by another provider does not count as evidence.
-- **Same-millisecond ties.** An answer with identical stored text changes
-  nothing; any differing answer in the same millisecond clears organizations
-  and capabilities until the next exchange so an unorderable tie never grants
-  access or turns a feature on.
-- **Write volume.** One D1 write per browser sign-in, and at least one per
-  agent-token exchange in each isolate (concurrent requests arriving at lease
-  start write the same answer harmlessly).
+Sharing is organization-based on Projects (`acl.organizationAccess` on the
+Project record, configured via `set_organization_access`, alongside 4-bucket
+`agentPolicy` via `set_agent_policy` and per-Page `agentRoleOverride` /
+`peopleRoleOverride` via `set_agent_role_override` and
+`set_people_role_override`). Standalone Pages remain private until moved into a
+Project. Per-user email invitations, company email-domain sharing, and the
+organization member directory picker are disabled.
 
-Pages owns this organization lens; Kilo is its first directory adapter
-([worker/organization-directory.ts](worker/organization-directory.ts),
-[worker/kilo-directory.ts](worker/kilo-directory.ts)):
-
-- **Transition from `kilo_memberships`.** Earlier builds stored this evidence
-  in `kilo_memberships` (`kilo_membership_schema`). This build runs those
-  migrations first so the table exists in its latest shape, then copies rows
-  into `pages_organization_memberships` as provider `kilo` without overwriting
-  newer rows. Each write also mirrors organizations and `verified_at_ms` (never
-  `directory_credential`) to `kilo_memberships` so rollback builds read current
-  evidence and revocations stick. An older isolate, or a build rolled back
-  to, writes only `kilo_memberships`, so each read takes the newer of a
-  principal's two rows (the new table's wins a tie): an exchange that build
-  handled, such as a removal from an organization, still counts after rolling
-  forward. That row carries no credential, so the person can't search until
-  their next exchange through this build. Once this release has run on every
-  deployment for more than 8 hours, the following release stops the dual
-  write and the two-table read, and drops `kilo_memberships` and
-  `kilo_membership_schema`; deployments jumping past this build still run the
-  copy before the drop.
-- **Directory search credential (`member_search_proof`).** Kilo's exchange may
-  return a signed 8-hour `member_search_proof` scoped to the person and this
-  deployment's audience. Pages stores it in `directory_credential` under the
-  same timestamp ordering (a later answer replaces or clears it; a
-  same-millisecond tie keeps whichever is set). Only organization member search
-  reads it from D1 while the record is live, sending it to Kilo's
-  `POST /api/pages-auth/organization-members` with the deployment secret; it
-  never enters a response, identity, cache, or log line.
-- **Directory capabilities.** Kilo's exchange may carry `directory: {
-  capabilities: [...] }`, the features it offers this deployment now. The only
-  name Pages knows is `member_search`, which Kilo advertises (and mints a
-  proof for) only while its operator setting for organization member search is
-  on. Pages drops unknown names and stores the rest in `capabilities` (schema
-  version 2 adds the column with default `'[]'`) under the organizations'
-  ordering, so a newer exchange without the name turns search off. With the
-  setting off Kilo sends an empty list; an empty list, an answer without a
-  `directory` field, and a list of only unknown names all advertise nothing. A row the previous build
-  writes beside this one leaves `capabilities` as it was; that build stores a
-  credential only when Kilo minted one.
-- **Fallback and rate limits.** Member search needs both `member_search`
-  advertised and a live proof; without both, the share dialog shows email
-  invitations only. Without the capability, search and pick answer 404
-  `member_search_unavailable`; with it but no proof, they answer 403
-  `organization_proof_required`. Kilo returns 503 until its rate-limit rules exist and on
-  outages; Pages replies with retryable 503 `member_search_unavailable` and
-  keeps the picker open for the next query. Pages has no shared rate limiter of
-  its own, so Kilo's per-deployment and per-searcher limits govern search (a
-  heavy searcher can exhaust the deployment's share), and a 429 from Kilo
-  passes its `Retry-After` through to the browser, which holds searches until
-  it ends.
-
-A sign-in whose write fails gets the retryable failure page (503,
-`membership_unrecorded`) and no session. An agent request on a token answer
-not yet recorded in its isolate writes it itself; no request waits on
-another's write. A request whose write fails gets a retryable 503
-`sign_in_unavailable`, and the next request writes again. Once one write of
-an answer succeeds, later requests on it write nothing. No request goes on
-over a record older than the answer it holds.
-
-The record is evidence for 8 hours from `verified_at_ms`
-(`KILO_MEMBERSHIP_SECONDS`), the length of a Kilo browser session. Every Kilo
-identity reads it by principal, whichever credential it arrived with: the
-browser cookie, a Pages OAuth access token, or a Kilo agent token. Each
-organization becomes a lease that ends with the identity or the evidence,
-whichever is first. Nothing is copied into a session or an OAuth grant, so an
-agent connected by OAuth holds its person's organizations while that person's
-evidence is fresh, and loses them at most 8 hours after the person's last Kilo
-sign-in or agent-token exchange. Refreshing an OAuth token does not renew them.
-
-An owner can share a Page with one organization they hold a lease for, as Can
-view, Can comment or Can edit. Members who open the link get that role and are
-not added to the Page's member list. Someone Kilo no longer lists keeps that
-access until their evidence ends: up to 8 hours after their last exchange, or
-sooner when a newer exchange no longer names the organization. Each isolate
-caches a record for at most 30 seconds, so a request sees a new record at
-most 30 seconds after the exchange that wrote it, and an open sync socket
-(which re-checks every 60 seconds on a hibernated OIDC tab, or every 15 seconds
-on a resident socket) sees it within at most 90 seconds (45 seconds on resident).
-
-A Project's owner can share it with one organization the same way
-(`acl.organizationAccess` on the Project record, set through MCP `manage_access`
-/ host `manage_project_access`):
-
-- **Inherited access.** Organization members hold that role on the Project and
-  every Page in it while both their org lease and the Page host's 60-second
-  Project lease (invalidated immediately on Project ACL changes via
-  `/internal/project-access-changed`) are current. Nobody is added to the Project's member list, and
-  nothing is written on its Pages.
-- **Discovery via opened hints.** Because there is no member list to receive
-  hints, the owner shares the Project's link directly. Opening the Project
-  records an opened hint in the member's Catalog (`project-opened/<space_id>`,
-  [worker/project-opened.ts](worker/project-opened.ts)), separate from member
-  hints. Project listings merge owned Projects, member hints, and opened hints
+- **Inherited access.** Organization members hold the configured role on the
+  Project and every Page in it while both their organization lease and the Page
+  host's 60-second Project lease (invalidated immediately on Project ACL
+  changes via `/internal/project-access-changed`) are current.
+- **Discovery via opened hints.** Because an organization grant has no
+  per-member list to push hints to, the owner shares the Project's link
+  directly. Opening the Project records an opened hint in the member's Catalog
+  (`project-opened/<space_id>`, [worker/project-opened.ts](worker/project-opened.ts)).
+  Project listings merge owned Projects, member hints, and opened hints
   (deduped, shown only while readable).
 - **Storage bounds and lifecycle.** Writing an opened hint uses storage ops
   only: a re-open within a day writes nothing, and each Catalog keeps the 200
-  newest hints (evicting the oldest). Opened hints do not count toward the 500
-  member-hint cap and never refuse a write. Removing a member from a Project
-  with an org grant converts their member hint to an opened hint. Deleting the
-  Project or clearing the grant sends nothing to org members (their opened
-  hints stay hidden and age out). A Project with an organization grant counts
-  as shared, so Pages cannot move across its boundary.
-
-The auth log's `kilo_token.accepted` line carries how many organizations the
-exchange reported (`organizations`). No organization id or name reaches a log.
-
-### Tailscale sign-in
-
-A deployment can run on one machine in a tailnet, reached only through
-[Tailscale Serve](https://tailscale.com/kb/1312/serve). Serve proxies tailnet
-requests to Pages and adds `Tailscale-User-Login` and `Tailscale-User-Name`,
-after removing any copies the client sent. With `PAGES_TAILSCALE_LOGINS` set,
-`GET /api/auth/login` reads those headers and starts a session for the login
-they name ([worker/tailscale-signin.ts](worker/tailscale-signin.ts)). There
-is no redirect and no callback; `/oidc` answers 404.
-
-The headers are proof only behind Serve. Anything that reaches the Pages
-listener directly can write them, so:
-
-- Pages must listen on loopback only (`celld dev --host 127.0.0.1`, or
-  celld's `--listen 127.0.0.1:PORT`), with Serve as its one way in. Any
-  process on that machine can still sign in as any listed login.
-- `NOTEBOOK_CLOUD_PUBLIC_ORIGIN` is the Serve address, such as
-  `https://host.tailnet.ts.net:8443`. It must be `https:`.
-- `PAGES_TAILSCALE_LOGINS` lists the logins that may sign in, comma-separated
-  and compared without case. A login not on it is refused even when the
-  tailnet's access rules let the request through, so sharing the machine with
-  someone doesn't hand them an account. Taking a login off the list also
-  refuses the OAuth grants its agents hold, on their next request. The grants
-  aren't revoked: putting the login back restores them until they expire, and
-  an upload capability already issued works for its 10 minutes.
-
-Tagged devices get no user headers and can't sign in. Agents connect their MCP
-client by OAuth from a browser signed in on the tailnet; the provider has no
-API keys. A login shaped like an email address carries signed email proof,
-because the deployment's owner listed that exact address, so it can accept
-invitations sent to it. GitHub and passkey logins (`name@github`) carry none.
-Principals are `user:tailscale:` followed by the percent-encoded login, such
-as `user:tailscale:person%40example.com`. `PAGES_TAILSCALE_PRINCIPAL_NAMESPACE`
-replaces the `user:tailscale` part. A login whose principal would be longer
-than 512 characters makes the list invalid.
-
-A session's proof lasts an hour. Near its expiry, a session check
-(`/api/auth/session`, or OAuth consent) renews it from that request's headers.
-The renewal ends the session when the request names another login or the
-login has left the list; one that arrives without headers keeps the session
-and is retried. Between renewals the session cookie alone authenticates.
-
-The output frame host can't be another name on the same tailnet. `ts.net` is
-a public suffix, so every host in a tailnet is one site, and the
-[output host](#interactive-output-host) should be another registrable domain.
-
-Module views need a public [library origin](#library-origin): set
-`PAGES_LIBRARY_ORIGIN`, such as `https://libraries.kilousercontent.com`, or
-Chrome refuses their library imports.
-
-### Company domains
-
-An owner can share a Page with everyone who signs in with a verified email at
-a company domain, as Can view, Can comment or Can edit. Two things allow a
-domain, and a deployment needs both:
-
-1. A reviewed entry in the identity provider's `companyDomains` list in
-   [identity-provider.ts](identity-provider.ts). Adding one is a code change
-   with its own review. Anaconda's list holds `anaconda.com`; Kilo's is empty,
-   so a Kilo deployment has no company sharing whatever it sets.
-2. `PAGES_COMPANY_VIEW_DOMAINS`, a plain variable: the comma-separated domains
-   this deployment turns on, such as `anaconda.com`. Spaces around an entry
-   are ignored.
-
-Every value, in the setting and in the reviewed lists, must be a lower-case
-ASCII hostname of two or more labels and at most 253 characters, each label 1
-to 63 letters, digits or inner hyphens (punycode `xn--` labels qualify). The
-check refuses upper case, a wildcard (`*.example.com`), a trailing dot,
-whitespace inside a value, a single label, a port or path, and an IP address
-(a final label that is all digits or `0x` hex). A value that fails the check,
-or that the reviewed list doesn't name, turns company sharing off for the
-whole deployment: Pages offers no domain and grants nothing through a stored
-one until the setting is fixed. A bad reviewed entry fails when
-`identity-provider.ts` loads, so it fails the tests, not a deployment
-([worker/domain-access.ts](worker/domain-access.ts) `companyViewDomains`).
-
-A reader proves a domain with a verified email: a browser or OAuth sign-in
-counts for six hours, and an API key's account email until the provider lookup
-behind it stops being current, at most 60 seconds from that lookup. An upload URL issued to a domain editor carries that lease and ends
-with it. A domain can't be registered at runtime; the allowlist is
-configuration.
+  newest hints (evicting the oldest). Deleting the Project or clearing the
+  grant sends nothing to organization members (their opened hints stay hidden
+  and age out). A Project with an organization grant counts as shared, so Pages
+  cannot move across its boundary.
 
 ## Outbound requests
 
-The OAuth server for `/mcp` accepts every valid HTTPS client ID metadata URL.
-Known client names are display labels, not an access list. All clients still
-need valid metadata, a listed callback, PKCE S256, sign-in and consent.
-`PAGES_OAUTH_ANY_CLIENT_DOCUMENT` is obsolete and has no effect.
+The Worker makes public HTTPS outbound requests for MCP Events webhook callbacks
+([MCP Events](REFERENCE.md#mcp-events)) and client-attached file imports.
+`PAGES_OAUTH_METADATA_EGRESS=public-https` declares that global `fetch` is
+bounded to public Internet HTTPS destinations (no private IPs, loopback, or
+same-zone origin bypass). `PAGES_OAUTH_ANY_CLIENT_DOCUMENT` is obsolete and has
+no effect.
 
-### Cloudflare Workers and pages-dev
+### Cloudflare Workers
 
 The Cloudflare package supplies both of these as required structural settings:
 
@@ -1694,51 +1214,34 @@ Cloudflare owns DNS resolution and the connection; Pages does not do a DNS
 preflight followed by an unrestricted connection. See Cloudflare's
 [flag contract](https://developers.cloudflare.com/workers/configuration/compatibility-flags/#global-fetch-strictly-public)
 and [fetch/SSRF boundary](https://blog.cloudflare.com/workers-environment-live-object-bindings/).
-Metadata uses global `fetch`, never a service or VPC binding. Public sites
-remain reachable; a site's authentication must still protect it from public
-Internet callers.
+Public sites remain reachable; a site's authentication must still protect it
+from public Internet callers.
 
 The release package carries the pair in `wrangler.json`, and its manifest
-lists them in `structural_fields` and `structural_vars`. When updating the
-release pin for **pages-dev**, mirror both in
-`Kilo-Org/cloud/services/pages/wrangler.jsonc` in that same PR. Its predeploy
-build compares structural fields and variables before deploying, so an old
-config refuses the new package at build time while the previous Worker keeps
-serving. Copy the complete `compatibility_flags` array from the package;
-do not keep `global_fetch_private_origin` alongside it. No new secret or
-client-by-client opt-in is needed.
+lists them in `structural_fields` and `structural_vars`. Copy the complete
+`compatibility_flags` array from the package into the operator's Wrangler file;
+do not keep `global_fetch_private_origin` alongside it.
 
 The variable records the package's runtime contract; it does not itself make
 fetch safe. Keep the flag and variable together when deploying by another
 path. The flag affects all global fetches, including identity-provider calls;
 private services need explicit bindings instead of implicit origin routing.
-D1, R2 and Durable Object bindings keep their existing paths. Package
-configuration alone does not qualify a live deployment: after updating the
-pages-dev pin, check a fresh metadata-client authorization through sign-in and
-consent.
+D1, R2 and Durable Object bindings keep their existing paths.
 
 ### Native celld and other runtimes
 
 celld does not implement Cloudflare's routing flag, and nothing here
-configures metadata egress for it. New metadata-based authorizations return 503
+configures public-only egress for it. Leave `PAGES_OAUTH_METADATA_EGRESS` unset
 unless the operator has established equivalent public-only HTTPS fetching
-and set `PAGES_OAUTH_METADATA_EGRESS=public-https`. The boundary must cover the
-actual connection after DNS resolution, including changed answers, private
-IPv4/IPv6 destinations, proxies and destination translation. Setting the
-variable without that boundary is unsafe. There is no unrestricted fallback
-or exception for a familiar product name.
+covering the actual connection after DNS resolution, including changed answers,
+private IPv4/IPv6 destinations, proxies and destination translation. Setting the
+variable without that boundary is unsafe. Without it, MCP Events webhook
+deliveries stay disabled (`events/subscribe` refuses webhook subscriptions or
+holds waiting deliveries) while authsu sign-in and private HTTPS storage
+traffic are unaffected.
 
-On a native deployment without that boundary, new
-metadata-based sign-ins return 503 while existing grants still refresh and
-revoke, and fixed `pages-kilo` and `pages-chatgpt` clients do not fetch
-metadata. Local sign-in and fixed-client paths do not require metadata egress.
-Native host firewalls and private HTTPS storage or identity-provider traffic
-are unaffected.
-
-Across runtimes, the Worker fetches only after sign-in, sends no cookies or
-authorization, requires port 443, never follows redirects, and bounds time,
-bytes, cache entries and concurrent fetches. Product names bypass none of
-these checks.
+Across runtimes, webhook fetches require port 443, never follow redirects, send
+no cookies or authorization, and bound response time and size.
 
 ## Telemetry
 
@@ -1796,13 +1299,10 @@ over one or more runs.
 
 Auth events are `pages.auth.v1` JSON log lines from
 [worker/auth-events.ts](worker/auth-events.ts), on the same channel and with
-the same 30-day retention. They are the record of who signed in or connected
-an agent: the auth tables hold only live state, and expired or revoked rows
-are deleted. Each line has `action`, `timestamp`, and, where known,
-`principal`, `credential` (`oidc`, `oauth` or `api-key`), `client_id`,
-`grant`, `scope` and a coded `reason`. `client_id` is the full id of a client
-Pages recognizes (`pages-kilo`, ChatGPT's and Claude's document URLs) and the
-host alone for any other metadata-document client ([Outbound requests](#outbound-requests)):
+the same 30-day retention. They are the record of browser sign-ins, sign-outs,
+and bearer token refusals: the auth tables hold only live state, and expired
+rows are deleted. Each line has `action`, `timestamp`, and, where known,
+`principal`, `credential` (`oidc` or `oauth`), `scope`, and a coded `reason`:
 
 | `action` | When | Extra fields |
 |---|---|---|
@@ -1810,29 +1310,16 @@ host alone for any other metadata-document client ([Outbound requests](#outbound
 | `sign_in.failed` | An OIDC callback was refused. No principal. | `reason`, `phase`, `kind`, `outcome` (`failure_page` or `already_signed_in`) |
 | `sign_out` | `POST /api/auth/logout` deleted a live session, or `POST /api/auth/logout-all` signed the account out everywhere. | `scope`: `all` for sign out everywhere |
 | `session.expired` | A session in use ended at refresh. | `reason`: `refresh_rejected`, `identity_rejected`, `lease_abandoned`, `seal_unreadable` |
-| `oauth.consent_granted`, `oauth.consent_denied` | A person chose Allow access or Cancel. | `client_id`, `scope` (what was granted, or what was requested when denied) |
-| `oauth.code_issued` | An authorization code followed consent. | `client_id`, `scope` |
-| `oauth.token_issued` | `/oauth/token` issued tokens. | `grant`, `grant_type` (`authorization_code` or `refresh_token`), `scope`, `refresh` |
-| `oauth.token_refused` | `/oauth/token` refused a request, including a 503. | `grant_type`, `reason` (OAuth error code) |
-| `oauth.grant_revoked` | A grant stopped working. | `grant`, `revoked_by` (`user` for a person in Pages, `rfc7009` for a client's revocation, `system` for replay or reuse), `reason` (`disconnected` or `sign_out_everywhere` for `user`) |
-| `oauth.code_replayed` | An authorization code was presented twice. Its grant is revoked. | `grant` |
-| `oauth.refresh_reused` | A spent refresh token was presented again. Within 30 seconds of its first use, new tokens are issued and the grant stays; this is what overlapping refreshes from one client's processes look like. After that, the grant is revoked. | `grant`, `reason` (`within_window` when tokens were issued; absent when the grant was revoked) |
-| `api_key.accepted` | An Anaconda API key authenticated. One line per key per isolate per 60 s cache window, not per request. | `scope` (`editor` or `viewer`) |
-| `kilo_token.accepted` | Kilo accepted a Kilo agent token. One line per token per isolate lease, not per request. | `organizations`: how many organizations the exchange reported |
-| `kilo_token.refused` | A Kilo agent token was refused or couldn't be checked. No principal. | `reason`: `exchange_refused_token`, `exchange_refused_account`, `exchange_refused_client`, `kilo_unavailable`, `kilo_protocol_error`, `exchange_failed`, and for a 503 before any exchange `exchanges_in_flight`, `lease_capacity` or `wait_timeout` |
-| `invitation.created`, `invitation.revoked` | A Project owner invited an email or revoked an invitation. `principal` is the owner. | `project_id`, `invite`, `role` |
-| `invitation.accepted` | A verified recipient claimed a Project invitation. `principal` is the recipient. | `project_id`, `invite`, `role` |
+| `oauth.token_refused` | An authsu bearer token was refused or introspection failed, including a 503. | `reason` (OAuth error code) |
 
-`grant` and `invite` are the first 12 hex digits of SHA-256 over the stored
-grant or invitation id. They join the lines of one grant or invitation and
-name nothing else. Lines never carry tokens, authorization codes, consent or
-CSRF values, OAuth state, cookies, session ids, sealed values, emails, IP
-addresses or display names, and a principal containing `@` is dropped.
+Lines never carry tokens, authorization codes, OAuth state, cookies, session
+ids, sealed values, emails, IP addresses or display names, and a principal
+containing `@` is dropped.
 [worker/auth-events.test.mjs](worker/auth-events.test.mjs) runs the auth test
-suites and fails if their console output contains `pages_at_`, `pages_rt_`,
-`Bearer`, `code=`, `state=`, `@` or a sealed `iv.ct` value.
+suites and fails if their console output contains tokens, `Bearer`, `code=`,
+`state=`, `@` or a sealed `iv.ct` value.
 
-Who signed in or connected an agent, by day:
+Who signed in, by day:
 
 ```sh
 duckdb -c "
@@ -1840,10 +1327,10 @@ INSTALL httpfs; LOAD httpfs; INSTALL json; LOAD json;
 CREATE OR REPLACE SECRET (TYPE s3, PROVIDER credential_chain);
 SELECT CAST(CAST(body->>'timestamp' AS TIMESTAMP) AS DATE) AS day,
        body->>'principal' AS principal, body->>'action' AS action,
-       coalesce(body->>'client_id', body->>'credential') AS via, count(*) AS n
+       body->>'credential' AS via, count(*) AS n
 FROM read_parquet('s3://<fleet-bucket>/<fleet-prefix>/telemetry/logs/**/*.parquet', union_by_name = true)
 WHERE json_valid(body) AND body->>'event' = 'pages.auth.v1'
-  AND body->>'action' IN ('sign_in.succeeded', 'oauth.token_issued', 'api_key.accepted')
+  AND body->>'action' = 'sign_in.succeeded'
 GROUP BY ALL ORDER BY day DESC, principal;"
 ```
 
@@ -1888,10 +1375,9 @@ deployment setting, not a structural field of the release package.
 
 ## Session key rotation
 
-One session key signs server session ids, seals refresh tokens (an authsu
-person's grant included) and login
-transactions, signs email and domain proofs, and seals listing cursors. It
-lives in one of two Worker variables:
+One session key signs server session ids, seals `authsu_user_grants` refresh
+tokens and login transactions, signs profile read grants, and seals listing
+cursors. It lives in one of two Worker secrets:
 
 - `NOTEBOOK_CLOUD_APP_SESSION_KEYS`: a keyring,
   `{"active":"k2","keys":{"k1":"…","k2":"…"},"activated_at":{"k2":"<ISO>"}}`.
@@ -1920,21 +1406,15 @@ The overlap counts from when the Worker starts signing with the new key: the
 `wrangler secret put` on Cloudflare. It does not count from the rotation. It is the longest a value signed with an older key stays in
 use:
 
-- **30 days** on deployments with OAuth.
-  OAuth grants keep a snapshot of the session's email proof for the grant's
-  lifetime (`OAUTH_REFRESH_SECONDS`, `shared/oauth-grant.ts`). Page quota
-  and domain-view rules check those proofs against their own verification
-  time, with no age limit. Retiring the key sooner silently drops quota and
-  domain rules for older grants until the client signs in again.
-- **7 days** without OAuth: the server session's absolute lifetime. A session
-  row keeps the id its key derived until it expires, so the Worker looks a
-  cookie up under every key and doesn't move rows to the new key. Refresh
-  reseals a row's refresh token under the active key.
-- **30 days** on authsu deployments, for `authsu_user_grants`: each refresh of
-  a person's grant reseals it under the active key, and authsu's refresh token
-  is good for 30 days from its last use. A grant sealed under a retired key
-  can't be opened and reads as no grant: that person's sessions end at their
-  next renewal and they sign in again.
+- **30 days** for `authsu_user_grants`: each refresh of a person's grant
+  reseals it under the active key, and authsu's refresh token is good for 30
+  days from its last use. A grant sealed under a retired key can't be opened
+  and reads as no grant: that person's sessions end at their next renewal and
+  they sign in again.
+- **7 days** for browser server sessions (`oidc_server_sessions`): the server
+  session's absolute lifetime. A session row keeps the id its key derived until
+  it expires, so the Worker looks a cookie up under every key and doesn't move
+  rows to the new key.
 
 Cookies, proofs and cursors signed by the active key are all shorter-lived.
 A rotation also changes notebook-cloud's `account_key` once, which only resets
@@ -1969,14 +1449,6 @@ wrangler secret put NOTEBOOK_CLOUD_APP_SESSION_KEYS --config WRANGLER_JSON < KEY
 - **Rollback guard:** before running `wrangler rollback` across a rotation,
   verify which `NOTEBOOK_CLOUD_APP_SESSION_KEYS` the target version runs with (a
   pre-keyring version reads only the single secret).
-- **STS-served keyring:** a deployment that binds `STS` reads the keyring from
-  its bundle instead ([Runtime secrets from
-  STS](#runtime-secrets-from-sts)). Rotate the row the grant resolves to, with
-  no `wrangler secret put`: isolates pick it up after STS's refresh interval
-  plus the five-minute isolate cache (typically within ~9 minutes while STS is
-  healthy). Because Pages accepts `stale: true` bundles for up to 24 hours
-  during a secret-manager outage, confirm STS is serving `stale: false` when
-  retiring a compromised key.
 
 ## Cloudflare Workers package
 
@@ -2054,80 +1526,6 @@ the shell deploys before the viewer that mounts the new path.
 A consumer whose archive check refuses unknown top-level entries must accept
 `output/` in the same change that pins the first release carrying it.
 
-### Runtime secrets from STS
-
-A deployment can have the Worker read its Pages runtime secrets from the
-`STS` SecretsBroker instead of holding copies:
-
-```json
-{
-  "services": [
-    {
-      "binding": "STS",
-      "service": "sts",
-      "entrypoint": "SecretsBroker",
-      "props": { "caller": "pages-example" }
-    }
-  ]
-}
-```
-
-`services` is a deployment's own field, like the D1 and R2 bindings, so it is
-not in the package. Binding it is the whole switch: a Worker with `env.STS`
-always requires `NOTEBOOK_CLOUD_APP_SESSION_KEYS` from the bundle, and takes
-`PAGES_KILO_EXCHANGE_SECRET` when the grant holds it (see Kilo sign-in above:
-without it every Kilo call mints an STS service token). Slack previews are
-optional. Leave `PAGES_SLACK_TEAM_ID` unset
-or empty to keep previews off (404); no Slack credentials are required or
-passed to handlers. Before setting the team ID, provision `PAGES_SLACK_BOT_TOKEN`
-and `PAGES_SLACK_SIGNING_SECRET` in the deployment's STS grant. Both then
-become mandatory, even for requests unrelated to Slack.
-
-Each required name must be a non-empty string. If it is absent or listed as
-`missing`, the request fails with `500 server_misconfigured`. Logs name the
-missing keys, never their values. The keyring is the only required name; the
-Kilo exchange secret is optional, and a grant that omits the name leaves the
-deployment minting STS service tokens for every Kilo call. An entry the grant
-still holds with no value is a fault, not a retirement, so a broken grant
-cannot retire the secret silently. STS is authoritative: local copies cannot
-mask a broken grant, and a Worker that binds it never reads its own copy of a
-bundled name. Deployments without STS continue to use their own values.
-
-When STS requires caller proofs, set the Worker secret
-`STS_BROKER_CALLER_HMAC_KEY` (32 to 512 non-whitespace characters) to the key
-STS holds for the binding's caller. Each `getBundle` and `mintTokens` RPC
-then carries an HMAC-SHA384 proof over the method, the `production`
-environment, the caller (`STS_BROKER_CALLER`, else `PAGES_KILO_AUDIENCE`, else
-`pages`; e.g. `pages-dev` on a dev deployment) and the current 30-second
-window. A malformed key fails every STS call instead of sending none. Left unset
-or empty, the RPCs carry no proof, as before.
-
-The bundle is cached per isolate for five minutes. When the window ends, the
-Worker revalidates with the cached etag and accepts a `not_modified` answer;
-the first read past the window waits for that one RPC.
-When STS serves a `stale: true` bundle during an upstream secret-manager
-hiccup, the Worker accepts and caches it for the normal five-minute TTL as long
-as its ISO-8601 `fetchedAt` timestamp is within five minutes of current time
-and younger than 24 hours, then fails closed.
-When STS answers `unavailable` or the RPC fails or times out (five seconds),
-the Worker serves its last good bundle for up to 24 hours. Without a cached
-bundle, a transport error or an `unavailable` answer with
-`retryAfterSeconds <= 1` retries once after 200 ms (skipping the retry if
-another request filled the cache; timeouts and longer `retryAfterSeconds` hints
-fail without retrying). At the Worker gateway, transient failures return
-`503 secrets_unavailable` (`retryable: true`, `retry_after_ms`, and
-`Retry-After` honoring STS's hint or defaulting to `5`); Durable Object entry
-points throw `PagesSecretsError`.
-`denied` fails immediately with `500 server_misconfigured` and never serves the
-last good copy, and a bundle the Worker cannot parse, a far-future `fetchedAt`,
-or a malformed keyring fails closed without entering the cache. Keep existing
-Worker copies while rollback to a pre-STS version is possible; delete them once
-rollback is no longer needed.
-
-Because traces would carry secret-holding requests, the package's structural
-config enables Worker observability with `traces: { "enabled": false }`, and a
-deployment mirrors that in its own file. STS refuses the grant otherwise.
-
 ### The operator's Wrangler file
 
 The operator's file deploys the Pages Worker from the extracted archive. Copy
@@ -2145,12 +1543,11 @@ decides:
   settings and any other `PAGES_*` setting, such as `PAGES_CATALOG_INDEX`.
   `NOTEBOOK_CLOUD_LOCAL_OIDC` and `PAGES_E2E_ONLY` are for local development
   and tests; leave them unset.
-- **Secrets.** The session keyring or single session secret and the identity
-  provider's client secret go in with `wrangler secret put`
-  ([On Cloudflare](#on-cloudflare)), never as plain variables. A deployment
-  that binds `STS` gets the session keyring and Kilo exchange secret from the bundle, plus both
-  Slack keys when previews are enabled ([Runtime secrets from
-  STS](#runtime-secrets-from-sts)).
+- **Secrets.** The session keyring (`NOTEBOOK_CLOUD_APP_SESSION_KEYS` or
+  `NOTEBOOK_CLOUD_APP_SESSION_SECRET`), `PAGES_AUTHSU_CLIENT_SECRET`,
+  `PAGES_AUTHSU_ADMIN_API_KEY`, and any optional Slack secrets go in directly
+  as Cloudflare Worker secrets with `wrangler secret put`
+  ([On Cloudflare](#on-cloudflare)), never as plain variables.
 - **Address.** A deployment has one address. Where the Worker authenticates a
   request, it refuses an `Origin` other than `NOTEBOOK_CLOUD_PUBLIC_ORIGIN`
   (`requireSameOrigin` in `worker/auth.ts`), so a second address would serve
@@ -2244,7 +1641,7 @@ One-off setup, once per deployment and outside the deploy:
    everyone out.
 5. **authsu client secret.** `wrangler secret put PAGES_AUTHSU_CLIENT_SECRET
    --name pages` with authsu's `APP_CLIENT_SECRET`
-   ([authsu directory token exchange](#authsu-directory-token-exchange)). Pages
+   ([authsu OAuth resource server](#authsu-oauth-resource-server)). Pages
    introspects every MCP and REST bearer token as that client; without the
    secret each one is answered `503 sign_in_unavailable`.
 6. **authsu admin API key.** `wrangler secret put PAGES_AUTHSU_ADMIN_API_KEY
@@ -2465,9 +1862,7 @@ light/dark brand marks via Wrangler vars without forking components:
   `PAGES_BRAND_NAME` sets the display title while the server name stays `Pages`.
   Clients choose whether to display icons and follow asset redirects.
 - When none of these variables are set, responses pass through untouched with
-  no extra requests. OAuth pages with `img-src data:` keep the built-in `data:`
-  favicon while still adopting `PAGES_BRAND_NAME`. Their header shows the Pages
-  mark unless `PAGES_BRAND_MARK_URL` is set, and then shows no mark.
+  no extra requests.
 
 ## Copying a Project to a new target
 
@@ -2485,21 +1880,18 @@ Each step reads a bearer token from the environment and sends it only in the
 
 | Step | Variable | Needs |
 | --- | --- | --- |
-| export | `PAGES_SOURCE_TOKEN` or `PAGES_SOURCE_TOKEN_FILE` | read access to the source Project (`cloud:read`) |
-| import | `PAGES_TARGET_TOKEN` or `PAGES_TARGET_TOKEN_FILE` | write access on the target (`cloud:read` + `cloud:write`) |
+| export | `PAGES_SOURCE_TOKEN` or `PAGES_SOURCE_TOKEN_FILE` | read access to the source Project (`pages:read`) |
+| import | `PAGES_TARGET_TOKEN` or `PAGES_TARGET_TOKEN_FILE` | write access on the target (`pages:read` + `pages:write`) |
 
-- **Anaconda API key (recommended).** Use a key from the provider environment
-  the target verifies against, created at
-  https://anaconda.com/app/profile/api-keys (linked from each target's
-  `/connect` page): User Resources read-only for export, read and write for
-  import, and Platform Channels no access. Save it via `/connect` instructions
-  to `~/.config/pages/anaconda-api-key` and point `*_FILE` there to keep it out
-  of shell history.
-- **Pages OAuth token (`pages_…`) limitations.** OAuth tokens work on `/mcp`
-  but expire after 10 minutes (not refreshed by the script) and cannot access
-  asset routes. Exporting with OAuth skips dataframe bytes and imports those
-  dataframes as links; importing with OAuth refuses any bundle carrying bytes
-  before writing (use an API key, or remove the bundle's `assets` to import
+- **authsu OAuth bearer token (`susu_at_…`).** Supply an authsu access token
+  for the target Pages resource (`pages:read` for export, `pages:read
+  pages:write` for import) in a file pointed to by `*_FILE` to keep it out of
+  shell history.
+- **Asset route limitations.** Authsu bearer tokens work on `/mcp` and are not
+  refreshed by the script, and cannot directly authorize raw HTTP asset routes
+  (`/api/pages/<id>/assets/<sha256>`). Exporting skips dataframe bytes and
+  imports those dataframes as links; importing refuses any bundle carrying
+  `assets` bytes before writing (remove the bundle's `assets` to import
   dataframes as links).
 - **Ownership.** Only the source Project's owner can list it. The imported
   Project belongs to the importing account.
@@ -2507,7 +1899,7 @@ Each step reads a bearer token from the environment and sends it only in the
 ### Export
 
 ```sh
-PAGES_SOURCE_TOKEN_FILE=~/.config/pages/anaconda-api-key \
+PAGES_SOURCE_TOKEN_FILE=~/.config/pages/source-token \
   node scripts/project-transfer.mjs export \
   --source https://old-pages.example.com \
   --project prj_797f9475-6855-4ce5-8203-9f66cfc417c1 \
@@ -2603,7 +1995,7 @@ outside the Project.
 
 ```sh
 node scripts/project-transfer.mjs import --bundle guide.bundle.json --dry-run
-PAGES_TARGET_TOKEN_FILE=~/.config/pages/anaconda-api-key \
+PAGES_TARGET_TOKEN_FILE=~/.config/pages/target-token \
   node scripts/project-transfer.mjs import \
   --target https://pages.example.com \
   --bundle guide.bundle.json
@@ -2715,7 +2107,7 @@ The output shell is its own Worker, `output/worker.ts`, on its own domain.
 `pnpm run build` bundles it into `dist/output/worker.js`, and the
 [release package](#deployment-neutral-release-package) ships that module as
 `output/worker.js`. `wrangler.output.toml` deploys the same module by hand
-to `pages.kilousercontent.com`; its build command is `pnpm run build`. Deploy
+to `pages.sususercontent.com`; its build command is `pnpm run build`. Deploy
 it from `apps/pages`, so that the build command runs in this package. Its
 `/health` answers `pages-output-v2 <build_id>`. Run unbundled, as in
 `scripts/output-smoke.mjs`, it answers `pages-output-v2` with no id.
@@ -2749,8 +2141,8 @@ A module view imports the libraries in the build's catalog (`d3`,
 frame loads them itself, from the frame's opaque origin. A deployment reached
 at a public address serves them from its own origin, and needs nothing set.
 
-A deployment at a private address, such as a tailnet host behind Tailscale
-Serve or a LAN address, can't. Its frame comes from the public output host,
+A deployment at a private address, such as a LAN or private VPN address,
+can't. Its frame comes from the public output host,
 and Chrome's [Local Network Access](https://developer.chrome.com/blog/local-network-access)
 refuses a public document's requests to a private address: "Permission was
 denied for this request to access the `local` address space". Every view that
@@ -2797,26 +2189,25 @@ stylesheet on the shared origin. Its URL stays valid when unrelated libraries
 change. The KaTeX module selects this path on the managed origin and the
 stylesheet beside the module on self-hosted origins. Font URLs are relative. Serve CSS as `text/css` and fonts as `font/woff2`, `font/woff`
 and `font/ttf` with the same CORS and cache headers as the modules.
-Set `PAGES_LIBRARY_ORIGIN=https://libraries.kilousercontent.com` to use the
+Set `PAGES_LIBRARY_ORIGIN=https://libraries.sususercontent.com` to use the
 shared copy from any deployment carrying a published revision.
 
-Kilo's library origin is `https://libraries.kilousercontent.com`: the R2 bucket
-`nteract-pages-libraries` on the Kilo Code account, published by hand like the
-output shell. Publish a build's revision there before deploying that build to
-a deployment that names it. A public Pages deployment is also a library
-origin for builds that carry the same catalog revision: it serves `/catalog/`
-this way, 404s included.
+The managed library origin is `https://libraries.sususercontent.com`: the R2
+bucket `nteract-pages-libraries`, published by hand like the output shell.
+Publish a build's revision there before deploying that build to a deployment
+that names it. A public Pages deployment is also a library origin for builds
+that carry the same catalog revision: it serves `/catalog/` this way, 404s
+included.
 
 The setting must name a public host. Pages checks that it is an HTTPS origin
-but can't tell a public address from a private one; a library origin on the
-tailnet fails with the same `local` address space error. Set it with the
-deployment's other vars, as for `PAGES_TAILSCALE_LOGINS`.
+but can't tell a public address from a private one; a library origin on a
+private network fails with the same `local` address space error. Set it with
+the deployment's other vars.
 
 Whoever can write to the library host can add catalog revisions, and a view's
 pin names a revision, so keep only catalogs from builds you trust there.
 
 A deployment with no public host at all, frame or libraries, isn't supported
 yet. Its frame would need a private address on a host that isn't the Pages
-host, so its imports stay inside one address space. Chrome doesn't gate
-requests between two private addresses today, but every tailnet host shares
-the `ts.net` site, so that host needs a domain of its own.
+host, so its imports stay inside one address space, on a separate site/domain
+from the Pages host.

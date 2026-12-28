@@ -167,7 +167,8 @@ test("a Project shared with a newcomer waits in D1 until they list Projects", as
   const w = await world(t);
   const watched = watchCatalogs(t, w.env);
   const { project_id } = await w.createProject("Launch");
-  assert.equal((await setRole(w, project_id, "viewer", 0)).status, 200);
+  await w.seedProjectMember(project_id, w.member, "viewer");
+  await deliverProjectHint(w.env, w.member, { space_id: project_id, owner: w.owner });
   await w.settle();
   assert.deepEqual(watched.to(w.member), []);
   assert.deepEqual(
@@ -187,7 +188,8 @@ test("a Project shared with a newcomer waits in D1 until they list Projects", as
 test("a Project taken back before the newcomer arrives leaves nothing", async (t) => {
   const w = await world(t);
   const { project_id } = await w.createProject("Launch");
-  assert.equal((await setRole(w, project_id, "viewer", 0)).status, 200);
+  await w.seedProjectMember(project_id, w.member, "viewer");
+  await deliverProjectHint(w.env, w.member, { space_id: project_id, owner: w.owner });
   assert.equal((await setRole(w, project_id, null, 1)).status, 200);
   assert.deepEqual(holds(w.db), []);
 });

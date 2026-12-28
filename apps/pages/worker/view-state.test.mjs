@@ -3,13 +3,13 @@
 // and rate limits over real PlainSync + in-memory DO storage.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { Storage, pageId } from "./trash-fixture.mjs";
 import { Page } from "./index.ts";
 import { StateRateLimiter } from "./state-rate-limiter.ts";
 
 async function stateHost(t) {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   t.mock.method(console, "error", () => {});
   const storage = new Storage();
@@ -49,8 +49,8 @@ async function stateHost(t) {
       list: async () => ({ objects: [], truncated: false }),
     },
   };
-  const ownerToken = auth.apiKey();
-  const viewerToken = auth.apiKey({ scopes: ["cloud:read"] });
+  const ownerToken = auth.token();
+  const viewerToken = auth.token({ scopes: ["pages:read"] });
   const hosts = [];
   t.after(async () => {
     for (const host of hosts) await host.plain?.close();

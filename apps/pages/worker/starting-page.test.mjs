@@ -84,7 +84,7 @@ test("only a browser opening a page counts as a navigation", () => {
   const cases = [
     ["GET navigate", request("/api/auth/login", { headers: NAVIGATE }), true],
     ["HEAD navigate", request("/oidc", { method: "HEAD", headers: NAVIGATE }), true],
-    ["authorize", request("/oauth/authorize", { headers: NAVIGATE }), true],
+    ["authorize", request("/oauth/authorize", { headers: NAVIGATE }), false],
     ["app shell", request("/p/abc", { headers: NAVIGATE }), true],
     [
       "no Sec-Fetch-Mode, HTML first",
@@ -320,29 +320,27 @@ test("another 503 on a navigation stays JSON", async (t) => {
   });
 });
 
-test("a Kilo callback refused while Pages starts has taken nothing, so it reloads", async (t) => {
+test("an authsu callback refused while Pages starts has taken nothing, so it reloads", async (t) => {
   const env = startingGateway(t, {
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
-    PAGES_KILO_APP_URL: "https://kilo.example",
-    PAGES_KILO_AUDIENCE: "pages-test",
-    PAGES_KILO_EXCHANGE_SECRET: "kilo-exchange-fixture-secret-0123456789",
+    PAGES_AUTHSU_URL: "https://authsu.example",
   });
-  // The session schema is ready; the Kilo handoff schema never finishes.
-  env.DB = database(t, { hangs: (sql) => sql.includes("kilo_handoff") });
+  // The session schema is ready; the authsu login-transaction schema never finishes.
+  env.DB = database(t, { hangs: (sql) => sql.includes("authsu_login_transactions") });
   const state = randomSecret();
   const response = await worker.fetch(
-    request(`/api/auth/kilo/callback?code=abc&state=${state}`, { headers: NAVIGATE }),
+    request(`/oidc?code=abc&state=${state}`, { headers: NAVIGATE }),
     env,
   );
   assert.equal(response.status, 503);
   assert.equal(response.headers.get("refresh"), "2");
   assert.ok(
-    env.DB.ran.some((sql) => sql.includes("kilo_handoff")),
-    "the callback waited on the handoff schema",
+    env.DB.ran.some((sql) => sql.includes("authsu_login_transactions")),
+    "the callback waited on the login transaction schema",
   );
   assert.equal(
-    env.DB.ran.some((sql) => /DELETE FROM kilo_handoffs/.test(sql)),
+    env.DB.ran.some((sql) => /DELETE FROM authsu_login_transactions/.test(sql)),
     false,
-    "the callback took no handoff row",
+    "the callback took no transaction row",
   );
 });

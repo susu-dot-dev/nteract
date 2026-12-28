@@ -347,7 +347,7 @@ async function list(w, args) {
   const response = await w.catalog().fetch(
     new Request("https://pages.invalid/internal/catalog", {
       method: "POST",
-      headers: { authorization: `Bearer ${w.auth.apiKey()}` },
+      headers: { authorization: `Bearer ${w.auth.token()}` },
       body: JSON.stringify({ operation: "list_pages", arguments: args }),
     }),
   );

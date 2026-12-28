@@ -63,9 +63,8 @@ test("content changes record a time; comments, presence and sharing don't", asyn
   const progress = await f.tool("owner", "report_page_progress", { message: "Reading" });
   assert.equal(progress.status, 200, JSON.stringify(progress.body));
   const sharing = await f.pageCall("owner", "/internal/access", {
-    action: "set_role",
-    principal: "user:anaconda-fixture:new",
-    role: "viewer",
+    action: "set_organization_access",
+    organization_id: null,
     expected_revision: 1,
     nonce: "content-activity-share",
   });

@@ -18,7 +18,7 @@ import {
   restrictPageIndex,
 } from "./catalog-index.ts";
 import { Page } from "./index.ts";
-import { KILO_MEMBERSHIP_SECONDS } from "./kilo-config.ts";
+import { AUTHSU_MEMBERSHIP_SECONDS } from "./authsu-directory.ts";
 import {
   organizationLeases,
   recordOrganizationMemberships,
@@ -77,8 +77,13 @@ const page = (organizationAccess) => ({
 
 function kiloEnv(t) {
   resetMembershipCache();
-  return { DB: sqliteD1(t).open(), PAGES_KILO_APP_URL: "https://kilo.invalid" };
+  return {
+    DB: sqliteD1(t).open(),
+    PAGES_AUTHSU_URL: "https://authsu.invalid",
+    PAGES_AUTHSU_PRINCIPAL_NAMESPACE: namespace,
+  };
 }
+const asProject = { isProject: true };
 const setArgs = (organization_id, role, nonce = `set-${organization_id}-${role}`) => ({
   action: "set_organization_access",
   organization_id,
@@ -103,25 +108,30 @@ test("an owner without membership evidence is offered no organization and cannot
   assert.equal(projected.organizationAccess, null);
   assert.equal("organizationAccessOwnerVerified" in projected, false);
   await rejectsWith(
-    proposeSharingMutation(page(), owner, setArgs(acme.id, "viewer"), now, env),
+    proposeSharingMutation(page(), owner, setArgs(acme.id, "viewer"), now, env, asProject),
     403,
     "organization_proof_required",
     /organization you belong to/,
   );
   // Withdrawing needs no proof.
-  const restricted = await proposeSharingMutation(page(), owner, setArgs(null), now, env);
+  const restricted = await proposeSharingMutation(
+    page(),
+    owner,
+    setArgs(null),
+    now,
+    env,
+    asProject,
+  );
   assert.equal(restricted.metadata.acl.organizationAccess, null);
   assert.equal(restricted.receipt.revision, 2);
-  // A deployment whose provider reports no organizations shows nothing new.
+  // Standalone Pages refuse setting organization access.
   await recordOrganizationMemberships(env, owner.principal, [acme], now);
-  const anaconda = { DB: env.DB };
-  const plain = await sharingProjection(page(), owner, anaconda, now);
-  assert.deepEqual(plain.organizationOptions, []);
-  assert.equal(plain.organizationAccess, null);
   await rejectsWith(
-    proposeSharingMutation(page(), owner, setArgs(acme.id, "viewer"), now, anaconda),
+    proposeSharingMutation(page(), owner, setArgs(acme.id, "viewer"), now, env, {
+      isProject: false,
+    }),
     403,
-    "organization_proof_required",
+    "standalone_sharing_disabled",
   );
 });
 
@@ -140,6 +150,7 @@ test("an owner with current membership can share at each role, and only the owne
       { ...setArgs(acme.id, role, `role-${revision}`), expected_revision: revision },
       now,
       env,
+      asProject,
     );
     revision++;
     assert.equal(result.receipt.revision, revision, "every change, a role change too, bumps it");
@@ -157,6 +168,7 @@ test("an owner with current membership can share at each role, and only the owne
     { ...setArgs(acme.id, "viewer", "role-4"), expected_revision: 4 },
     now,
     env,
+    asProject,
   );
   assert.equal(replay.replay, true);
   await rejectsWith(
@@ -166,12 +178,20 @@ test("an owner with current membership can share at each role, and only the owne
       { ...setArgs(acme.id, "editor", "role-4"), expected_revision: 4 },
       now,
       env,
+      asProject,
     ),
     409,
     "nonce_conflict",
   );
   await assert.rejects(
-    proposeSharingMutation(metadata, owner, setArgs(acme.id, "editor", "stale-nonce"), now, env),
+    proposeSharingMutation(
+      metadata,
+      owner,
+      setArgs(acme.id, "editor", "stale-nonce"),
+      now,
+      env,
+      asProject,
+    ),
     /Sharing changed/,
   );
   for (const bad of [{ role: "owner" }, { role: undefined }, { organization_id: "" }])
@@ -182,11 +202,12 @@ test("an owner with current membership can share at each role, and only the owne
         { ...setArgs(acme.id, "viewer", "bad-request"), ...bad, expected_revision: revision },
         now,
         env,
+        asProject,
       ),
       { status: 400 },
     );
   await assert.rejects(
-    proposeSharingMutation(page(), member(), setArgs(acme.id, "viewer"), now, env),
+    proposeSharingMutation(page(), member(), setArgs(acme.id, "viewer"), now, env, asProject),
     /Only the owner/,
   );
   // A member reading access gets only its own access, never the options.
@@ -197,7 +218,7 @@ test("an owner with current membership can share at each role, and only the owne
 test("stale evidence reports expired, refuses choosing or changing the role, and still withdraws", async (t) => {
   const env = kiloEnv(t);
   await recordOrganizationMemberships(env, owner.principal, [acme], now);
-  const later = now + KILO_MEMBERSHIP_SECONDS * 1000 + 1000;
+  const later = now + AUTHSU_MEMBERSHIP_SECONDS * 1000 + 1000;
   const aged = { ...owner, expiresAt: later + 60_000 };
   const shared = page(grant("commenter"));
   const projected = await sharingProjection(shared, aged, env, later);
@@ -207,18 +228,25 @@ test("stale evidence reports expired, refuses choosing or changing the role, and
   assert.equal(projected.organizationAccessOwnerVerified, false);
   for (const args of [setArgs(acme.id, "editor"), setArgs(acme.id, "commenter")])
     await rejectsWith(
-      proposeSharingMutation(shared, aged, args, later, env),
+      proposeSharingMutation(shared, aged, args, later, env, asProject),
       403,
       "organization_proof_required",
       /Sign in again with the same account/,
     );
   await rejectsWith(
-    proposeSharingMutation(page(), aged, setArgs(other.id, "viewer"), later, env),
+    proposeSharingMutation(page(), aged, setArgs(other.id, "viewer"), later, env, asProject),
     403,
     "organization_proof_required",
     /organization you belong to/,
   );
-  const withdrawn = await proposeSharingMutation(shared, aged, setArgs(null), later, env);
+  const withdrawn = await proposeSharingMutation(
+    shared,
+    aged,
+    setArgs(null),
+    later,
+    env,
+    asProject,
+  );
   assert.equal(withdrawn.metadata.acl.organizationAccess, null);
   // A fresh exchange restores the proof.
   await recordOrganizationMemberships(env, owner.principal, [acme], later);
@@ -227,55 +255,6 @@ test("stale evidence reports expired, refuses choosing or changing the role, and
   });
   const response = errorResponse(new HttpError(403, "Sign in", "organization_proof_required"));
   assert.equal((await response.json()).code, "organization_proof_required");
-});
-
-test("a Page has one link audience: neither kind replaces the other", async (t) => {
-  const env = kiloEnv(t);
-  await recordOrganizationMemberships(env, owner.principal, [acme], now);
-  const companyShared = page();
-  companyShared.acl.domainView = { domain: "example.com", namespace };
-  await rejectsWith(
-    proposeSharingMutation(companyShared, owner, setArgs(acme.id, "viewer"), now, env),
-    409,
-    "link_audience_set",
-    /everyone at example\.com\. Choose Restricted/,
-  );
-  const anaconda = {
-    NOTEBOOK_CLOUD_OIDC_PRINCIPAL_NAMESPACE: "user:anaconda",
-    PAGES_COMPANY_VIEW_DOMAINS: "anaconda.com",
-  };
-  const anacondaOwner = { ...owner, principal: "user:anaconda:owner", namespace: "user:anaconda" };
-  const organizationShared = {
-    ...page(grant("editor")),
-    owner: anacondaOwner.principal,
-  };
-  await rejectsWith(
-    proposeSharingMutation(
-      organizationShared,
-      anacondaOwner,
-      {
-        action: "set_domain_view",
-        domain: "anaconda.com",
-        expected_revision: 1,
-        nonce: "domain-set",
-      },
-      now,
-      anaconda,
-    ),
-    409,
-    "link_audience_set",
-    /Acme Research\. Choose Restricted/,
-  );
-  // Neither was cleared, and Restricted for the other kind still applies.
-  assert.deepEqual(organizationShared.acl.organizationAccess, grant("editor"));
-  const cleared = await proposeSharingMutation(
-    organizationShared,
-    anacondaOwner,
-    { action: "set_domain_view", domain: null, expected_revision: 1, nonce: "domain-null" },
-    now,
-    anaconda,
-  );
-  assert.deepEqual(cleared.metadata.acl.organizationAccess, grant("editor"));
 });
 
 test("an organization grant gives its role to current members only, with no member row", () => {
@@ -392,7 +371,12 @@ test("withdrawal, a downgrade, the lease's end and a new exchange each end acces
 test("an organization reader's listing row appears on open, lists under that audience only, and goes on withdraw", async (t) => {
   const db = sqliteD1(t).open();
   await migrateCatalogIndex(db);
-  const env = { DB: db, PAGES_CATALOG_INDEX: "1", PAGES_KILO_APP_URL: "https://kilo.invalid" };
+  const env = {
+    DB: db,
+    PAGES_CATALOG_INDEX: "1",
+    PAGES_AUTHSU_URL: "https://authsu.invalid",
+    PAGES_AUTHSU_PRINCIPAL_NAMESPACE: namespace,
+  };
   const key = organizationAudienceKey(acme.id);
   assert.equal(key, "org:org-acme");
   assert.equal(organizationAudienceKey("a:b/c"), "org:a%3Ab%2Fc");
@@ -529,9 +513,9 @@ test("opening a Page through its organization reports that reader's row under th
   assert.equal(reports.length, 1);
 });
 
-test("permanent deletion names the organization audience beside the company one", () => {
+test("permanent deletion names the organization audience", () => {
   const impact = purgeImpact(page(grant("editor")), null, null, "Plan");
-  assert.equal(impact.domain_view, null);
+  assert.equal("domain_view" in impact, false);
   assert.deepEqual(impact.organization_access, { id: acme.id, name: acme.name, role: "editor" });
   assert.equal(purgeImpact(page(), null, null, "Plan").organization_access, null);
 });
@@ -543,7 +527,7 @@ test("an organization editor's upload capability carries its namespace, so the u
   const pageId = "org-upload-page";
   const issued = await issueAssetUpload(storage, {
     pageId,
-    identity: { ...member(), credentialKind: "kilo-token" },
+    identity: { ...member(), credentialKind: "oauth" },
     args: { page_id: pageId },
     origin: "https://pages.invalid",
     now,
@@ -551,7 +535,7 @@ test("an organization editor's upload capability carries its namespace, so the u
   const claims = await verifyAssetUpload(
     storage,
     issued.headers.Authorization.slice("Pages-Upload ".length),
-    { pageId, now, grantActive: () => assert.fail("a Kilo capability names no grant") },
+    { pageId, now },
   );
   assert.equal(claims.namespace, namespace);
   const identity = await withDomainAccess(uploadIdentity(claims), env);
@@ -570,7 +554,7 @@ test("an organization editor's upload capability carries its namespace, so the u
   assert.equal(bare.organizations, undefined);
 });
 
-test("an organization editor's upload URL expires when its membership evidence does, like a domain editor's", async (t) => {
+test("an organization editor's upload URL expires when its membership evidence does", async (t) => {
   let clock = now;
   t.mock.method(Date, "now", () => clock);
   const env = kiloEnv(t);
@@ -579,12 +563,12 @@ test("an organization editor's upload URL expires when its membership evidence d
     env,
     reader.principal,
     [acme],
-    now - KILO_MEMBERSHIP_SECONDS * 1000 + 120_000,
+    now - AUTHSU_MEMBERSHIP_SECONDS * 1000 + 120_000,
   );
   const storage = new Storage();
   const pageId = "org-upload-deadline";
   const metadata = { ...page(grant("editor")), pageId };
-  const credential = { ...reader, credentialKind: "oauth", grantId: "grant-1" };
+  const credential = { ...reader, credentialKind: "oauth" };
   const oauthMember = {
     ...credential,
     expiresAt: now + 3_600_000,
@@ -603,10 +587,9 @@ test("an organization editor's upload URL expires when its membership evidence d
   assert.equal(issued.expires_at, new Date(now + 120_000).toISOString());
   const token = issued.headers.Authorization.slice("Pages-Upload ".length);
   clock = now + 120_000;
-  await assert.rejects(
-    verifyAssetUpload(storage, token, { pageId, now: clock, grantActive: () => true }),
-    { code: "upload_capability_expired" },
-  );
+  await assert.rejects(verifyAssetUpload(storage, token, { pageId, now: clock }), {
+    code: "upload_capability_expired",
+  });
   // A member editor keeps the full ten minutes: the upload doesn't depend on
   // the organization.
   clock = now;
@@ -642,7 +625,7 @@ test("a Project organization editor's upload URL on a Page in the Project ends w
       valid_until: now + PROJECT_ACCESS_LEASE_MS,
     },
   };
-  const credential = { ...reader, credentialKind: "oauth", grantId: "grant-2" };
+  const credential = { ...reader, credentialKind: "oauth" };
   const issue = async () => {
     const identity = {
       ...credential,
@@ -665,7 +648,7 @@ test("a Project organization editor's upload URL on a Page in the Project ends w
     env,
     reader.principal,
     [acme],
-    now - KILO_MEMBERSHIP_SECONDS * 1000 + 120_000,
+    now - AUTHSU_MEMBERSHIP_SECONDS * 1000 + 120_000,
   );
   assert.equal((await issue()).expires_at, new Date(now + 120_000).toISOString());
   // Fresh evidence: the full ten minutes.

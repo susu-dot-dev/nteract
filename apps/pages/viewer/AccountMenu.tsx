@@ -1,14 +1,11 @@
-import { useState } from "react";
-import { ArrowUpRight, Files, LogOut, Plug, Unplug, UserRound } from "lucide-react";
+import { ArrowUpRight, Files, LogOut, Plug, UserRound } from "lucide-react";
 import { accountLinks, type AccountLink } from "../shared/account-links.ts";
 import { PAGES_PATH } from "../shared/routes.ts";
 import { AppearanceControls } from "./AppearanceControls.tsx";
 import { follow } from "./IndexViews.tsx";
-import { LazyDialogBoundary } from "./LazyDialogBoundary.tsx";
 import { ProfilePicture } from "./ProfilePicture.tsx";
 import type { OrganizationProfileRef } from "./response-values.ts";
 import { usageLabel, usageParts, type QuotaUsage } from "./quota.ts";
-import { lazyDialog } from "./ShellDialogs.tsx";
 import { useDismissibleDisclosure } from "./use-dismissible-disclosure.ts";
 
 export type Owner = {
@@ -26,8 +23,6 @@ export type MenuAccount = Owner & {
   links?: AccountLink[];
 };
 
-const LazyConnectedAgents = lazyDialog((module) => module.ConnectedAgents);
-
 /** The account's name as its menu shows it, or null when it has none to
  * show and the menu reads "Your account". */
 export function displayAccountName(menuAccount: MenuAccount | null): string | null {
@@ -36,35 +31,18 @@ export function displayAccountName(menuAccount: MenuAccount | null): string | nu
 
 export type AccountMenuProps = {
   account: MenuAccount | null;
-  signedIn: boolean;
-  controls: boolean;
   onOpen?: () => void;
   /** Pages used of the account's limit, once a listing has answered. */
   usage: QuotaUsage | null;
   onShowPages: () => void;
   onSignOut: () => void;
-  onSignedOut: () => void;
 };
 
-export function AccountMenu({
-  account,
-  signedIn,
-  controls,
-  onOpen,
-  usage,
-  onShowPages,
-  onSignOut,
-  onSignedOut,
-}: AccountMenuProps) {
+export function AccountMenu({ account, onOpen, usage, onShowPages, onSignOut }: AccountMenuProps) {
   const accountDisclosure = useDismissibleDisclosure();
   function closeMenu() {
     if (accountDisclosure.current) accountDisclosure.current.open = false;
   }
-  // The Connected agents dialog, opened from the account menu.
-  const [agentsOpen, setAgentsOpen] = useState(false);
-  // The host advertised account controls but its list route answered 404,
-  // as an older ingress does: the menu stops offering them.
-  const [agentsMissing, setAgentsMissing] = useState(false);
 
   const shownAccountName = displayAccountName(account);
   const accountName = shownAccountName ?? "Your account";
@@ -148,31 +126,11 @@ export function AccountMenu({
               <Plug size={16} aria-hidden="true" /> Connect an agent
               <span className="sr-only"> (opens in a new tab)</span>
             </a>
-            {controls && !agentsMissing && (
-              <button
-                onClick={() => {
-                  closeMenu();
-                  setAgentsOpen(true);
-                }}
-              >
-                <Unplug size={16} aria-hidden="true" /> Connected agents
-              </button>
-            )}
             <button onClick={onSignOut}>
               <LogOut size={16} aria-hidden="true" /> Sign out
             </button>
           </div>
         </details>
-      )}
-      {signedIn && agentsOpen && (
-        <LazyDialogBoundary label="Connected agents" onClose={() => setAgentsOpen(false)}>
-          <LazyConnectedAgents
-            returnFocus={() => accountDisclosure.current?.querySelector<HTMLElement>("summary")}
-            onClose={() => setAgentsOpen(false)}
-            onSignedOut={onSignedOut}
-            onUnavailable={() => setAgentsMissing(true)}
-          />
-        </LazyDialogBoundary>
       )}
     </>
   );

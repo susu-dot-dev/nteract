@@ -551,7 +551,6 @@ test("sharing tools preserve access guards and require separate OAuth consent", 
       "invite",
       "set_role",
       "revoke_invite",
-      "set_domain_view",
       "set_organization_access",
       "set_agent_policy",
       "set_agent_role_override",
@@ -1247,7 +1246,7 @@ test("MCP lists create_page_asset_upload for any client with write scope, and po
   assert.equal(descriptor.inputSchema.properties.size.type, "integer");
   assert.match(descriptor.inputSchema.properties.file.description, /never build one/);
   for (const fact of [
-    /never send your own API key/,
+    /never send your own OAuth token/,
     /\/llms\/views\.txt/,
     /\/llms\/assets-and-sources\.txt/,
     /client-attached file/,

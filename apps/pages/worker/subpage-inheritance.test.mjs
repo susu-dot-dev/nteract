@@ -54,12 +54,16 @@ function installWebSocketPair(t) {
 }
 
 async function grantPageRole(w, pageId, principal, role, expectedRevision = 0) {
+  if (role !== null && role !== "none") {
+    const revision = await w.seedPageMember(pageId, principal, role);
+    return { revision };
+  }
   const result = await w.call("owner", "manage_page_access", {
     page_id: pageId,
     action: "set_role",
     principal,
-    role,
-    expected_revision: expectedRevision,
+    role: null,
+    expected_revision: w.page(pageId).metadata.acl?.revision ?? expectedRevision,
     nonce: w.key(),
   });
   assert.equal(result.status, 200, JSON.stringify(result.body));
@@ -139,15 +143,7 @@ async function projectTree(w) {
   const { project_id } = await w.createProject();
   const parent = (await w.createPage({ project_id })).body.page_id;
   const child = (await w.createPage({ parent_id: parent })).body.page_id;
-  const shared = await w.call("owner", "manage_project_access", {
-    project_id,
-    action: "set_role",
-    principal: w.member,
-    role: "editor",
-    expected_revision: 0,
-    nonce: w.key(),
-  });
-  assert.equal(shared.status, 200, JSON.stringify(shared.body));
+  await w.seedProjectMember(project_id, w.member, "editor");
   await grantPageRole(w, parent, stranger, "editor", 0);
   await w.settle();
   return { parent, child };
@@ -177,28 +173,6 @@ test("sub-pages do not inherit direct grants across levels and omit inheritedFro
   assert.equal(ownerAccess.status, 200);
   assert.equal(ownerAccess.body.inheritedFrom, undefined);
   assert.equal(ownerAccess.body.inheritedFromUnavailable, undefined);
-});
-
-test("pending email invitation on a parent Page is not claimed by opening a sub-page directly", async (t) => {
-  const w = await world(t);
-  const parent = (await w.createPage({ title: "Shared Parent" })).body;
-  const child = (await w.createPage({ title: "Sub-page", parent_id: parent.page_id })).body;
-
-  const invited = await w.call("owner", "manage_page_access", {
-    page_id: parent.page_id,
-    action: "invite",
-    email: "fixture@example.invalid",
-    role: "commenter",
-    expected_revision: 0,
-    nonce: w.key(),
-  });
-  assert.equal(invited.status, 200, JSON.stringify(invited.body));
-
-  // Member opening child directly is denied and the parent invitation remains unclaimed.
-  assert.equal((await w.call("member", "read_page", { page_id: child.page_id })).status, 403);
-  const parentAccess = await w.call("owner", "get_page_access", { page_id: parent.page_id });
-  assert.equal(parentAccess.body.invites.length, 1);
-  assert.equal(parentAccess.body.members.length, 0);
 });
 
 test("moving a Page under a shared parent does not grant access and leaves direct child grants intact", async (t) => {
@@ -579,14 +553,8 @@ test("an API key can't share a Page by moving or restoring it into a shared plac
   const inProject = await create({ project_id });
   for (const page_id of [child, inProject])
     await ok(w.call("owner", "delete_page", { page_id, nonce: w.key() }));
-  const grant = {
-    action: "set_role",
-    principal: w.member,
-    role: "viewer",
-    expected_revision: 0,
-  };
-  await ok(w.call("owner", "manage_page_access", { page_id: parent, ...grant, nonce: w.key() }));
-  await ok(w.call("owner", "manage_project_access", { project_id, ...grant, nonce: w.key() }));
+  await w.seedPageMember(parent, w.member, "viewer");
+  await w.seedProjectMember(project_id, w.member, "viewer");
 
   // Moving or restoring into a shared Project is blocked for an API key; moving
   // under a shared parent Page no longer shares the child so it is allowed.

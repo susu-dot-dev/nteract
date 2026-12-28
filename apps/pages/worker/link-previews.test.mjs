@@ -6,7 +6,6 @@ import {
   oidcDatabase,
   randomSecret,
   sealServerSecret,
-  secretHash,
   serverSessionContext,
   serverSessionId,
 } from "@nteract/session";
@@ -19,10 +18,8 @@ import { CONTENT_ACTIVITY_KEY } from "./content-activity.ts";
 import { DocumentPolicy } from "./policy.ts";
 import { plainStub } from "./plain-stub.mjs";
 import { PAGE_CARD_KEY } from "./page-card-writer.ts";
-import { proposeSharingMutation } from "./sharing.ts";
 import { trashRecord } from "./trash.ts";
 import { commentsUuid, fixture, pageId as fixturePageId } from "./trash-fixture.mjs";
-import { exchangeAuthorizationCode, issueAuthorizationCode } from "./oauth-store.ts";
 import {
   LINK_PREVIEW_PATH,
   PAGE_UNAVAILABLE,
@@ -32,7 +29,6 @@ import {
   foreignFetch,
   readLinkRoute,
 } from "./link-previews.ts";
-import { invitedProjects } from "./project-invitations.ts";
 import { cardKey, pageCard } from "../model/page-card.ts";
 
 const origin = "https://pages.invalid";
@@ -49,11 +45,11 @@ async function linksWorld(t) {
   w.env.PAGES_ASSETS = assets;
   const users = ["viewer", "commenter", "editor", "project", "stranger", "member"];
   const tokens = {
-    owner: w.auth.apiKey(),
+    owner: w.auth.token(),
     ...Object.fromEntries(
       users.map((who) => [
         who,
-        w.auth.apiKey({ userId: who === "member" ? "member-user" : `${who}-user` }),
+        w.auth.token({ userId: who === "member" ? "member-user" : `${who}-user` }),
       ]),
     ),
   };
@@ -130,13 +126,18 @@ async function linksWorld(t) {
   };
   /** `who`'s membership role in Project `projectId`; null removes it. */
   const projectRole = async (projectId, who, role) => {
+    if (role !== null) {
+      await w.seedProjectMember(projectId, principal(who), role);
+      await settle();
+      return;
+    }
     const roster = await w.call("owner", "get_project_access", { project_id: projectId });
     assert.equal(roster.status, 200, JSON.stringify(roster.body));
     const changed = await w.call("owner", "manage_project_access", {
       project_id: projectId,
       action: "set_role",
       principal: principal(who),
-      role,
+      role: null,
       expected_revision: roster.body.revision,
       nonce: w.key(),
     });
@@ -177,15 +178,7 @@ test("the owner, direct grants and a Project member read meta.json and card.json
     project_id: project.project_id,
   });
   for (const role of ["viewer", "commenter", "editor"]) await l.setRole(id, role, role);
-  const shared = await l.w.call("owner", "manage_project_access", {
-    project_id: project.project_id,
-    action: "set_role",
-    principal: l.principal("project"),
-    role: "viewer",
-    expected_revision: 0,
-    nonce: l.w.key(),
-  });
-  assert.equal(shared.status, 200, JSON.stringify(shared.body));
+  await l.projectRole(project.project_id, "project", "viewer");
   // Neither the direct grantees nor the Project member has a Catalog entry
   // for this Page: access is the Page host's, not the reader's Catalog.
   for (const who of ["viewer", "project"])
@@ -296,25 +289,7 @@ test("signed out is the same 401 for every ID; an MCP OAuth token is refused", a
       bodies.add(answer.text);
     }
   assert.equal(bodies.size, 1);
-  const clientId = "https://chatgpt.com/oauth/client.json";
-  const redirectUri = "https://chatgpt.com/connector_platform_oauth_redirect";
-  const verifier = "v".repeat(43);
-  const env = { ...l.w.env, NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin };
-  const { code } = await issueAuthorizationCode(env, {
-    clientId,
-    redirectUri,
-    resource: `${origin}/mcp`,
-    scope: "pages:read pages:write offline_access",
-    codeChallenge: await secretHash(verifier),
-    identity: { principal: l.w.owner, namespace, displayName: "Fixture" },
-  });
-  const { access_token: token } = await exchangeAuthorizationCode(env, {
-    code,
-    clientId,
-    redirectUri,
-    resource: `${origin}/mcp`,
-    codeVerifier: verifier,
-  });
+  const token = l.w.auth.token({ scopes: [] });
   for (const file of ["meta", "card"]) {
     const refused = await l.get(token, id, file);
     assert.equal(refused.status, 403, refused.text);
@@ -513,19 +488,7 @@ test("card.json reads the stored card and the card image info page_cards attache
   await upload("light", "image/png", png);
   await upload("dark", "image/png", png);
   await l.settle();
-  assert.equal(
-    (
-      await l.w.call("owner", "manage_project_access", {
-        project_id: project.project_id,
-        action: "set_role",
-        principal: l.principal("project"),
-        role: "viewer",
-        expected_revision: 0,
-        nonce: l.w.key(),
-      })
-    ).status,
-    200,
-  );
+  await l.projectRole(project.project_id, "project", "viewer");
   const image = {
     card_hash: card.card_hash,
     light: `/api/pages/${id}/card-image/${card.card_hash}-light.png`,
@@ -840,52 +803,6 @@ test("a Page ID on a Project route and a Project ID on a Page route both get the
   assert.deepEqual(reached, []);
 });
 
-test("a pending Project invitee is refused, the invitation stays pending, and nothing is discovered", async (t) => {
-  const p = await projectWorld(t);
-  const email = "fixture@example.invalid";
-  const invited = await p.w.call("owner", "manage_project_access", {
-    project_id: p.projectId,
-    action: "invite",
-    email,
-    role: "editor",
-    expected_revision: 0,
-    nonce: p.w.key(),
-  });
-  assert.equal(invited.status, 200, JSON.stringify(invited.body));
-  await p.settle();
-  const invitee = { principal: p.w.member, namespace, verifiedEmail: email };
-  assert.deepEqual(await invitedProjects(p.w.env, invitee), [p.projectId]);
-  const lines = [];
-  t.mock.method(console, "info", (line) => lines.push(String(line)));
-  for (const file of ["meta", "card"]) {
-    const answer = await p.getProject("member", p.projectId, file);
-    assert.equal(answer.status, 404, answer.text);
-    assert.equal(answer.text, PROJECT_REFUSED);
-  }
-  await p.settle();
-  // The previews recorded no usage and accepted no invitation.
-  assert.deepEqual(
-    lines.filter((line) => /pages\.usage\.v1|invitation\.accepted/.test(line)),
-    [],
-  );
-  // Still pending: no member, the invite, its discovery index, and no
-  // Catalog discovery hint for the invitee.
-  const roster = await p.w.call("owner", "get_project_access", { project_id: p.projectId });
-  assert.equal(roster.body.invites.length, 1);
-  assert.equal(roster.body.members[p.w.member], undefined);
-  assert.deepEqual(await invitedProjects(p.w.env, invitee), [p.projectId]);
-  assert.equal(
-    (await p.w.catalogStorage(p.w.member).list({ prefix: "project-discovery/" })).size,
-    0,
-  );
-  // Opening the Project still claims it; then the preview answers.
-  const listed = await p.w.call("member", "list_projects");
-  assert.equal(listed.body.projects[0]?.project_id, p.projectId);
-  const claimed = await p.getProject("member", p.projectId);
-  assert.equal(claimed.status, 200, claimed.text);
-  assert.equal(claimed.body.role, "editor");
-});
-
 test("a Project preview writes no Space or Catalog state and records no usage", async (t) => {
   const p = await projectWorld(t);
   await p.seedCard(p.documentId);
@@ -1020,25 +937,7 @@ test("Project routes: signed out, OAuth, upload capabilities and foreign fetches
         .status,
       200,
     );
-  const clientId = "https://chatgpt.com/oauth/client.json";
-  const redirectUri = "https://chatgpt.com/connector_platform_oauth_redirect";
-  const verifier = "v".repeat(43);
-  const env = { ...p.w.env, NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin };
-  const { code } = await issueAuthorizationCode(env, {
-    clientId,
-    redirectUri,
-    resource: `${origin}/mcp`,
-    scope: "pages:read pages:write offline_access",
-    codeChallenge: await secretHash(verifier),
-    identity: { principal: p.w.owner, namespace, displayName: "Fixture" },
-  });
-  const { access_token: token } = await exchangeAuthorizationCode(env, {
-    code,
-    clientId,
-    redirectUri,
-    resource: `${origin}/mcp`,
-    codeVerifier: verifier,
-  });
+  const token = p.w.auth.token({ scopes: [] });
   for (const file of ["meta", "card"]) {
     const refused = await p.getProject(token, p.projectId, file);
     assert.equal(refused.status, 403, refused.text);
@@ -1171,64 +1070,32 @@ test("from the record, every relation reads its role, with no boot and no writes
   }
 });
 
-test("a company reader reads from the record; an expired lease is refused", async (t) => {
+test("an organization reader reads from the record; an expired lease is refused", async (t) => {
   const h = await hosts(t);
   await h.record({
     ...h.f.initial,
-    acl: { ...h.f.initial.acl, domainView: { domain: "example.com", namespace } },
+    acl: {
+      ...h.f.initial.acl,
+      organizationAccess: { id: "org-1", name: "Acme", namespace, role: "viewer" },
+    },
   });
   const identity = {
-    principal: `${namespace}:company-reader`,
+    principal: `${namespace}:org-reader`,
     namespace,
     displayName: "Reader",
     driver: "Browser",
     canWrite: false,
     expiresAt: Date.now() + 60_000,
-    domainAccess: { domain: "example.com", namespace, expiresAt: Date.now() + 30_000 },
+    organizations: [{ id: "org-1", name: "Acme", namespace, expiresAt: Date.now() + 30_000 }],
   };
   const page = await h.lazy();
   assert.deepEqual(await h.preview(page, "reader", identity), answered("viewer"));
-  const expired = { ...identity, domainAccess: { ...identity.domainAccess, expiresAt: 1 } };
+  const expired = {
+    ...identity,
+    organizations: [{ id: "org-1", name: "Acme", namespace, expiresAt: 1 }],
+  };
   assert.deepEqual(await h.preview(page, "reader", expired), refused);
   assert.equal(h.boots(), 0);
-});
-
-test("a pending invitee is refused like a stranger, and the invitation stays pending", async (t) => {
-  const h = await hosts(t);
-  const { metadata } = await proposeSharingMutation(
-    h.f.initial,
-    { principal: h.f.owner, namespace, canWrite: true, expiresAt: Date.now() + 60_000 },
-    {
-      action: "invite",
-      email: "invitee@example.com",
-      role: "viewer",
-      expected_revision: 1,
-      nonce: "preview-invite",
-    },
-    Date.now(),
-  );
-  await h.record(metadata);
-  const before = h.values();
-  const invitee = {
-    principal: `${namespace}:invitee`,
-    namespace,
-    displayName: "Invitee",
-    driver: "Browser",
-    canWrite: true,
-    expiresAt: Date.now() + 60_000,
-    // The invited address: opening the Page would claim it.
-    verifiedEmail: "invitee@example.com",
-  };
-  const page = await h.lazy();
-  assert.deepEqual(await h.preview(page, "invitee", invitee), refused);
-  // A loaded host doesn't claim it either.
-  await page.documentReady();
-  assert.deepEqual(await h.preview(page, "invitee", invitee), refused);
-  await Promise.allSettled(h.f.tasks.splice(0));
-  assert.equal(h.values(), before);
-  const stored = await h.f.storage.get("host/document");
-  assert.equal(stored.acl.members[invitee.principal], undefined);
-  assert.equal(Object.keys(stored.acl.invites).length, 1);
 });
 
 test("Trash answers only the owner, as trashed; deletion refuses everyone; neither boots", async (t) => {

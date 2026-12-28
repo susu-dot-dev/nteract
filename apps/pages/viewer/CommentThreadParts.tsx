@@ -10,8 +10,6 @@ import {
   bylineParts,
   fullTime,
   messageRuns,
-  modelLabel,
-  modelNote,
   relativeTime,
 } from "./comment-thread-display.ts";
 
@@ -42,19 +40,15 @@ export function MessageAuthor({ message, now }: { message: ThreadMessage; now?: 
   const who = attribution(message.author, profiles);
   const byline = bylineParts(who);
   const time = message.createdAt ? fullTime(message.createdAt) : "";
-  const title = [time ? `${who.label} · ${time}` : who.label, modelNote(who)]
-    .filter(Boolean)
-    .join("\n");
+  const title = time ? `${who.label} · ${time}` : who.label;
   return (
     <div className="message-author" title={title}>
       <strong>{byline.name}</strong>
-      {byline.via && <span className="comment-delegate">{byline.via}</span>}
       {byline.onBehalf && (
         <span className="comment-delegate" aria-label={`on behalf of ${who.person}`}>
           {byline.onBehalf}
         </span>
       )}
-      {modelLabel(who) && <span className="muted comment-model">{modelLabel(who)}</span>}
       {message.createdAt && (
         <time className="muted comment-time" dateTime={message.createdAt}>
           {relativeTime(message.createdAt, now)}

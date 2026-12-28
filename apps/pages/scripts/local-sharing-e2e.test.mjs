@@ -3,7 +3,13 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { fixtureFetch, fixtureWhoamiUrl, generateFixtureKeys } from "./fixtures/local-api-keys.mjs";
+import {
+  APP_CLIENT_ID,
+  APP_CLIENT_SECRET,
+  authsuIntrospectUrl,
+  fixtureAuthsuFetch,
+  generateFixtureAuthsuTokens,
+} from "./fixtures/local-authsu.mjs";
 import { DEFAULT_SUITE, SUITES, selectSuite } from "./local-sharing-suites.mjs";
 import { createStepLogger, smokeEnv } from "./smoke-harness.ts";
 
@@ -30,7 +36,6 @@ test("local-sharing suite table resolves every flag to existing script and fixtu
   assert.throws(() => selectSuite(["--images", "--views"]), /Choose one qualification/);
   assert.equal(selectSuite(["--admission"]).ipc, true);
   assert.equal(selectSuite(["--build-update"]).needsReceipt, true);
-  assert.equal(selectSuite(["--domain-view"]).domainView, true);
   assert.equal(selectSuite(["--render-link"]).renderLinks, true);
   assert.equal(selectSuite(["--mcp-images"]).imageSource, true);
   assert.equal(selectSuite(["--cold-open"]).longTimeout, true);
@@ -68,32 +73,66 @@ test("smokeEnv rejects non-localhost origins and missing required key files", as
   assert.deepEqual(report.completed, ["step one"]);
 });
 
-test("local provider denies unknown keys and external network access", async () => {
-  const { keys, responses } = generateFixtureKeys();
+test("local authsu provider denies unknown tokens and external network access", async () => {
+  const appOrigin = "http://localhost:1234";
+  const authsuOrigin = "http://127.0.0.1:4321";
+  const introspectUrl = authsuIntrospectUrl(authsuOrigin);
+  const basic = `Basic ${Buffer.from(`${APP_CLIENT_ID}:${APP_CLIENT_SECRET}`).toString("base64")}`;
+  const { keys, responses } = generateFixtureAuthsuTokens({ appOrigin, issuer: authsuOrigin });
   const calls = [];
-  const fetch = fixtureFetch("http://localhost:1234", responses, async (url) => {
-    calls.push(url);
-    return new Response("local");
-  });
-  assert.equal((await fetch(fixtureWhoamiUrl)).status, 401);
-  const identity = await (
-    await fetch(fixtureWhoamiUrl, {
-      headers: { Authorization: `Bearer ${keys.editor}` },
-    })
-  ).json();
-  assert.equal(identity.passport.user_id, "alice@localhost");
-  assert.deepEqual(identity.passport.scopes, ["cloud:read", "cloud:write"]);
-  assert.deepEqual(responses[keys.reader].passport.scopes, ["cloud:read"]);
+  const fetch = fixtureAuthsuFetch(
+    appOrigin,
+    authsuOrigin,
+    APP_CLIENT_SECRET,
+    responses,
+    async (url) => {
+      calls.push(url);
+      return new Response("local");
+    },
+  );
+  const introspect = (token, auth = basic) =>
+    fetch(introspectUrl, {
+      method: "POST",
+      headers: {
+        authorization: auth,
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({ token }),
+    });
+  assert.equal((await introspect(keys.editor, "Basic bad")).status, 401);
+  assert.equal((await (await introspect("susu_at_unknown")).json()).active, false);
+  const identity = await (await introspect(keys.editor)).json();
+  assert.equal(identity.active, true);
+  assert.equal(identity.sub, "alice-editor");
+  assert.equal(identity.scope, "pages:read pages:write");
+  assert.equal(responses[keys.reader].body.scope, "pages:read");
   await assert.rejects(
     fetch("https://auth.anaconda.com/api/auth/sessions/whoami"),
     /external network/,
   );
   await assert.rejects(fetch("http://localhost:9999/health"), /external network/);
   assert.equal((await fetch("http://localhost:1234/health")).status, 200);
+  assert.equal(calls.length, 0);
+  assert.equal((await fetch("http://localhost:1234/api/ping")).status, 200);
   assert.equal(calls.length, 1);
-  assert.throws(() => fixtureFetch("https://pages.example", responses, fetch), /localhost/);
+  assert.throws(
+    () =>
+      fixtureAuthsuFetch(
+        "https://pages.example",
+        authsuOrigin,
+        APP_CLIENT_SECRET,
+        responses,
+        fetch,
+      ),
+    /loopback/,
+  );
   assert.equal(
-    Object.keys(responses).some((key) => Object.hasOwn(generateFixtureKeys().responses, key)),
+    Object.keys(responses).some((key) =>
+      Object.hasOwn(
+        generateFixtureAuthsuTokens({ appOrigin, issuer: authsuOrigin }).responses,
+        key,
+      ),
+    ),
     false,
   );
 });

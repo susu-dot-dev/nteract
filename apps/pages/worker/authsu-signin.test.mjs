@@ -32,7 +32,7 @@ import {
 } from "./authsu-signin.ts";
 import { browserSessionProvider, handleProviderDocument } from "./custom-providers.ts";
 import { storeGrant } from "./authsu-grant.ts";
-import { memberSearchAvailable, searchOrganizationMembers } from "./organization-members.ts";
+import { DirectoryUnavailable } from "./organization-directory.ts";
 import { handleOAuth } from "./oauth.ts";
 import { authenticate } from "./auth.ts";
 import { getUserProfile, PROFILES_INITIALIZE_PATH, PROFILES_READ_PATH } from "./profiles-client.ts";
@@ -56,7 +56,6 @@ import {
   organizationProof,
   resetMembershipCache,
 } from "./organization-memberships.ts";
-import { issueAuthorizationCode, exchangeAuthorizationCode } from "./oauth-store.ts";
 import { secretHash } from "@nteract/session";
 
 const LEGACY_BINDING = "__Host-pages_authsu_login";
@@ -353,7 +352,6 @@ test("an address authsu reports is never treated as verified", async (t) => {
     email_verified: false,
   });
   assert.equal(identity.metadata.emailVerified, false);
-  assert.equal(identityProvider(f.env).verifiedEmail, false);
 });
 
 test("a callback that reaches another browser signs nobody in and ends that sign-in", async (t) => {
@@ -861,7 +859,7 @@ test("authsu sign-in is off unless the deployment names authsu", async (t) => {
   const f = await fixture(t, { PAGES_AUTHSU_URL: undefined });
   assert.equal(await handleAuthsuSignIn(f.request("/api/auth/login"), f.env), null);
   assert.equal(authsuSessionProvider(f.env, f.request("/")), undefined);
-  assert.equal(identityProvider(f.env).id, "anaconda");
+  assert.equal(identityProvider(f.env).id, "authsu");
 });
 
 test("a deployment's authsu address must be a bare https origin", async (t) => {
@@ -940,19 +938,14 @@ test("an unusable authsu setting fails every request with a log naming the setti
   assert.equal(logged.length, 2);
 });
 
-test("an authsu deployment uses one provider for browser sign-in and account capabilities", () => {
-  for (const other of [
-    { PAGES_KILO_APP_URL: "https://kilo.example" },
-    { PAGES_TAILSCALE_LOGINS: "member@example.test" },
-  ]) {
-    const env = { PAGES_AUTHSU_URL: "https://auth.example.test", ...other };
-    assert.throws(() => identityProvider(env), /Choose one Pages sign-in provider/);
-    assert.throws(
-      () => browserSessionProvider(env, new Request("https://pages.example.test")),
-      /Choose one Pages sign-in provider/,
-    );
-    assert.throws(() => organizationDirectory(env), /Choose one Pages sign-in provider/);
-  }
+test("the Pages provider description for authsu holds what the guide and connect page read", () => {
+  const provider = identityProvider({ PAGES_AUTHSU_URL: "https://auth.example.test" });
+  assert.equal(provider.id, "authsu");
+  assert.equal(provider.label, "authsu");
+  assert.equal(provider.organizations, true);
+  assert.equal(provider.defaultOrganizationShare, "editor");
+  assert.equal(provider.defaultAgentPolicyPreset, "own_pages");
+  assert.equal(provider.orgProjectDiscovery, true);
 });
 
 test("the callback spends its verifier only for the issuer and client that started sign-in", async (t) => {
@@ -1032,16 +1025,6 @@ test("only GET reaches the sign-in routes", async (t) => {
     assert.equal(refused.status, 405);
   }
   assert.equal(await handleAuthsuSignIn(f.request("/api/auth/session"), f.env), null);
-});
-
-test("the Pages provider description for authsu holds what the guide and connect page read", () => {
-  const provider = identityProvider({ PAGES_AUTHSU_URL: "https://auth.example.test" });
-  assert.equal(provider.id, "authsu");
-  assert.equal(provider.label, "authsu");
-  assert.equal(provider.apiKey, null);
-  assert.deepEqual(provider.companyDomains, []);
-  assert.equal(provider.organizations, true);
-  assert.equal(provider.verifiedEmail, false);
 });
 
 test("the OAuth authorize route is disabled under authsu while session status renews through authsu", async (t) => {
@@ -1495,36 +1478,25 @@ test("a successful rotation with no usable replacement ends the spent grant", as
   }
 });
 
-test("a Pages OAuth agent holds its person's organization from the evidence, with no field in its grant", async (t) => {
+test("a Pages OAuth agent is refused when authsu handles OAuth", async (t) => {
   const f = await fixture(t);
   await signInWithOrg(f);
-  const verifier = "v".repeat(43);
-  const redirectUri = "https://chatgpt.com/connector_platform/oauth_redirect";
-  const clientId = "https://chatgpt.com/oauth/client.json";
-  const resource = `${f.origin}/mcp`;
-  const { code } = await issueAuthorizationCode(f.env, {
-    clientId,
-    redirectUri,
-    resource,
-    scope: "pages:read pages:write",
-    codeChallenge: await secretHash(verifier),
-    // consentIdentity (oauth.mjs) names the person and nothing about an organization.
-    identity: { principal: principalFor(withOrg), namespace: "user:authsu", displayName: "Ada" },
-  });
-  const { access_token } = await exchangeAuthorizationCode(f.env, {
-    code,
-    clientId,
-    redirectUri,
-    resource,
-    codeVerifier: verifier,
-  });
-  const agent = await authenticate(
-    new Request(`${f.origin}/mcp`, { headers: { authorization: `Bearer ${access_token}` } }),
+  const response = await handleOAuth(
+    f.request(
+      "/oauth/authorize?" +
+        new URLSearchParams({
+          response_type: "code",
+          client_id: "pages-kilo",
+          redirect_uri: "http://127.0.0.1:19876/mcp/oauth/callback",
+          resource: `${f.origin}/mcp`,
+          code_challenge: "a".repeat(43),
+          code_challenge_method: "S256",
+          state: "s",
+        }),
+    ),
     f.env,
   );
-  assert.equal(agent.credentialKind, "oauth");
-  assert.deepEqual(leaseNames(agent), [{ id: orgId, name: AUTHSU_ORGANIZATION_NAME }]);
-  assert.equal(agent.organizations[0].namespace, "user:authsu");
+  assert.equal(response.status, 404);
 });
 
 test("an account whose ID token has no oid holds no organization, and still signs in", async (t) => {
@@ -2310,15 +2282,22 @@ const exchangesOf = (f) =>
   f.authsu
     .exchanges()
     .filter((e) => e.grant_type === "urn:ietf:params:oauth:grant-type:token-exchange");
-const searchAs = (f, cookie, query = "Dana") =>
-  worker.fetch(
-    new Request(new URL("/api/organization-members", f.origin), {
-      method: "POST",
-      headers: { cookie, origin: f.origin, "content-type": "application/json" },
-      body: JSON.stringify({ organization_id: orgId, query }),
-    }),
-    f.env,
-  );
+const searchAs = async (f, _cookie, query = "Dana") => {
+  const credential = storedMembership(f)?.directory_credential ?? null;
+  try {
+    const result = await organizationDirectory(f.env).search({
+      principal: principalFor(withOrg),
+      organizationId: orgId,
+      credential,
+      query,
+    });
+    if (result.refused) return { status: 403, refused: result.refused };
+    return { status: 200, members: result.members };
+  } catch (error) {
+    if (error instanceof DirectoryUnavailable) return { status: 503 };
+    throw error;
+  }
+};
 
 /** A real exchange at the fixture, as the grant makes it, for tests that probe
  * the fixture's contract directly. */
@@ -2372,8 +2351,8 @@ test("sign-in stores one grant for the person and exchanges nothing", async (t) 
   const answer = await searchAs(f, cookie);
   assert.equal(answer.status, 200);
   assert.deepEqual(
-    (await answer.json()).members.map((m) => m.name),
-    ["Profile Dana"],
+    answer.members.map((m) => m.name),
+    ["Dana Cruz"],
   );
   const [asked] = exchangesOf(f);
   assert.equal(exchangesOf(f).length, 1);
@@ -2477,13 +2456,15 @@ test("member search works from an agent request with no browser renewal for hour
   );
   assert.equal(identity.credentialKind, "oauth");
   const before = exchangesOf(f).length;
-  const found = await searchOrganizationMembers(f.env, identity, {
-    organization_id: orgId,
+  const found = await organizationDirectory(f.env).search({
+    principal: identity.principal,
+    organizationId: orgId,
+    credential: storedMembership(f).directory_credential,
     query: "Dana",
   });
   assert.deepEqual(
     found.members.map((m) => m.name),
-    ["Profile Dana"],
+    ["Dana Cruz"],
   );
   assert.equal(refreshesOf(f).length, 1, "one refresh of the person's grant");
   assert.equal(exchangesOf(f).length, before + 1);
@@ -2491,7 +2472,6 @@ test("member search works from an agent request with no browser renewal for hour
   // not clear the person's member search.
   assert.equal(storedMembership(f).directory_credential, AUTHSU_GRANT_CREDENTIAL);
   assert.deepEqual(JSON.parse(storedMembership(f).capabilities), ["member_search"]);
-  assert.equal(await memberSearchAvailable(f.env, identity, clock), true);
 });
 
 test("two browsers signed in as the same person both keep renewing", async (t) => {

@@ -26,9 +26,11 @@ import {
   api,
   createStepLogger,
   launchSmokeBrowser,
+  sharePageViaProject,
   signIn as signInLocal,
   smokeEnv,
   tool,
+  unsharePageViaProject,
 } from "./smoke-harness.ts";
 
 const { origin, output } = await smokeEnv({ defaultOutput: "/tmp/pages-cards" });
@@ -464,20 +466,10 @@ try {
   complete("A second account never sees the first one's rows, and sign-out empties the cache");
   owner = await signIn("dev@localhost");
 
-  // Share Launch plan with alice. She opens it once, which records it in her
-  // library, then sees its card in her grid.
+  // Share Launch plan with alice via an org-shared Project. She opens it once,
+  // which records it in her library, then sees its card in her grid.
   const shared = created[0].pageId;
-  const access = async (action) => {
-    const current = await api(owner, `/api/access?page=${shared}`);
-    assert.equal(current.status, 200);
-    const result = await api(owner, `/api/access?page=${shared}`, {
-      ...action,
-      expected_revision: current.body.access.revision,
-      nonce: crypto.randomUUID(),
-    });
-    assert.equal(result.status, 200, JSON.stringify(result.body));
-  };
-  await access({ action: "invite", email: "alice@localhost", role: "viewer" });
+  await sharePageViaProject(owner, shared, { role: "viewer", title: "Cards shared" });
   // The host holds her durability receipt. She edits nothing, so her copy
   // is never pending, even while the receipt is out.
   const receipts = [];
@@ -519,7 +511,7 @@ try {
   await localCatalog(alice, "put", aliceCopy, { ...leftCopy, pending: true });
   complete("A shared Page's card shows in the member's grid; the owner's other cards don't");
 
-  await access({ action: "set_role", principal: alicePrincipal, role: null });
+  await unsharePageViaProject(owner, shared);
   const revoked = await tool(alice, "page_cards", { page_ids: [shared] });
   assert.equal(revoked.status, 200, JSON.stringify(revoked.body));
   assert.deepEqual(revoked.body.cards, { [shared]: null });

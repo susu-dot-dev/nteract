@@ -429,7 +429,7 @@ export function applyComment(
   {
     page,
     role,
-    agent,
+    agent: _agent,
   }: {
     page?: A.Doc<PageDoc> | PageDoc;
     role?: string;
@@ -449,7 +449,7 @@ export function applyComment(
     requireCommentDecision(commentDecision({ action, role: effectiveRole, principal }));
     return applyThreadStatuses(threads, action, batch, now);
   }
-  const author = authorOf(identity, agent);
+  const author = authorOf(identity);
   if ((author.actor || author.agent) && ["add", "reply"].includes(action))
     stampFeatures(stampable, [COMMENT_AGENT_FEATURE]);
   const threadId = action === "add" ? crypto.randomUUID() : input.thread_id;

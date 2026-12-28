@@ -5,7 +5,7 @@
 // and HTTP reply as machine effects.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { loadTable, runTable } from "../shared/machine-test.ts";
 import { Catalog } from "./index.ts";
 import { lifecycleSlot, lifecycleSlotKey } from "./catalog.ts";
@@ -17,9 +17,9 @@ import { CrashStorage, assertProjected, describe, normalize } from "./operation-
 import { LOCATION_SHAPE_KEY, shapeRecord } from "./location-shape.ts";
 
 const TABLE = new URL("../test/fixtures/machines/operation-intent.json", import.meta.url);
-const auth = await createAuthFixture();
+const auth = createAuthsuFixture();
 const owner = `user:anaconda-fixture:${auth.subject}`;
-const token = auth.apiKey();
+const token = auth.token();
 const identity = { principal: owner, driver: "ChatGPT" };
 const pageId = "33333333-3333-4333-8333-333333333333";
 const childId = "44444444-4444-4444-8444-444444444444";

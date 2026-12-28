@@ -13,7 +13,7 @@ import {
   serverSessionContext,
   serverSessionId,
 } from "@nteract/session";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { BUILD_FORMATS } from "../model/document-types.ts";
 import { createPageData, initializePage } from "../model/page.ts";
 import { BUILD_FEATURES } from "../model/schema-features.ts";
@@ -173,7 +173,7 @@ function installHibernatingPair(t) {
   });
 }
 
-test("encodeSocketAttachment strips proofs, keeps domain/org namespaces, enforces 1900-byte cap, and requires sessionCheck", () => {
+test("encodeSocketAttachment strips proofs, keeps actor and org namespaces, enforces 1900-byte cap, and requires sessionCheck", () => {
   const encoded = encodeSocketAttachment({
     senderId: "b-1",
     started: 1000,
@@ -191,6 +191,7 @@ test("encodeSocketAttachment strips proofs, keeps domain/org namespaces, enforce
       namespace: "user:kilo",
       credentialKind: "oidc",
       driver: "Browser",
+      actor: { id: "agent:authsu:019e2a000001" },
       canWrite: true,
       expiresAt: 900_000,
       domainAccess: { domain: "acme.com", namespace: "user:kilo", expiresAt: 700_000 },
@@ -217,7 +218,8 @@ test("encodeSocketAttachment strips proofs, keeps domain/org namespaces, enforce
   assert.equal(rawJson.includes("must-not-persist"), false);
   assert.equal(rawJson.includes("alice@example.com"), false);
   assert.deepEqual(encoded.joined, ["doc-a"]);
-  assert.equal(encoded.identity.domainAccess.namespace, "user:kilo");
+  assert.equal(encoded.identity.domainAccess, undefined);
+  assert.deepEqual(encoded.identity.actor, { id: "agent:authsu:019e2a000001" });
   assert.equal(encoded.identity.organizations[0].namespace, "user:kilo");
 
   const parsed = parseSocketAttachment(encoded);
@@ -225,7 +227,8 @@ test("encodeSocketAttachment strips proofs, keeps domain/org namespaces, enforce
   assert.equal(parsed.projectBound, true);
   assert.equal(parsed.sessionCheck.entries.length, 4);
   assert.equal(parsed.sessionCheck.origin, "https://pages.invalid");
-  assert.equal(parsed.identity.domainAccess.namespace, "user:kilo");
+  assert.equal(parsed.identity.domainAccess, undefined);
+  assert.deepEqual(parsed.identity.actor, { id: "agent:authsu:019e2a000001" });
   assert.equal(parsed.identity.organizations[0].namespace, "user:kilo");
   // More than SESSION_KEYRING_MAX_KEYS (4) entries is rejected.
   assert.equal(
@@ -403,7 +406,7 @@ test("hibernating Page survives cold DO eviction, fires dwell/lease/OIDC alarms,
     }
   });
 
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   const oidcDb = new SqliteD1();
   const sessionSecret = "test-session-secret-0123456789abcdef0123456789";
@@ -502,7 +505,7 @@ test("hibernating Page survives cold DO eviction, fires dwell/lease/OIDC alarms,
   const doc = A.change(A.from(createPageData({ pageId, title: "Hibernated Page" })), (draft) =>
     initializePage(draft, "Hello hibernation"),
   );
-  const ownerToken = auth.apiKey({ userId: "owner" });
+  const ownerToken = auth.token({ userId: "owner" });
   const registered = await page.fetch(
     new Request("https://pages.invalid/internal/register", {
       method: "POST",
@@ -644,127 +647,11 @@ test("hibernating Page survives cold DO eviction, fires dwell/lease/OIDC alarms,
     env,
     new Request("https://pages.invalid/api/auth/logout", { headers: { cookie: cookieHeader } }),
   );
-  // A broker outage at the Project lease alarm is before the next OIDC check.
-  // A sync frame may still arrive, but must not reset the broker retry deadline.
-  let brokerReady = false;
-  let brokerReads = 0;
-  const stsEnv = {
-    ...env,
-    STS: {
-      async getBundle() {
-        brokerReads++;
-        if (!brokerReady) return { status: "unavailable" };
-        return {
-          status: "ok",
-          stale: false,
-          secrets: {
-            PAGES_KILO_EXCHANGE_SECRET: {
-              value: "kilo-exchange-secret-0123456789-abcdef",
-            },
-            PAGES_SLACK_BOT_TOKEN: { value: "bot-fixture-token" },
-            PAGES_SLACK_SIGNING_SECRET: { value: "signing-fixture-secret" },
-            NOTEBOOK_CLOUD_APP_SESSION_KEYS: {
-              value: JSON.stringify({ active: "k1", keys: { k1: sessionSecret } }),
-            },
-          },
-        };
-      },
-    },
-  };
-  page.env = stsEnv;
-  const leaseAlarmDelay = PROJECT_ACCESS_LEASE_MS - PROJECT_LEASE_RENEW_AHEAD_MS;
-  t.mock.timers.tick(leaseAlarmDelay);
-  t.mock.method(console, "error", () => {});
-  await page.alarm();
-  assert.equal(clientSocket2.closed, null, "session check is not due before the retry");
-  const firstDelay = alarmRetryDelay(1);
-  const firstRetryAt = Date.now() + firstDelay;
-  assert.equal(storage.alarmAt, firstRetryAt, "broker failure arms a retry");
   const serverSocket2 = clientSocket2.other;
-  page = new Page(makeCtx(), stsEnv);
-  await page.webSocketMessage(
-    serverSocket2,
-    encodeFrame({ t: "sync", doc: docHex, m: null, r: 3 }),
-  );
-  assert.equal(storage.alarmAt, firstRetryAt, "a sync frame cannot replace the broker retry");
-  t.mock.timers.tick(firstDelay);
+  page = new Page(makeCtx(), env);
+  t.mock.timers.tick(OIDC_REAUTH_MS);
   await page.alarm();
-  const delay = alarmRetryDelay(2);
-  const retryAt = Date.now() + delay;
-  assert.equal(storage.alarmAt, retryAt, "another broker failure backs off further");
-  brokerReady = true;
-
-  // A fresh session admitted after STS recovers can expire before the retained retry.
-  async function openShortSession(presenceId) {
-    const expiresAt = Date.now() + 1000;
-    const cookie = await seedReaderSession(expiresAt / 1000);
-    const res = await page.fetch(
-      new Request(
-        `https://pages.invalid/api/sync?sync=automerge&formats=${BUILD_FORMATS}&schema_features=${BUILD_FEATURES.join(",")}&presence_id=${presenceId}&page_id=${pageId}`,
-        {
-          headers: {
-            upgrade: "websocket",
-            origin: "https://pages.invalid",
-            cookie,
-            "x-pages-driver": "Browser",
-          },
-        },
-      ),
-    );
-    assert.equal(res.status, 101);
-    return { client: res.webSocket, expiresAt };
-  }
-  const { client: shortClient, expiresAt } = await openShortSession(
-    "44444444-4444-4444-8444-444444444444",
-  );
-  assert.equal(storage.alarmAt, expiresAt, "fresh socket expiry wakes before the retry");
-  const readsAtAdmission = brokerReads;
-  t.mock.timers.tick(1000);
-  storage.alarmAt = null;
-  const rearm = t.mock.method(storage, "setAlarm", async (at) => {
-    assert.equal(at, retryAt);
-    throw new Error("could not rearm the broker retry");
-  });
-  await assert.rejects(page.alarm(), /could not rearm the broker retry/);
-  assert.equal(shortClient.closed?.code, 4503, "warm alarm enforces the socket expiry");
-  assert.equal(clientSocket2.closed, null, "the other live socket still needs its retry");
-  rearm.mock.restore();
-  page = new Page(makeCtx(), stsEnv);
-  await page.alarm();
-  assert.equal(brokerReads, readsAtAdmission, "expiry does not run the broker retry early");
-  assert.equal(storage.alarmAt, retryAt, "expiry wake preserves the original retry");
-
-  const coldShort = await openShortSession("55555555-5555-4555-8555-555555555555");
-  const coldShortServer = coldShort.client.other;
-  page = new Page(makeCtx(), stsEnv);
-  t.mock.timers.tick(1000);
-  assert.equal(coldShortServer.readyState, 1, "cold alarm starts with an open socket");
-  const usageBeforeRefusal = usageLines.length;
-  await page.alarm();
-  assert.deepEqual(coldShort.client.closed, { code: 4503, reason: "temporarily_unavailable" });
-  const [refusal] = usageLines.slice(usageBeforeRefusal);
-  assert.equal(refusal.action, "sync.close");
-  assert.equal(refusal.close_reason, "temporarily_unavailable");
-  assert.equal(refusal.close_code, 4503);
-  assert.equal(refusal.timestamp, new Date(coldShort.expiresAt).toISOString());
-  assert.equal(storage.alarmAt, retryAt, "cold expiry preserves the original retry");
-  t.mock.timers.tick(delay - 2000);
-  await page.alarm();
-  assert.equal(clientSocket2.closed, null, "the broker retry successfully resumes the alarm");
-
-  // At the OIDC deadline, the cold object must close the socket if the broker
-  // cannot provide a signing keyring. It may not use the legacy secret.
-  page = new Page(makeCtx(), {
-    ...stsEnv,
-    STS: {
-      async getBundle() {
-        return { status: "ok", stale: false, secrets: {} };
-      },
-    },
-  });
-  t.mock.timers.tick(OIDC_REAUTH_MS - leaseAlarmDelay - firstDelay - delay);
-  await page.alarm();
-  assert.deepEqual(clientSocket2.closed, { code: 4503, reason: "temporarily_unavailable" });
+  assert.deepEqual(clientSocket2.closed, { code: 4401, reason: "sign_in_required" });
   assert.ok(page.ctx.getWebSockets().includes(serverSocket2), "closing socket is still listed");
   const sentBeforeLateFrame = clientSocket2.sent.length;
   await page.webSocketMessage(
@@ -783,11 +670,7 @@ test("hibernating Page survives cold DO eviction, fires dwell/lease/OIDC alarms,
   );
   t.mock.timers.tick(READER_MS);
   const usageBeforeLateClose = usageLines.length;
-  await new Page(makeCtx(), stsEnv).webSocketClose(
-    coldShortServer,
-    4503,
-    "temporarily_unavailable",
-  );
+  await new Page(makeCtx(), env).webSocketClose(serverSocket2, 4401, "sign_in_required");
   assert.equal(
     usageLines.length,
     usageBeforeLateClose,
@@ -822,23 +705,21 @@ test("hibernating Page survives cold DO eviction, fires dwell/lease/OIDC alarms,
   await page.plain?.close();
 });
 
-test("domain-grant and organization-grant readers hibernate and survive cold DO eviction, and env context change closes on alarm", async (t) => {
+test("organization-grant readers hibernate and survive cold DO eviction, and env context change closes on alarm", async (t) => {
   installHibernatingPair(t);
   resetMembershipCache();
   const startMs = Date.UTC(2026, 10, 21, 14, 0, 0);
   t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: startMs });
 
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   const dbFixture = sqliteD1(t);
   const oidcDb = dbFixture.open();
   for (const sql of OIDC_SESSION_SCHEMA) await oidcDb.prepare(sql).run();
   const sessionSecret = "test-session-secret-0123456789abcdef0123456789";
-  const namespace = "user:kilo";
+  const namespace = "user:authsu-test";
   const owner = `${namespace}:owner`;
-  const domainPrincipal = `${namespace}:domain-reader`;
   const orgPrincipal = `${namespace}:org-reader`;
-  const domainPageId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
   const orgPageId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
   const nowSeconds = Math.floor(startMs / 1000);
 
@@ -848,9 +729,8 @@ test("domain-grant and organization-grant readers hibernate and survive cold DO 
     NOTEBOOK_CLOUD_OIDC_CLIENT_ID: "pages-test",
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: "https://pages.invalid",
     NOTEBOOK_CLOUD_APP_SESSION_SECRET: sessionSecret,
-    NOTEBOOK_CLOUD_OIDC_PRINCIPAL_NAMESPACE: namespace,
-    PAGES_KILO_APP_URL: "https://kilo.invalid",
-    PAGES_COMPANY_VIEW_DOMAINS: "anaconda.com",
+    PAGES_AUTHSU_URL: "https://authsu.invalid",
+    PAGES_AUTHSU_PRINCIPAL_NAMESPACE: namespace,
     CATALOGS: {
       getByName: () => ({ fetch: async () => Response.json({ complete: true, space_id: null }) }),
     },
@@ -902,23 +782,12 @@ test("domain-grant and organization-grant readers hibernate and survive cold DO 
     displayName: "Owner",
     emailVerified: false,
   });
-  const domainCookie = await seedSession(domainPrincipal, {
-    principalNamespace: namespace,
-    displayName: "Domain Reader",
-    email: "alice@anaconda.com",
-    emailVerified: true,
-  });
   const orgCookie = await seedSession(orgPrincipal, {
     principalNamespace: namespace,
     displayName: "Org Reader",
     emailVerified: false,
   });
 
-  const domainEnv = {
-    ...env,
-    PAGES_KILO_APP_URL: undefined,
-    NOTEBOOK_CLOUD_OIDC_PRINCIPAL_NAMESPACE: namespace,
-  };
   const makePageHost = async (pageId, aclPatch, hostEnv = env) => {
     const storage = new HibernatingStorage();
     const acceptedSockets = new Set();
@@ -966,11 +835,6 @@ test("domain-grant and organization-grant readers hibernate and survive cold DO 
     return { page, makeCtx, acceptedSockets, hostEnv };
   };
 
-  const domainHost = await makePageHost(
-    domainPageId,
-    { domainView: { domain: "anaconda.com", namespace, role: "viewer" } },
-    domainEnv,
-  );
   const orgHost = await makePageHost(
     orgPageId,
     { organizationAccess: { id: "org-acme", name: "Acme", namespace, role: "viewer" } },
@@ -995,29 +859,19 @@ test("domain-grant and organization-grant readers hibernate and survive cold DO 
     return res.webSocket;
   };
 
-  const domainClient = await openCookieSync(
-    domainHost,
-    domainPageId,
-    domainCookie,
-    "11111111-1111-4111-8111-111111111111",
-  );
   const orgClient = await openCookieSync(
     orgHost,
     orgPageId,
     orgCookie,
     "22222222-2222-4222-8222-222222222222",
   );
-  assert.equal(domainHost.acceptedSockets.size, 1, "domain reader accepted via hibernation");
   assert.equal(orgHost.acceptedSockets.size, 1, "org reader accepted via hibernation");
-  assert.equal(domainClient.closed, null);
   assert.equal(orgClient.closed, null);
 
-  // Cold DO eviction + 60 s alarm: both domain and org readers keep their access because
-  // `namespace` is preserved on `domainAccess` and `organizations` in the attachment.
+  // Cold DO eviction + 60 s alarm: org reader keeps access because
+  // `namespace` is preserved on `organizations` in the attachment.
   t.mock.timers.tick(OIDC_REAUTH_MS);
-  await new Page(domainHost.makeCtx(), domainEnv).alarm();
   await new Page(orgHost.makeCtx(), env).alarm();
-  assert.equal(domainClient.closed, null, "domain reader survives cold eviction and 60 s alarm");
   assert.equal(orgClient.closed, null, "org reader survives cold eviction and 60 s alarm");
 
   // Removing the org reader from the organization directory closes their hibernated
@@ -1033,47 +887,53 @@ test("domain-grant and organization-grant readers hibernate and survive cold DO 
   );
 
   // Malformed frame on a hibernated socket closes cleanly with 4400 request_rejected.
-  const [domainServerSocket] = [...domainHost.acceptedSockets];
-  const domainPageBeforeClose = new Page(domainHost.makeCtx(), domainEnv);
-  await domainPageBeforeClose.webSocketMessage(domainServerSocket, "not-binary");
-  assert.deepEqual(domainClient.closed, { code: 4400, reason: "request_rejected" });
+  const ownerClient1 = await openCookieSync(
+    orgHost,
+    orgPageId,
+    ownerCookie,
+    "11111111-1111-4111-8111-111111111111",
+  );
+  const [ownerServerSocket] = [...orgHost.acceptedSockets];
+  const pageBeforeClose = new Page(orgHost.makeCtx(), env);
+  await pageBeforeClose.webSocketMessage(ownerServerSocket, "not-binary");
+  assert.deepEqual(ownerClient1.closed, { code: 4400, reason: "request_rejected" });
 
-  // Open a fresh domain socket, then verify cold webSocketClose fast-path + env rotation.
-  const domainClient2 = await openCookieSync(
-    domainHost,
-    domainPageId,
-    domainCookie,
+  // Open a fresh socket, then verify cold webSocketClose fast-path + env rotation.
+  const ownerClient2 = await openCookieSync(
+    orgHost,
+    orgPageId,
+    ownerCookie,
     "33333333-3333-4333-8333-333333333333",
   );
-  const [domainServer2] = [...domainHost.acceptedSockets];
+  const [ownerServer2] = [...orgHost.acceptedSockets];
   // The runtime still lists the closing socket when it calls the cold object.
   t.mock.timers.tick(READER_MS);
-  domainClient2.close(1000, "tab-closed");
-  domainServer2.readyState = 2;
+  ownerClient2.close(1000, "tab-closed");
+  ownerServer2.readyState = 2;
   const closeLog = t.mock.method(console, "info", () => {});
-  const coldClosePage = new Page(domainHost.makeCtx(), domainEnv);
-  assert.ok(coldClosePage.ctx.getWebSockets().includes(domainServer2));
-  await coldClosePage.webSocketClose(domainServer2, 1000, "tab-closed");
+  const coldClosePage = new Page(orgHost.makeCtx(), env);
+  assert.ok(coldClosePage.ctx.getWebSockets().includes(ownerServer2));
+  await coldClosePage.webSocketClose(ownerServer2, 1000, "tab-closed");
   assert.equal(coldClosePage.plain, undefined, "cold fast-path close skips Automerge boot");
-  await new Page(domainHost.makeCtx(), domainEnv).webSocketClose(domainServer2, 1000, "tab-closed");
+  await new Page(orgHost.makeCtx(), env).webSocketClose(ownerServer2, 1000, "tab-closed");
   const closeActions = closeLog.mock.calls.map(({ arguments: [line] }) => JSON.parse(line).action);
   assert.deepEqual(closeActions, ["page.read", "sync.close"], "cold close accounts for dwell once");
-  domainHost.acceptedSockets.delete(domainServer2);
+  orgHost.acceptedSockets.delete(ownerServer2);
   closeLog.mock.restore();
 
   // Reopen and verify changing NOTEBOOK_CLOUD_OIDC_CLIENT_ID invalidates on the next alarm.
-  const domainClient3 = await openCookieSync(
-    domainHost,
-    domainPageId,
-    domainCookie,
+  const ownerClient3 = await openCookieSync(
+    orgHost,
+    orgPageId,
+    ownerCookie,
     "44444444-4444-4444-8444-444444444444",
   );
   t.mock.timers.tick(OIDC_REAUTH_MS);
-  await new Page(domainHost.makeCtx(), {
-    ...domainEnv,
+  await new Page(orgHost.makeCtx(), {
+    ...env,
     NOTEBOOK_CLOUD_OIDC_CLIENT_ID: "pages-rotated",
   }).alarm();
-  assert.deepEqual(domainClient3.closed, { code: 4401, reason: "sign_in_required" });
+  assert.deepEqual(ownerClient3.closed, { code: 4401, reason: "sign_in_required" });
 });
 
 test("Space -> Catalog -> Page push delivers /internal/project-access-changed on revocation and cross-Project move", async (t) => {
@@ -1107,13 +967,19 @@ test("Space -> Catalog -> Page push delivers /internal/project-access-changed on
     };
   };
 
-  // Add member directly via set_role, then revoke via manage_project_access -> Space pushes via Catalog to child Page!
-  const memberPrincipal = "user:anaconda-fixture:member-user";
+  // Grant organization access, then revoke via manage_project_access -> Space pushes via Catalog to child Page!
+  resetMembershipCache();
+  await recordOrganizationMemberships(
+    w.env,
+    w.owner,
+    [{ id: "org-push", name: "Push Org" }],
+    Date.now(),
+  );
   const access1 = await w.call("owner", "get_project_access", { project_id: projectId });
   const added = await w.call("owner", "manage_project_access", {
     project_id: projectId,
-    action: "set_role",
-    principal: memberPrincipal,
+    action: "set_organization_access",
+    organization_id: "org-push",
     role: "editor",
     expected_revision: access1.body.revision,
     nonce: "push-add-1",
@@ -1124,9 +990,8 @@ test("Space -> Catalog -> Page push delivers /internal/project-access-changed on
   pushes.length = 0;
   const revoked = await w.call("owner", "manage_project_access", {
     project_id: projectId,
-    action: "set_role",
-    principal: memberPrincipal,
-    role: null,
+    action: "set_organization_access",
+    organization_id: null,
     expected_revision: access2.body.revision,
     nonce: "push-revoke-1",
   });
@@ -1134,7 +999,7 @@ test("Space -> Catalog -> Page push delivers /internal/project-access-changed on
   await w.settle();
   assert.ok(
     pushes.includes(pageId),
-    "Space -> Catalog -> Page push notifies child Page immediately on set_role",
+    "Space -> Catalog -> Page push notifies child Page immediately on set_organization_access",
   );
   assert.ok(
     pushes.includes(createdProject.body.document_id),
@@ -1366,7 +1231,7 @@ test("a socket whose joined and awaited documents outgrow its attachment keeps t
   t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: startMs });
   t.mock.method(console, "info", () => {});
 
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   const oidcDb = new SqliteD1();
   const owner = "user:anaconda-fixture:owner";
@@ -1457,7 +1322,7 @@ test("a socket whose joined and awaited documents outgrow its attachment keeps t
     new Request("https://pages.invalid/internal/register", {
       method: "POST",
       headers: {
-        authorization: `Bearer ${auth.apiKey({ userId: "owner" })}`,
+        authorization: `Bearer ${auth.token({ userId: "owner" })}`,
         "x-pages-driver": "Browser",
       },
       body: JSON.stringify({

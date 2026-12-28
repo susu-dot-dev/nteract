@@ -92,16 +92,25 @@ test("Authsu inventory pages through configured namespace, including tombstones 
     ],
     agents: [
       { agentId: formatAgentId(IDENTITY_PROVIDER.AUTHSU, agent1), removed: true },
-      { agentId: formatAgentId(IDENTITY_PROVIDER.KILO, agent1), removed: true },
       { agentId: formatAgentId(IDENTITY_PROVIDER.AUTHSU, "0not-a-uuid"), removed: true },
     ],
     organizations: [
       { provider: IDENTITY_PROVIDER.AUTHSU, organizationId: ORG_1, removed: true },
       { provider: IDENTITY_PROVIDER.AUTHSU, organizationId: "0invalid", removed: true },
-      { provider: IDENTITY_PROVIDER.KILO, organizationId: ORG_1, removed: true },
     ],
   });
-  // A noncanonical legacy row must not abort a scan.
+  // Legacy non-authsu and malformed rows must not abort a scan.
+  fixture.storage.sql.exec(
+    "INSERT INTO agents (agent_id, subject_key, removed, updated_at) VALUES (?, ?, 1, 0)",
+    `agent:kilo:${agent1}`,
+    "legacy-kilo-agent",
+  );
+  fixture.storage.sql.exec(
+    "INSERT INTO organizations (provider, organization_id, subject_key, removed, updated_at) VALUES (?, ?, ?, 1, 0)",
+    "kilo",
+    ORG_1,
+    "legacy-kilo-org",
+  );
   fixture.storage.sql.exec(
     "INSERT INTO agents (agent_id, subject_key, removed, updated_at) VALUES (?, ?, 1, 0)",
     "agent:authsu:0%broken",
@@ -274,7 +283,7 @@ test("initializeProfiles is write-once, upsertProfiles updates active rows and p
       },
     ],
     organizations: [
-      { provider: IDENTITY_PROVIDER.KILO, organizationId: ORG_1, displayName: "Acme" },
+      { provider: IDENTITY_PROVIDER.AUTHSU, organizationId: ORG_1, displayName: "Acme" },
     ],
   });
   assert.deepEqual(init, { users: 1, agents: 1, organizations: 1 });
@@ -290,7 +299,7 @@ test("initializeProfiles is write-once, upsertProfiles updates active rows and p
   const updated = await upsertProfiles(env, {
     users: [{ principal: ALICE, displayName: "Alice Updated" }],
     organizations: [
-      { provider: IDENTITY_PROVIDER.KILO, organizationId: ORG_1, displayName: "Acme Renamed" },
+      { provider: IDENTITY_PROVIDER.AUTHSU, organizationId: ORG_1, displayName: "Acme Renamed" },
     ],
   });
   assert.deepEqual(updated, { users: 1, agents: 0, organizations: 1 });
@@ -316,9 +325,9 @@ test("initializeProfiles is write-once, upsertProfiles updates active rows and p
       removed: false,
     },
   ]);
-  assert.deepEqual(await getOrganizationProfiles(env, IDENTITY_PROVIDER.KILO, [ORG_1]), [
+  assert.deepEqual(await getOrganizationProfiles(env, IDENTITY_PROVIDER.AUTHSU, [ORG_1]), [
     {
-      provider: IDENTITY_PROVIDER.KILO,
+      provider: IDENTITY_PROVIDER.AUTHSU,
       organizationId: ORG_1,
       displayName: "Acme Renamed",
       pictureUrl: null,

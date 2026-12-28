@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { Catalog } from "./index.ts";
 import { isolateSetupTimeouts } from "./isolate-setup.ts";
 import { operationKey } from "./mutations.ts";
@@ -36,7 +36,7 @@ const pageId = "33333333-3333-4333-8333-333333333333";
 
 for (const operation of ["create_page", "delete_page"]) {
   test(`${operation} retry resyncs its catalog receipt and index`, async (t) => {
-    const auth = await createAuthFixture();
+    const auth = createAuthsuFixture();
     t.mock.method(globalThis, "fetch", auth.fetch);
     const storage = new Storage();
     if (operation === "delete_page") {
@@ -65,7 +65,7 @@ for (const operation of ["create_page", "delete_page"]) {
         },
       },
     );
-    const token = auth.apiKey();
+    const token = auth.token();
     const request = () =>
       new Request("https://pages.invalid/internal/catalog", {
         method: "POST",
@@ -99,7 +99,7 @@ for (const operation of ["create_page", "delete_page"]) {
 }
 
 test("create_page refused while its credential check is starting says nothing was created", async (t) => {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   const saved = { ...isolateSetupTimeouts };
   t.after(() => Object.assign(isolateSetupTimeouts, saved));
   Object.assign(isolateSetupTimeouts, { wait: 20 });
@@ -113,7 +113,7 @@ test("create_page refused while its credential check is starting says nothing wa
   const refused = await catalog.fetch(
     new Request("https://pages.invalid/internal/catalog", {
       method: "POST",
-      headers: { authorization: `Bearer ${auth.apiKey()}`, "x-pages-driver": "ChatGPT" },
+      headers: { authorization: `Bearer ${auth.token()}`, "x-pages-driver": "ChatGPT" },
       body: JSON.stringify({
         operation: "create_page",
         arguments: { title: "Created", nonce: "cold-start" },

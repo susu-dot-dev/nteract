@@ -1,16 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import {
-  SERVER_SESSION_COOKIE,
-  createServerAppSession,
-  oidcDatabase,
-  randomSecret,
-  sealServerSecret,
-  secretHash,
-  serverSessionContext,
-  serverSessionId,
-} from "@nteract/session";
 import worker from "./index.ts";
+import { browserSession } from "./browser-session-fixture.mjs";
 import { world } from "./projects-fixture.mjs";
 import {
   RENDER_COOKIE,
@@ -21,11 +12,6 @@ import {
 } from "./render-links.ts";
 import { imageAssetKey } from "./image-assets.ts";
 import { storedUsage } from "./usage-store.ts";
-import {
-  exchangeAuthorizationCode,
-  issueAuthorizationCode,
-  revokeOAuthToken,
-} from "./oauth-store.ts";
 import { newCommentsDoc } from "../model/comments-test-support.mjs";
 
 const origin = "https://pages.invalid";
@@ -124,7 +110,7 @@ async function createPage(w, title) {
 
 const principals = (w) => ({ owner: w.owner, member: w.member, stranger: "x" });
 
-/** A render link `who` minted on `pageId` with an API key, as the host
+/** A render link `who` minted on `pageId` with an OAuth credential, as the host
  * signs it, `at` the minting time. */
 async function mint(w, pageId, who = "owner", { at = Date.now(), viewId } = {}) {
   const { url } = await issueRenderLink(w.page(pageId).ctx.storage, {
@@ -134,8 +120,8 @@ async function mint(w, pageId, who = "owner", { at = Date.now(), viewId } = {}) 
       principal: principals(w)[who],
       namespace,
       canWrite: true,
-      credentialKind: "api-key",
-      expiresAt: at + 60_000,
+      credentialKind: "oauth",
+      expiresAt: at + RENDER_LINK_TTL_MS,
     },
     origin,
     now: at,
@@ -182,15 +168,30 @@ function assertRenderHeaders(response, cache = "no-store") {
 }
 
 async function setRole(w, pageId, role, revision) {
-  const result = await w.call("owner", "manage_page_access", {
-    page_id: pageId,
-    action: "set_role",
-    principal: w.member,
+  const page = w.page(pageId);
+  if (role === null) {
+    const result = await w.call("owner", "manage_page_access", {
+      page_id: pageId,
+      action: "set_role",
+      principal: w.member,
+      role: null,
+      expected_revision: revision,
+      nonce: w.key(),
+    });
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    return;
+  }
+  const acl = structuredClone(page.metadata.acl ?? { revision: 0, members: {}, invites: {} });
+  acl.revision = revision + 1;
+  acl.members ??= {};
+  const previous = acl.members[w.member];
+  acl.members[w.member] = {
     role,
-    expected_revision: revision,
-    nonce: w.key(),
-  });
-  assert.equal(result.status, 200, JSON.stringify(result.body));
+    generation: (previous?.generation ?? 0) + 1,
+    changedAtRevision: acl.revision,
+    ...(previous?.displayName && { displayName: previous.displayName }),
+  };
+  await page.installAccess({ ...page.metadata, acl });
 }
 
 test("the exchange sets one Page's render cookie once and never answers the token", async (t) => {
@@ -645,75 +646,6 @@ test("render assets serve bytes, HEAD and ranges with the cookie, and nothing wi
 
 // read_page with render ------------------------------------------------------
 
-/** A browser session for `principal`, as the server sign-in flow stores it
- * (link-previews.test.mjs). */
-async function browserSession(w, principal) {
-  Object.assign(w.env, {
-    NOTEBOOK_CLOUD_OIDC_FLOW: "server",
-    NOTEBOOK_CLOUD_APP_SESSION_SECRET: "render-link-session-fixture-".repeat(2),
-  });
-  const env = w.env;
-  await oidcDatabase(env);
-  const now = Math.floor(Date.now() / 1000);
-  const token = randomSecret();
-  const id = await serverSessionId(env, token);
-  const context = serverSessionContext(env, origin);
-  const session = await createServerAppSession(
-    env,
-    {
-      principal,
-      metadata: {
-        provider: "oidc",
-        principalNamespace: namespace,
-        displayName: "Session Reader",
-        email: "reader@example.invalid",
-        emailVerified: true,
-      },
-    },
-    id,
-    now + 3600,
-    now,
-  );
-  await env.DB.prepare(
-    "INSERT INTO oidc_server_sessions (id,context,session_json,sealed,access_expires_at,idle_expires_at,absolute_expires_at) VALUES (?,?,?,?,?,?,?)",
-  )
-    .bind(
-      id,
-      context,
-      JSON.stringify(session),
-      await sealServerSecret(env, {}, `session:${id}:${context}`),
-      now + 3600,
-      now + 7200,
-      now + 86400,
-    )
-    .run();
-  return `${SERVER_SESSION_COOKIE}=${token}`;
-}
-
-/** A Pages OAuth access token for the owner, as a connected MCP client
- * holds it, and its client id for revocation. */
-async function oauthToken(w) {
-  const clientId = "https://chatgpt.com/oauth/client.json";
-  const redirectUri = "https://chatgpt.com/connector_platform_oauth_redirect";
-  const verifier = "v".repeat(43);
-  const { code } = await issueAuthorizationCode(w.env, {
-    clientId,
-    redirectUri,
-    resource: `${origin}/mcp`,
-    scope: "pages:read pages:write offline_access",
-    codeChallenge: await secretHash(verifier),
-    identity: { principal: w.owner, namespace, displayName: "Fixture" },
-  });
-  const tokens = await exchangeAuthorizationCode(w.env, {
-    code,
-    clientId,
-    redirectUri,
-    resource: `${origin}/mcp`,
-    codeVerifier: verifier,
-  });
-  return { token: tokens.access_token, clientId };
-}
-
 const mcpAs = async (w, authorization, name, args) => {
   const response = await worker.fetch(
     new Request(`${origin}/mcp`, {
@@ -1039,7 +971,7 @@ test("with the flag off read_page refuses render with render_unavailable and ask
 
 test("a browser session can't make a render link with read_page", async (t) => {
   const { w, pageId } = await setup(t);
-  const cookie = await browserSession(w, w.owner);
+  const { cookie } = await browserSession(w.env, w.owner, { origin });
   const response = await worker.fetch(
     new Request(`${origin}/api/tools`, {
       method: "POST",
@@ -1065,7 +997,7 @@ test("the Page host checks the flag and the credential itself, before the view",
     principal: w.owner,
     namespace,
     canWrite: true,
-    credentialKind: "api-key",
+    credentialKind: "oauth",
     expiresAt: Date.now() + 60_000,
   };
   const refusal = async (identity, args) => {
@@ -1082,7 +1014,14 @@ test("the Page host checks the flag and the credential itself, before the view",
   assert.equal(minted.kind, "render_link");
   // An ineligible credential is refused before the view is looked up: an
   // unknown view_id answers 403, not 404 view_not_found.
-  for (const credentialKind of ["oidc", "upload-capability", "render-capability", undefined])
+  for (const credentialKind of [
+    "api-key",
+    "kilo-token",
+    "oidc",
+    "upload-capability",
+    "render-capability",
+    undefined,
+  ])
     assert.deepEqual(
       await refusal({ ...agent, credentialKind }, { view_id: "missing" }),
       { status: 403, code: "access_denied" },
@@ -1155,7 +1094,7 @@ test("with the flag off set_view succeeds without preview and logs no render.lin
 
 test("a browser session saves a view without a preview link", async (t) => {
   const { w, pageId } = await setup(t);
-  const cookie = await browserSession(w, w.owner);
+  const { cookie } = await browserSession(w.env, w.owner, { origin });
   const revision = await pageRevision(w, pageId);
   const response = await worker.fetch(
     new Request(`${origin}/api/tools`, {
@@ -1183,9 +1122,10 @@ test("a browser session saves a view without a preview link", async (t) => {
   assert.equal((await body(read_)).code, "render_session_invalid");
 });
 
-test("an OAuth preview link ends when its grant is revoked", async (t) => {
+test("an OAuth MCP preview link ends when the member's access is removed", async (t) => {
   const { w, pageId } = await setup(t);
-  const { token, clientId } = await oauthToken(w);
+  await setRole(w, pageId, "editor", 0);
+  const token = w.token("member");
   const revision = await pageRevision(w, pageId);
   const saved = await mcpAs(w, `Bearer ${token}`, "edit_page", {
     page_id: pageId,
@@ -1204,7 +1144,6 @@ test("an OAuth preview link ends when its grant is revoked", async (t) => {
     operations: [inlineChart("chart", 2, "1")],
   });
   assert.notEqual(updated.isError, true, JSON.stringify(updated));
-  // A whole-Page link from read_page holds the same grant.
   const pageLink = await mcpAs(w, `Bearer ${token}`, "read_page", {
     page_id: pageId,
     render: "link",
@@ -1218,16 +1157,13 @@ test("an OAuth preview link ends when its grant is revoked", async (t) => {
     render: "link",
   });
   assert.notEqual(unopened.isError, true, JSON.stringify(unopened));
-  await revokeOAuthToken(w.env, { token, clientId });
+  await setRole(w, pageId, null, 1);
   for (const ended of [cookie, pageCookie]) {
     const revoked = await read(w, pageId, ended);
-    assert.equal(revoked.status, 401);
-    assert.equal((await body(revoked)).code, "render_session_invalid");
+    assert.equal(revoked.status, 403);
   }
   const unopenedExchange = await exchange(w, pageId, tokenOf(unopened.structuredContent.url));
-  assert.equal(unopenedExchange.status, 401);
-  assert.equal((await body(unopenedExchange)).code, "render_link_invalid");
+  assert.equal(unopenedExchange.status, 403);
   const exchanged = await exchange(w, pageId, tokenOf(updated.structuredContent.preview.url));
-  assert.equal(exchanged.status, 401);
-  assert.equal((await body(exchanged)).code, "render_link_invalid");
+  assert.equal(exchanged.status, 403);
 });

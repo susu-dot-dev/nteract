@@ -327,7 +327,6 @@ export async function documentMutation({
   onChangeHashes,
   pageHeads = () => (doc === PAGE_DOC ? A.getHeads(handle.doc()) : undefined),
   agent,
-  writerAgent = agent,
   // The document whose schema stamp gates writes to `doc`, for a document
   // the Page's stamp gates (plain-sync.ts #gate). A pending intent replays
   // only while this build supports that stamp.
@@ -360,7 +359,6 @@ export async function documentMutation({
   onChangeHashes?: (hashes: string[]) => void;
   pageHeads?: () => string[] | undefined;
   agent?: PagesAgentAssertion | null;
-  writerAgent?: PagesAgentAssertion | null;
   schemaDoc?: () => A.Doc<unknown>;
   companion?: CompanionMutation;
 }): Promise<Record<string, unknown> | undefined> {
@@ -385,7 +383,7 @@ export async function documentMutation({
     requireSupportedSchema(handle.doc());
     const writer =
       hostActorPrefix && !internal && identity?.principal
-        ? await recordWriter(storage, hostWriter(identity, writerAgent))
+        ? await recordWriter(storage, hostWriter(identity))
         : undefined;
     // Check external prerequisites only for new intents. A retry must replay
     // its original bytes/receipt even if an external service is unavailable.

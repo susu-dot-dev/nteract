@@ -83,13 +83,11 @@ export function projectReadMemo(
  * PROJECT_READ_TTL_MS at most.
  */
 export function accessBasis(identity: PagesIdentity | null | undefined): string {
-  const domain = identity?.domainAccess;
   const organizations = Array.isArray(identity?.organizations) ? identity.organizations : [];
   return JSON.stringify([
     !!identity?.canWrite,
     identity?.actor?.id ?? null,
     identity?.namespace ?? null,
-    domain ? [domain.namespace ?? null, domain.domain ?? null] : null,
     organizations.map((lease) => [lease?.namespace ?? null, lease?.id ?? null]).sort(),
   ]);
 }

@@ -1,6 +1,4 @@
 import { actorPairKey, normalizeReadAgentId } from "../model/agent-id.ts";
-import { isAgentAuthor } from "../model/comment-actor.ts";
-import { agentPictureKey, agentProfileLabel, agentProfileSlug } from "../shared/agent-avatars.ts";
 import {
   ownProfileEntry,
   subjectAgentProfile,
@@ -20,7 +18,6 @@ export type SubjectAuthor = {
 export function subjectTargets(authors: readonly (SubjectAuthor | null | undefined)[]): string {
   const principals = new Set<string>();
   const actors = new Map<string, { principal: string; actorId: string }>();
-  const agents = new Map<string, { principal: string; agent: string }>();
   for (const author of authors) {
     if (!author?.principal) continue;
     principals.add(author.principal);
@@ -30,16 +27,6 @@ export function subjectTargets(authors: readonly (SubjectAuthor | null | undefin
         principal: author.principal,
         actorId,
       });
-    } else if (!author.actor?.id && isAgentAuthor(author)) {
-      const label = agentProfileLabel({
-        agentName: author.agent?.name,
-        driver: author.driver,
-      });
-      const slug = agentProfileSlug(label);
-      const key = slug ? agentPictureKey(author.principal, slug) : null;
-      if (slug && key && !agents.has(key)) {
-        agents.set(key, { principal: author.principal, agent: slug });
-      }
     }
   }
   const sortedActors = [...actors.values()].sort(
@@ -47,15 +34,9 @@ export function subjectTargets(authors: readonly (SubjectAuthor | null | undefin
       (a.principal < b.principal ? -1 : a.principal > b.principal ? 1 : 0) ||
       (a.actorId < b.actorId ? -1 : a.actorId > b.actorId ? 1 : 0),
   );
-  const sortedAgents = [...agents.values()].sort(
-    (a, b) =>
-      (a.principal < b.principal ? -1 : a.principal > b.principal ? 1 : 0) ||
-      (a.agent < b.agent ? -1 : a.agent > b.agent ? 1 : 0),
-  );
   return JSON.stringify({
     principals: [...principals].sort(),
     actors: sortedActors,
-    ...(sortedAgents.length > 0 && { agents: sortedAgents }),
   });
 }
 

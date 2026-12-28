@@ -17,7 +17,6 @@ import { MAX_VIEWS, validViewId } from "../shared/views.ts";
 import { viewDocUuid } from "../shared/document-ids.ts";
 import type { SourcesEvent } from "./sources-lifecycle.ts";
 import type { ViewEvent } from "./view-lifecycle.ts";
-import { agentFromProvenance } from "./client-provenance.ts";
 import { ASSET_UPLOAD_OPERATION } from "./asset-uploads.ts";
 import { canIssueRenderLink, renderLinksEnabled } from "./render-links.ts";
 import { HttpError, logFailure } from "./auth.ts";
@@ -248,16 +247,7 @@ export async function writeComment(
   const args = body.arguments ?? {};
   // A new message keeps what the client said about itself; an edit, resolve
   // or delete stores none, so a changed label never conflicts with one.
-  const creates =
-    operation === "reply_page_comment" ||
-    args.action == null ||
-    args.action === "add" ||
-    args.action === "reply";
-  const agent = creates
-    ? agentFromProvenance("clientProvenance" in identity ? identity.clientProvenance : undefined, {
-        includeIcon: true,
-      })
-    : undefined;
+  const agent = undefined;
   // The Page snapshot a new comment anchors in. The guard captures it and
   // the edit uses it, with no await between them.
   let page: ReturnType<typeof pageDocument> | undefined;
@@ -331,7 +321,6 @@ export async function writeComment(
     kind: "tool-edit",
     identity: {
       ...publicIdentity(identity),
-      ...("agent" in identity && identity.agent && { agent: identity.agent }),
       ...("session" in identity && identity.session && { session: identity.session }),
     },
     heads: applied,
@@ -384,11 +373,7 @@ export async function writeSources(
 
   const mediaTypes = new Map<string, string>();
   let importWarnings: Awaited<ReturnType<typeof sourceImportWarnings>> = [];
-  // Stored on the source as its writer's agent, so the retry fingerprint
-  // covers it, as a comment's does.
-  const agent = agentFromProvenance(
-    "clientProvenance" in identity ? identity.clientProvenance : undefined,
-  );
+  const agent = undefined;
   await host.sourcesDocumentId();
   if (host.sourcesView() && host.pageEditable())
     await recoverDocumentMutations(
@@ -526,7 +511,7 @@ export async function writeSources(
           return {
             edits: setSources(draft, effectiveArgs.operations, {
               mediaTypes,
-              by: authorOf(publicIdentity(identity), agent),
+              by: authorOf(publicIdentity(identity)),
               resolvedCopies: parseSourceCopies(body.source_copies),
             }).map((edit, index) =>
               importWarnings[index]?.length ? { ...edit, warnings: importWarnings[index] } : edit,
@@ -682,11 +667,7 @@ export async function writeView(
   const doc = keyedDoc(VIEW_MODULE, viewId);
   const unsupported = await host.viewFormatRefusal(viewId);
   if (unsupported) throw unsupported;
-  // Stored as the view's producer, so the retry fingerprint covers it, as
-  // a source's does.
-  const agent = agentFromProvenance(
-    "clientProvenance" in identity ? identity.clientProvenance : undefined,
-  );
+  const agent = undefined;
   const uuid =
     host.views?.get(viewId)?.uuid ??
     (await viewDocUuid(loadedPageValue(host.metadata, "metadata").pageId, viewId));
@@ -750,7 +731,7 @@ export async function writeView(
             {
               catalogRevision: LIBRARY_CATALOG_REVISION,
               sourcesDoc: host.sourcesView(),
-              by: authorOf(publicIdentity(identity), agent),
+              by: authorOf(publicIdentity(identity)),
             },
           );
           viewRevision = edit.view_revision;
@@ -819,9 +800,7 @@ export async function writeViewState(
     typeof req.view_id === "string" ? readView(host.viewDoc(req.view_id), req.view_id) : undefined;
   const viewMeta = viewRecord ? viewStateMetaFromRecord(viewRecord) : undefined;
   const channelRules = (name: string) => host.channelTypeRules(name);
-  const agent = agentFromProvenance(
-    "clientProvenance" in identity ? identity.clientProvenance : undefined,
-  );
+  const agent = undefined;
   let stateHandle = host.stateHandle;
   if (!stateHandle) stateHandle = await host.ensureStateDocument();
   await recoverDocumentMutations(

@@ -117,9 +117,6 @@ export const API_ARGUMENTS: Readonly<Record<string, readonly string[]>> = Object
   delete_page: ["expected_principal", BROWSER_TRASH_GUARD],
   restore_page: ["expected_principal"],
   purge_page: ["expected_principal"],
-  // The share dialog's organization member picker (grant_organization_member,
-  // organization-members.ts). The MCP tool doesn't offer it yet.
-  manage_project_access: ["member_id"],
   // Presence and explicit progress leases are served over /api/tools rather
   // than the MCP tool catalog.
   read_page_presence: ["page_id", "project_id"],

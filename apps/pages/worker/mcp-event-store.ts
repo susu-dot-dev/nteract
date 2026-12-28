@@ -24,7 +24,6 @@ export type EventAuthorRef = {
   principal: string;
   actorId?: string;
   byAgent: boolean;
-  fallbackAgentName?: string | null;
 };
 
 /** A fact to publish, before a subscription's own envelope. `key` is what
@@ -46,7 +45,6 @@ export type Subscription = {
   previousSecret: string | null;
   previousSecretUntil: number;
   beta: boolean;
-  grantId: string | null;
   createdAt: number;
   expiresAt: number;
   position: number;
@@ -252,7 +250,6 @@ const subscriptionOf = (row: SubscriptionRow): Subscription => ({
   previousSecret: row.previous_secret,
   previousSecretUntil: row.previous_secret_until,
   beta: Boolean(row.beta),
-  grantId: row.grant_id,
   createdAt: row.created_at,
   expiresAt: row.expires_at,
   position: row.position,
@@ -307,7 +304,7 @@ export function writeSubscription(storage: EventsStorage, subscription: Subscrip
     subscription.previousSecret,
     subscription.previousSecretUntil,
     subscription.beta ? 1 : 0,
-    subscription.grantId,
+    null,
     subscription.createdAt,
     subscription.expiresAt,
     subscription.position,

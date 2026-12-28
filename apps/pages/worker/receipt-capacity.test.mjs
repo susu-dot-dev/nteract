@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as A from "@automerge/automerge";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { Catalog } from "./index.ts";
 import { COMMENTS_DOC, documentMutation, operationKey } from "./mutations.ts";
 import { HORIZON, readRevision, receiptKey, reserveOperation } from "./operation-journal.ts";
@@ -146,7 +146,7 @@ test("completed receipts make room for a new one, oldest stamp first", async () 
 
 for (const operation of ["create_page", "delete_page"]) {
   test(`a catalog full of deletion receipts still admits a new ${operation}`, async (t) => {
-    const auth = await createAuthFixture();
+    const auth = createAuthsuFixture();
     t.mock.method(globalThis, "fetch", auth.fetch);
     const storage = new Storage();
     fill(storage, 1000, { at: recent() });
@@ -166,7 +166,7 @@ for (const operation of ["create_page", "delete_page"]) {
     const response = await catalog.fetch(
       new Request("https://pages.invalid/internal/catalog", {
         method: "POST",
-        headers: { authorization: `Bearer ${auth.apiKey()}` },
+        headers: { authorization: `Bearer ${auth.token()}` },
         body: JSON.stringify({
           operation,
           arguments: {

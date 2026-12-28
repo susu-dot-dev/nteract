@@ -1518,7 +1518,7 @@ test("a credential that expires while the Project reads its record is refused", 
     host.fetch(
       new Request("https://pages.invalid/internal/space/read", {
         method: "POST",
-        headers: { authorization: `Bearer ${w.auth.apiKey()}` },
+        headers: { authorization: `Bearer ${w.auth.token()}` },
         body: JSON.stringify({ space_id: project.project_id }),
       }),
     );
@@ -1582,11 +1582,15 @@ function spy(w) {
 }
 
 async function setListingRole(w, project_id, role, expected_revision) {
+  if (role !== null) {
+    await w.seedProjectMember(project_id, w.member, role);
+    return;
+  }
   const result = await w.call("owner", "manage_project_access", {
     project_id,
     action: "set_role",
     principal: w.member,
-    role,
+    role: null,
     expected_revision,
     nonce: w.key(),
   });
@@ -1679,7 +1683,7 @@ test("listing access is local to a request and Page grants survive Project remov
     page_id: parent_id,
     action: "set_role",
     principal: w.member,
-    role: "none",
+    role: null,
     expected_revision: 1,
     nonce: w.key(),
   });
@@ -1946,34 +1950,6 @@ test("a listing checks Page lifecycle and handles uncertain checks without expos
   });
   const direct = await w.call("member", "list_pages", { parent_id });
   assert.deepEqual(ids(direct), [child]);
-});
-
-test("a shared listing claims both a Project invitation and a direct child invitation", async (t) => {
-  const w = await world(t);
-  const { project_id } = await w.createProject();
-  const parent_id = (await w.createPage({ project_id })).body.page_id;
-  const page_id = (await w.createPage({ parent_id })).body.page_id;
-  for (const [operation, target] of [
-    ["manage_project_access", { project_id }],
-    ["manage_page_access", { page_id }],
-  ]) {
-    const invite = await w.call("owner", operation, {
-      ...target,
-      action: "invite",
-      email: "fixture@example.invalid",
-      role: "viewer",
-      expected_revision: 0,
-      nonce: w.key(),
-    });
-    assert.equal(invite.status, 200, JSON.stringify(invite.body));
-  }
-  assert.deepEqual(ids(await w.call("member", "list_pages", { parent_id })), [page_id]);
-  const roster = await w.call("owner", "get_project_access", { project_id });
-  assert.equal(roster.body.members[w.member].role, "viewer");
-  assert.equal(w.page(page_id).metadata.acl.members[w.member].role, "viewer");
-  await setListingRole(w, project_id, null, roster.body.revision);
-  assert.equal((await w.call("member", "list_pages", { parent_id })).status, 404);
-  assert.equal((await w.call("member", "read_page", { page_id })).status, 200);
 });
 
 test("create under a parent records its location only in the owner's Catalog", async (t) => {
@@ -2340,7 +2316,7 @@ test("the Catalog location route is host-only and answers only its own account",
   const body = JSON.stringify({ page_id: b });
 
   // The gateway never forwards /internal/*, with or without a credential.
-  for (const headers of [{}, { authorization: `Bearer ${w.auth.apiKey()}` }]) {
+  for (const headers of [{}, { authorization: `Bearer ${w.auth.token()}` }]) {
     const outside = await worker.fetch(
       new Request("https://pages.invalid/internal/location", { method: "POST", headers, body }),
       w.env,
@@ -2360,7 +2336,7 @@ test("the Catalog location route is host-only and answers only its own account",
         new Request("https://pages.internal/internal/location", { method: "POST", headers, body }),
       );
   // A request carrying another account's credential is refused.
-  const other = await ask({ authorization: `Bearer ${w.auth.apiKey({ userId: "member-user" })}` });
+  const other = await ask({ authorization: `Bearer ${w.auth.token({ userId: "member-user" })}` });
   assert.equal(other.status, 403);
   assert.equal(JSON.stringify(await other.json()).includes(a), false);
   // The owner's own credential, or a host request with none, gets IDs only.
@@ -2373,7 +2349,7 @@ test("the Catalog location route is host-only and answers only its own account",
     space_id: project.project_id,
   };
   assert.deepEqual(
-    await (await ask({ authorization: `Bearer ${w.auth.apiKey()}` })).json(),
+    await (await ask({ authorization: `Bearer ${w.auth.token()}` })).json(),
     expected,
   );
   const host = await ask({});
@@ -2629,7 +2605,7 @@ test("Page tools address Project content by project_id with the caller's own acc
   // A Project's assets belong to its content document.
   const assets = await worker.fetch(
     new Request(`https://pages.invalid/api/projects/${project.project_id}/assets`, {
-      headers: { authorization: `Bearer ${w.auth.apiKey({ userId: "member-user" })}` },
+      headers: { authorization: `Bearer ${w.auth.token({ userId: "member-user" })}` },
     }),
     w.env,
   );

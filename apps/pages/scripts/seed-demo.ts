@@ -1,7 +1,8 @@
 // Fills a local Pages server with demo data: `pnpm run seed` while
-// `pnpm run dev` is up. It signs in to the local OIDC issuer as its dev
-// users (packages/local-oidc LOCAL_DEV_USERS) and works through /api/tools
-// as each of them, so the data is what those accounts would have made.
+// `pnpm run dev` is up. It signs in to the local authsu fixture as its dev
+// users (scripts/fixtures/local-authsu.mjs LOCAL_AUTHSU_USERS) and works
+// through /api/tools as each of them, so the data is what those accounts would
+// have made.
 //
 //   pnpm run seed                    every scenario, for dev@localhost
 //   pnpm run seed -- shared          one scenario
@@ -9,13 +10,21 @@
 //   pnpm run seed -- --origin http://localhost:9912
 //
 // The origin defaults to http://localhost:$PAGES_PORT (9894). Only a
-// loopback origin is accepted: the script signs in through the dev issuer,
-// which no deployment mounts. A second run makes nothing twice: each write
-// carries a nonce fixed by the scenario, and a Page a person already owns
+// loopback origin is accepted: the script signs in through the local authsu
+// fixture, which no deployment mounts. A second run makes nothing twice: each
+// write carries a nonce fixed by the scenario, and a Page a person already owns
 // under a title is left as it is.
 import { request, type APIRequestContext } from "@playwright/test";
-import { LOCAL_DEV_USERS } from "@nteract/local-oidc";
 import { SCENARIOS, type DemoPage } from "./seed-demo-data.ts";
+
+const LOCAL_AUTHSU_EMAILS = [
+  "dev@localhost",
+  "alice@localhost",
+  "bob@localhost",
+  "employee@acme.test",
+  "blocked@acme.test",
+  "outsider@personal.test",
+] as const;
 
 type Answer = { status: number; body: any };
 
@@ -31,7 +40,7 @@ const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
 function parse(argv: readonly string[]) {
   const options = {
     origin: `http://localhost:${process.env.PAGES_PORT || 9894}`,
-    viewer: LOCAL_DEV_USERS[0].email,
+    viewer: LOCAL_AUTHSU_EMAILS[0] as string,
     scenarios: [] as string[],
   };
   for (let index = 0; index < argv.length; index += 1) {
@@ -51,14 +60,14 @@ function parse(argv: readonly string[]) {
     if (!known.includes(name))
       throw new Error(`Unknown scenario "${name}". Scenarios: ${known.join(", ")}`);
   if (!options.scenarios.length) options.scenarios = known;
-  if (!LOCAL_DEV_USERS.some((user) => user.email === options.viewer))
+  if (!(LOCAL_AUTHSU_EMAILS as readonly string[]).includes(options.viewer))
     throw new Error(
-      `${options.viewer} is not a local account. Accounts: ${LOCAL_DEV_USERS.map((user) => user.email).join(", ")}`,
+      `${options.viewer} is not a local account. Accounts: ${LOCAL_AUTHSU_EMAILS.join(", ")}`,
     );
   return options;
 }
 
-/** Sign in as `email` through the dev issuer, without a browser. */
+/** Sign in as `email` through the local authsu fixture, without a browser. */
 async function signIn(
   origin: string,
   email: string,
@@ -73,8 +82,8 @@ async function signIn(
       `${origin} did not start a sign-in (HTTP ${begin.status()}). Is \`pnpm run dev\` up?`,
     );
   const authorize = new URL(begin.headers().location);
-  if (!authorize.pathname.startsWith("/dev/oidc/"))
-    throw new Error(`${origin} signs in with ${authorize.origin}, not the local issuer.`);
+  if (!LOOPBACK.has(authorize.hostname) || authorize.pathname !== "/oauth/authorize")
+    throw new Error(`${origin} signs in with ${authorize.origin}, not the local authsu fixture.`);
   authorize.searchParams.set("login_hint", email);
   const landed = await context.get(authorize.href);
   if (!landed.ok()) throw new Error(`Sign-in as ${email} failed (HTTP ${landed.status()}).`);
@@ -162,27 +171,53 @@ async function sharePage(
     }
     access = read;
   }
-  const members: any[] = Array.isArray(access.body.members)
-    ? access.body.members
-    : Object.entries(access.body.members ?? {}).map(([principal, member]) => ({
-        principal,
-        ...(member as object),
-      }));
-  if (members.some((member) => member.principal === viewer.principal && member.role === page.role))
-    return made;
-  const revision = access.body.access?.revision ?? 0;
-  const granted = await owner.tool("manage_page_access", {
+  const projects = await owner.tool("list_projects", { limit: 100 });
+  if (projects.status !== 200)
+    throw new Error(`${owner.email} list_projects: ${JSON.stringify(projects.body)}`);
+  const projectTitle = `${scenario} (${page.role})`;
+  let projectId: string | undefined = (projects.body.projects ?? []).find(
+    (p: any) => p.owner === owner.principal && p.title === projectTitle,
+  )?.project_id;
+  if (!projectId) {
+    const createdProject = await owner.tool("manage_project", {
+      action: "create",
+      title: projectTitle,
+      nonce: nonce(`:project:${page.role}`),
+    });
+    if (createdProject.status !== 200)
+      throw new Error(
+        `${owner.email} create project "${projectTitle}": ${JSON.stringify(createdProject.body)}`,
+      );
+    projectId = createdProject.body.project_id as string;
+  }
+  const projectAccess = await owner.tool("get_project_access", { project_id: projectId });
+  if (projectAccess.status !== 200)
+    throw new Error(
+      `${owner.email} get_project_access "${projectTitle}": ${JSON.stringify(projectAccess.body)}`,
+    );
+  const orgId = projectAccess.body.organizationOptions?.[0]?.id;
+  if (orgId && projectAccess.body.organizationAccess?.role !== page.role) {
+    const revision = projectAccess.body.access?.revision ?? 0;
+    const granted = await owner.tool("manage_project_access", {
+      project_id: projectId,
+      action: "set_organization_access",
+      organization_id: orgId,
+      role: page.role,
+      expected_revision: revision,
+      nonce: nonce(`:share-org:${page.role}:${revision}`),
+    });
+    if (granted.status !== 200)
+      throw new Error(
+        `${owner.email} share project "${projectTitle}": ${JSON.stringify(granted.body)}`,
+      );
+  }
+  const moved = await owner.tool("move_page", {
     page_id: pageId,
-    action: "set_role",
-    principal: viewer.principal,
-    role: page.role,
-    expected_revision: revision,
-    // The role and the revision are part of the request, so they are part
-    // of its nonce: a changed role is a new request.
-    nonce: nonce(`:share:${viewer.email}:${page.role}:${revision}`),
+    project_id: projectId,
+    nonce: nonce(`:move:${projectId}`),
   });
-  if (granted.status !== 200)
-    throw new Error(`${owner.email} share "${page.title}": ${JSON.stringify(granted.body)}`);
+  if (moved.status !== 200)
+    throw new Error(`${owner.email} move "${page.title}": ${JSON.stringify(moved.body)}`);
   return made;
 }
 
@@ -211,7 +246,7 @@ async function main() {
       console.log(`  Look: ${options.origin}${scenario.path}`);
     }
     console.log(
-      `Sign in as someone else: ${options.origin}/dev/oidc/accounts?next=${encodeURIComponent("/api/auth/login")}`,
+      `Switch accounts by signing in with login_hint=<email> against ${options.origin}/api/auth/login.`,
     );
   } finally {
     await viewer.close();

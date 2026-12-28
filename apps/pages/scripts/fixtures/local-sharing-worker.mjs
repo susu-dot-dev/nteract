@@ -1,11 +1,18 @@
 // TEST-ONLY ENTRY: build.mjs never imports this file. The E2E runner bundles it
 // into a temporary directory without a deployment receipt. Never deploy it.
 import worker from "../../worker/index.ts";
-import { fixtureFetch } from "./local-api-keys.mjs";
+import { fixtureAuthsuFetch } from "./local-authsu-fetch.mjs";
 export { Page, Catalog, PageRecords, Space, Profiles } from "../../worker/index.ts";
 
 const origin = PAGES_E2E_ORIGIN;
-const outbound = fixtureFetch(origin, PAGES_E2E_RESPONSES, globalThis.fetch.bind(globalThis));
+const outbound = fixtureAuthsuFetch(
+  origin,
+  PAGES_E2E_AUTHSU_ORIGIN,
+  PAGES_E2E_AUTHSU_CLIENT_SECRET,
+  PAGES_E2E_RESPONSES,
+  globalThis.fetch.bind(globalThis),
+  { forwardUnknown: true },
+);
 // An MCP Events callback no request leaves the process for. It answers the
 // challenge, and /e2e/webhooks lists what it received.
 const WEBHOOK_RECEIVER = "https://receiver.example.com/e2e";

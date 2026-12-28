@@ -19,25 +19,6 @@
   margin-right: 0.7rem;
   font-size: 0.9rem;
 }
-.setup-permissions {
-  margin: 1.25rem 0;
-}
-.setup-permissions > div {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.25rem 1rem;
-  margin: 0.5rem 0;
-}
-.setup-permissions dt {
-  min-width: 160px;
-  font-weight: 500;
-}
-.setup-permissions dd {
-  margin: 0;
-}
-.setup-permissions dd span {
-  color: var(--muted-foreground);
-}
 .agent-setup .setup-note {
   color: var(--muted-foreground);
   font-size: 0.875rem;

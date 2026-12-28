@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { randomSecret, SERVER_SESSION_COOKIE } from "@nteract/session";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { authenticate } from "./auth.ts";
 import {
   beforeAnyChange,
@@ -279,7 +279,7 @@ test("a single-flight caller starts its work only after the earlier call settles
 });
 
 test("concurrent requests with one API key do not share a pending provider lookup", async (t) => {
-  const fixture = await createAuthFixture();
+  const fixture = createAuthsuFixture();
   const lookup = deferred();
   let lookups = 0;
   const looked = deferred();
@@ -291,7 +291,7 @@ test("concurrent requests with one API key do not share a pending provider looku
   });
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const secondWaits = timerScheduled(isolateSetupTimeouts.poll);
-  const token = fixture.apiKey();
+  const token = fixture.token();
   const request = () =>
     new Request("https://pages.invalid/api/connect?page=test", {
       headers: { authorization: `Bearer ${token}` },
@@ -468,7 +468,7 @@ test("an admission request waiting on a stalled session schema gets a retryable 
 });
 
 test("an API key's lookups share one flight whatever the scheme's case", async (t) => {
-  const fixture = await createAuthFixture();
+  const fixture = createAuthsuFixture();
   const lookup = deferred();
   let lookups = 0;
   const looked = deferred();
@@ -480,7 +480,7 @@ test("an API key's lookups share one flight whatever the scheme's case", async (
   });
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const secondWaits = timerScheduled(isolateSetupTimeouts.poll);
-  const token = fixture.apiKey();
+  const token = fixture.token();
   const request = (scheme) =>
     new Request("https://pages.invalid/api/connect?page=test", {
       headers: { authorization: `${scheme} ${token}` },

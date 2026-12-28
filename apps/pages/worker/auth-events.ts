@@ -1,33 +1,20 @@
-/** Auth events: one structured JSON line per sign-in, sign-out, OAuth grant
- * step, API key acceptance, Kilo agent token exchange and Project invitation
- * change. Telemetry is the
- * durable record of who signed in or connected an agent; the auth tables only
- * hold live state, and expired or revoked rows are deleted.
+/** Auth events: one structured JSON line per sign-in, sign-out, session
+ * expiry, or refused OAuth bearer token. Telemetry is the durable record; the
+ * auth tables only hold live state, and expired rows are deleted.
  *
- * Sink: the same Worker console channel as usage.ts. celld exports each line
- * as an OTel log body, which lands as Parquet under
- * `<fleet-prefix>/telemetry/logs/` (DEPLOYMENT.md, Telemetry), with 30-day
- * retention. Each line is one JSON object with `event: "pages.auth.v1"` and an
- * `action` from AUTH_ACTIONS.
+ * Sink: the same Worker console channel as usage.ts. Each line is one JSON
+ * object with `event: "pages.auth.v1"` and an `action` from AUTH_ACTIONS.
  *
- * Recorded: principal, OAuth client id (a client Pages recognizes in full,
- * any other metadata-document client by its host), a short grant or
- * invitation reference, scopes, enum reasons, and how many organizations a
- * Kilo exchange reported. A reference is the first 12 hex digits of SHA-256
- * over the id: it joins events of one grant without naming the stored row.
- *
- * Never recorded: tokens, authorization codes, consent ids, CSRF tokens,
- * OAuth state, cookies, session ids, sealed blobs, emails, IP addresses,
- * display names, organization ids or names, or free text. Every field passes
- * an allowlist; a principal that contains `@` is dropped.
+ * Never recorded: tokens, authorization codes, OAuth state, cookies, session
+ * ids, sealed blobs, emails, IP addresses, display names, organization ids or
+ * names, or free text. Every field passes an allowlist; a principal that
+ * contains `@` is dropped.
  *
  * Emission never fails or delays a request beyond one digest. A record that
  * can't be built is dropped and counted; the next line carries the count as
  * `dropped`. */
 
-import { projectIdPattern } from "../shared/routes.ts";
-import { MAX_ORGANIZATIONS } from "./kilo-exchange.ts";
-import { loggedClientId } from "./oauth-clients.ts";
+const MAX_ORGANIZATIONS = 50;
 
 export type ServerOidcAuthEvent = import("@nteract/session").ServerOidcAuthEvent;
 export type ServerSessionRow = import("@nteract/session").ServerSessionRow;
@@ -35,23 +22,15 @@ export type AuthEventInput = {
   action: string;
   principal?: unknown;
   credential?: unknown;
-  clientId?: unknown;
-  grant?: unknown;
-  grantType?: unknown;
   scope?: unknown;
-  refresh?: unknown;
-  revokedBy?: unknown;
   reason?: unknown;
   phase?: unknown;
   kind?: unknown;
   outcome?: unknown;
-  projectId?: unknown;
-  invite?: unknown;
-  role?: unknown;
   organizations?: unknown;
   now?: Date;
 };
-export type LogAuthEventInput = AuthEventInput & { grantId?: unknown; inviteId?: unknown };
+export type LogAuthEventInput = AuthEventInput;
 export type AuthEventRecord = Record<string, unknown> & {
   service: "nteract-pages-native";
   event: typeof AUTH_EVENT;
@@ -66,27 +45,9 @@ export const AUTH_ACTIONS = Object.freeze([
   "sign_in.failed",
   "sign_out",
   "session.expired",
-  "oauth.consent_granted",
-  "oauth.consent_denied",
-  "oauth.code_issued",
-  "oauth.token_issued",
   "oauth.token_refused",
-  "oauth.grant_revoked",
-  "oauth.code_replayed",
-  "oauth.refresh_reused",
-  "api_key.accepted",
-  "kilo_token.accepted",
-  "kilo_token.refused",
-  "invitation.created",
-  "invitation.accepted",
-  "invitation.revoked",
 ]);
-/** Who revoked a grant. `user` is a person disconnecting an agent or signing
- * out everywhere in Pages; `rfc7009` is a client's revocation request;
- * `system` is a replay or reuse defence. */
-export const REVOKED_BY = Object.freeze(["user", "rfc7009", "system"]);
-const CREDENTIALS = ["oidc", "oauth", "api-key", "kilo-token"];
-const GRANT_TYPES = ["authorization_code", "refresh_token"];
+const CREDENTIALS = ["oidc", "oauth"];
 const SCOPES = new Set([
   "pages:read",
   "pages:write",
@@ -94,9 +55,6 @@ const SCOPES = new Set([
   "pages:policy",
   "offline_access",
 ]);
-const API_KEY_SCOPES = ["editor", "viewer"];
-const ROLES = ["viewer", "commenter", "editor"];
-const REF = /^[0-9a-f]{12}$/;
 const ENUM = /^[a-z0-9_]{1,64}$/;
 
 /**
@@ -133,19 +91,13 @@ const principalOf = (value: unknown) =>
 
 const scopeOf = (value: unknown, action: string): string | undefined => {
   if (typeof value !== "string") return undefined;
-  if (API_KEY_SCOPES.includes(value)) return value;
-  // A sign-out from every browser and agent; one from this browser has none.
+  // A sign-out from every browser; one from this browser has none.
   if (action === "sign_out") return value === "all" ? value : undefined;
   const parts = value.split(" ").filter(Boolean);
   return parts.length && parts.every((part) => SCOPES.has(part))
     ? [...new Set(parts)].sort().join(" ")
     : undefined;
 };
-
-const refOf = (value: unknown) =>
-  typeof value === "string" && REF.test(value) ? value : undefined;
-
-const boolOf = (value: unknown) => (typeof value === "boolean" ? value : undefined);
 
 const countOf = (value: unknown) =>
   typeof value === "number" &&
@@ -158,26 +110,17 @@ const countOf = (value: unknown) =>
 let dropped = 0;
 
 /**
- * Build one auth record from already-hashed references. Unknown keys are
- * dropped; absent values omitted.
+ * Build one auth record. Unknown keys are dropped; absent values omitted.
  */
 export function authEvent({
   action,
   principal,
   credential,
-  clientId,
-  grant,
-  grantType,
   scope,
-  refresh,
-  revokedBy,
   reason,
   phase,
   kind,
   outcome,
-  projectId,
-  invite,
-  role,
   organizations,
   now = new Date(),
 }: AuthEventInput): AuthEventRecord {
@@ -190,21 +133,11 @@ export function authEvent({
     action,
     principal: principalOf(principal),
     credential: oneOf(CREDENTIALS)(credential),
-    client_id: loggedClientId(clientId),
-    grant: refOf(grant),
-    grant_type: oneOf(GRANT_TYPES)(grantType),
     scope: scopeOf(scope, action),
-    refresh: boolOf(refresh),
-    revoked_by: oneOf(REVOKED_BY)(revokedBy),
     reason: enumOf(reason),
     phase: enumOf(phase),
     kind: enumOf(kind),
     outcome: enumOf(outcome),
-    project_id:
-      typeof projectId === "string" && projectIdPattern.test(projectId) ? projectId : undefined,
-    invite: refOf(invite),
-    role: oneOf(ROLES)(role),
-    // How many organizations an exchange reported, never which.
     organizations: countOf(organizations),
     timestamp: now.toISOString(),
   };
@@ -213,20 +146,13 @@ export function authEvent({
 }
 
 /**
- * Emit one auth line. `grantId` and `inviteId` are hashed into references
- * here and never logged themselves. Never rejects.
+ * Emit one auth line. Never rejects.
  */
-export async function logAuthEvent({
-  grantId,
-  inviteId,
-  ...fields
-}: LogAuthEventInput): Promise<AuthEventRecord | undefined> {
+export async function logAuthEvent(
+  fields: LogAuthEventInput,
+): Promise<AuthEventRecord | undefined> {
   try {
-    const record = authEvent({
-      ...fields,
-      ...(grantId !== undefined && { grant: await authRef(grantId) }),
-      ...(inviteId !== undefined && { invite: await authRef(inviteId) }),
-    });
+    const record = authEvent(fields);
     if (dropped) record.dropped = dropped;
     console.info(JSON.stringify(record));
     dropped = 0;
@@ -282,33 +208,4 @@ export function sessionRowPrincipal(
   } catch {
     return undefined;
   }
-}
-
-// One line per API key per isolate cache window, matching the provider
-// lookup's 60 s cache in @nteract/session. Keys stay in this isolate's
-// memory only, as they already do in that cache.
-const API_KEY_WINDOW_MS = 60_000;
-const API_KEY_ENTRIES = 256;
-
-const apiKeysSeen: Map<string, number> = new Map();
-
-/**
- * Whether this isolate should record an acceptance for `token` now.
- */
-export function firstApiKeyUse(token: string, now: number = Date.now()): boolean {
-  const until = apiKeysSeen.get(token);
-  if (until !== undefined && until > now) return false;
-  apiKeysSeen.delete(token);
-  apiKeysSeen.set(token, now + API_KEY_WINDOW_MS);
-  while (apiKeysSeen.size > API_KEY_ENTRIES) {
-    const oldest = apiKeysSeen.keys().next().value;
-    if (oldest === undefined) break;
-    apiKeysSeen.delete(oldest);
-  }
-  return true;
-}
-
-/** Test hook: forget every API key acceptance. */
-export function resetApiKeyUses() {
-  apiKeysSeen.clear();
 }

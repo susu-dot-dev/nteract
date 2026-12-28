@@ -104,8 +104,6 @@ export function threadTitle(markdown: unknown): { title: string; lead: boolean }
 }
 
 const firstName = (name: string) => name.split(/\s+/)[0] || name;
-const label = (value: unknown): string | null =>
-  typeof value === "string" && value.trim() ? value.trim() : null;
 
 export function initials(name: unknown): string {
   const words = String(name ?? "")
@@ -133,7 +131,7 @@ export function attribution(
     : agent
       ? "Agent"
       : null;
-  const model = actor || !agent ? null : label(author?.agent?.model);
+  const model = null;
   const icon = null;
   const name = agentName ?? person;
   const via = null;
@@ -146,14 +144,14 @@ export function attribution(
     via,
     model,
     icon,
-    label: agent ? `${via ? `${name} via ${via}` : name} on behalf of ${person}` : person,
+    label: agent ? `${name} on behalf of ${person}` : person,
     initials: initials(name),
     personInitials: initials(person),
     color: background,
     foreground,
     key: actor
       ? `${author?.principal ?? ""}/${actor}`
-      : `${author?.principal ?? ""}/${driver.toLowerCase()}/${agent ? "" : person}${agent && label(author?.agent?.name) ? `/${label(author?.agent?.name)}` : ""}`,
+      : `${author?.principal ?? ""}/${driver.toLowerCase()}/${agent ? "" : person}`,
   };
 }
 
@@ -186,14 +184,9 @@ export function bylineText(author: CommentAuthor): string {
  * The model as the byline's muted label, or null. Drawn as text; CSS
  * truncates a long one.
  */
-export const modelLabel = (who: Pick<CommentAttribution, "model">): string | null =>
-  who.model ?? null;
+export const modelLabel = (_who: Pick<CommentAttribution, "model">): string | null => null;
 
-/**
- * The model line for a tooltip, worded as the client's own report.
- */
-export const modelNote = (who: Pick<CommentAttribution, "model">): string | null =>
-  who.model ? `Model reported by the client: ${who.model}` : null;
+export const modelNote = (_who: Pick<CommentAttribution, "model">): string | null => null;
 
 /**
  * "now", "12m", "3h", "4d", then a short date.

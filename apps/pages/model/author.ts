@@ -1,4 +1,4 @@
-import { ACTOR_ID_LIMIT, normalizeReadAgentId } from "./agent-id.ts";
+import { ACTOR_ID_LIMIT, isAgentId, normalizeReadAgentId } from "./agent-id.ts";
 
 export { ACTOR_ID_LIMIT };
 export type PagesActor = import("../types/pages.d.ts").PagesActor;
@@ -41,7 +41,7 @@ export function actorOf(actor: unknown): PagesActor | undefined {
 export function requireActor(identity: AuthorIdentity): PagesActor | undefined {
   if (!identity || identity.actor === undefined) return undefined;
   const actor = actorOf(identity.actor);
-  if (!actor || (actor.id.includes(":") && !normalizeReadAgentId(actor.id)))
+  if (!actor || !isAgentId(actor.id))
     throw Object.assign(new Error("The credential does not name a usable agent"), {
       status: 401,
       code: "actor_invalid",
@@ -65,19 +65,14 @@ export function normalizedActor(actor: PagesActor): PagesActor {
  * (worker/host-writers.ts) are this value, so they never describe a writer
  * differently.
  */
-export function authorOf(
-  identity: AuthorIdentity,
-  agent?: PagesAgentAssertion | null | undefined,
-): StoredAuthor {
+export function authorOf(identity: AuthorIdentity): StoredAuthor {
   const raw = requireActor(identity);
-  // Keep an already accepted actor usable when qualification would exceed the
-  // existing wire limit; it remains unresolved rather than becoming a person.
   const actor = raw && normalizedActor(raw);
   return {
     principal: identity?.principal ?? "",
     displayName: "",
     driver: identity?.driver ?? "Browser",
-    ...(actor ? { actor } : agent && Object.keys(agent).length ? { agent: { ...agent } } : {}),
+    ...(actor && { actor }),
   };
 }
 

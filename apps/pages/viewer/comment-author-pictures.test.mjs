@@ -556,7 +556,7 @@ test("PageSubjectProfiles mounts cleanly without watchSubjectProfiles on session
   assert.equal(reports[reports.length - 1], null);
 });
 
-test("subjectTargets extracts unverified registered agent targets without affecting verified actors", () => {
+test("subjectTargets ignores unverified agent labels and extracts only principals and verified actors", () => {
   const result = JSON.parse(
     subjectTargets([
       { principal: "p", driver: "Kilo", agent: { name: "Voice Scribe" } },
@@ -568,7 +568,6 @@ test("subjectTargets extracts unverified registered agent targets without affect
   assert.deepEqual(result, {
     principals: ["p", "q"],
     actors: [{ principal: "p", actorId: "agent:authsu:abc" }],
-    agents: [{ principal: "p", agent: "voice-scribe" }],
   });
 });
 

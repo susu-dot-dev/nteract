@@ -542,7 +542,7 @@ test("thread_activity parses stale/expiry times and formats agent states, messag
   assert.deepEqual(threadActivityLines(session, "t1", 10_000 + 300_000), []);
 });
 
-test("activity snapshots keep canonical agent icons, drop invalid ones, and suppress icons for verified actors", () => {
+test("activity snapshots suppress client-asserted agent icons and avatars", () => {
   const observed = "2026-01-01T00:00:00.000Z";
   const expires = "2026-01-01T00:00:30.000Z";
   const snap = activitySnapshot(
@@ -559,6 +559,7 @@ test("activity snapshots keep canonical agent icons, drop invalid ones, and supp
           driver: "Chalkie",
           agent: "Chalkie",
           icon: "graduation-cap",
+          avatar: `/api/agent-avatars/av_${"A".repeat(22)}`,
           message: "Explaining",
           targets: [],
           updated_at: observed,
@@ -573,6 +574,7 @@ test("activity snapshots keep canonical agent icons, drop invalid ones, and supp
           driver: "Voice Scribe",
           agent: "Voice Scribe",
           icon: "mic",
+          avatar: `/api/agent-avatars/av_${"A".repeat(22)}`,
           state: "reading",
           seq: 1,
           targets: [],
@@ -586,6 +588,7 @@ test("activity snapshots keep canonical agent icons, drop invalid ones, and supp
           driver: "Custom",
           agent: "Bad",
           icon: "not-in-catalog",
+          avatar: "https://evil.example/a.png",
           state: "reading",
           seq: 1,
           targets: [],
@@ -609,10 +612,14 @@ test("activity snapshots keep canonical agent icons, drop invalid ones, and supp
     },
     10_000,
   );
-  assert.equal(snap.agents.get("a1").icon, "mic");
+  assert.equal(snap.agents.get("a1").icon, null);
+  assert.equal(snap.agents.get("a1").avatar, null);
   assert.equal(snap.agents.get("a2").icon, null);
+  assert.equal(snap.agents.get("a2").avatar, null);
   assert.equal(snap.agents.get("a3").icon, null);
-  assert.equal(snap.progress.get("p1").icon, "graduation-cap");
+  assert.equal(snap.agents.get("a3").avatar, null);
+  assert.equal(snap.progress.get("p1").icon, null);
+  assert.equal(snap.progress.get("p1").avatar, null);
 
   const merged = agentParticipants(
     {
@@ -621,128 +628,8 @@ test("activity snapshots keep canonical agent icons, drop invalid ones, and supp
     },
     10_000,
   );
-  assert.equal(merged.find((item) => item.agent === "Voice Scribe").icon, "mic");
-  assert.equal(merged.find((item) => item.agent === "Chalkie").icon, "graduation-cap");
-  assert.equal(merged.find((item) => item.actor === "agent:authsu:agent-7").icon, null);
-
-  // Live presence clearing its icon overrides an older progress lease's icon.
-  const clearedSnap = activitySnapshot(
-    {
-      kind: "page-activity",
-      epoch: "e1",
-      revision: 2,
-      observed_at: observed,
-      progress: [
-        {
-          progress_id: "p2",
-          principal: "user:a",
-          displayName: "Alice",
-          driver: "Chalkie",
-          agent: "Chalkie",
-          icon: "graduation-cap",
-          message: "Earlier",
-          targets: [],
-          updated_at: observed,
-          expires_at: expires,
-        },
-      ],
-      agents: [
-        {
-          agent_id: "a4",
-          principal: "user:a",
-          displayName: "Alice",
-          driver: "Chalkie",
-          agent: "Chalkie",
-          state: "reading",
-          seq: 2,
-          targets: [],
-          updated_at: observed,
-          expires_at: expires,
-        },
-      ],
-    },
-    10_000,
-  );
-  const cleared = agentParticipants(
-    { agentPresence: clearedSnap.agents, agentProgress: clearedSnap.progress },
-    10_000,
-  );
-  assert.equal(cleared[0].icon, null);
-
-  // Valid same-origin agent avatars propagate; external URLs and verified actors are suppressed.
-  const validAvatar = `/api/agent-avatars/av_${"A".repeat(22)}`;
-  const avatarSnap = activitySnapshot(
-    {
-      kind: "page-activity",
-      epoch: "e1",
-      revision: 3,
-      observed_at: observed,
-      progress: [
-        {
-          progress_id: "p3",
-          principal: "user:a",
-          displayName: "Alice",
-          driver: "Chalkie",
-          agent: "Chalkie",
-          avatar: validAvatar,
-          message: "Teaching",
-          targets: [],
-          updated_at: observed,
-          expires_at: expires,
-        },
-      ],
-      agents: [
-        {
-          agent_id: "a5",
-          principal: "user:a",
-          displayName: "Alice",
-          driver: "Voice Scribe",
-          agent: "Voice Scribe",
-          avatar: validAvatar,
-          state: "reading",
-          seq: 1,
-          targets: [],
-          updated_at: observed,
-          expires_at: expires,
-        },
-        {
-          agent_id: "a6",
-          principal: "user:a",
-          displayName: "Alice",
-          driver: "Custom",
-          agent: "External",
-          avatar: "https://evil.example/a.png",
-          state: "reading",
-          seq: 1,
-          targets: [],
-          updated_at: observed,
-          expires_at: expires,
-        },
-        {
-          agent_id: "a7",
-          principal: "user:a",
-          displayName: "Alice",
-          driver: "Agent",
-          actor: { id: "agent-7" },
-          avatar: validAvatar,
-          state: "reading",
-          seq: 1,
-          targets: [],
-          updated_at: observed,
-          expires_at: expires,
-        },
-      ],
-    },
-    10_000,
-  );
-  assert.equal(avatarSnap.agents.get("a5").avatar, validAvatar);
-  assert.equal(avatarSnap.agents.get("a6").avatar, null);
-  assert.equal(avatarSnap.agents.get("a7").avatar, null);
-  const avatarMerged = agentParticipants(
-    { agentPresence: avatarSnap.agents, agentProgress: avatarSnap.progress },
-    10_000,
-  );
-  assert.equal(avatarMerged.find((item) => item.agent === "Voice Scribe").avatar, validAvatar);
-  assert.equal(avatarMerged.find((item) => item.agent === "Chalkie").avatar, validAvatar);
-  assert.equal(avatarMerged.find((item) => item.actor === "agent:authsu:agent-7").avatar, null);
+  for (const item of merged) {
+    assert.equal(item.icon, null);
+    assert.equal(item.avatar, null);
+  }
 });

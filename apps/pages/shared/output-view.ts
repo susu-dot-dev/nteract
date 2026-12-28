@@ -19,6 +19,6 @@ export const OUTPUT_ASSET_TYPES = [
   BINARY_MEDIA_TYPE,
   WAV_MEDIA_TYPE,
 ];
-export const OUTPUT_FRAME_URL = `https://pages.kilousercontent.com${OUTPUT_FRAME_PATH}`;
+export const OUTPUT_FRAME_URL = `https://pages.sususercontent.com${OUTPUT_FRAME_PATH}`;
 export const OUTPUT_MAX_BYTES = 5 * 1024 * 1024;
 export const OUTPUT_MAX_TOTAL_BYTES = 32 * 1024 * 1024;

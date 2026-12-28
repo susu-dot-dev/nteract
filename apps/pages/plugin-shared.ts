@@ -2,21 +2,10 @@
 // discovery gate, the skill body, the README data note, and publisher text.
 // Each archive module supplies only its own manifest, MCP config, and the
 // client-specific sign-in steps.
-import {
-  authsuIssuesAgentOAuth,
-  identityProvider,
-  type IdentityProviderEnvironment,
-} from "./identity-provider.ts";
+import { type IdentityProviderEnvironment } from "./identity-provider.ts";
 import { NONCE_MAX_LENGTH, NONCE_MIN_LENGTH } from "./model/nonce.ts";
 import { pagesPublicOrigin } from "./shared/public-origin.ts";
 import type { DeploymentBrandEnv } from "./worker/deployment-brand.ts";
-import { metadataEgressConfigured } from "./worker/oauth-clients.ts";
-
-export const KILO_DIRECTORY_URLS = {
-  supportUrl: "https://kilo.ai/support",
-  privacyPolicyUrl: "https://kilo.ai/privacy",
-  termsOfServiceUrl: "https://kilo.ai/terms",
-} as const;
 
 // Verbatim copy of repo-root LICENSE (enforced by test/claude-plugin.test.mjs)
 // because the Worker bundle runs without filesystem access.
@@ -54,16 +43,9 @@ export type PluginEnvironment = Parameters<typeof pagesPublicOrigin>[0] &
   IdentityProviderEnvironment &
   DeploymentBrandEnv;
 
-/** Whether agent OAuth on this deployment is issued by authsu rather than by
- * Pages itself. */
-function pluginAuthsuOAuth(env: PluginEnvironment): boolean {
-  return !identityProvider(env).apiKey && authsuIssuesAgentOAuth(env);
-}
-
-/** Plugins connect to Pages over OAuth with CIMD, so only deployments that
- * accept client metadata discovery (or delegate OAuth to authsu) serve one. */
-export function pluginOAuthEnabled(env: PluginEnvironment): boolean {
-  return pluginAuthsuOAuth(env) || metadataEgressConfigured(env);
+/** Plugins connect to Pages over authsu OAuth. */
+export function pluginOAuthEnabled(_env: PluginEnvironment): boolean {
+  return true;
 }
 
 export function hostSlug(origin: string): string {

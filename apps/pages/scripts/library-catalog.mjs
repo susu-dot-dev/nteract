@@ -31,7 +31,7 @@ export const LIBRARY_FILE = /^[\w-]+\.(?:js|css|wasm|json|woff2?|ttf)$/;
 /** The managed CDN keeps this stylesheet and its hashed fonts across catalog revisions.
  * @param {string} cssHash */
 export const katexAssetDirectory = (cssHash) => `assets/katex/${cssHash}`;
-const managedLibraryOrigin = "https://libraries.kilousercontent.com";
+const managedLibraryOrigin = "https://libraries.sususercontent.com";
 export const LIBRARY_MANIFEST = "manifest.json";
 
 /** @param {string | Uint8Array} data */

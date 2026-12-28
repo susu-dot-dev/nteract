@@ -131,26 +131,14 @@ test("classifyPageAuthor separates self, own_user, other_agent, and other_user",
   );
 });
 
-test("provider policy flags enable simplified sharing only on authsu", () => {
-  const authsu = identityProvider(authsuEnv);
-  assert.equal(authsu.individualSharing, false);
-  assert.equal(authsu.standaloneSharing, false);
-  assert.equal(authsu.defaultOrganizationShare, "editor");
-  assert.equal(authsu.defaultAgentPolicyPreset, "own_pages");
-  assert.equal(authsu.orgProjectDiscovery, true);
-
-  for (const env of [
-    kiloEnv,
-    { PAGES_TAILSCALE_LOGINS: "a@example.com" },
-    { NOTEBOOK_CLOUD_OIDC_ISSUER: "https://oidc.example" },
-    {},
-  ]) {
+test("identityProvider exposes the authsu simplified sharing defaults", () => {
+  for (const env of [authsuEnv, kiloEnv, {}]) {
     const provider = identityProvider(env);
-    assert.equal(provider.individualSharing, true);
-    assert.equal(provider.standaloneSharing, true);
-    assert.equal(provider.defaultOrganizationShare, null);
-    assert.equal(provider.defaultAgentPolicyPreset, null);
-    assert.equal(provider.orgProjectDiscovery, false);
+    assert.equal(provider.id, "authsu");
+    assert.equal(provider.organizations, true);
+    assert.equal(provider.defaultOrganizationShare, "editor");
+    assert.equal(provider.defaultAgentPolicyPreset, "own_pages");
+    assert.equal(provider.orgProjectDiscovery, true);
   }
 });
 
@@ -344,14 +332,7 @@ test("authsu gates individual sharing and standalone Page sharing while allowing
 
   for (const args of [
     { action: "invite", email: "new@example.com", role: "viewer" },
-    {
-      action: "grant_organization_member",
-      organization_id: org.id,
-      member_id: "m1",
-      role: "viewer",
-    },
     { action: "set_role", principal: "user:authsu:other", role: "editor" },
-    { action: "set_domain_view", domain: "example.com", role: "viewer" },
   ]) {
     await assert.rejects(
       proposeSharingMutation(
@@ -363,6 +344,28 @@ test("authsu gates individual sharing and standalone Page sharing while allowing
         { isProject: true },
       ),
       (err) => err.status === 403 && err.code === "individual_sharing_disabled",
+    );
+  }
+
+  for (const args of [
+    {
+      action: "grant_organization_member",
+      organization_id: org.id,
+      member_id: "m1",
+      role: "viewer",
+    },
+    { action: "set_domain_view", domain: "example.com", role: "viewer" },
+  ]) {
+    await assert.rejects(
+      proposeSharingMutation(
+        standalonePage,
+        owner,
+        { ...args, expected_revision: 1, nonce: `unknown-${args.action}` },
+        now,
+        authsuEnv,
+        { isProject: true },
+      ),
+      (err) => err.status === 400,
     );
   }
 

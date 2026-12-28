@@ -3,7 +3,7 @@ import { readRevision } from "./operation-journal.ts";
 import { EventEmitter } from "node:events";
 import { test } from "node:test";
 import * as A from "@automerge/automerge";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { MEMBER_FORMATS } from "../model/document-types.ts";
 import { createPageData, initializePage } from "../model/page.ts";
 import worker, { Page } from "./index.ts";
@@ -21,9 +21,9 @@ function request(token, path, body) {
   });
 }
 async function fixture(t, role = "owner") {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
-  const token = auth.apiKey();
+  const token = auth.token();
   const identity = await authenticate(request(token, "/api/tools", {}), auth.env);
   const doc = A.change(A.from(createPageData({ pageId })), (draft) =>
     initializePage(draft, "A selected passage."),
@@ -112,7 +112,7 @@ test("gateway progress and presence requests are authenticated, ephemeral and re
   assert.ok(receipt.lease_token);
   assert.equal(f.broadcasts.at(-1).kind, "page-activity");
   assert.equal(f.broadcasts.at(-1).progress[0].driver, "ChatGPT");
-  const readToken = f.apiKey({ scopes: ["cloud:read"] });
+  const readToken = f.token({ scopes: ["pages:read"] });
   const read = await f.call("read_page_presence", {}, readToken);
   assert.equal(read.status, 200);
   const projection = await read.json();
@@ -162,7 +162,7 @@ test("change-feed gateway permits read scope and viewers but rechecks revoked Pa
   const read = await f.call(
     "read_page_changes",
     { since_revision: since },
-    f.apiKey({ scopes: ["cloud:read"] }),
+    f.token({ scopes: ["pages:read"] }),
   );
   assert.equal(read.status, 200, await read.clone().text());
   const body = await read.json();

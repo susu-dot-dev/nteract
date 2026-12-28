@@ -414,6 +414,14 @@ async function deleteRow(db: PagesD1Database, principal: string, generation: num
     .run();
 }
 
+/** Delete a person's stored authsu grant row, if one exists (sign-out everywhere). */
+export async function deleteGrant(env: PagesEnv, principal: string): Promise<void> {
+  if (!env.DB) return;
+  const db = database(env);
+  await ready(db);
+  await db.prepare("DELETE FROM authsu_user_grants WHERE principal = ?").bind(principal).run();
+}
+
 async function changes(result: unknown): Promise<number> {
   const meta = (result as { meta?: { changes?: unknown } } | null)?.meta;
   return typeof meta?.changes === "number" ? meta.changes : 0;

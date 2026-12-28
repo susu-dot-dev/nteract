@@ -75,7 +75,7 @@ test("a configured shell delivers one URL and matching CSP without stale validat
   );
   assert.equal(
     response.headers.get("content-security-policy"),
-    VIEWER_CSP.replace("https://pages.kilousercontent.com", "https://widgets.example"),
+    VIEWER_CSP.replace("https://pages.sususercontent.com", "https://widgets.example"),
   );
   assert.equal(response.headers.get("cache-control"), "no-store");
   assert.equal(response.headers.get("etag"), null);
@@ -265,7 +265,7 @@ test("a host without asset headers still gets the complete viewer CSP", async ()
   const response = await assets.fetch(new Request(origin));
   assert.equal(
     response.headers.get("content-security-policy"),
-    VIEWER_CSP.replace("https://pages.kilousercontent.com", "https://widgets.example"),
+    VIEWER_CSP.replace("https://pages.sususercontent.com", "https://widgets.example"),
   );
 });
 

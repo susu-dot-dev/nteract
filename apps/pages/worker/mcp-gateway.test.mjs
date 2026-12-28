@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import worker from "./index.ts";
 import { catalogIndexTimeouts } from "./catalog-index.ts";
 import { TOOL_REQUEST_TIMEOUT_MS } from "./tool-deadline.ts";
@@ -12,7 +12,7 @@ const pageUrl = `${publicOrigin}/p/${pageId}`;
 const resultUrl = `${pageUrl}/Public-link`;
 
 test("MCP gateway returns its normal error response when public origin is missing", async (t) => {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   const env = { ...auth.env };
   delete env.NOTEBOOK_CLOUD_PUBLIC_ORIGIN;
@@ -20,7 +20,7 @@ test("MCP gateway returns its normal error response when public origin is missin
     new Request("http://127.0.0.1:9477/mcp", {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${auth.apiKey()}`,
+        Authorization: `Bearer ${auth.token()}`,
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
       },
@@ -33,7 +33,7 @@ test("MCP gateway returns its normal error response when public origin is missin
 });
 
 test("an API key is not shown the sharing tools, and its sharing calls are refused before any host", async (t) => {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture({ appOrigin: publicOrigin });
   t.mock.method(globalThis, "fetch", auth.fetch);
   const calls = [];
   const env = {
@@ -54,7 +54,7 @@ test("an API key is not shown the sharing tools, and its sharing calls are refus
       new Request("http://127.0.0.1:9477/mcp", {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${auth.apiKey()}`,
+          Authorization: `Bearer ${auth.token()}`,
           "Content-Type": "application/json",
           Accept: "application/json, text/event-stream",
         },
@@ -80,7 +80,7 @@ test("an API key is not shown the sharing tools, and its sharing calls are refus
 });
 
 test("MCP gateway passes the configured public origin through a private HTTP tunnel", async (t) => {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   const calls = [];
   const namespace = {
@@ -109,7 +109,7 @@ test("MCP gateway passes the configured public origin through a private HTTP tun
       new Request("http://127.0.0.1:9477/mcp", {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${auth.apiKey()}`,
+          Authorization: `Bearer ${auth.token()}`,
           "Content-Type": "application/json",
           Accept: "application/json, text/event-stream",
           Host: "untrusted.example",
@@ -145,7 +145,7 @@ test("MCP gateway passes the configured public origin through a private HTTP tun
 });
 
 test("a tool request whose host never answers times out with advice that fits the request", async (t) => {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   let reached;
   const silent = {
@@ -164,7 +164,7 @@ test("a tool request whose host never answers times out with advice that fits th
   };
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const headers = {
-    Authorization: `Bearer ${auth.apiKey()}`,
+    Authorization: `Bearer ${auth.token()}`,
     "Content-Type": "application/json",
     Accept: "application/json, text/event-stream",
   };
@@ -263,7 +263,7 @@ test("a tool request whose host never answers times out with advice that fits th
 });
 
 test("a registration whose Catalog never answers returns a retryable timeout", async (t) => {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   let reached;
   const called = new Promise((resolve) => {
@@ -286,7 +286,7 @@ test("a registration whose Catalog never answers returns a retryable timeout", a
   const pending = worker.fetch(
     new Request("http://127.0.0.1:9477/api/pages/register", {
       method: "POST",
-      headers: { Authorization: `Bearer ${auth.apiKey()}`, "Content-Type": "application/json" },
+      headers: { Authorization: `Bearer ${auth.token()}`, "Content-Type": "application/json" },
       body: JSON.stringify({ page_id: pageId }),
     }),
     env,
@@ -343,7 +343,7 @@ function readPage(auth, env) {
   return worker.fetch(
     new Request("http://127.0.0.1:9477/api/tools", {
       method: "POST",
-      headers: { Authorization: `Bearer ${auth.apiKey()}`, "Content-Type": "application/json" },
+      headers: { Authorization: `Bearer ${auth.token()}`, "Content-Type": "application/json" },
       body: JSON.stringify({ operation: "read_page", arguments: { page_id: pageId } }),
     }),
     env,
@@ -353,7 +353,7 @@ function readPage(auth, env) {
 const answer = (fetch) => ({ getByName: (name) => ({ fetch: (request) => fetch(name, request) }) });
 
 test("a stalled read_page body times out and cancels its reader", async (t) => {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   const stalled = {};
   let reached;
@@ -378,7 +378,7 @@ test("a stalled read_page body times out and cancels its reader", async (t) => {
 });
 
 test("stalled breadcrumb and Project bodies end their reads and keep the location private", async (t) => {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   t.mock.method(console, "error", () => {});
   const verify = catalogIndexTimeouts.verify;
@@ -415,7 +415,7 @@ test("stalled breadcrumb and Project bodies end their reads and keep the locatio
 });
 
 test("a location view that outlasts the tool deadline returns 504, not the raw location", async (t) => {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   const verify = catalogIndexTimeouts.verify;
   catalogIndexTimeouts.verify = TOOL_REQUEST_TIMEOUT_MS * 2;
@@ -450,7 +450,7 @@ test("a location view that outlasts the tool deadline returns 504, not the raw l
 });
 
 test("a Page stub's thrown overload or transient error reaches HTTP and MCP callers as a retryable code", async (t) => {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   t.mock.method(console, "warn", () => {});
   t.mock.method(console, "error", () => {});
@@ -465,7 +465,7 @@ test("a Page stub's thrown overload or transient error reaches HTTP and MCP call
       new Request("http://127.0.0.1:9477/mcp", {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${auth.apiKey()}`,
+          Authorization: `Bearer ${auth.token()}`,
           "Content-Type": "application/json",
           Accept: "application/json, text/event-stream",
         },
@@ -511,7 +511,7 @@ test("a Page stub's thrown overload or transient error reaches HTTP and MCP call
 });
 
 test("a transient failure is retryable only for a request that is safe to repeat", async (t) => {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   t.mock.method(console, "warn", () => {});
   const lost = () =>
@@ -527,7 +527,7 @@ test("a transient failure is retryable only for a request that is safe to repeat
     const response = await worker.fetch(
       new Request("http://127.0.0.1:9477/api/tools", {
         method: "POST",
-        headers: { Authorization: `Bearer ${auth.apiKey()}`, "Content-Type": "application/json" },
+        headers: { Authorization: `Bearer ${auth.token()}`, "Content-Type": "application/json" },
         body: JSON.stringify({ operation, arguments: args }),
       }),
       env,
@@ -563,7 +563,7 @@ test("a transient failure is retryable only for a request that is safe to repeat
 });
 
 test("a stalled refusal body is cancelled at the tool deadline", async (t) => {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   t.mock.timers.enable({ apis: ["setTimeout"] });
   for (const [operation, args] of [
@@ -595,7 +595,7 @@ test("a stalled refusal body is cancelled at the tool deadline", async (t) => {
     const pending = worker.fetch(
       new Request("http://127.0.0.1:9477/api/tools", {
         method: "POST",
-        headers: { Authorization: `Bearer ${auth.apiKey()}`, "Content-Type": "application/json" },
+        headers: { Authorization: `Bearer ${auth.token()}`, "Content-Type": "application/json" },
         body: JSON.stringify({
           operation,
           arguments: args,

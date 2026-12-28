@@ -5,7 +5,7 @@ import { CATALOG_LANE_HEADER } from "./catalog-lanes.ts";
 import { placeCatalog } from "./catalog-recipients.ts";
 import assert from "node:assert/strict";
 import * as A from "@automerge/automerge";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import { sqliteObject } from "../test/sqlite-object.mjs";
 import { Catalog, Page } from "./index.ts";
@@ -58,7 +58,7 @@ export async function catalogFixture(
   t,
   { index = "1", sql = false, db = sqliteD1(t).open() } = {},
 ) {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   const profiles = createProfilesFixture(t, { installWebSocket: false });
   const pages = new Map();
@@ -94,8 +94,8 @@ export async function catalogFixture(
     },
   };
   const tokens = {
-    [owner]: auth.apiKey(),
-    [member]: auth.apiKey({ userId: "member" }),
+    [owner]: auth.token(),
+    [member]: auth.token({ userId: "member" }),
   };
   const catalog = (principal) => env.CATALOGS.getByName(principal);
   /** One operation of `principal`'s own on its Catalog, in `lane`

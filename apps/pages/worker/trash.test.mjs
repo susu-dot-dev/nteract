@@ -864,7 +864,7 @@ test("a permanent delete by a build without Trash leaves no phantom Trash entry"
   const read = await cold.fetch(
     new Request("https://pages.invalid/internal/tool", {
       method: "POST",
-      headers: { authorization: `Bearer ${f.auth.apiKey()}`, "x-pages-driver": "ChatGPT" },
+      headers: { authorization: `Bearer ${f.auth.token()}`, "x-pages-driver": "ChatGPT" },
       body: JSON.stringify({ operation: "read_page", arguments: { page_id: pageId } }),
     }),
   );

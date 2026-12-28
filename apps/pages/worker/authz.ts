@@ -129,13 +129,11 @@ export type RelationPath = {
   until: number;
 };
 export type MemberRow = { role: MemberRole; generation: number };
-export type DomainViewRecord = { domain?: string; namespace?: string; role?: unknown };
 export type OrganizationAccessRecord = { id?: string; namespace?: string; role?: unknown };
 export type AclRecord = {
   revision?: number;
   members?: Record<string, unknown>;
   invites?: Record<string, unknown>;
-  domainView?: DomainViewRecord | null;
   organizationAccess?: OrganizationAccessRecord | null;
   agentPolicy?: AgentPolicy | null;
   agentDefaultRole?: LinkRole | null;
@@ -739,16 +737,10 @@ export function memberRow(
  * name the same organization when namespace and domain both match. Both sides
  * are host-written strings.
  */
-const companyOrganization = (namespace: unknown, domain: unknown): string | null =>
-  typeof namespace === "string" && typeof domain === "string"
-    ? JSON.stringify([namespace, domain])
-    : null;
-
 /**
  * A provider-reported organization as an organization subject: a Page's
  * organization grant and a credential's organization lease name the same one
- * when namespace and id both match. Its three-element key never equals a
- * two-element company key.
+ * when namespace and id both match.
  */
 const accountOrganization = (namespace: unknown, id: unknown): string | null =>
   typeof namespace === "string" && typeof id === "string" && id
@@ -756,16 +748,6 @@ const accountOrganization = (namespace: unknown, id: unknown): string | null =>
     : null;
 
 const LINK_ROLES: ReadonlySet<string> = new Set(["viewer", "commenter", "editor"]);
-
-/**
- * The role a Page's company domain grant (`acl.domainView`) names: its
- * `role`, viewer when it has no `role` field, or null when it names anything
- * else.
- */
-export function domainViewRole(domainView: DomainViewRecord | null | undefined): LinkRole | null {
-  const role = domainView?.role === undefined ? "viewer" : domainView.role;
-  return typeof role === "string" && LINK_ROLES.has(role) ? (role as LinkRole) : null;
-}
 
 function scopedPageRelations(
   acl: AclRecord | null | undefined,
@@ -789,10 +771,6 @@ function scopedPageRelations(
     else removed.push(user(principal));
   }
   const byRole: Record<LinkRole, Subject[]> = { editor, commenter, viewer };
-  const domainView = acl?.domainView;
-  const companyRole = domainViewRole(domainView);
-  const company = companyRole && companyOrganization(domainView?.namespace, domainView?.domain);
-  if (company && companyRole) byRole[companyRole].push({ type: "organization", id: company });
   const shared = acl?.organizationAccess;
   const sharedRole =
     typeof shared?.role === "string" && LINK_ROLES.has(shared.role)
@@ -939,24 +917,14 @@ export function projectObject(
 
 /**
  * decide()'s principal for an authenticated identity. The credential's write
- * scope is its ceiling. Its memberships are its leases: a verified company
- * email-domain lease and one lease per organization the provider reported.
- * Each counts only when it was issued for the identity's own namespace.
+ * scope is its ceiling. Its memberships are one lease per organization the
+ * provider reported, each counting only when issued for the identity's own
+ * namespace.
  */
 export function principalOf(
   identity: Partial<PagesCompactIdentity> | null | undefined,
 ): AuthzPrincipal {
   const memberships: Membership[] = [];
-  const evidence = identity?.domainAccess;
-  const evidenceExpiresAt = evidence?.expiresAt;
-  const company =
-    evidence &&
-    identity?.namespace === evidence.namespace &&
-    typeof evidenceExpiresAt === "number" &&
-    Number.isFinite(evidenceExpiresAt) &&
-    companyOrganization(evidence.namespace, evidence.domain);
-  if (company && typeof evidenceExpiresAt === "number")
-    memberships.push({ type: "organization", id: company, expires_at: evidenceExpiresAt });
   for (const lease of subjects(identity?.organizations)) {
     const leaseExpiresAt = lease?.expiresAt;
     const organization =

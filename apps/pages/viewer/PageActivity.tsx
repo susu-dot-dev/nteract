@@ -2,8 +2,6 @@ import { useContext, useEffect, useState } from "react";
 import { ChevronDown } from "lucide-react";
 import "./page-outline.css";
 import { normalizeReadAgentId } from "../model/agent-id.ts";
-import { normalizeAgentAvatarPath } from "../shared/agent-avatars.ts";
-import { subjectUnverifiedAgentAvatar } from "./CommentAvatar.tsx";
 import { SubjectProfilesContext, ProfilePicture } from "./ProfilePicture.tsx";
 import { subjectAgentProfile } from "./response-values.ts";
 import { activityIdentity, pageActivity, progressPassages } from "./activity.ts";
@@ -122,12 +120,7 @@ export function usePageActivity(
     const actor = normalizeReadAgentId(agent.actor);
     const avatar = actor
       ? (subjectAgentProfile(profiles, agent.principal, actor)?.pictureUrl ?? null)
-      : (normalizeAgentAvatarPath(agent.avatar) ??
-        subjectUnverifiedAgentAvatar(profiles, {
-          principal: agent.principal,
-          driver: agent.driver,
-          agent: agent.agent ? { name: agent.agent } : null,
-        }));
+      : null;
     return {
       ...agent,
       profileDisplayName:

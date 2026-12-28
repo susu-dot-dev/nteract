@@ -11,8 +11,6 @@ import {
   validateThreadId,
 } from "../model/comment-activity.ts";
 import { AGENT_PRESENCE, STATES } from "../model/agent-presence.ts";
-import { normalizeIconName } from "../model/icon-catalog.ts";
-import { normalizeAgentAvatarPath } from "../shared/agent-avatars.ts";
 import { monotonicNow } from "./monotonic.ts";
 import { actorIdOf, agentDisplayName } from "./agent-identity.ts";
 import { normalizeReadAgentId } from "../model/agent-id.ts";
@@ -134,14 +132,6 @@ const bounded = (value: unknown, max: number): value is string =>
 const sessionTagOf = (value: unknown): string | null =>
   typeof value === "string" && /^[0-9a-f]{16}$/.test(value) ? value : null;
 
-/** A canonical Lucide catalog icon name on an unverified agent item, or null. */
-const agentIconOf = (value: unknown, actor: string | null): string | null =>
-  !actor && typeof value === "string" && normalizeIconName(value) === value ? value : null;
-
-/** A validated same-origin registered agent avatar path on an unverified agent item, or null. */
-const agentAvatarOf = (value: unknown, actor: string | null): string | null =>
-  !actor ? normalizeAgentAvatarPath(value) : null;
-
 const endpoint = (value: unknown, blockId: string): value is CommentEndpoint => {
   if (!value || typeof value !== "object") return false;
   const record = value as Record<string, unknown>;
@@ -242,8 +232,8 @@ export function activitySnapshot(
         driver: item.driver,
         actor,
         agent: bounded(item.agent, 128) ? item.agent : null,
-        icon: agentIconOf(item.icon, actor),
-        avatar: agentAvatarOf(item.avatar, actor),
+        icon: null,
+        avatar: null,
         session: sessionTagOf(item.session),
         message: item.message,
         targets,
@@ -310,8 +300,8 @@ function threadActivitySnapshot(
           : bounded(item.agent, 128)
             ? item.agent
             : null,
-      icon: agentIconOf(item.icon, actor),
-      avatar: agentAvatarOf(item.avatar, actor),
+      icon: null,
+      avatar: null,
       session: sessionTagOf(item.session),
       state: item.state,
       message,
@@ -396,8 +386,8 @@ function agentSnapshot(
           : bounded(item.agent, 128)
             ? item.agent
             : null,
-      icon: agentIconOf(item.icon, actor),
-      avatar: agentAvatarOf(item.avatar, actor),
+      icon: null,
+      avatar: null,
       session: sessionTagOf(item.session),
       state: item.state,
       seq: item.seq,

@@ -73,8 +73,6 @@ async function ask(page, body) {
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
     }),
-    undefined,
-    async () => ({}),
   );
 }
 
@@ -514,64 +512,6 @@ test("history admission stops reading writers once the requested author is found
   assert.deepEqual(await response.json(), { principals: ["writer-19"], actors: [] });
   assert.equal(reads.length, 16);
   A.free(doc);
-});
-
-test("Page host admits unverified registered agents from visible comments and live activity only", async () => {
-  const page = host();
-  const baseComments = page.commentsView();
-  page.commentsView = () => ({
-    threads: {
-      ...baseComments.threads,
-      unverified: {
-        messages: {
-          live: {
-            author: {
-              principal: "alice",
-              displayName: "",
-              driver: "Kilo",
-              agent: { name: "Voice Scribe" },
-            },
-            deletedAt: null,
-          },
-          deleted: {
-            author: {
-              principal: "alice",
-              displayName: "",
-              driver: "Kilo",
-              agent: { name: "Deleted Bot" },
-            },
-            deletedAt: "2026-01-01",
-          },
-        },
-      },
-    },
-  });
-  page.activityState = () => ({
-    snapshot: () => ({
-      agents: [{ principal: "bob", driver: "Codex", agent: "Live Helper" }],
-      progress: [],
-      thread_activity: [],
-    }),
-  });
-  const response = await ask(page, {
-    principals: ["alice"],
-    actors: [],
-    agents: [
-      { principal: "alice", agent: "Voice Scribe" },
-      { principal: "alice", agent: "Deleted Bot" },
-      { principal: "bob", agent: "live-helper" },
-      { principal: "mallory", agent: "Voice Scribe" },
-    ],
-  });
-  assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), {
-    principals: ["alice"],
-    actors: [],
-    agents: [
-      { principal: "alice", agent: "voice-scribe" },
-      { principal: "bob", agent: "live-helper" },
-    ],
-  });
 });
 
 test("a manager is admitted disclosed Page and Project members without loading comments", async () => {

@@ -34,6 +34,7 @@ import {
   createSharer,
   createStepLogger,
   launchSmokeBrowser,
+  setProjectOrgRole,
   signIn,
   smokeEnv,
 } from "./smoke-harness.ts";
@@ -258,7 +259,7 @@ try {
   }
   for (const title of LOOSE) await create(title, null);
 
-  // A Project that another person owns and shares.
+  // A Project that another person owns and shares with org-e2e.
   const shared = await mcp(
     "manage_project",
     { action: "create", title: "Choir Parts", description: "Shared scores.", nonce: nonce() },
@@ -266,15 +267,7 @@ try {
   );
   await create("Alto line", shared.project_id, "editor");
   const share = createSharer(browser, origin, "alice@localhost");
-  const access = await share("get_project_access", { project_id: shared.project_id });
-  await share("manage_project_access", {
-    project_id: shared.project_id,
-    action: "invite",
-    email: "dev@localhost",
-    role: "editor",
-    expected_revision: access.revision,
-    nonce: nonce(),
-  });
+  await setProjectOrgRole(share, shared.project_id, "editor");
   complete("Seeded 11 Projects, their Pages and 6 loose Pages");
 
   const open = (email: string, colorScheme: "light" | "dark", width: number) =>
@@ -582,13 +575,15 @@ try {
   }
   complete("Home and /projects stack at 390px and read in dark");
 
+  // Use outsider@personal.test (org-outsider, key "consumer") so org-e2e's
+  // shared Projects never appear in the empty / sparse account checks.
   for (const [scheme, width] of [
     ["light", 1280],
     ["dark", 1280],
     ["light", 390],
     ["dark", 390],
   ] as const) {
-    const view = await open("bob@localhost", scheme, width);
+    const view = await open("outsider@personal.test", scheme, width);
     await expect(view.locator(".home-recent")).toHaveCount(0);
     await expect(view.locator(".home-loose")).toHaveCount(0);
     await expect(view.getByRole("button", { name: "New Page", exact: true })).toBeVisible();
@@ -608,9 +603,9 @@ try {
     ["dark", 390],
   ] as const;
   // One Page, in no Project.
-  await create(SPARSE[0], null, "viewer", false);
+  await create(SPARSE[0], null, "consumer", false);
   for (const [scheme, width] of SCREENS) {
-    const view = await open("bob@localhost", scheme, width);
+    const view = await open("outsider@personal.test", scheme, width);
     await looseScreen(view, `loose-one-${width}-${scheme}`, 1);
     await view.context().close();
   }
@@ -618,9 +613,9 @@ try {
 
   // Pages and no Projects. The last five made are the newest, and have cards.
   for (const [index, title] of SPARSE.slice(1, SPARSE_FIRST).entries())
-    await create(title, null, "viewer", index + 1 >= SPARSE_FIRST - 5);
+    await create(title, null, "consumer", index + 1 >= SPARSE_FIRST - 5);
   for (const [scheme, width] of SCREENS) {
-    const view = await open("bob@localhost", scheme, width);
+    const view = await open("outsider@personal.test", scheme, width);
     const main = view.locator("main.library-home");
     await expect(main.locator(".home-recent > li")).toHaveCount(5);
     await expect(main.locator(".home-heading")).toHaveText([
@@ -658,17 +653,17 @@ try {
 
   // A few Projects and many Loose Pages. The Projects' Pages are the newest.
   for (const [index, title] of SPARSE.slice(SPARSE_FIRST, SPARSE_FIRST + SPARSE_MORE).entries())
-    await create(title, null, "viewer", index >= SPARSE_MORE - 4);
+    await create(title, null, "consumer", index >= SPARSE_MORE - 4);
   for (const [title, pages] of SPARSE_PROJECTS) {
     const project = await mcp(
       "manage_project",
       { action: "create", title, description: `${title} working notes.`, nonce: nonce() },
-      "viewer",
+      "consumer",
     );
-    for (const name of pages) await create(name, project.project_id, "viewer");
+    for (const name of pages) await create(name, project.project_id, "consumer");
     if (title !== SPARSE_PROJECTS[0][0]) continue;
     for (const [scheme, width] of SCREENS) {
-      const view = await open("bob@localhost", scheme, width);
+      const view = await open("outsider@personal.test", scheme, width);
       await expect(view.locator("main.library-home .home-projects > li")).toHaveCount(1);
       await projectsScreen(view, `projects-one-${width}-${scheme}`, 1, title);
       await view.context().close();
@@ -676,7 +671,7 @@ try {
   }
   const looseTotal = SPARSE_FIRST + SPARSE_MORE;
   for (const [scheme, width] of SCREENS) {
-    const view = await open("bob@localhost", scheme, width);
+    const view = await open("outsider@personal.test", scheme, width);
     const main = view.locator("main.library-home");
     await expect(main.locator(".home-projects > li")).toHaveCount(SPARSE_PROJECTS.length);
     const card = main.locator(".home-loose");
@@ -713,12 +708,12 @@ try {
   const long = await mcp(
     "manage_project",
     { action: "create", title: LONG_PROJECT, description: "By year.", nonce: nonce() },
-    "viewer",
+    "consumer",
   );
   for (let index = 0; index < LONG_PAGES; index++)
-    await create(`Register ${1900 + index}`, long.project_id, "viewer", index >= LONG_PAGES - 5);
+    await create(`Register ${1900 + index}`, long.project_id, "consumer", index >= LONG_PAGES - 5);
   for (const [scheme, width] of SCREENS) {
-    const view = await open("bob@localhost", scheme, width);
+    const view = await open("outsider@personal.test", scheme, width);
     // Near the limit, then at it, without making hundreds of Pages.
     let count = 818;
     await view.route("**/api/tools", async (route) => {

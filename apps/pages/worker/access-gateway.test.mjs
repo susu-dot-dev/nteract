@@ -26,7 +26,7 @@ test("proxied sharing GET without Origin reauthenticates the cookie on the Page"
   assert.deepEqual(await internal.json(), { read: true });
 });
 
-test("the owner's API key can neither read nor change sharing on any route", async (t) => {
+test("an authsu token without pages:share can neither read nor change sharing on any route", async (t) => {
   const fixture = await gatewayFixture(t);
   const headers = { authorization: fixture.bearer, "content-type": "application/json" };
   const change = {
@@ -42,39 +42,23 @@ test("the owner's API key can neither read nor change sharing on any route", asy
       headers,
       body: JSON.stringify({ operation, arguments: args }),
     });
-  const requests = [
+  for (const request of [
     fixture.request({ headers }),
     fixture.request({ method: "POST", headers, body: change }),
+  ]) {
+    const response = await worker.fetch(request, fixture.env);
+    assert.equal(response.status, 403, request.url);
+  }
+  for (const request of [
     tool("get_page_access", { page_id: pageId }),
     tool("manage_page_access", { page_id: pageId, ...change }),
     tool("get_project_access", { project_id: `prj_${pageId}` }),
     tool("manage_project_access", { project_id: `prj_${pageId}`, ...change }),
-  ];
-  const assertRefused = async (response, what) => {
-    assert.equal(response.status, 403, what);
-    const body = await response.json();
-    assert.equal(body.code, "sharing_not_allowed", what);
-    assert.match(body.error, /Share button in the browser/, what);
-  };
-  for (const request of requests)
-    await assertRefused(await worker.fetch(request, fixture.env), request.url);
-  // /api/access leaves the check to the Page; the gateway stops the rest.
-  assert.deepEqual(
-    fixture.forwarded.map((request) => new URL(request.url).pathname),
-    ["/internal/access", "/internal/access"],
-  );
-  // The Page refuses a direct call too.
-  for (const body of [{ read: true }, change])
-    await assertRefused(
-      await fixture.page.fetch(
-        new Request(`${privateOrigin}/internal/access`, {
-          method: "POST",
-          headers,
-          body: JSON.stringify(body),
-        }),
-      ),
-      "/internal/access",
-    );
+  ]) {
+    const response = await worker.fetch(request, fixture.env);
+    assert.equal(response.status, 403, request.url);
+    assert.equal((await response.json()).code, "oauth_insufficient_scope", request.url);
+  }
   assert.equal(fixture.page.metadata.acl, undefined);
 });
 
@@ -113,11 +97,10 @@ test("a proxied cookie sharing write still requires and preserves the explicit p
       method: "POST",
       headers: { cookie: fixture.cookie, origin: publicOrigin },
       body: {
-        action: "invite",
-        email: "reader@example.invalid",
-        role: "viewer",
+        action: "set_organization_access",
+        organization_id: null,
         expected_revision: 0,
-        nonce: "gateway-invitation",
+        nonce: "gateway-org-clear",
       },
     }),
     fixture.env,

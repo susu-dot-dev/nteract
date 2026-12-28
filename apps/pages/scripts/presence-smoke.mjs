@@ -512,10 +512,10 @@ try {
   await expect(share).toBeFocused();
   await withinViewport(share, "Share");
   await expect(share.getByText("Copy as Markdown")).toHaveCount(0);
-  // Rotating past the phone breakpoint keeps the open panel and its draft.
-  const inviteEmail = share.getByRole("textbox", { name: "Add a person" });
-  await inviteEmail.fill("rotation@example.com");
-  await share.getByRole("combobox", { name: "Access" }).selectOption("editor");
+  // Rotating past the phone breakpoint keeps the open panel and its focus.
+  const copyLink = share.getByRole("button", { name: "Copy link", exact: true });
+  await expect(copyLink).toBeVisible();
+  await copyLink.focus();
   await phone.setViewportSize({ width: 700, height: 390 });
   await expect(more).toHaveCount(0);
   await expect(phone.getByRole("button", { name: "Share", exact: true })).toHaveAttribute(
@@ -523,13 +523,11 @@ try {
     "true",
   );
   await expect(share).toBeVisible();
-  await expect(inviteEmail).toHaveValue("rotation@example.com");
-  await expect(inviteEmail).toBeFocused();
-  await expect(share.getByRole("combobox", { name: "Access" })).toHaveValue("editor");
+  await expect(copyLink).toBeFocused();
   await phone.setViewportSize({ width: 390, height: 844 });
   await expect(more).toBeVisible();
-  await expect(inviteEmail).toHaveValue("rotation@example.com");
-  await inviteEmail.fill("");
+  await expect(share).toBeVisible();
+  await expect(copyLink).toBeFocused();
   // Share opened from the keyboard on the wide layout: its button has focus
   // and leaves with the phone layout, so focus moves into the panel.
   await phone.keyboard.press("Escape");

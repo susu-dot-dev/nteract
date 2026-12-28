@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { NO_ACTOR_CHAIN, decide, pageObject, principalOf, projectObject } from "./authz.ts";
-import { KILO_MEMBERSHIP_SECONDS } from "./kilo-config.ts";
+import { AUTHSU_MEMBERSHIP_SECONDS } from "./authsu-directory.ts";
 import { resetMembershipCache } from "./organization-memberships.ts";
 import { PROJECT_ACCESS_LEASE_MS } from "./project-access.ts";
 import { OPENED_PROJECT_HINTS } from "./project-opened.ts";
@@ -11,7 +11,7 @@ import { seedOrganizationProfile } from "./profiles-fixture.mjs";
 import { world } from "./projects-fixture.mjs";
 
 const now = Math.floor(Date.now() / 1000) * 1000;
-const namespace = "user:kilo";
+const namespace = "user:anaconda-fixture";
 const acme = Object.freeze({ id: "org-acme", name: "Acme Research" });
 const other = Object.freeze({ id: "org-other", name: "Other Guild" });
 const owner = `${namespace}:owner`;
@@ -205,13 +205,13 @@ const listed = async (w, who) => {
 };
 
 test("an owner shares a Project only with an organization they hold a lease for, and the name resolves from Profiles", async (t) => {
-  const w = await world(t, { kilo: { owner: [acme], member: [acme], stranger: [other] } });
+  const w = await world(t, { organizations: { owner: [acme], member: [acme], stranger: [other] } });
   await seedOrganizationProfile(w.profiles, {
-    provider: IDENTITY_PROVIDER.KILO,
+    provider: IDENTITY_PROVIDER.AUTHSU,
     organizationId: acme.id,
     displayName: acme.name,
   });
-  const { project_id } = await w.createProject("Guild");
+  const { project_id } = await w.createProject("Guild", { visibility: "private" });
   const read = await w.call("owner", "get_project_access", { project_id });
   assert.equal(read.status, 200, JSON.stringify(read.body));
   assert.deepEqual(read.body.organizationOptions, [acme]);
@@ -249,24 +249,23 @@ test("an owner shares a Project only with an organization they hold a lease for,
   const stored = await w.projects.get(project_id).ctx.storage.get("space/record");
   assert.deepEqual(stored.acl.organizationAccess, grant("editor"));
   assert.deepEqual(stored.acl.members, {});
-  // Only the owner manages it. The member's lease comes from an agent call,
-  // since the fixture's browser session brings none.
+  // Only the owner manages it.
   assert.equal((await w.call("member", "list_projects", {})).status, 200);
   const member = await manage(w, "member", { ...args, nonce: w.key(), expected_revision: 1 });
   assert.equal(member.status, 403);
   // Clearing needs no lease.
-  w.organizations("owner", []);
+  await w.organizations("owner", []);
   const cleared = await share(w, project_id, null, undefined, 1);
   assert.equal(cleared.status, 200, JSON.stringify(cleared.body));
   assert.equal(await sharedWith(), null);
 });
 
-test("an organization member reaches the Project and its Pages at the grant's role, and finds it after opening it", async (t) => {
-  const w = await world(t, { kilo: { owner: [acme], member: [acme], stranger: [other] } });
-  const { project_id } = await w.createProject("Guild");
+test("an organization member reaches the Project and its Pages at the grant's role, and discovers it", async (t) => {
+  const w = await world(t, { organizations: { owner: [acme], member: [acme], stranger: [other] } });
+  const { project_id } = await w.createProject("Guild", { visibility: "private" });
   const child = (await w.createPage({ title: "Child", project_id })).body;
   assert.equal((await share(w, project_id, acme.id, "editor", 0)).status, 200);
-  assert.deepEqual(await listed(w, "member"), [], "nothing is listed before an open");
+  assert.deepEqual(await listed(w, "member"), [project_id]);
   const opened = await w.call("member", "get_project", { project_id });
   assert.equal(opened.status, 200, JSON.stringify(opened.body));
   assert.equal(opened.body.role, "editor");
@@ -294,9 +293,9 @@ test("an organization member reaches the Project and its Pages at the grant's ro
   assert.equal((await w.call("stranger", "read_page", { page_id: child.page_id })).status, 403);
 });
 
-test("the Project leaves the member's list when the grant clears, the lease ends, or Kilo stops listing them", async (t) => {
-  const w = await world(t, { kilo: { owner: [acme], member: [acme] } });
-  const { project_id } = await w.createProject("Guild");
+test("the Project leaves the member's list when the grant clears, the lease ends, or the directory stops listing them", async (t) => {
+  const w = await world(t, { organizations: { owner: [acme], member: [acme] } });
+  const { project_id } = await w.createProject("Guild", { visibility: "private" });
   const child = (await w.createPage({ title: "Child", project_id })).body;
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   let revision = 0;
@@ -307,7 +306,7 @@ test("the Project leaves the member's list when the grant clears, the lease ends
   const gone = async (label) => {
     // No message reaches the member's Catalog when an organization grant or
     // lease ends, so its remembered answer can list the Project until it
-    // expires (project-read-memo.mjs).
+    // expires (project-read-memo.ts).
     t.mock.timers.tick(PROJECT_READ_TTL_MS);
     assert.deepEqual(await listed(w, "member"), [], label);
     assert.equal((await w.call("member", "get_project", { project_id })).status, 404, label);
@@ -323,20 +322,19 @@ test("the Project leaves the member's list when the grant clears, the lease ends
   await gone("the grant cleared");
   assert.equal((await share(w, project_id, acme.id, "viewer", revision++)).status, 200);
   await open();
-  // The member's evidence ages past its lease, in both tables a read takes
-  // the newer of.
-  for (const table of ["pages_organization_memberships", "kilo_memberships"])
-    await w.env.DB.prepare(`UPDATE ${table} SET verified_at_ms = ? WHERE principal = ?`)
-      .bind(Date.now() - KILO_MEMBERSHIP_SECONDS * 1000 - 1000, w.member)
-      .run();
+  // The member's evidence ages past its lease.
+  await w.env.DB.prepare(
+    "UPDATE pages_organization_memberships SET verified_at_ms = ? WHERE principal = ?",
+  )
+    .bind(Date.now() - AUTHSU_MEMBERSHIP_SECONDS * 1000 - 1000, w.member)
+    .run();
   resetMembershipCache();
   await gone("the lease ended");
-  // A new exchange that lists the organization restores it; one that doesn't
-  // ends it again.
-  w.organizations("member", [acme]);
+  // A fresh membership restores it; clearing ends it again.
+  await w.organizations("member", [acme]);
   await open();
-  w.organizations("member", []);
-  await gone("Kilo stopped listing the organization");
+  await w.organizations("member", []);
+  await gone("the directory stopped listing the organization");
 });
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -372,8 +370,8 @@ async function fillOpened(w, count, at) {
 }
 
 test("an organization open records an opened hint, never a member hint, and a re-open within a day writes nothing", async (t) => {
-  const w = await world(t, { kilo: { owner: [acme], member: [acme] } });
-  const { project_id } = await w.createProject("Guild");
+  const w = await world(t, { organizations: { owner: [acme], member: [acme] } });
+  const { project_id } = await w.createProject("Guild", { visibility: "private" });
   assert.equal((await share(w, project_id, acme.id, "viewer", 0)).status, 200);
   const before = Date.now();
   assert.equal((await w.call("member", "get_project", { project_id })).status, 200);
@@ -454,8 +452,8 @@ test("a member removed from an organization-shared Project keeps their member hi
 });
 
 test("list_projects holds limit and cursor to one rule, with or without hints", async (t) => {
-  const w = await world(t, { kilo: { owner: [acme], member: [acme] } });
-  const { project_id } = await w.createProject("Guild");
+  const w = await world(t, { organizations: { owner: [acme], member: [acme] } });
+  const { project_id } = await w.createProject("Guild", { visibility: "private" });
   assert.equal((await share(w, project_id, acme.id, "viewer", 0)).status, 200);
   assert.equal((await w.call("member", "get_project", { project_id })).status, 200);
   assert.deepEqual(await openedHints(w), [project_id]);
@@ -473,8 +471,8 @@ test("list_projects holds limit and cursor to one rule, with or without hints", 
   }
 });
 
-test("a member grant at 500 member hints behaves as before, whatever opened hints there are", async (t) => {
-  const w = await world(t, { kilo: { owner: [acme], member: [acme] } });
+test("a member hint delivery at 500 member hints reclaims stale hints without touching opened hints", async (t) => {
+  const w = await world(t, { organizations: { owner: [acme], member: [acme] } });
   await w.arrive("member");
   const opened = await fillOpened(w, OPENED_PROJECT_HINTS, (i) => 1_000_000 + i);
   // Hints for Projects that no longer exist, which the reclaim removes.
@@ -484,32 +482,21 @@ test("a member grant at 500 member hints behaves as before, whatever opened hint
       .catalogStorage(w.member)
       .put(`project-discovery/${id}`, { space_id: id, owner: w.owner });
   }
-  const { project_id } = await w.createProject("Direct");
-  const granted = await manage(w, "owner", {
-    project_id,
-    action: "set_role",
-    principal: w.member,
-    role: "viewer",
-    expected_revision: 0,
-  });
-  assert.equal(granted.status, 200, JSON.stringify(granted.body));
+  const { project_id } = await w.createProject("Direct", { visibility: "private" });
+  await w.seedProjectMember(project_id, w.member, "viewer");
+  const delivered = await discover(w, { space_id: project_id, owner: w.owner });
+  assert.equal(delivered.status, 200);
   assert.deepEqual(await memberHints(w), [project_id]);
   assert.deepEqual((await openedHints(w)).sort(), opened.sort(), "opened hints untouched");
 });
 
 test("the list reads a Project with both a member hint and an opened hint once", async (t) => {
-  const w = await world(t, { kilo: { owner: [acme], member: [acme] } });
-  const { project_id } = await w.createProject("Both");
+  const w = await world(t, { organizations: { owner: [acme], member: [acme] } });
+  const { project_id } = await w.createProject("Both", { visibility: "private" });
   assert.equal((await share(w, project_id, acme.id, "viewer", 0)).status, 200);
   assert.equal((await w.call("member", "get_project", { project_id })).status, 200);
-  const granted = await manage(w, "owner", {
-    project_id,
-    action: "set_role",
-    principal: w.member,
-    role: "editor",
-    expected_revision: 1,
-  });
-  assert.equal(granted.status, 200, JSON.stringify(granted.body));
+  await w.seedProjectMember(project_id, w.member, "editor");
+  assert.equal((await discover(w, { space_id: project_id, owner: w.owner })).status, 200);
   assert.deepEqual(await memberHints(w), [project_id]);
   assert.deepEqual(await openedHints(w), [project_id]);
   const get = w.env.PROJECTS.getByName.bind(w.env.PROJECTS);
@@ -525,8 +512,8 @@ test("the list reads a Project with both a member hint and an opened hint once",
 });
 
 test("moving a Page into an organization-shared Project grants organization members access", async (t) => {
-  const w = await world(t, { kilo: { owner: [acme], member: [acme] } });
-  const { project_id } = await w.createProject("Guild");
+  const w = await world(t, { organizations: { owner: [acme], member: [acme] } });
+  const { project_id } = await w.createProject("Guild", { visibility: "private" });
   const page = (await w.createPage({ title: "Personal" })).body;
   assert.equal((await share(w, project_id, acme.id, "viewer", 0)).status, 200);
   assert.equal((await w.call("member", "read_page", { page_id: page.page_id })).status, 403);
@@ -540,9 +527,9 @@ test("moving a Page into an organization-shared Project grants organization memb
 });
 
 test("a Page moved out of an organization-shared Project no longer grants through its organization", async (t) => {
-  const w = await world(t, { kilo: { owner: [acme], member: [acme] } });
-  const { project_id } = await w.createProject("Guild");
-  const privateProject = await w.createProject("Private");
+  const w = await world(t, { organizations: { owner: [acme], member: [acme] } });
+  const { project_id } = await w.createProject("Guild", { visibility: "private" });
+  const privateProject = await w.createProject("Private", { visibility: "private" });
   const child = (await w.createPage({ title: "Child", project_id })).body;
   const sibling = (await w.createPage({ title: "Sibling", project_id })).body;
   assert.equal((await share(w, project_id, acme.id, "viewer", 0)).status, 200);
@@ -565,35 +552,38 @@ test("a Page moved out of an organization-shared Project no longer grants throug
   assert.equal((await w.call("member", "read_page", { page_id: sibling.page_id })).status, 403);
 });
 
-test("removing a member row from a Project with an organization grant swaps their member hint for an opened one", async (t) => {
-  const w = await world(t, { kilo: { owner: [acme], member: [acme] } });
-  const shared = await w.createProject("Guild");
-  const plain = await w.createProject("Plain");
-  const role = (project_id, value, expected_revision) =>
+test("removing a legacy member row from a Project with an organization grant swaps their member hint for an opened one", async (t) => {
+  const w = await world(t, { organizations: { owner: [acme], member: [acme] } });
+  await w.arrive("member");
+  const shared = await w.createProject("Guild", { visibility: "private" });
+  const plain = await w.createProject("Plain", { visibility: "private" });
+  const removeRole = (project_id, expected_revision) =>
     manage(w, "owner", {
       project_id,
       action: "set_role",
       principal: w.member,
-      role: value,
+      role: null,
       expected_revision,
     });
   assert.equal((await share(w, shared.project_id, acme.id, "viewer", 0)).status, 200);
-  assert.equal((await role(shared.project_id, "editor", 1)).status, 200);
-  assert.equal((await role(plain.project_id, "editor", 0)).status, 200);
+  await w.seedProjectMember(shared.project_id, w.member, "editor");
+  await discover(w, { space_id: shared.project_id, owner: w.owner });
+  await w.seedProjectMember(plain.project_id, w.member, "editor");
+  await discover(w, { space_id: plain.project_id, owner: w.owner });
   assert.deepEqual(
     (await listed(w, "member")).sort(),
     [shared.project_id, plain.project_id].sort(),
   );
   assert.deepEqual(await openedHints(w), [], "a member's open reads through the member row");
-  assert.equal((await role(shared.project_id, null, 2)).status, 200);
-  assert.equal((await role(plain.project_id, null, 1)).status, 200);
+  assert.equal((await removeRole(shared.project_id, 2)).status, 200);
+  assert.equal((await removeRole(plain.project_id, 1)).status, 200);
   assert.deepEqual(await memberHints(w), [], "both member hints go");
   assert.deepEqual(await openedHints(w), [shared.project_id], "only the shared one is opened");
   assert.deepEqual(await listed(w, "member"), [shared.project_id], "still reached through acme");
   const opened = await w.call("member", "get_project", { project_id: shared.project_id });
   assert.equal(opened.body.role, "viewer");
   // Someone who can't read through the organization holds only a hidden hint.
-  w.organizations("member", []);
+  await w.organizations("member", []);
   assert.deepEqual(await listed(w, "member"), []);
   assert.deepEqual(await openedHints(w), [shared.project_id]);
 });

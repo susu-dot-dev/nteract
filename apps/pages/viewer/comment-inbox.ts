@@ -107,7 +107,6 @@ function mergeRecord<T>(
 
 function mergeProfiles(current: SubjectProfiles, next: SubjectProfiles): SubjectProfiles {
   const agentPairs = mergeRecord(current.agentPairs, next.agentPairs);
-  const agentAvatars = mergeRecord(current.agentAvatars, next.agentAvatars);
   const organizations = mergeRecord(current.organizations, next.organizations);
   return {
     users: Object.assign(
@@ -121,7 +120,6 @@ function mergeProfiles(current: SubjectProfiles, next: SubjectProfiles): Subject
       next.agents,
     ),
     ...(agentPairs !== undefined && { agentPairs }),
-    ...(agentAvatars !== undefined && { agentAvatars }),
     ...(organizations !== undefined && { organizations }),
   };
 }
@@ -145,9 +143,8 @@ export function inboxProfileAuthors(rows: readonly InboxRow[]): InboxAuthor[] {
 
 /**
  * Overlay live synced profiles on top of `list_comment_inbox`'s static
- * snapshot while preserving `agentAvatars` (unverified D1 agent avatars) and
- * `agentPairs` (without letting an empty live `agentPairs` map shadow static
- * `agents`).
+ * snapshot while preserving `agentPairs` (without letting an empty live
+ * `agentPairs` map shadow static `agents`).
  */
 export function mergeInboxProfiles(
   base: SubjectProfiles,
@@ -157,7 +154,6 @@ export function mergeInboxProfiles(
   const liveAgentPairs =
     live.agentPairs && Object.keys(live.agentPairs).length > 0 ? live.agentPairs : undefined;
   const agentPairs = mergeRecord(base.agentPairs, liveAgentPairs);
-  const agentAvatars = mergeRecord(base.agentAvatars, live.agentAvatars);
   const organizations = mergeRecord(base.organizations, live.organizations);
   return {
     users: Object.assign(
@@ -171,7 +167,6 @@ export function mergeInboxProfiles(
       live.agents,
     ),
     ...(agentPairs !== undefined && { agentPairs }),
-    ...(agentAvatars !== undefined && { agentAvatars }),
     ...(organizations !== undefined && { organizations }),
   };
 }

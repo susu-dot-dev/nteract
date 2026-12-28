@@ -9,7 +9,7 @@ import { channelStateKey } from "../shared/view-state.ts";
 import { hostTreeOf } from "../sync/host-handle.ts";
 import { decodeFrame, encodeFrame } from "../sync/wire.ts";
 import worker from "./index.ts";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import { browserSession, SESSION_SECRET } from "./browser-session-fixture.mjs";
 import { Page } from "./index.ts";
@@ -22,14 +22,9 @@ import {
   screenRenderLink,
   screenRenderSession,
 } from "./render-links.ts";
-import {
-  exchangeAuthorizationCode,
-  issueAuthorizationCode,
-  revokeOAuthToken,
-} from "./oauth-store.ts";
-import { secretHash } from "@nteract/session";
+import { AUTHSU_MEMBERSHIP_SECONDS } from "./authsu-directory.ts";
+import { recordOrganizationMemberships, resetMembershipCache } from "./organization-memberships.ts";
 import { storedUsage } from "./usage-store.ts";
-import { authenticate, withDomainAccess } from "./auth.ts";
 
 const origin = "https://pages.invalid";
 const namespace = "user:anaconda-fixture";
@@ -150,13 +145,13 @@ class Storage {
  */
 async function setup(t, { renderLinks = true } = {}) {
   installWebSocketPair(t);
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: Date.now() });
   t.mock.method(globalThis, "fetch", auth.fetch);
   t.mock.method(console, "error", () => {});
   const owner = `user:anaconda-fixture:${auth.subject}`;
   const member = "user:anaconda-fixture:member-user";
-  const tokens = { owner: auth.apiKey(), member: auth.apiKey({ userId: "member-user" }) };
+  const tokens = { owner: auth.token(), member: auth.token({ userId: "member-user" }) };
   const storage = new Storage();
   const hops = [];
   const sent = [];
@@ -244,7 +239,7 @@ async function setup(t, { renderLinks = true } = {}) {
     markdown: "Some text",
   });
   assert.equal(created.status, 201, JSON.stringify(created.body));
-  // The owner shares from the browser; their API key can't.
+  // Seed the member's edit grant; removals go through `/internal/access`.
   const access = async (args) =>
     call(
       "owner",
@@ -252,13 +247,19 @@ async function setup(t, { renderLinks = true } = {}) {
       { action: "set_role", nonce: `render-socket-${++nonces}`, ...args },
       await browserSession(env, owner, { origin }),
     );
-  const shared = await access({ principal: member, role: "editor", expected_revision: 0 });
-  assert.equal(shared.status, 200, JSON.stringify(shared.body));
+  await page.installAccess({
+    ...page.metadata,
+    acl: {
+      revision: 1,
+      members: { [member]: { role: "editor", generation: 1, changedAtRevision: 1 } },
+      invites: {},
+    },
+  });
   return { env, page, storage, owner, member, tokens, hops, sent, call, tool, access, renewals };
 }
 
-/** A render link `who` minted on the Page with an API key, signed as the
- * host signs one, `identity` overriding the minter's. */
+/** A render link `who` minted on the Page with an OAuth credential, signed as
+ * the host signs one, `identity` overriding the minter's. */
 const mint = (h, who = "member", identity = {}) =>
   issueRenderLink(h.storage, {
     pageId,
@@ -266,8 +267,8 @@ const mint = (h, who = "member", identity = {}) =>
       principal: h[who],
       namespace,
       canWrite: true,
-      credentialKind: "api-key",
-      expiresAt: Date.now() + 60_000,
+      credentialKind: "oauth",
+      expiresAt: Date.now() + RENDER_LINK_TTL_MS,
       ...identity,
     },
     origin,
@@ -489,8 +490,8 @@ test("the render socket refuses another origin, no cookie, the wrong capability 
       principal: h.member,
       namespace,
       canWrite: true,
-      credentialKind: "api-key",
-      expiresAt: Date.now() + 60_000,
+      credentialKind: "oauth",
+      expiresAt: Date.now() + RENDER_LINK_TTL_MS,
     },
     origin,
   });
@@ -908,48 +909,6 @@ test("a render socket's renewal verifies its pinned session, whatever else is va
   await assert.rejects(terms.renew(), { code: "render_session_invalid" });
 });
 
-/** The owner's identity from a fresh OAuth access token, and that token. */
-async function ownerOAuth(h) {
-  const clientId = "https://chatgpt.com/oauth/client.json";
-  const redirectUri = "https://chatgpt.com/connector_platform_oauth_redirect";
-  const verifier = "v".repeat(43);
-  const { code } = await issueAuthorizationCode(h.env, {
-    clientId,
-    redirectUri,
-    resource: `${origin}/mcp`,
-    scope: "pages:read offline_access",
-    codeChallenge: await secretHash(verifier),
-    identity: { principal: h.owner, namespace, displayName: "Fixture" },
-  });
-  const tokens = await exchangeAuthorizationCode(h.env, {
-    code,
-    clientId,
-    redirectUri,
-    resource: `${origin}/mcp`,
-    codeVerifier: verifier,
-  });
-  const identity = await authenticate(
-    new Request(`${origin}/mcp`, { headers: { authorization: `Bearer ${tokens.access_token}` } }),
-    h.env,
-  );
-  assert.equal(identity.credentialKind, "oauth");
-  return { identity, token: tokens.access_token, clientId };
-}
-
-test("a render socket from an OAuth link closes within one renewal of the grant's revocation", async (t) => {
-  const h = await setup(t);
-  const { identity, token, clientId } = await ownerOAuth(h);
-  const { url } = await issueRenderLink(h.storage, { pageId, identity, origin });
-  const render = await opened(await renderUpgrade(h, { cookie: await exchange(h, url) }));
-  await advance(t, h, 15_000);
-  assert.equal(render.socket.closed, null);
-  assert.equal(h.renewals.answered, 1, "one renewal passed with the grant active");
-  await revokeOAuthToken(h.env, { token, clientId });
-  await advance(t, h, 15_000);
-  await closed(render, "the close at the next renewal");
-  assert.equal(h.renewals.answered, 2, "and the next one closed it");
-});
-
 test("a renewal that resolves after the socket closed changes nothing", async (t) => {
   const h = await setup(t);
   const terms = h.page.renderSocketTerms.bind(h.page);
@@ -980,53 +939,58 @@ test("a renewal that resolves after the socket closed changes nothing", async (t
 });
 
 /** A render session minted by a reader with no member row of their own,
- * whose read rests on the Page's company domain grant, which their API key's
- * verified email proves for one more minute. */
-async function domainCookie(h) {
-  h.env.PAGES_COMPANY_VIEW_DOMAINS = "anaconda.com";
+ * whose read rests on the Page's organization grant, which their directory
+ * evidence proves for one more minute. */
+async function organizationCookie(h) {
+  resetMembershipCache();
+  const org = { id: "org-render", name: "Render Org" };
+  const readerPrincipal = `${namespace}:org-reader`;
   h.page.metadata = {
     ...h.page.metadata,
     acl: {
       ...h.page.metadata.acl,
-      domainView: { domain: "anaconda.com", namespace, role: "viewer" },
+      organizationAccess: { ...org, namespace, role: "viewer" },
     },
   };
-  const identity = await withDomainAccess(
-    {
-      principal: `${namespace}:domain-reader`,
+  await recordOrganizationMemberships(
+    h.env,
+    readerPrincipal,
+    [org],
+    Date.now() - AUTHSU_MEMBERSHIP_SECONDS * 1000 + 60_000,
+  );
+  const { url } = await issueRenderLink(h.storage, {
+    pageId,
+    identity: {
+      principal: readerPrincipal,
       namespace,
       canWrite: true,
-      credentialKind: "api-key",
-      verifiedEmail: "reader@anaconda.com",
-      verifiedEmailUntil: Date.now() + 60_000,
-      expiresAt: Date.now() + 60_000,
+      credentialKind: "oauth",
+      expiresAt: Date.now() + RENDER_LINK_TTL_MS,
     },
-    h.env,
-  );
-  assert.ok(identity.domainAccess, "the minter holds a domain lease");
-  const { url } = await issueRenderLink(h.storage, { pageId, identity, origin });
+    origin,
+  });
   return exchange(h, url);
 }
 
-test("a render socket resting on a domain grant closes at domain_exp", async (t) => {
+test("a render socket resting on an organization grant closes when the organization lease ends", async (t) => {
   const h = await setup(t);
   const opensAt = Date.now();
-  const render = await opened(await renderUpgrade(h, { cookie: await domainCookie(h) }));
+  const render = await opened(await renderUpgrade(h, { cookie: await organizationCookie(h) }));
   await render.sync(documentId(h));
   await advance(t, h, 59_999 - (Date.now() - opensAt));
-  assert.equal(render.socket.closed, null, "open before domain_exp");
+  assert.equal(render.socket.closed, null, "open before the organization lease ends");
   await advance(t, h, 1);
-  await closed(render, "the close at domain_exp, nine minutes before exp");
+  await closed(render, "the close at the organization lease's expiry, nine minutes before exp");
 });
 
 test("a Page in Trash refuses a grant-only reader's render socket as not found", async (t) => {
   const h = await setup(t);
-  const cookie = await domainCookie(h);
+  const cookie = await organizationCookie(h);
   const revision = (await h.tool("owner", "read_page", { include_content: false })).body.revision;
   const trashed = await h.call("owner", "/internal/trash", {
     page_id: pageId,
     revision,
-    nonce: "render-socket-trash-domain",
+    nonce: "render-socket-trash-org",
   });
   assert.equal(trashed.status, 200, JSON.stringify(trashed.body));
   const response = await renderUpgrade(h, { cookie });

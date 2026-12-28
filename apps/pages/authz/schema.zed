@@ -25,8 +25,7 @@ definition user {}
 /**
  * organization is the tenant a host supplies. Built-in mode has no tenants:
  * there, membership is a short-lived lease rather than a stored relationship,
- * proven by a verified email domain (company view) or by the organizations
- * the identity provider reported at sign-in (an organization grant).
+ * proven by the organizations authsu reported at sign-in.
  */
 definition organization {
 	/** admin manages the organization. A host writes admins as members too. */
@@ -125,8 +124,8 @@ definition page {
 
 	/**
 	 * editor, commenter and viewer are direct grants to write, to comment and to
-	 * read. organization#member in any of them is a link audience: a company
-	 * domain or an organization grant, in the relation its role names.
+	 * read. organization#member in any of them is an organization grant, in the
+	 * relation its role names.
 	 */
 	relation editor: user | group#member | organization#member
 	relation commenter: user | group#member | organization#member

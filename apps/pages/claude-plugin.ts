@@ -1,7 +1,5 @@
 import { pagesPluginIconPng } from "./claude-plugin-icon.ts";
-import { identityProvider } from "./identity-provider.ts";
 import {
-  KILO_DIRECTORY_URLS,
   PLUGIN_LICENSE_TEXT,
   hostSlug,
   pagesSkillMarkdown,
@@ -28,12 +26,7 @@ export function claudePluginFilename(origin: string): string {
   return `pages-${hostSlug(origin)}-plugin.zip`;
 }
 
-function pluginManifest(
-  origin: string,
-  displayName: string,
-  hasBundledIcon: boolean,
-  isKiloDeployment: boolean,
-) {
+function pluginManifest(origin: string, displayName: string, hasBundledIcon: boolean) {
   const host = new URL(origin).host;
   return {
     name: "pages",
@@ -46,7 +39,6 @@ function pluginManifest(
     },
     homepage: `${origin}/connect`,
     ...(origin.startsWith("https://") ? { documentationUrl: `${origin}/connect` } : {}),
-    ...(isKiloDeployment ? KILO_DIRECTORY_URLS : {}),
     repository: "https://github.com/nteract/nteract",
     license: "BSD-3-Clause",
     keywords: ["pages", "documents", "mcp", "nteract"],
@@ -122,16 +114,10 @@ export function claudePluginFiles(env: PluginEnvironment): ZipEntry[] {
   const brand = resolveDeploymentBrand(env);
   const displayName = brand.name ?? PRODUCT_NAME;
   const hasBundledIcon = brand.markUrl === null;
-  const isKiloDeployment = identityProvider(env).id === "kilo";
   const entries: ZipEntry[] = [
     {
       path: ".claude-plugin/plugin.json",
-      content:
-        JSON.stringify(
-          pluginManifest(origin, displayName, hasBundledIcon, isKiloDeployment),
-          null,
-          2,
-        ) + "\n",
+      content: JSON.stringify(pluginManifest(origin, displayName, hasBundledIcon), null, 2) + "\n",
     },
     {
       path: ".mcp.json",

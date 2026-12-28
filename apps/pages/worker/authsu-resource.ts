@@ -49,7 +49,6 @@
 
 import {
   AUTHSU_PAGE_LIMIT_CLAIM,
-  authsuOAuthMode,
   authsuPrincipalNamespace,
   authsuSignIn,
 } from "./authsu-config.ts";
@@ -190,7 +189,7 @@ export function authsuResource(
   request: Pick<Request, "url">,
 ): AuthsuResourceConfig | null {
   const config = authsuSignIn(env, request);
-  if (!config || authsuOAuthMode(env) === "pages") return null;
+  if (!config) return null;
   return {
     issuer: config.issuer,
     origin: config.origin,

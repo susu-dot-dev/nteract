@@ -34,26 +34,37 @@ class Storage {
   }
 }
 
+const actorId = "agent:authsu:019e2a000001";
+const withActor = { ...identity, actor: { id: actorId } };
+
 test("a writer record is the authorOf shape, and its id follows its content, not its key order", async () => {
-  assert.deepEqual(hostWriter(identity, { name: "Rel", model: "m-1" }), {
+  assert.deepEqual(hostWriter(withActor), {
     principal: identity.principal,
     displayName: "",
     driver: "Kilo",
-    agent: { name: "Rel", model: "m-1" },
+    actor: { id: actorId },
   });
   assert.deepEqual(hostWriter(identity), {
     principal: identity.principal,
     displayName: "",
     driver: "Kilo",
   });
-  const id = await writerId(hostWriter(identity, { name: "Rel", model: "m-1" }));
+  const id = await writerId(hostWriter(withActor));
   assert.match(id, /^[0-9a-f]{16}$/);
-  assert.equal(await writerId(hostWriter(identity, { model: "m-1", name: "Rel" })), id);
+  assert.equal(
+    await writerId({
+      actor: { id: actorId },
+      driver: "Kilo",
+      displayName: "",
+      principal: identity.principal,
+    }),
+    id,
+  );
   const others = await Promise.all([
-    writerId(hostWriter(identity, { name: "Rel" })),
+    writerId(hostWriter({ ...identity, actor: { id: "agent:authsu:019e2a000002" } })),
     writerId(hostWriter(identity)),
-    writerId(hostWriter({ ...identity, driver: "API" }, { name: "Rel", model: "m-1" })),
-    writerId(hostWriter({ ...identity, principal: "user:x" }, { name: "Rel", model: "m-1" })),
+    writerId(hostWriter({ ...withActor, driver: "API" })),
+    writerId(hostWriter({ ...withActor, principal: "user:x" })),
   ]);
   assert.equal(new Set([id, ...others]).size, 5);
 });
@@ -81,7 +92,7 @@ test("an oversized display name is cut to WRITER_LIMITS before it is hashed or s
 
 test("a writer is recorded once; a different record under its id is refused", async () => {
   const storage = new Storage();
-  const writer = hostWriter(identity, { name: "Rel" });
+  const writer = hostWriter(withActor);
   const first = await recordWriter(storage, writer);
   assert.deepEqual(Object.keys(first.writes), [WRITER_PREFIX + first.id]);
   await storage.put(first.writes);
@@ -115,7 +126,7 @@ test("decoded host writer actors are normalized without changing stored CBOR or 
 
 test("resolveWriters believes an author only under the host prefix, and reads each writer once", async () => {
   const storage = new Storage();
-  const writer = hostWriter(identity, { name: "Rel", model: "m-1" });
+  const writer = hostWriter(withActor);
   const { id, writes } = await recordWriter(storage, writer);
   await storage.put(writes);
   const hostActor = () =>
@@ -172,7 +183,7 @@ test("resolveWriters believes an author only under the host prefix, and reads ea
 // t.diagnostic and asserts the property the decision relies on.
 
 test("raw Automerge carries a change's message and time through save, load, clone, merge and sync bytes", (t) => {
-  const message = JSON.stringify(hostWriter(identity, { name: "Rel", model: "m-1" }));
+  const message = JSON.stringify(hostWriter(withActor));
   const base = A.from({ title: "" }, { actor: "01".repeat(16) });
   const edited = A.change(
     A.clone(base, { actor: "02".repeat(24) }),
@@ -226,9 +237,13 @@ test("raw Automerge carries a change's message and time through save, load, clon
 test("what each design adds to history: a writer message per change, or 8 more actor bytes", (t) => {
   const edits = 1000;
   // Three agents take turns, as on a Page several people's agents edit.
-  const messages = ["Release agent", "Reviewer", "Planner"].map((name, n) =>
+  const messages = ["019e2a000001", "019e2a000002", "019e2a000003"].map((id, n) =>
     JSON.stringify(
-      hostWriter({ ...identity, principal: `user:p${n}` }, { name, model: "model-1" }),
+      hostWriter({
+        ...identity,
+        principal: `user:anaconda-fixture:agent-owner-${n}`,
+        actor: { id: `agent:authsu:${id}` },
+      }),
     ),
   );
   const history = ({ actorBytes, withMessage }) => {
@@ -364,7 +379,7 @@ test("a claim per host actor would grow Page startup and every connect with each
   // claim per agent edit and count both.
   for (const edits of [100, 1000, 5000]) {
     const bytes = new MemoryByteStore();
-    const claim = hostWriter(identity, { name: "Release agent", model: "model-1" });
+    const claim = hostWriter(withActor);
     const entries = Array.from({ length: edits }, () => [
       `actor/${prefix}${"0".repeat(16)}${Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, "0")).join("")}`,
       cbor.encode({ ...claim, firstSeen: Date.now() }),

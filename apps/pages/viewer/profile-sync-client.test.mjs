@@ -764,7 +764,7 @@ test("negative admission TTL automatically retries and resolves when subject bec
           exp: null,
           keys: { users: {}, agentPairs: {} },
           admittedActors: [],
-          notAdmitted: { principals: [ALICE], actors: [], agents: [] },
+          notAdmitted: { principals: [ALICE], actors: [] },
         });
       }
       return h.mockFetch(url, init);

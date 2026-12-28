@@ -3,10 +3,8 @@
 // storage: a dataset on one Page or Project placed on another.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { secretHash } from "@nteract/session";
 import worker from "./index.ts";
 import { world } from "./projects-fixture.mjs";
-import { exchangeAuthorizationCode, issueAuthorizationCode } from "./oauth-store.ts";
 import { imageAssetKey } from "./image-assets.ts";
 import { MAX_DATASET_COPIES, takeAssetHints } from "./dataset-copies.ts";
 import { DATASET_MAX_BYTES, PARQUET_MEDIA_TYPE } from "../shared/dataset-assets.ts";
@@ -127,24 +125,35 @@ async function setup(t) {
       operations,
     });
   /** Give `w.member` a role on a Page (expected_revision counts its grants). */
-  const share = (pageId, role, expected_revision = 0) =>
-    w.call("owner", "manage_page_access", {
+  const share = async (pageId, role, expected_revision = 0) => {
+    if (role !== null) {
+      await w.seedPageMember(pageId, w.member, role);
+      return { status: 200, body: { revision: expected_revision + 1 } };
+    }
+    return w.call("owner", "manage_page_access", {
       page_id: pageId,
       action: "set_role",
       principal: w.member,
-      role,
-      expected_revision,
+      role: null,
+      expected_revision: w.page(pageId).metadata.acl?.revision ?? expected_revision,
       nonce: w.key(),
     });
-  const shareProject = (projectId, role, expected_revision = 0) =>
-    w.call("owner", "manage_project_access", {
+  };
+  const shareProject = async (projectId, role, expected_revision = 0) => {
+    if (role !== null) {
+      await w.seedProjectMember(projectId, w.member, role);
+      return { status: 200, body: { revision: expected_revision + 1 } };
+    }
+    const record = await w.projects.get(projectId).ctx.storage.get("space/record");
+    return w.call("owner", "manage_project_access", {
       project_id: projectId,
       action: "set_role",
       principal: w.member,
-      role,
-      expected_revision,
+      role: null,
+      expected_revision: record?.acl?.revision ?? expected_revision,
       nonce: w.key(),
     });
+  };
   /** Requests the hosts of `ids` received since `from`. */
   const reached = (ids, from = 0) => hosts.slice(from).filter((entry) => ids.includes(entry.id));
   /** Storage calls on `pageId`'s assets since `from`. */
@@ -610,30 +619,13 @@ test("an OAuth MCP client takes a dataset with asset_from", async (t) => {
   const a = await create("Source");
   const b = await create("Destination");
   const assetId = await upload(`/api/pages/${a}`);
-  const clientId = "https://chatgpt.com/oauth/client.json";
-  const redirectUri = "https://chatgpt.com/connector_platform_oauth_redirect";
-  const verifier = "v".repeat(43);
-  const { code } = await issueAuthorizationCode(w.env, {
-    clientId,
-    redirectUri,
-    resource: `${origin}/mcp`,
-    scope: "pages:read pages:write offline_access",
-    codeChallenge: await secretHash(verifier),
-    identity: { principal: w.owner, namespace: "user:anaconda-fixture", displayName: "Fixture" },
-  });
-  const tokens = await exchangeAuthorizationCode(w.env, {
-    code,
-    clientId,
-    redirectUri,
-    resource: `${origin}/mcp`,
-    codeVerifier: verifier,
-  });
+  const accessToken = w.auth.token({ agentId: "019e2a000001" });
   const call = async (args) => {
     const response = await worker.fetch(
       new Request(`${origin}/mcp`, {
         method: "POST",
         headers: {
-          authorization: `Bearer ${tokens.access_token}`,
+          authorization: `Bearer ${accessToken}`,
           "content-type": "application/json",
           accept: "application/json, text/event-stream",
         },

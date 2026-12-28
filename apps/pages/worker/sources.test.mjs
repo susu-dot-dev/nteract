@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import * as A from "@automerge/automerge";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { MEMBER_FORMATS } from "../model/document-types.ts";
 import { Storage, pageId } from "./trash-fixture.mjs";
 import { derivedDocUuid, derivedDocumentId } from "./comments-store.ts";
@@ -60,7 +60,7 @@ const parquetHead = (assetId, owner = pageId) => ({
  * reads them back; a HEAD of a key it holds answers from there.
  * `assets.put(key)` runs before each put, to fail or observe it. */
 async function sourcesHost(t, { profile, store = false } = {}) {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   t.mock.method(console, "error", () => {});
   const storage = new PlainStorage();
@@ -98,7 +98,7 @@ async function sourcesHost(t, { profile, store = false } = {}) {
     },
   };
   // `profile` is the account's provider profile, which names it.
-  const token = auth.apiKey(profile && { profile });
+  const token = auth.token(profile && { profile });
   const hosts = [];
   t.after(async () => {
     for (const host of hosts) await host.plain?.close();
@@ -344,7 +344,7 @@ test("a missing dataset with an asset_from hint asks the gateway to copy, before
     const response = await h.host.fetch(
       new Request("https://pages.invalid/internal/tool", {
         method: "POST",
-        headers: { authorization: `Bearer ${h.auth.apiKey()}`, "x-pages-driver": "ChatGPT" },
+        headers: { authorization: `Bearer ${h.auth.token()}`, "x-pages-driver": "ChatGPT" },
         body: JSON.stringify({
           operation: "edit_page",
           arguments: {

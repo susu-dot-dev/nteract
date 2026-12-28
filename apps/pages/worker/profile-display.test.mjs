@@ -86,11 +86,6 @@ test("sharing responses replace snapshots without disclosing unrequested profile
     organizationId: "org",
     displayName: "Current org",
   });
-  await seedOrganizationProfile(f, {
-    provider: IDENTITY_PROVIDER.KILO,
-    organizationId: "org",
-    displayName: "Wrong provider",
-  });
   const response = await enrichAccessProfiles(
     { PROFILES: f.namespace, PAGES_AUTHSU_URL: "https://auth.example" },
     Response.json({
@@ -273,11 +268,6 @@ test("enrichAccessProfiles enriches snake_case organization_access from Profiles
     provider: IDENTITY_PROVIDER.AUTHSU,
     organizationId: "org-1",
     displayName: "Renamed Org",
-  });
-  await seedOrganizationProfile(f, {
-    provider: IDENTITY_PROVIDER.KILO,
-    organizationId: "org-1",
-    displayName: "Wrong Provider Org",
   });
   await seedOrganizationProfile(f, {
     provider: IDENTITY_PROVIDER.AUTHSU,

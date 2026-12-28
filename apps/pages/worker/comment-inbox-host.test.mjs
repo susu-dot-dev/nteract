@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import { sqliteObject } from "../test/sqlite-object.mjs";
+import { proposeAccessUpdate } from "./access.ts";
 import { COMMENT_INBOX_PUSH_KEY } from "./comment-inbox-push.ts";
 import { commentsDocumentId } from "./comments-store.ts";
 import { Page } from "./index.ts";
@@ -42,7 +43,7 @@ const contextFor = (storage, held) => ({
  * sets it to `false`. Search is off, so only inbox calls reach the
  * Catalogs. */
 async function host(t, { gate }) {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   const storage = new Storage();
   const calls = [];
@@ -97,7 +98,7 @@ async function host(t, { gate }) {
   pages.push(page);
   await page.ready;
   await page.documentReady();
-  const tokens = { owner: auth.apiKey(), commenter: auth.apiKey({ userId: "commenter" }) };
+  const tokens = { owner: auth.token(), commenter: auth.token({ userId: "commenter" }) };
   const call = async (path, body, token = tokens.owner) => {
     const response = await page.fetch(requestFor(token, path, body));
     return { status: response.status, body: await response.json() };
@@ -141,14 +142,28 @@ async function host(t, { gate }) {
   const firstBlock = async () =>
     (await tool("read_page", { comments: "none" })).body.outline.entries[0].node_id;
   const setRole = async (role, nonce) => {
-    // The owner shares from the browser; their API key can't.
+    if (role !== null) {
+      const ownerIdentity = {
+        principal: `user:anaconda-fixture:${auth.subject}`,
+        canWrite: true,
+        expiresAt: Date.now() + 60_000,
+      };
+      const { acl } = proposeAccessUpdate(page.metadata, ownerIdentity, {
+        principal: COMMENTER,
+        role,
+        expected_revision: page.metadata.acl?.revision ?? 0,
+      });
+      await page.installAccess({ ...page.metadata, acl });
+      await settle();
+      return;
+    }
     const session = await browserSession(env, `user:anaconda-fixture:${auth.subject}`, {
       origin: "https://pages.invalid",
     });
     const shared = requestFor("", "/internal/access", {
       action: "set_role",
       principal: COMMENTER,
-      role,
+      role: null,
       expected_revision: page.metadata.acl?.revision ?? 0,
       nonce,
     });

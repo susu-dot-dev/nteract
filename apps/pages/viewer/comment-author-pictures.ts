@@ -84,7 +84,6 @@ export function sessionSubjectTargets(session: ProfileSession | null): string {
       principal: item.principal,
       driver: item.driver,
       actor: { id: item.actor },
-      ...(item.agent ? { agent: { name: item.agent } } : {}),
     });
   for (const item of session.commentTypingPeers.values())
     authors.push({ principal: item.profile.principal });
@@ -109,23 +108,13 @@ export function useSessionSubjectAuthors(session: ProfileSession | null): Subjec
   const snapshot = useCallback(() => sessionSubjectTargets(session), [session]);
   const targets = useSyncExternalStore(subscribe, snapshot, snapshot);
   return useMemo(() => {
-    const {
-      principals,
-      actors,
-      agents = [],
-    } = JSON.parse(targets) as {
+    const { principals, actors } = JSON.parse(targets) as {
       principals: string[];
       actors: Array<{ principal: string; actorId: string }>;
-      agents?: Array<{ principal: string; agent: string }>;
     };
     return [
       ...principals.map((principal) => ({ principal })),
       ...actors.map(({ principal, actorId }) => ({ principal, actor: { id: actorId } })),
-      ...agents.map(({ principal, agent }) => ({
-        principal,
-        driver: "Agent",
-        agent: { name: agent },
-      })),
     ];
   }, [targets]);
 }
@@ -181,11 +170,7 @@ class PageProfilesBridge {
       if (this.#client !== client) return;
       this.#value.next(profiles);
     });
-    if (
-      this.#targets.principals.length > 0 ||
-      this.#targets.actors.length > 0 ||
-      (this.#targets.agents?.length ?? 0) > 0
-    ) {
+    if (this.#targets.principals.length > 0 || this.#targets.actors.length > 0) {
       client.setTargets(this.#targets);
     }
     client.start();

@@ -221,27 +221,172 @@ export async function signIn(
   return page;
 }
 
+export type SharerOperation =
+  | "get_page_access"
+  | "manage_page_access"
+  | "get_project_access"
+  | "manage_project_access"
+  | "manage_project"
+  | "list_projects"
+  | "move_page";
+
+export type Sharer = (
+  operation: SharerOperation,
+  args: Record<string, unknown>,
+) => Promise<Record<string, unknown>>;
+
 /**
  * A caller for the operations Pages refuses from an API key: the sharing ones,
  * and a move into a shared place. It signs `email` into its own browser
  * context on the first call and returns the operation's body.
  */
-export function createSharer(browser: Browser, origin: string, email = "dev@localhost") {
+export function createSharer(browser: Browser, origin: string, email = "dev@localhost"): Sharer {
   let signedIn: Promise<Page> | undefined;
-  return async function share(
-    operation:
-      | "get_page_access"
-      | "manage_page_access"
-      | "get_project_access"
-      | "manage_project_access"
-      | "move_page",
-    args: Record<string, unknown>,
-  ) {
+  return async function share(operation: SharerOperation, args: Record<string, unknown>) {
     const page = await (signedIn ??= signIn(browser, origin, email));
     const { status, body } = await tool(page, operation, args);
     assert.equal(status, 200, `${operation}: ${JSON.stringify(body)}`);
     return body;
   };
+}
+
+async function runShareOp(
+  actor: Page | Sharer,
+  operation: SharerOperation,
+  args: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  if (typeof actor === "function") return actor(operation, args);
+  const { status, body } = await tool(actor, operation, args);
+  assert.equal(status, 200, `${operation}: ${JSON.stringify(body)}`);
+  return body;
+}
+
+/**
+ * Set or clear organization sharing on a Project (`role: null` clears org access).
+ */
+export async function setProjectOrgRole(
+  actor: Page | Sharer,
+  projectId: string,
+  role: "viewer" | "commenter" | "contractor" | "editor" | null,
+  { orgId, nonce = crypto.randomUUID() }: { orgId?: string; nonce?: string } = {},
+) {
+  const access = (await runShareOp(actor, "get_project_access", {
+    project_id: projectId,
+  })) as {
+    revision?: number;
+    organizationOptions?: Array<{ id: string; name?: string }>;
+  };
+  const expected_revision = access.revision ?? 0;
+  if (role === null) {
+    const receipt = await runShareOp(actor, "manage_project_access", {
+      project_id: projectId,
+      action: "set_organization_access",
+      organization_id: null,
+      expected_revision,
+      nonce,
+    });
+    return {
+      projectId,
+      orgId: null,
+      revision: (receipt.revision as number) ?? expected_revision + 1,
+    };
+  }
+  const resolvedOrgId = orgId ?? access.organizationOptions?.[0]?.id ?? "org-e2e";
+  const receipt = await runShareOp(actor, "manage_project_access", {
+    project_id: projectId,
+    action: "set_organization_access",
+    organization_id: resolvedOrgId,
+    role,
+    expected_revision,
+    nonce,
+  });
+  return {
+    projectId,
+    orgId: resolvedOrgId,
+    revision: (receipt.revision as number) ?? expected_revision + 1,
+  };
+}
+
+/**
+ * Share a Page with the owner's organization by creating (or reusing) a
+ * Project, setting its organization role, and moving the Page into it.
+ */
+export async function sharePageViaProject(
+  actor: Page | Sharer,
+  pageId: string,
+  {
+    role,
+    title = "Shared Project",
+    projectId,
+    orgId,
+  }: {
+    role?: "viewer" | "commenter" | "contractor" | "editor";
+    title?: string;
+    projectId?: string;
+    orgId?: string;
+  } = {},
+) {
+  let targetProjectId = projectId;
+  let granted: { projectId: string; orgId: string | null; revision: number } | null = null;
+  if (!targetProjectId) {
+    const created = await runShareOp(actor, "manage_project", {
+      action: "create",
+      title,
+      nonce: crypto.randomUUID(),
+    });
+    targetProjectId = created.project_id as string;
+    assert.ok(
+      targetProjectId,
+      `manage_project create returned no project_id: ${JSON.stringify(created)}`,
+    );
+    granted = await setProjectOrgRole(actor, targetProjectId, role ?? "editor", { orgId });
+  } else if (role !== undefined) {
+    granted = await setProjectOrgRole(actor, targetProjectId, role, { orgId });
+  }
+  await runShareOp(actor, "move_page", {
+    page_id: pageId,
+    project_id: targetProjectId,
+    nonce: crypto.randomUUID(),
+  });
+  return {
+    projectId: targetProjectId,
+    orgId: granted?.orgId ?? orgId ?? null,
+    revision: granted?.revision ?? null,
+  };
+}
+
+/**
+ * Revoke organization sharing for a Page by moving it out of its Project back
+ * to Your items (private).
+ */
+export async function unsharePageViaProject(actor: Page | Sharer, pageId: string) {
+  return runShareOp(actor, "move_page", {
+    page_id: pageId,
+    project_id: null,
+    nonce: crypto.randomUUID(),
+  });
+}
+
+/**
+ * Set or clear a Page-level People role override on a Page inside a shared Project.
+ */
+export async function setPagePeopleRoleOverride(
+  actor: Page | Sharer,
+  pageId: string,
+  role: "viewer" | "commenter" | "editor" | null,
+  { nonce = crypto.randomUUID() }: { nonce?: string } = {},
+) {
+  const current = (await runShareOp(actor, "get_page_access", {
+    page_id: pageId,
+  })) as { access?: { revision?: number } };
+  const expected_revision = current.access?.revision ?? 0;
+  return runShareOp(actor, "manage_page_access", {
+    page_id: pageId,
+    action: "set_people_role_override",
+    role,
+    expected_revision,
+    nonce,
+  });
 }
 
 /**

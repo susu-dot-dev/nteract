@@ -2,7 +2,13 @@
 import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import { expect } from "@playwright/test";
-import { api, keepListView, launchSmokeBrowser, smokeEnv, tool } from "./smoke-harness.ts";
+import {
+  keepListView,
+  launchSmokeBrowser,
+  setProjectOrgRole,
+  smokeEnv,
+  tool,
+} from "./smoke-harness.ts";
 
 const { origin, output } = await smokeEnv();
 const browser = await launchSmokeBrowser();
@@ -107,26 +113,12 @@ try {
   await expect(renamed).toBeVisible();
 
   const member = await signIn(390, "alice@localhost");
-  const identity = await api(member, "/api/auth/session");
-  const grant = {
-    action: "set_role",
-    project_id: project.project_id,
-    principal: identity.body.identity.principal,
-  };
-  const access = await mutate("manage_project_access", {
-    ...grant,
-    expected_revision: 0,
-    role: "viewer",
-  });
+  await setProjectOrgRole(writer, project.project_id, "viewer");
   await member.goto(origin + "/projects");
   const shared = cover(member, "Return fixture");
   await expect(shared).toBeVisible();
   await away(member);
-  await mutate("manage_project_access", {
-    ...grant,
-    expected_revision: access.revision,
-    role: null,
-  });
+  await setProjectOrgRole(writer, project.project_id, null);
   await resume(member);
   await expect(shared).toHaveCount(0);
 

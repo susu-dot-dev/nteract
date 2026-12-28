@@ -203,7 +203,7 @@ async function timedWorld(t) {
   const w = await world(t);
   const assets = cardBucket();
   w.env.PAGES_ASSETS = assets;
-  const tokens = { owner: w.auth.apiKey(), member: w.auth.apiKey({ userId: "member-user" }) };
+  const tokens = { owner: w.auth.token(), member: w.auth.token({ userId: "member-user" }) };
   const settle = async () => {
     while (w.jobs.length) await Promise.allSettled(w.jobs.splice(0));
   };

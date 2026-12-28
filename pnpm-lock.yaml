@@ -745,9 +745,6 @@ importers:
       '@nteract/identity':
         specifier: workspace:*
         version: link:../../packages/identity
-      '@nteract/local-oidc':
-        specifier: workspace:*
-        version: link:../../packages/local-oidc
       '@nteract/mermaid-renderer':
         specifier: workspace:*
         version: link:../../packages/mermaid-renderer

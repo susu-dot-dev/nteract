@@ -7,7 +7,7 @@ main = "dist/output/worker.js"
 no_bundle = true
 compatibility_date = "2026-11-15"
 workers_dev = false
-routes = [{ pattern = "pages.kilousercontent.com", custom_domain = true }]
+routes = [{ pattern = "pages.sususercontent.com", custom_domain = true }]
 
 [build]
 command = "pnpm run build"

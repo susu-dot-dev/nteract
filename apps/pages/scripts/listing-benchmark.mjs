@@ -124,26 +124,29 @@ async function ok(account, operation, args) {
   }
 }
 
-async function api(account, pathname, body) {
-  const response = await fetch(`${origin}${pathname}`, {
-    method: body ? "POST" : "GET",
-    headers: {
-      Cookie: account.cookie,
-      Origin: origin,
-      ...(body && { "Content-Type": "application/json" }),
-    },
-    ...(body && { body: JSON.stringify(body) }),
-  });
-  const text = await response.text();
-  assert.equal(response.status, 200, text);
-  return JSON.parse(text);
-}
-
 async function seed(owner, reader) {
+  const project = await ok(owner, "manage_project", {
+    action: "create",
+    title: "Listing benchmark shared",
+    nonce: crypto.randomUUID(),
+  });
+  const projectAccess = await ok(owner, "get_project_access", {
+    project_id: project.project_id,
+  });
+  const orgId = projectAccess.organizationOptions?.[0]?.id ?? "org-e2e";
+  await ok(owner, "manage_project_access", {
+    project_id: project.project_id,
+    action: "set_organization_access",
+    organization_id: orgId,
+    role: "viewer",
+    expected_revision: projectAccess.revision ?? 0,
+    nonce: crypto.randomUUID(),
+  });
   const ids = [];
   for (let n = 0; n < SHARED; n++) {
     const page = await ok(owner, "create_page", {
       title: `Shared page ${String(n).padStart(3, "0")}`,
+      project_id: project.project_id,
       markdown: Array.from(
         { length: 12 },
         (_, p) => `Paragraph ${p + 1} of shared page ${n}. Enough text to make a real document.`,
@@ -152,17 +155,7 @@ async function seed(owner, reader) {
     });
     ids.push(page.page_id);
   }
-  for (const pageId of ids) {
-    const { access } = await api(owner, `/api/access?page=${pageId}`);
-    await api(owner, `/api/access?page=${pageId}`, {
-      action: "invite",
-      email: reader.email,
-      role: "viewer",
-      expected_revision: access.revision,
-      nonce: crypto.randomUUID(),
-    });
-  }
-  // Reading a Page claims its invitation.
+  // Reading each Page records it in the reader's catalog.
   for (const pageId of ids)
     await ok(reader, "read_page", { page_id: pageId, include_content: false, comments: "none" });
   return ids;

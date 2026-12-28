@@ -56,7 +56,7 @@ test("the listing refusal carries Retry-After", async (t) => {
   const response = await f.catalog(member).fetch(
     new Request("https://pages.invalid/internal/catalog", {
       method: "POST",
-      headers: { authorization: `Bearer ${f.auth.apiKey({ userId: "member" })}` },
+      headers: { authorization: `Bearer ${f.auth.token({ userId: "member" })}` },
       body: JSON.stringify({ operation: "list_pages", arguments: {} }),
     }),
   );

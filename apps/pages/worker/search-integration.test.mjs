@@ -120,11 +120,17 @@ async function searchWorld(t, { gate = true, newcomer = false } = {}) {
   };
   const aclRevision = new Map();
   const setRole = async (pageId, role) => {
+    if (role !== null) {
+      const revision = await w.seedPageMember(pageId, w.member, role);
+      aclRevision.set(pageId, revision);
+      await w.settle();
+      return;
+    }
     const result = await w.call("owner", "manage_page_access", {
       page_id: pageId,
       action: "set_role",
       principal: w.member,
-      role,
+      role: null,
       expected_revision: aclRevision.get(pageId) ?? 0,
       nonce: w.key(),
     });

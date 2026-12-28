@@ -8,7 +8,6 @@
  *   worker: string,
  *   ipc: boolean,
  *   longTimeout: boolean,
- *   domainView: boolean,
  *   renderLinks: boolean,
  *   imageSource: boolean,
  *   needsReceipt: boolean,
@@ -21,7 +20,6 @@ const SUITE_DEFAULTS = {
   worker: "local-sharing-worker.mjs",
   ipc: false,
   longTimeout: false,
-  domainView: false,
   renderLinks: false,
   imageSource: false,
   needsReceipt: false,
@@ -44,12 +42,6 @@ export const DEFAULT_SUITE = Object.freeze({
 export const SUITES = Object.freeze(
   [
     { flag: "--sources-panel", script: "scripts/sources-panel-smoke.mjs" },
-    {
-      flag: "--domain-view",
-      script: "scripts/domain-sharing-smoke.mjs",
-      worker: "local-domain-sharing-worker.mjs",
-      domainView: true,
-    },
     { flag: "--images", script: "scripts/images-smoke.mjs" },
     { flag: "--datasets", script: "scripts/datasets-smoke.mjs" },
     { flag: "--starter-pages", script: "scripts/starter-pages-smoke.mjs", ipc: true },

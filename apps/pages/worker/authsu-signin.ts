@@ -79,6 +79,7 @@ import {
   adoptGrant,
   storeGrant,
 } from "./authsu-grant.ts";
+import { serverMisconfiguredResponse } from "./error-page.ts";
 import { html } from "./oauth.ts";
 import { safeReturnTo } from "./http-safety.ts";
 import { AUTHSU_ORGANIZATION_CLAIM, authsuOrganizationId } from "./authsu-directory.ts";
@@ -744,7 +745,7 @@ export async function handleAuthsuSignIn(
   const { pathname } = new URL(request.url);
   if (pathname !== LOGIN_PATH && pathname !== CALLBACK_PATH) return null;
   const config = authsuSignIn(env, request);
-  if (!config) return null;
+  if (!config) return serverMisconfiguredResponse(request);
   if (request.method !== "GET") return noStore(new Response(null, { status: 405 }));
   const db = env.DB as PagesD1Database;
   await ready(db, ctx);

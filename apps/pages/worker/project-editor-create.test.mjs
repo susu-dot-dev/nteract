@@ -14,27 +14,24 @@ const stranger = "user:anaconda-fixture:stranger-user";
 /** A Project the fixture owner owns, shared with the member as `role`. */
 async function sharedProject(w, role, title = "Shared") {
   const project = await w.createProject(title);
-  const granted = await w.call("owner", "manage_project_access", {
-    project_id: project.project_id,
-    action: "set_role",
-    principal: w.member,
-    role,
-    expected_revision: 0,
-    nonce: w.key(),
-  });
-  assert.equal(granted.status, 200, JSON.stringify(granted.body));
+  await w.seedProjectMember(project.project_id, w.member, role);
   return project;
 }
 
-const setRole = (w, project, role, expected_revision) =>
-  w.call("owner", "manage_project_access", {
+const setRole = async (w, project, role, expected_revision) => {
+  if (role !== null) {
+    const revision = await w.seedProjectMember(project.project_id, w.member, role);
+    return { status: 200, body: { revision } };
+  }
+  return w.call("owner", "manage_project_access", {
     project_id: project.project_id,
     action: "set_role",
     principal: w.member,
-    role,
+    role: null,
     expected_revision,
     nonce: w.key(),
   });
+};
 
 const pageCount = async (w, who) => (await w.call(who, "list_pages")).body.quota.count;
 
@@ -348,7 +345,7 @@ test("a Page host refuses a forged owner and a creation reserved for someone els
       new Request("https://pages.invalid/internal/create", {
         method: "POST",
         headers: {
-          authorization: `Bearer ${w.auth.apiKey({ userId: "member-user" })}`,
+          authorization: `Bearer ${w.auth.token({ userId: "member-user" })}`,
           "content-type": "application/json",
         },
         body: JSON.stringify({ page_id: pageId, title: "Forged", owner }),
@@ -373,7 +370,7 @@ test("a Page host refuses a forged owner and a creation reserved for someone els
   const withCredential = await w.env.CATALOGS.getByName(w.owner).fetch(
     new Request("https://pages.invalid/internal/location", {
       method: "POST",
-      headers: { authorization: `Bearer ${w.auth.apiKey({ userId: "member-user" })}` },
+      headers: { authorization: `Bearer ${w.auth.token({ userId: "member-user" })}` },
       body: JSON.stringify({ creation_of: other }),
     }),
   );
@@ -412,7 +409,7 @@ test("a lost Page host answer resumes through the owner's pending entry, after a
   const replay = await get(pending.page_id).fetch(
     new Request("https://pages.invalid/internal/create", {
       method: "POST",
-      headers: { authorization: `Bearer ${w.auth.apiKey({ userId: "member-user" })}` },
+      headers: { authorization: `Bearer ${w.auth.token({ userId: "member-user" })}` },
       body: JSON.stringify({ page_id: pending.page_id, title: "Resumed", owner: w.owner }),
     }),
   );

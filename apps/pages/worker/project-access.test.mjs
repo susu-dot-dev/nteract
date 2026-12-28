@@ -64,17 +64,17 @@ test("Project snapshot transitions fence revisions only within the same owner an
   assert.equal(fresh.name, "available", "a new checked resolution may restore availability");
 });
 
-test("lease expiry classification preserves credential and domain proof deadlines", () => {
+test("lease expiry classification preserves credential and organization proof deadlines", () => {
   const identity = { expiresAt: 61000 };
   assert.equal(leaseExpiryError(identity, 16000).code, "project_policy_unavailable");
   assert.equal(
-    leaseExpiryError({ ...identity, domainAccess: { expiresAt: 5000 } }, 16000).code,
+    leaseExpiryError({ ...identity, organizations: [{ expiresAt: 5000 }] }, 16000).code,
     "project_policy_unavailable",
-    "an irrelevant expired domain proof must not expire a Project member's credential",
+    "an irrelevant expired organization proof must not expire a Project member's credential",
   );
   assert.equal(leaseExpiryError(identity, 61000).code, "credential_expired");
   assert.equal(
-    leaseExpiryError({ ...identity, domainAccess: { expiresAt: 16000 } }, 16000).code,
+    leaseExpiryError({ ...identity, organizations: [{ expiresAt: 16000 }] }, 16000).code,
     "credential_expired",
   );
   const renewed = { expiresAt: 121000 };

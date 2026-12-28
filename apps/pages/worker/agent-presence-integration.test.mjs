@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { test } from "node:test";
 import * as A from "@automerge/automerge";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { createPageData, initializePage, orderedBlockIds } from "../model/page.ts";
 import { resolvePeerSelection } from "../model/presence.ts";
 import { nodeAddresses } from "../model/addresses.ts";
@@ -44,9 +44,9 @@ class Storage {
 }
 
 async function fixture(t, driver = "Kilo", agent) {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
-  const token = auth.apiKey();
+  const token = auth.token();
   let doc = A.change(A.from(createPageData({ pageId })), (draft) =>
     initializePage(draft, "## Rollout\n\nShip on Monday to five users.\n\nAnother fade here."),
   );

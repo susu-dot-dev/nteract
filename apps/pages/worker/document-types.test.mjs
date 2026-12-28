@@ -3,7 +3,7 @@ import test from "node:test";
 import "fake-indexeddb/auto";
 import * as A from "@automerge/automerge";
 import { generateAutomergeUrl, interpretAsDocumentId } from "../shared/automerge-url.ts";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { createPageData, initializePage } from "../model/page.ts";
 import { Storage, fixture, pageId, commentsUuid } from "./trash-fixture.mjs";
 import { world } from "./projects-fixture.mjs";
@@ -62,7 +62,7 @@ test("Project content discovery describes pages.page, not a separate document ty
   const host = w.page(project.document_id);
   const response = await host.fetch(
     new Request(`https://pages.invalid/api/connect?page=${project.document_id}`, {
-      headers: { authorization: `Bearer ${w.auth.apiKey()}` },
+      headers: { authorization: `Bearer ${w.auth.token()}` },
     }),
   );
   assert.equal(response.status, 200);
@@ -560,14 +560,14 @@ class PlainStorage extends Storage {
 /** A Page host over real plain sync and in-memory storage, built by the
  * real constructor. `page()` starts a new object over the same storage. */
 async function plainHost(t) {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   const storage = new PlainStorage();
   const env = {
     ...auth.env,
     CATALOGS: { getByName: () => ({ fetch: async () => Response.json({ ok: true }) }) },
   };
-  const token = auth.apiKey();
+  const token = auth.token();
   const hosts = [];
   t.after(async () => {
     for (const host of hosts) await host.plain?.close();

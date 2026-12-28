@@ -14,7 +14,7 @@
 import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
 import * as A from "@automerge/automerge";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { SqliteD1 } from "../test/sqlite-d1.mjs";
 import { loadTable } from "../shared/machine-test.ts";
 import { Page } from "./index.ts";
@@ -54,7 +54,7 @@ export const rowLabel = (row) =>
 /** Shared auth, document and frozen clock for every host in one test. Each
  * host runs without body-text search unless `search` is true. */
 export async function suite(t, { search = false } = {}) {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   // This table harness models the document store, not private reference data.
   // Keep its effect trace and fixed mutation cuts scoped to lifecycle effects.

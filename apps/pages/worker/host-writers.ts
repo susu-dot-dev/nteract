@@ -2,7 +2,6 @@ import { cbor } from "../shared/cbor.ts";
 import { authorOf, boundedWriter, readAuthor } from "../model/author.ts";
 
 export type PagesDurableObjectStorage = import("../types/pages.d.ts").PagesDurableObjectStorage;
-export type PagesAgentAssertion = import("../types/pages.d.ts").PagesAgentAssertion;
 export type AuthorIdentity = import("../model/author.ts").AuthorIdentity;
 export type StoredAuthor = import("../model/author.ts").StoredAuthor;
 export type ResolvedWriter = StoredAuthor & { via: "tool" | "sync" };
@@ -51,14 +50,12 @@ const canonical = (value: unknown): string =>
   );
 
 /**
- * The writer record of a host edit by `identity`, with its client's
- * `agent` labels: the authorOf shape comments and sources store, its display
- * name cut to WRITER_LIMITS (boundedWriter) before it is hashed or stored.
+ * The writer record of a host edit by `identity`: the authorOf shape comments
+ * and sources store, its display name cut to WRITER_LIMITS (boundedWriter)
+ * before it is hashed or stored.
  */
-export const hostWriter = (
-  identity: AuthorIdentity,
-  agent?: PagesAgentAssertion | null | undefined,
-): StoredAuthor => boundedWriter(authorOf(identity, agent));
+export const hostWriter = (identity: AuthorIdentity): StoredAuthor =>
+  boundedWriter(authorOf(identity));
 
 /**
  * A writer record's 16-hex id, the `author` its edits carry.

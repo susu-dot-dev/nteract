@@ -35,6 +35,10 @@
 // next ID token, and `respond(fn)` replaces the next token answer.
 import { createServer } from "node:http";
 import { createHash, generateKeyPairSync, randomBytes, createSign } from "node:crypto";
+import { SqliteD1 } from "../../test/sqlite-d1.mjs";
+import { authsuIntrospectUrl, fixtureAuthsuFetch } from "./local-authsu-fetch.mjs";
+
+export { authsuIntrospectUrl, fixtureAuthsuFetch };
 
 const b64 = (value) => Buffer.from(value).toString("base64url");
 /** The scopes each resource defines, and the OpenID Connect words both accept
@@ -44,8 +48,39 @@ export const APP_SCOPES = Object.freeze([
   "pages:read",
   "pages:write",
   "pages:share",
+  "pages:policy",
   "mcp:read",
   "mcp:write",
+]);
+
+/** Default local dev & E2E accounts for `startLocalAuthsu({ devUsers: true })`. */
+export const LOCAL_AUTHSU_USERS = Object.freeze([
+  Object.freeze({ id: "dev-owner", name: "Dev User", email: "dev@localhost", orgId: "org-e2e" }),
+  Object.freeze({
+    id: "alice-editor",
+    name: "Alice",
+    email: "alice@localhost",
+    orgId: "org-e2e",
+  }),
+  Object.freeze({ id: "bob-viewer", name: "Bob", email: "bob@localhost", orgId: "org-e2e" }),
+  Object.freeze({
+    id: "employee-org",
+    name: "Employee",
+    email: "employee@acme.test",
+    orgId: "org-e2e",
+  }),
+  Object.freeze({
+    id: "blocked-org",
+    name: "Blocked Employee",
+    email: "blocked@acme.test",
+    orgId: "org-e2e",
+  }),
+  Object.freeze({
+    id: "outsider-user",
+    name: "Outsider",
+    email: "outsider@personal.test",
+    orgId: "org-outsider",
+  }),
 ]);
 export const AUTH_SCOPES = Object.freeze(["directory:read", "org:read"]);
 /** What a token exchange may issue, and the client id that may ask. */
@@ -84,9 +119,10 @@ export async function startLocalAuthsu({
   port = 0,
   now = Date.now,
   accessSeconds = 900,
-  directoryMembers,
-  appClientSecret,
+  appClientSecret = null,
   appOrigin: initialAppOrigin = "",
+  directoryMembers = null,
+  devUsers = false,
 } = {}) {
   const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const jwk = { ...publicKey.export({ format: "jwk" }), kid: "fake-1", use: "sig", alg: "RS256" };
@@ -290,18 +326,33 @@ export async function startLocalAuthsu({
     if (req.method === "GET" && url.pathname === "/oauth/authorize") {
       const p = url.searchParams;
       authorizations.push(Object.fromEntries(p));
-      if (!account) return send(res, 401, { error: "login_required" });
+      const hint = p.get("login_hint");
+      const activeAccount = devUsers
+        ? (hint && LOCAL_AUTHSU_USERS.find((u) => u.email === hint || u.id === hint)) ||
+          account ||
+          LOCAL_AUTHSU_USERS[0]
+        : account;
+      if (!activeAccount) return send(res, 401, { error: "login_required" });
       // authsu reads the client's document and holds the request to what it
       // lists. The fake does the same, so a callback Pages never published is
       // refused here and not only in a test's assertion.
+      const clientId = p.get("client_id");
+      const isLocalE2eClient = devUsers && clientId === "pages-local-e2e" && appOrigin;
       let document;
-      try {
-        document = await (await fetch(p.get("client_id"))).json();
-      } catch {
-        return send(res, 400, { error: "invalid_client" });
+      if (isLocalE2eClient) {
+        document = {
+          client_id: clientId,
+          redirect_uris: [`${appOrigin}/oauth/test/callback`],
+        };
+      } else {
+        try {
+          document = await (await fetch(clientId)).json();
+        } catch {
+          return send(res, 400, { error: "invalid_client" });
+        }
       }
       if (
-        document.client_id !== p.get("client_id") ||
+        document.client_id !== clientId ||
         !document.redirect_uris?.includes(p.get("redirect_uri")) ||
         p.get("response_type") !== "code" ||
         p.get("code_challenge_method") !== "S256" ||
@@ -318,14 +369,16 @@ export async function startLocalAuthsu({
         return res.writeHead(302, { location: back.href }).end();
       };
       // RFC 8707: required, never guessed, compared whole.
-      const target = resourcesFor(p.get("client_id")).get(p.get("resource") ?? "");
+      const target = resourcesFor(
+        isLocalE2eClient ? `${appOrigin}/oauth/client.json` : clientId,
+      ).get(p.get("resource") ?? "");
       if (!target) return refuse("invalid_target");
       const parsed = parseScope(p.get("scope"), target);
       if (!parsed) return refuse("invalid_scope");
       const code = `susu_code_${randomBytes(24).toString("base64url")}`;
       codes.set(code, {
-        account,
-        clientId: p.get("client_id"),
+        account: activeAccount,
+        clientId,
         resource: p.get("resource"),
         scope: parsed.names,
         consentOrder: ++consentOrder,
@@ -536,4 +589,136 @@ export async function startLocalAuthsu({
     sign,
     close: () => new Promise((resolve) => server.close(resolve)),
   };
+}
+
+/**
+ * In-process authsu resource-server fixture (no listening socket) for unit
+ * tests that mock `globalThis.fetch` with `auth.fetch`. Follows authsu's
+ * RFC 7662 introspection contract (`POST <issuer>/oauth/introspect`, HTTP Basic
+ * as `app.susu.dev`, opaque `susu_at_...` tokens, `pages:*` scopes).
+ */
+export function createAuthsuFixture({
+  appOrigin = "https://pages.invalid",
+  issuer = "https://authsu-fixture.invalid",
+  appClientSecret = APP_CLIENT_SECRET,
+  namespace = "user:anaconda-fixture",
+  subject = "fixture-user",
+  now = Date.now,
+  accessSeconds = 900,
+  db = new SqliteD1(":memory:"),
+} = {}) {
+  const expectedBasic = `Basic ${Buffer.from(`${APP_CLIENT_ID}:${appClientSecret}`).toString("base64")}`;
+  const introspectUrl = `${issuer}/oauth/introspect`;
+  const tokens = new Map();
+  const baseNow = Math.floor(now() / 1000);
+  return {
+    subject,
+    namespace,
+    origin: issuer,
+    appOrigin,
+    now: baseNow,
+    env: {
+      PAGES_AUTHSU_URL: issuer,
+      PAGES_AUTHSU_CLIENT_SECRET: appClientSecret,
+      PAGES_AUTHSU_PRINCIPAL_NAMESPACE: namespace,
+      NOTEBOOK_CLOUD_PUBLIC_ORIGIN: appOrigin,
+      ...(db ? { DB: db } : {}),
+    },
+    token({
+      scopes = ["pages:read", "pages:write"],
+      userId = subject,
+      status = 200,
+      agentId,
+      orgId,
+      seconds,
+      resource = appOrigin,
+      clientId = "https://client.example/oauth/client.json",
+    } = {}) {
+      const value = `susu_at_${randomBytes(32).toString("base64url")}`;
+      const issuedAt = Math.floor(now() / 1000);
+      tokens.set(value, {
+        status,
+        seconds: seconds ?? accessSeconds,
+        fixedExp: seconds !== undefined ? issuedAt + seconds : null,
+        body:
+          status === 401
+            ? { active: false }
+            : {
+                active: true,
+                scope: Array.isArray(scopes) ? scopes.join(" ") : scopes,
+                client_id: clientId,
+                token_type: "Bearer",
+                iat: issuedAt,
+                exp: issuedAt + (seconds ?? accessSeconds),
+                sub: userId,
+                ...(agentId ? { act: { sub: agentId } } : {}),
+                aud: resource,
+                iss: issuer,
+                ...(orgId ? { oid: orgId } : {}),
+              },
+      });
+      return value;
+    },
+    async fetch(url, options) {
+      if (String(url) !== introspectUrl)
+        throw new Error(`Unexpected network access in fixture: ${url}`);
+      const headers = new Headers(options?.headers);
+      if (headers.get("authorization") !== expectedBasic)
+        return Response.json({ error: "invalid_client" }, { status: 401 });
+      const rawBody =
+        typeof options?.body === "string"
+          ? options.body
+          : options?.body instanceof URLSearchParams
+            ? options.body.toString()
+            : await new Response(options?.body).text();
+      const form = new URLSearchParams(rawBody);
+      const token = form.get("token") ?? "";
+      const entry = tokens.get(token);
+      if (!entry) return Response.json({ active: false });
+      if (entry.status === 401) return Response.json(entry.body);
+      const at = Math.floor(now() / 1000);
+      const body =
+        entry.fixedExp === null ? { ...entry.body, iat: at, exp: at + entry.seconds } : entry.body;
+      return Response.json(body, { status: entry.status });
+    },
+  };
+}
+
+/** Generate pre-seeded authsu `susu_at_...` tokens and their RFC 7662
+ * introspection entries for the local E2E sharing suites. */
+export function generateFixtureAuthsuTokens({ appOrigin, issuer }) {
+  const issuedAt = Math.floor(Date.now() / 1000);
+  const exp = issuedAt + 3600;
+  const specs = [
+    ["owner", "dev-owner", ["pages:read", "pages:write", "pages:share", "pages:policy"], "org-e2e"],
+    ["editor", "alice-editor", ["pages:read", "pages:write"], "org-e2e"],
+    ["reader", "alice-editor", ["pages:read"], "org-e2e"],
+    ["viewer", "bob-viewer", ["pages:read", "pages:write"], "org-e2e"],
+    ["employee", "employee-org", ["pages:read", "pages:write"], "org-e2e"],
+    ["blockedEmployee", "blocked-org", ["pages:read", "pages:write"], "org-e2e"],
+    ["consumer", "outsider-user", ["pages:read", "pages:write"], "org-outsider"],
+    ["unscoped", "dev-owner", [], "org-e2e"],
+  ];
+  const keys = {};
+  const responses = {};
+  for (const [name, sub, scopes, orgId] of specs) {
+    const token = `susu_at_${randomBytes(32).toString("base64url")}`;
+    keys[name] = token;
+    responses[token] = {
+      status: 200,
+      body: {
+        active: true,
+        scope: scopes.join(" "),
+        client_id: "https://client.example/oauth/client.json",
+        token_type: "Bearer",
+        iat: issuedAt,
+        exp,
+        sub,
+        aud: appOrigin,
+        iss: issuer,
+        ...(orgId ? { oid: orgId } : {}),
+      },
+    };
+  }
+  return { keys, responses };
 }

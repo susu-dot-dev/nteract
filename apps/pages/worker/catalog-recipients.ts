@@ -42,8 +42,7 @@ import {
 import { catalogTitle } from "./catalog.ts";
 import { OPEN_CATALOG_PATH } from "./catalog-lanes.ts";
 import { migrateSchema } from "./d1-schema.ts";
-import { isolateSetup, type PagesD1Database } from "./isolate-setup.ts";
-import { invitationsReady } from "./project-invitations.ts";
+import { isolateSetup } from "./isolate-setup.ts";
 import type { WaitUntilContext } from "./request-hold.ts";
 import { recordOpenedProject, type PagesDurableObjectStorage } from "./project-opened.ts";
 import { validSpaceId } from "./spaces.ts";
@@ -329,22 +328,18 @@ export async function prepareCatalog(
 ): Promise<void> {
   const epoch = catalogIndexEpoch(env);
   if (!epoch) return;
-  let schemas: Promise<[D1Database, void]> | undefined;
+  let schema: Promise<D1Database> | undefined;
   if (await holdsNoPages(storage)) {
-    // Home lists Projects too, which reads this account's invitations.
-    schemas = Promise.all([
-      catalogIndexDatabase(env, ctx),
-      invitationsReady(env.DB as PagesD1Database, ctx),
-    ]);
+    schema = catalogIndexDatabase(env, ctx);
     // Awaited below, unless placement fails first.
-    schemas.catch(() => {});
+    schema.catch(() => {});
   }
   // Not the host's `place`: a failure here leaves the first listing free to try
   // again. Placement may bring shared Pages, so the check repeats after it.
   if (!(await placeCatalog(env, storage, principal, ctx))) return;
-  if (!schemas || !(await holdsNoPages(storage))) return;
+  if (!schema || !(await holdsNoPages(storage))) return;
   try {
-    const [db] = await withTimeout(schemas, catalogIndexTimeouts.read);
+    const db = await withTimeout(schema, catalogIndexTimeouts.read);
     if (await recordEmptyAccount({ db, storage, principal, epoch })) return;
     const verify = async () => ({ status: "unavailable" as const });
     await reconcileAccountIndex({ db, storage, principal, epoch, verify });

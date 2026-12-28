@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import * as A from "@automerge/automerge";
 import { projectObject } from "./authz.ts";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { MEMBER_FORMATS, readableFormats } from "../model/document-types.ts";
 import { documentFeatures } from "../model/schema-features.ts";
 import { readView } from "../model/view-record.ts";
@@ -83,7 +83,7 @@ const parquetHead = (assetId) => ({
  * Page is a registered draft under that document id, and with `sources:
  * false` it holds no source. */
 async function viewsHost(t, { documentId, sources = true, registerOnly = false } = {}) {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   t.mock.method(console, "error", () => {});
   const storage = new PlainStorage();
@@ -92,7 +92,7 @@ async function viewsHost(t, { documentId, sources = true, registerOnly = false }
     CATALOGS: { getByName: () => ({ fetch: async () => Response.json({ ok: true }) }) },
     PAGES_ASSETS: { head: async (key) => parquetHead(key.slice(-64)) },
   };
-  const token = auth.apiKey();
+  const token = auth.token();
   const hosts = [];
   t.after(async () => {
     for (const host of hosts) await host.plain?.close();
@@ -175,8 +175,8 @@ async function viewsHost(t, { documentId, sources = true, registerOnly = false }
   });
   return {
     storage,
-    member: (userId) => auth.apiKey({ userId }),
-    reader: () => auth.apiKey({ scopes: ["cloud:read"] }),
+    member: (userId) => auth.token({ userId }),
+    reader: () => auth.token({ scopes: ["pages:read"] }),
     bucket: env.PAGES_ASSETS,
     host,
     page,

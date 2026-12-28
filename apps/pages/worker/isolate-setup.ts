@@ -258,15 +258,12 @@ const sessionSchema = isolateSetup(
 
 /**
  * Sign-in routes always read the D1 session store. Other routes read it only
- * for a session cookie. Bearer credentials use the OAuth store instead, which
- * sets up its own schema through `isolateSetup`.
+ * for a session cookie.
  */
 function readsSessionStore(request: Request, signInHome: boolean): boolean {
   const { pathname } = new URL(request.url);
   if (pathname.startsWith("/api/auth/") || pathname === "/oidc") return true;
-  return (
-    request.headers.has("cookie") && (signInHome || /^\/(?:api\/|oauth\/|mcp$)/.test(pathname))
-  );
+  return request.headers.has("cookie") && (signInHome || /^\/(?:api\/|mcp$)/.test(pathname));
 }
 
 /**

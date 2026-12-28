@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import { sqliteObject } from "../test/sqlite-object.mjs";
+import { proposeAccessUpdate } from "./access.ts";
 import { SEARCH_PUSH_KEY } from "./search-push.ts";
 import { Page } from "./index.ts";
 import { Storage } from "./trash-fixture.mjs";
@@ -38,7 +39,7 @@ const contextFor = (storage, held) => ({
  * PAGES_SEARCH_INDEX unset, so search is on as by default; `gate: false`
  * sets it to `false`. */
 async function host(t, { gate }) {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   const storage = new Storage();
   const calls = [];
@@ -98,7 +99,7 @@ async function host(t, { gate }) {
   pages.push(page);
   await page.ready;
   await page.documentReady();
-  const owner = auth.apiKey();
+  const owner = auth.token();
   const call = async (path, body, token = owner) => {
     const response = await page.fetch(requestFor(token, path, body));
     return { status: response.status, body: await response.json() };
@@ -154,14 +155,28 @@ async function host(t, { gate }) {
     await settle();
   };
   const setRole = async (role, nonce) => {
-    // The owner shares from the browser; their API key can't.
+    if (role !== null) {
+      const ownerIdentity = {
+        principal: `user:anaconda-fixture:${auth.subject}`,
+        canWrite: true,
+        expiresAt: Date.now() + 60_000,
+      };
+      const { acl } = proposeAccessUpdate(page.metadata, ownerIdentity, {
+        principal: VIEWER,
+        role,
+        expected_revision: page.metadata.acl?.revision ?? 0,
+      });
+      await page.installAccess({ ...page.metadata, acl });
+      await settle();
+      return;
+    }
     const session = await browserSession(env, `user:anaconda-fixture:${auth.subject}`, {
       origin: "https://pages.invalid",
     });
     const shared = requestFor("", "/internal/access", {
       action: "set_role",
       principal: VIEWER,
-      role,
+      role: null,
       expected_revision: page.metadata.acl?.revision ?? 0,
       nonce,
     });

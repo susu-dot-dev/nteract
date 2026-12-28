@@ -46,7 +46,6 @@ function world(t, { config = env } = {}) {
         ? { status: 200, text: JSON.stringify({ challenge: body.challenge }) }
         : { status: 200 },
   };
-  const grants = { active: async () => true };
   const owned = new Set([PAGE, SECOND]);
   const access = new Map([[SHARED, "ok"]]);
   const make = () =>
@@ -55,7 +54,6 @@ function world(t, { config = env } = {}) {
       env: envWithProfiles,
       origin: () => "https://pages.example",
       arm: async (at) => void (alarm.at = at),
-      grantActive: (id) => grants.active(id),
       now: () => clock.now,
       onError: (error) => errors.push(error),
       send: async (url, message, options) => {
@@ -73,14 +71,12 @@ function world(t, { config = env } = {}) {
     errors,
     sent,
     endpoint,
-    grants,
     owned,
     access,
   };
   w.restart = () => (w.host = make());
   w.caller = (extra = {}) => ({
     principal: ME,
-    grantId: "grant-1",
     beta: false,
     owns: async (pageId) => owned.has(pageId),
     confirm: async (pageId) => access.get(pageId) ?? "denied",
@@ -271,7 +267,8 @@ test("an agent's reply is not an event unless asked for", async (t) => {
     w.host.poll(w.caller(), { name: "comment.created", cursor, arguments: args });
   assert.deepEqual((await poll({})).events, []);
   const [event] = (await poll({ from: "anyone" })).events;
-  assert.deepEqual([event.data.author_kind, event.data.author_name], ["agent", "Claude"]);
+  assert.equal(event.data.author_kind, "agent");
+  assert.equal("author_name" in event.data, false);
 });
 
 test("poll pages a backlog in order and says when age cut it", async (t) => {
@@ -326,7 +323,7 @@ test("a subscriber gets a signed event for each new comment", async (t) => {
   await w.comment(PAGE, "t0", "before");
   const subscribed = await w.subscribe();
   assert.match(subscribed.id, /^sub_[0-9a-f]{64}$/);
-  assert.equal(Date.parse(subscribed.refreshBefore) - w.clock.now, eventBounds.grantLeaseMs);
+  assert.equal(Date.parse(subscribed.refreshBefore) - w.clock.now, eventBounds.leaseMs);
   assert.equal(subscribed.truncated, false);
   assert.equal("deliveryStatus" in subscribed, false);
   const [challenge] = w.sent;
@@ -548,44 +545,11 @@ test("another account can't end or see a subscription", async (t) => {
   assert.equal(w.events()[0].headers["X-MCP-Subscription-Id"], mine.id);
 });
 
-test("a revoked grant ends its subscriptions before anything is sent", async (t) => {
-  for (const beta of [false, true]) {
-    const w = world(t);
-    await w.subscribe({}, { beta });
-    w.grants.active = async () => false;
-    await w.comment(PAGE, "t1", "m1");
-    await w.run(60 * 60_000);
-    assert.equal(w.events().length, 0);
-    assert.deepEqual(
-      w.sent.slice(1).map(({ body }) => body.type),
-      beta ? ["terminated"] : [],
-      "the draft has no such message",
-    );
-  }
-});
-
-test("a grant check with no answer waits without using an attempt", async (t) => {
-  const w = world(t);
-  await w.subscribe();
-  let down = true;
-  w.grants.active = async () => {
-    if (down) throw Error("D1 is down");
-    return true;
-  };
-  await w.comment(PAGE, "t1", "m1");
-  await w.run(10 * 60_000);
-  assert.equal(w.events().length, 0);
-  assert.ok(w.errors.length);
-  down = false;
-  await w.run(eventBounds.recheckMs);
-  assert.equal(w.events().length, 1);
-});
-
 test("a subscription ends with its lease, and its secret goes with it", async (t) => {
   const w = world(t);
-  const { refreshBefore } = await w.subscribe({ ttlMs: null }, { grantId: null });
-  assert.equal(Date.parse(refreshBefore) - w.clock.now, eventBounds.otherLeaseMs);
-  await w.run(eventBounds.otherLeaseMs);
+  const { refreshBefore } = await w.subscribe({ ttlMs: null });
+  assert.equal(Date.parse(refreshBefore) - w.clock.now, eventBounds.leaseMs);
+  await w.run(eventBounds.leaseMs);
   assert.deepEqual(w.storage.rows("SELECT id FROM mcp_event_subscriptions"), []);
   await w.comment(PAGE, "t1", "m1");
   await w.run(60_000);
@@ -596,8 +560,8 @@ test("a subscription ends with its lease, and its secret goes with it", async (t
 
 test("a lapsed subscription replays from the client's cursor", async (t) => {
   const w = world(t);
-  const { cursor } = await w.subscribe({}, { grantId: null });
-  w.clock.now += eventBounds.otherLeaseMs + 1;
+  const { cursor } = await w.subscribe();
+  w.clock.now += eventBounds.leaseMs + 1;
   await w.comment(PAGE, "t1", "m1");
   const back = await w.subscribe({ cursor });
   assert.deepEqual([back.truncated, back.cursor], [false, cursor]);
@@ -712,8 +676,14 @@ test("webhook publish stays synchronous and deliver batches live Profiles DO aut
 
   await w.subscribe({ arguments: { from: "anyone" } });
   await w.comment(PAGE, "t1", "m1", person);
-  // Unlabeled unverified agent falls back to the owner's Profiles DO name (preserving tombstones).
+  // A tombstoned person profile resolves alongside the renamed person in one batch.
   await w.comment(SECOND, "t2", "m2", {
+    principal: ME,
+    displayName: "Stale Snapshot",
+    driver: "Browser",
+  });
+  // An unverified agent without a verified actor omits author_name.
+  await w.comment(SECOND, "t3", "m3", {
     principal: ME,
     displayName: "Stale Snapshot",
     driver: "MCP",
@@ -730,10 +700,11 @@ test("webhook publish stays synchronous and deliver batches live Profiles DO aut
     "deliver batches Profiles DO resolution across due messages",
   );
   const events = w.events();
-  assert.equal(events.length, 2);
+  assert.equal(events.length, 3);
   const byMessage = new Map(events.map(({ body }) => [body.data.message_id, body]));
   assert.equal(byMessage.get("m1").data.author_name, "After Rename");
   assert.equal(byMessage.get("m2").data.author_name, "Owner Name");
+  assert.equal("author_name" in byMessage.get("m3").data, false);
   assert.equal("authorRef" in byMessage.get("m1"), false);
   assert.equal("authorRef" in byMessage.get("m1").data, false);
 });

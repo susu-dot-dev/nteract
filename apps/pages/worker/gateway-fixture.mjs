@@ -11,7 +11,7 @@ import {
   serverSessionContext,
   serverSessionId,
 } from "@nteract/session";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { Page } from "./index.ts";
 import { DocumentPolicy } from "./policy.ts";
 import { plainStub } from "./plain-stub.mjs";
@@ -22,7 +22,7 @@ export const publicOrigin = "https://page10.runtimed.run";
 export const privateOrigin = "http://127.0.0.1:9475";
 
 export async function gatewayFixture(t) {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture({ appOrigin: publicOrigin });
   t.mock.method(globalThis, "fetch", auth.fetch);
   const sqlite = new DatabaseSync(":memory:");
   t.after(() => sqlite.close());
@@ -44,11 +44,23 @@ export async function gatewayFixture(t) {
           async first() {
             return statement.get(...bindings) ?? null;
           },
+          async all() {
+            return { success: true, results: statement.all(...bindings) };
+          },
           async run() {
-            statement.run(...bindings);
-            return { success: true };
+            const info = statement.run(...bindings);
+            return { success: true, meta: { changes: Number(info.changes) } };
           },
         };
+      },
+      async batch(statements) {
+        const results = [];
+        for (const stmt of statements) results.push(await stmt.run());
+        return results;
+      },
+      async exec(sql) {
+        sqlite.exec(sql);
+        return { count: 1, duration: 0 };
       },
     },
   };
@@ -79,8 +91,8 @@ export async function gatewayFixture(t) {
     .run(
       id,
       context,
-      JSON.stringify(session),
-      await sealServerSecret(env, {}, `session:${id}:${context}`),
+      JSON.stringify({ ...session, bundleKind: "authsu" }),
+      await sealServerSecret(env, { kind: "authsu" }, `session:${id}:${context}`),
       now + 300,
       now + 300,
       now + 300,
@@ -114,7 +126,7 @@ export async function gatewayFixture(t) {
     profiles,
     forwarded,
     cookie: `${SERVER_SESSION_COOKIE}=${token}`,
-    bearer: `Bearer ${auth.apiKey()}`,
+    bearer: `Bearer ${auth.token()}`,
     request({ method = "GET", headers = {}, body } = {}) {
       return new Request(`${privateOrigin}/api/access?page=${pageId}`, {
         method,

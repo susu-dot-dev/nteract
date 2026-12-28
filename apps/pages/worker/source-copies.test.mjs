@@ -171,15 +171,7 @@ test("Project component installs onto a Page, tracks local tailoring, and upgrad
   assert.equal(seeded.status, 200, JSON.stringify(seeded.body));
 
   // Add member as editor on the Project and create a report Page inside it.
-  const granted = await w.call("owner", "manage_project_access", {
-    project_id: projectId,
-    action: "set_role",
-    principal: w.member,
-    role: "editor",
-    expected_revision: 0,
-    nonce: w.key(),
-  });
-  assert.equal(granted.status, 200, JSON.stringify(granted.body));
+  await w.seedProjectMember(projectId, w.member, "editor");
 
   const page = await w.call("member", "create_page", {
     title: "Inkling Report",
@@ -279,15 +271,7 @@ test("Project component installs onto a Page, tracks local tailoring, and upgrad
   assert.equal(viewRes.status, 200, JSON.stringify(viewRes.body));
 
   // Direct Page share: an external viewer without Project access can still read the copied source.
-  const shared = await w.call("member", "manage_page_access", {
-    page_id: pageId,
-    action: "set_role",
-    principal: "user:anaconda-fixture:stranger-user",
-    role: "viewer",
-    expected_revision: 0,
-    nonce: w.key(),
-  });
-  assert.equal(shared.status, 200, JSON.stringify(shared.body));
+  await w.seedPageMember(pageId, "user:anaconda-fixture:stranger-user", "viewer");
   const pageOnly = await w.mcp("stranger", "read_page", { page_id: pageId });
   assert.equal(pageOnly.isError, false);
   assert.equal(pageOnly.body.project_id, undefined);
@@ -502,19 +486,7 @@ test("retrying an unpinned source_from nonce replays its original receipt even a
     ).status,
     200,
   );
-  assert.equal(
-    (
-      await w.call("owner", "manage_project_access", {
-        project_id: projectId,
-        action: "set_role",
-        principal: w.member,
-        role: "viewer",
-        expected_revision: 0,
-        nonce: w.key(),
-      })
-    ).status,
-    200,
-  );
+  await w.seedProjectMember(projectId, w.member, "viewer");
 
   const memberPage = (await w.call("member", "create_page", { title: "Mine", nonce: w.key() })).body
     .page_id;
@@ -562,7 +534,7 @@ test("retrying an unpinned source_from nonce replays its original receipt even a
         project_id: projectId,
         action: "set_role",
         principal: w.member,
-        role: "none",
+        role: null,
         expected_revision: 1,
         nonce: w.key(),
       })

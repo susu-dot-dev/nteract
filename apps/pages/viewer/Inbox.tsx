@@ -471,7 +471,6 @@ function InboxThreadRow({
         <span className="thread-row-title">{row.title}</span>
         <span className="thread-row-preview">
           <span className="inbox-row-author">{byline.name}</span>
-          {byline.via && <span className="inbox-row-delegate"> {byline.via}</span>}
           {byline.onBehalf && <span className="inbox-row-delegate"> {byline.onBehalf}</span>}
           {row.preview && <span>: {row.preview}</span>}
         </span>

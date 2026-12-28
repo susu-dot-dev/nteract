@@ -59,8 +59,8 @@ const authsuEnv = {
   PAGES_AUTHSU_URL: "https://auth.quill.pub",
 };
 
-test("codexPluginEnabled follows CIMD and authsu OAuth availability", () => {
-  assert.equal(codexPluginEnabled({ NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin }), false);
+test("codexPluginEnabled is always enabled under authsu", () => {
+  assert.equal(codexPluginEnabled({ NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin }), true);
   assert.equal(codexPluginEnabled(cimdEnv), true);
   assert.equal(codexPluginEnabled(authsuEnv), true);
 });
@@ -183,24 +183,23 @@ test("Claude and Codex archives share one skill body apart from the sign-in step
   assert.equal(dataSection(readmeOf(codex)), dataSection(readmeOf(claude)));
 });
 
-test("codexPluginArchive handles branding, Kilo URLs, authsu discovery, and loopback http", () => {
-  const kilo = unzipEntries(
+test("codexPluginArchive handles branding, authsu discovery, and loopback http", () => {
+  const branded = unzipEntries(
     codexPluginArchive({
       ...cimdEnv,
-      PAGES_KILO_APP_URL: "https://app.kilo.ai",
       PAGES_BRAND_NAME: "A Very Long Custom Brand Name That Exceeds Thirty Chars",
       PAGES_BRAND_MARK_URL: "https://cdn.example.test/custom.svg",
     }).bytes,
   );
-  assert.equal("assets/logo.svg" in kilo, false);
-  assert.equal("assets/logo-dark.svg" in kilo, false);
-  const kiloIface = JSON.parse(kilo["plugin.json"]).extensions["com.openai"].interface;
-  assert.ok(kiloIface.displayName.length <= 30);
-  assert.equal("logo" in kiloIface, false);
-  assert.equal("composerIcon" in kiloIface, false);
-  assert.equal(kiloIface.supportURL, "https://kilo.ai/support");
-  assert.equal(kiloIface.privacyPolicyURL, "https://kilo.ai/privacy");
-  assert.equal(kiloIface.termsOfServiceURL, "https://kilo.ai/terms");
+  assert.equal("assets/logo.svg" in branded, false);
+  assert.equal("assets/logo-dark.svg" in branded, false);
+  const brandedIface = JSON.parse(branded["plugin.json"]).extensions["com.openai"].interface;
+  assert.ok(brandedIface.displayName.length <= 30);
+  assert.equal("logo" in brandedIface, false);
+  assert.equal("composerIcon" in brandedIface, false);
+  assert.equal("supportURL" in brandedIface, false);
+  assert.equal("privacyPolicyURL" in brandedIface, false);
+  assert.equal("termsOfServiceURL" in brandedIface, false);
 
   const authsu = unzipEntries(codexPluginArchive(authsuEnv).bytes);
   const authsuMcp = JSON.parse(authsu["mcp.json"]);
@@ -247,13 +246,6 @@ test("codexPluginResponse and worker route handle GET, HEAD, disabled deployment
   assert.equal(headRes.status, 200);
   assert.equal((await headRes.arrayBuffer()).byteLength, 0);
   assert.equal(Number(headRes.headers.get("content-length")), body.byteLength);
-
-  assert.equal(
-    codexPluginResponse(new Request(origin + CODEX_PLUGIN_PATH), {
-      NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
-    }).status,
-    404,
-  );
 
   const postRes = codexPluginResponse(
     new Request(origin + CODEX_PLUGIN_PATH, { method: "POST" }),

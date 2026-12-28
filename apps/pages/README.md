@@ -132,34 +132,26 @@ that dev and the browser E2E run Pages on; without the filter it installs
 the whole workspace. Rebuild and restart dev after source changes. Dev
 serves `http://localhost:9894`; `PAGES_PORT` picks another port.
 
-`PAGES_HOST=127.0.0.1` serves the same server as `http://127.0.0.1:9894`. Use
-it to connect a native MCP client that listens on `localhost` for its OAuth
-callback, such as Claude Code. Pages refuses a callback on its own hostname,
-because the browser would send the Pages session cookie there. A client that
-listens on `127.0.0.1` needs the default, `localhost`. Sign-in and the `/mcp`
-address follow the name: `http://127.0.0.1:9894/mcp`.
+`PAGES_HOST=127.0.0.1` serves the same server as `http://127.0.0.1:9894`.
+Sign-in and the `/mcp` address follow the hostname: `http://127.0.0.1:9894/mcp`.
 
-Metadata-based OAuth also needs public-only HTTPS egress. Local development
-leaves metadata fetching disabled until that network boundary is configured;
-see [Outbound requests](DEPLOYMENT.md#outbound-requests). Fixed-client OAuth
-and local sign-in do not need metadata fetching.
+Local sign-in starts a loopback authsu fixture (`scripts/fixtures/local-authsu.mjs`)
+unless `PAGES_AUTHSU_URL` points at a real authsu instance. A public deployment
+cannot enable the loopback fixture. State persists under `dist/.cloudflare/state`
+and starts empty: Pages saved by an earlier celld-based dev server stay in
+`dist/.celld`, which nothing reads. To start over, stop dev and delete
+`dist/.cloudflare/state`. A Page records its storage mode at creation; changing
+a persistence flag doesn't migrate local documents. The notebook
+`cargo xtask dev` workflow doesn't start Pages.
 
-Local sign-in uses a loopback-only OIDC issuer that a public deployment can't
-enable. State persists under `dist/.cloudflare/state` and starts empty: Pages
-saved by an earlier celld-based dev server stay in `dist/.celld`, which nothing
-reads. To start over, stop dev and delete `dist/.cloudflare/state`. A Page records its storage
-mode at creation; changing a persistence flag doesn't migrate local documents.
-The notebook `cargo xtask dev` workflow doesn't start Pages.
-
-The local issuer signs a browser in as `dev@localhost` (Local Developer). It
-has more people to try sharing with: Alice, Bob, Dana, Priya, Sam and Ines,
-and `quietfox7`, whose name is a handle that Pages leaves unnamed. To sign in
-as one of them, open `http://localhost:9894/dev/oidc/accounts?next=/api/auth/login`
-and choose. The browser keeps the choice for later sign-ins. `pnpm run dev`
-prints the link.
+The local authsu fixture signs a browser in as `dev@localhost` (`Dev User`) by
+default, and also defines additional local accounts (`alice@localhost`,
+`bob@localhost`, `employee@acme.test`, `blocked@acme.test`, and
+`outsider@personal.test`) used by `pnpm run seed` and E2E suites.
 
 `pnpm run seed` fills the running server with demo data, with no browser. It
-signs in as those people and has them share Pages with `dev@localhost`:
+signs in through the local authsu fixture as those dev users and has them share
+Projects and Pages with `dev@localhost`:
 
 ```sh
 pnpm run seed                          # every scenario
@@ -173,7 +165,7 @@ and makes nothing twice when run again. Scenarios are in
 `scripts/seed-demo-data.ts`; `shared` fills Shared with you.
 
 `make help` lists shortcuts for these steps. To sign in with a local authsu and
-the susu_landing frontend instead of the loopback issuer, start authsu (`make authsu-dev`) and the
+the susu_landing frontend instead of the loopback authsu fixture, start authsu (`make authsu-dev`) and the
 frontend (`make frontend-dev`) in their own terminals, then run `make dev`. authsu trusts only
 `http://localhost:9894` as Pages, so leave `PAGES_PORT` unset. Pages introspects
 bearer tokens with authsu's `APP_CLIENT_SECRET`; the targets read it from
@@ -225,12 +217,13 @@ the exact source SHA. On a fresh Linux runner, install browser system
 dependencies with `pnpm exec playwright install --with-deps chromium firefox`.
 
 The sharing suite (also `pnpm run test:e2e:sharing`) builds Pages and starts an
-isolated workerd process on an available loopback port. Three browser profiles use the real local OIDC
-code/PKCE flow to test invitations, viewer/editor roles, edits, promotion,
-downgrade, revocation, reload, and reconnect. Generated API keys exercise the
-normal validator, MCP, ACL, and sync paths through a test-only provider response.
+isolated workerd process and the loopback authsu fixture (`scripts/fixtures/local-authsu.mjs`)
+on available loopback ports. Browser profiles use the real OAuth 2.1 / OIDC
+code/PKCE flow to test Project and organization sharing, roles, edits,
+revocation, reload, and reconnect. Fixture-issued authsu bearer tokens
+(`susu_at_...`) exercise live introspection, MCP, ACL, and sync paths.
 That fixture rejects external fetches and is absent from the production entry;
-it does not qualify Anaconda's live provider or key issuance.
+it does not qualify a live authsu deployment.
 
 E2E state and credentials are temporary; existing `dist/.dev.vars` and
 `dist/.cloudflare` are not reused. Reports, screenshots, and logs remain under
@@ -243,7 +236,6 @@ build-update check.
 
 | Check | Command | Server lifecycle |
 | --- | --- | --- |
-| Company-domain access | `node scripts/local-sharing-e2e.mjs --domain-view` | Starts an isolated fixture |
 | Browser uploads and image permissions | `node scripts/local-sharing-e2e.mjs --images` | Starts an isolated fixture |
 | MCP file import, insertion, and retries | `node scripts/local-sharing-e2e.mjs --mcp-images` | Starts an isolated fixture |
 | Collaborative checkboxes | `node scripts/local-sharing-e2e.mjs --task-lists` | Starts an isolated fixture |
