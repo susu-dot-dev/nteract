@@ -388,7 +388,6 @@ test("profile admission retries only for subjects an unanswered Page host could 
     admit({ actors: [{ principal: OTHER, actorId: "agent:authsu:bot" }] }),
     unavailable,
   );
-  await assert.rejects(admit({ agents: [{ principal: OTHER, agent: "claude" }] }), unavailable);
 
   // Another Page admits this author, and no inbox row names the stranger.
   const admitted = await admit({ principals: [OTHER, "user:fixture:stranger"] });
@@ -489,7 +488,7 @@ test("list_page_comments without a Page is the agent's queue: open threads a per
     principal: w.owner,
     displayName: "Person",
     driver: "Claude Code",
-    agent: { name: "Claude" },
+    actor: { id: "agent:authsu:claude" },
   };
   push(w.owner, pageId, [
     thread("asked", "m1", person(OTHER)),

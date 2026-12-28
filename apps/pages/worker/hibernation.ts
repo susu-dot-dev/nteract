@@ -72,14 +72,6 @@ export function compactIdentity(
   identity: (Partial<PagesCompactIdentity> & { principal: string }) | null | undefined,
 ): PagesCompactIdentity | null {
   if (!identity || typeof identity !== "object") return null;
-  const domainAccess =
-    identity.domainAccess && typeof identity.domainAccess === "object"
-      ? {
-          domain: identity.domainAccess.domain,
-          ...(identity.domainAccess.namespace && { namespace: identity.domainAccess.namespace }),
-          expiresAt: identity.domainAccess.expiresAt,
-        }
-      : undefined;
   const organizations = Array.isArray(identity.organizations)
     ? identity.organizations.map((org) => ({
         id: org.id,
@@ -94,11 +86,10 @@ export function compactIdentity(
     namespace: identity.namespace,
     credentialKind: identity.credentialKind,
     driver: identity.driver,
-    ...(identity.agent && { agent: identity.agent }),
+    ...(identity.actor && { actor: identity.actor }),
     ...(identity.session && { session: identity.session }),
     canWrite: identity.canWrite === true,
     expiresAt: identity.expiresAt,
-    ...(domainAccess && { domainAccess }),
     ...(organizations?.length && { organizations }),
   };
 }
@@ -245,9 +236,6 @@ export function parseSocketAttachment(rawValue: unknown): PagesSocketAttachment 
     access: rawAccess as { role: string; [key: string]: unknown },
     identity: Object.freeze({
       ...rawIdentity,
-      ...(isRecord(rawIdentity.domainAccess) && {
-        domainAccess: Object.freeze({ ...rawIdentity.domainAccess }),
-      }),
       ...(Array.isArray(rawIdentity.organizations) && {
         organizations: Object.freeze(
           rawIdentity.organizations.map((org) => Object.freeze({ ...(isRecord(org) ? org : {}) })),

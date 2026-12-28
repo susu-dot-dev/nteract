@@ -310,7 +310,7 @@ test("twenty cards cost twenty R2 reads, pictures included", async (t) => {
     new Request("https://pages.invalid/api/tools", {
       method: "POST",
       headers: {
-        authorization: `Bearer ${w.auth.apiKey()}`,
+        authorization: `Bearer ${w.auth.token()}`,
         "content-type": "application/json",
       },
       body: JSON.stringify({ operation: "page_cards", arguments: { page_ids: ids } }),
@@ -415,7 +415,7 @@ test("list_pages with include_cards returns up to PAGE_CARDS_MAX cards without a
     new Request("https://pages.invalid/api/tools", {
       method: "POST",
       headers: {
-        authorization: `Bearer ${w.auth.apiKey()}`,
+        authorization: `Bearer ${w.auth.token()}`,
         "content-type": "application/json",
       },
       body: JSON.stringify({

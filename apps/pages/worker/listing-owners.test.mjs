@@ -17,17 +17,8 @@ const PICTURE = "https://avatars.example/rin.png";
 
 async function setRole(w, target, principal, role) {
   const project = Boolean(target.project_id);
-  const access = await w.call("owner", project ? "get_project_access" : "get_page_access", target);
-  assert.equal(access.status, 200, JSON.stringify(access.body));
-  const granted = await w.call("owner", project ? "manage_project_access" : "manage_page_access", {
-    ...target,
-    action: "set_role",
-    principal,
-    role,
-    expected_revision: access.body.sharing_revision ?? access.body.revision ?? 0,
-    nonce: w.key("role"),
-  });
-  assert.equal(granted.status, 200, JSON.stringify(granted.body));
+  if (project) await w.seedProjectMember(target.project_id, principal, role ?? "none");
+  else await w.seedPageMember(target.page_id, principal, role ?? "none");
 }
 
 async function sharedPage(w, title, role = "viewer") {
@@ -236,7 +227,7 @@ test("a read-only credential lists the same owner and the account's role", async
   await sharedPage(w, "Plan", "editor");
   const [row] = await shared(w);
   // The fixture's `reader` key is the owner's; give the member a read-only one.
-  const key = w.auth.apiKey({ userId: "member-user", scopes: ["cloud:read"] });
+  const key = w.auth.token({ userId: "member-user", scopes: ["pages:read"] });
   const response = await w.rest("member", "GET", "/api/pages?access=shared");
   assert.deepEqual(response.body.pages[0].owner, row.owner);
   const readOnly = await fetchListing(w, key);

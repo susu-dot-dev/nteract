@@ -5,20 +5,14 @@ import {
   serverOidcSessionStatus,
 } from "@nteract/session";
 import { type AccountLink, accountLinks } from "../shared/account-links.ts";
-import {
-  IDENTITY_PROVIDER,
-  identityProvider,
-  type IdentityProviderId,
-} from "../identity-provider.ts";
+import { identityProvider, type IdentityProviderId } from "../identity-provider.ts";
 import type { ProfileValues } from "../model/profile-subject.ts";
 import { authsuIssuer } from "./authsu-config.ts";
 import { logFailure } from "./auth.ts";
 import { recordOidcEvent } from "./auth-events.ts";
-import { isLoopbackHost } from "./http-safety.ts";
 import {
   initializeProfiles,
   profilesStub,
-  upsertProfiles,
   type OrganizationProfile,
   type OrganizationProfileWriteInput,
   type UserProfileWriteInput,
@@ -31,7 +25,6 @@ export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
 export type PagesIdentity = import("../types/pages.d.ts").PagesIdentity;
 export type PagesOrganizationLease = import("../types/pages.d.ts").PagesOrganizationLease;
 export type AppSessionEnvironment = import("@nteract/session").AppSessionEnvironment;
-type AuthenticatedConnection = import("@nteract/identity").AuthenticatedConnection;
 type ServerOidcEnvironment = import("@nteract/session").ServerOidcEnvironment;
 type ServerSessionProvider = import("@nteract/session").ServerSessionProvider;
 export type ObservedUserProfile = {
@@ -164,56 +157,8 @@ export async function initializeSignInProfiles(
 }
 
 /**
- * Authoritative insert-or-update of the signed-in user and observed
- * organizations for identity providers without an out-of-band push feed
- * (Kilo, Tailscale, generic OIDC).
- */
-export async function upsertSignInProfiles(
-  env: PagesEnv,
-  observation: {
-    user?: ObservedUserProfile;
-    organizations?: readonly ObservedOrganizationProfile[];
-  },
-): Promise<number> {
-  if (!profilesStub(env)) return 0;
-  const batch = buildSignInBatch(observation, localPictureOrigin(env));
-  if (!batch) return 0;
-  const result = await upsertProfiles(env, batch);
-  return result.users + result.organizations;
-}
-
-/** Upsert a generic OIDC browser user's profile; propagates storage failures. */
-export async function initializeOidcUserProfile(
-  env: PagesEnv,
-  identity: AuthenticatedConnection,
-): Promise<boolean> {
-  if (!identityProvider(env).serverOidcSignIn) return false;
-  const written = await upsertSignInProfiles(env, {
-    user: {
-      principal: identity.principal,
-      displayName: identity.metadata.displayName,
-      pictureUrl: identity.metadata.avatarUrl,
-    },
-  });
-  return written > 0;
-}
-
-/** Callback for the shared OIDC session flow; custom providers own their profile writes. */
-export function oidcUserProfileInitializer(
-  env: PagesEnv,
-  provider?: ServerSessionProvider,
-  ctx?: WaitUntilContext | null,
-): (identity: AuthenticatedConnection) => Promise<void> {
-  if (provider) return async () => {};
-  return async (identity) => {
-    await settleProfileWrite(ctx, initializeOidcUserProfile(env, identity));
-  };
-}
-
-/**
- * Renews and returns browser session status using the shared profile policy,
- * OIDC profile initializer, and waitUntil hold so gateway and OAuth consent
- * cannot drift.
+ * Renews and returns browser session status using the shared profile policy
+ * and waitUntil hold. authsu owns its profile writes via its sync feed.
  */
 export function browserSessionStatus(
   request: Request,
@@ -221,16 +166,11 @@ export function browserSessionStatus(
   provider: ServerSessionProvider | undefined,
   ctx?: WaitUntilContext | null,
 ): Promise<Response> {
-  return serverOidcSessionStatus(
-    request,
-    env as unknown as ServerOidcEnvironment,
-    oidcUserProfileInitializer(env, provider, ctx),
-    {
-      ...browserSessionOptions(env),
-      provider,
-      hold: (work) => holdUntilSettled(ctx, work),
-    },
-  );
+  return serverOidcSessionStatus(request, env as unknown as ServerOidcEnvironment, async () => {}, {
+    ...browserSessionOptions(env),
+    provider,
+    hold: (work) => holdUntilSettled(ctx, work),
+  });
 }
 
 // Every Pages sign-in and renewal uses the same private profile policy,
@@ -246,29 +186,17 @@ export function browserSessionOptions(env: PagesEnv): {
     onAuthEvent: recordOidcEvent,
     retainAccountEmail: true,
     pictureOrigin: (authsuIssuer(env) ?? localPictureOrigin(env)) as string | null,
-    allowHttpsPicture: identityProvider(env).id !== IDENTITY_PROVIDER.AUTHSU,
+    allowHttpsPicture: false,
   };
 }
 
 /**
- * HTTPS pictures already load under the viewer policy. Local development
- * additionally admits the configured loopback issuer for images.
+ * Local development admits the configured loopback authsu issuer for images.
  */
 export function localPictureOrigin(env: PagesEnv): string | null {
   if (env.NOTEBOOK_CLOUD_LOCAL_OIDC !== "true") return null;
   if (typeof env.PAGES_AUTHSU_URL === "string" && env.PAGES_AUTHSU_URL.startsWith("http://")) {
     return authsuIssuer(env) as string | null;
-  }
-  const oidcIssuer = env.NOTEBOOK_CLOUD_OIDC_ISSUER;
-  if (typeof oidcIssuer === "string" && oidcIssuer.startsWith("http://")) {
-    try {
-      const parsed = new URL(oidcIssuer);
-      return isLoopbackHost(parsed.hostname) && !parsed.username && !parsed.password
-        ? parsed.origin
-        : null;
-    } catch {
-      return null;
-    }
   }
   return null;
 }

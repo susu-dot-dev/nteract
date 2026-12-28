@@ -176,7 +176,7 @@ test("each change names the writers of its block; a deleted block and the title 
       principal: "user:a",
       displayName: "A",
       driver: "Kilo",
-      agent: { name: "Rel" },
+      actor: { id: "agent:authsu:rel" },
       via: "tool",
     },
     [actors.person]: { principal: "user:b", displayName: "B", driver: "Browser", via: "sync" },

@@ -93,8 +93,7 @@ export const eventBounds = {
   replay: 200,
   /** Leases. A client that asks for no expiry gets the longest. */
   minLeaseMs: 5 * 60_000,
-  grantLeaseMs: 24 * HOUR,
-  otherLeaseMs: HOUR,
+  leaseMs: HOUR,
   /** How long a replaced signing secret keeps signing beside the new one. */
   rotationMs: 10 * 60_000,
   callbackVerifiedMs: 24 * HOUR,
@@ -104,7 +103,7 @@ export const eventBounds = {
    * connections to share. */
   batch: 25,
   concurrency: 5,
-  /** The wait after a grant check that gave no answer. */
+  /** The wait before retrying an alarm that failed. */
   recheckMs: 30_000,
   /** How often an object with messages waiting looks whether webhooks are
    * back on. */
@@ -120,7 +119,6 @@ export type EventsHostOptions = {
   origin: () => string;
   /** Arm the object's alarm for `at` (ms). */
   arm: (at: number) => Promise<void>;
-  grantActive: (grantId: string) => Promise<boolean>;
   send: SendWebhook;
   now?: () => number;
   onError?: (error: unknown) => void;
@@ -128,7 +126,6 @@ export type EventsHostOptions = {
 /** Who is asking, and what they can open. */
 export type EventsCaller = {
   principal: string;
-  grantId: string | null;
   beta: boolean;
   /** Whether the account owns an active Page that `name` can happen on. */
   owns: (pageId: string, name: EventName) => Promise<boolean>;
@@ -164,14 +161,12 @@ type ResolvedProfiles = Awaited<ReturnType<typeof resolveProfileDisplays>>;
 
 function authorRefOf(row: InboxArrival): EventAuthorRef | undefined {
   const principal = row.author.principal;
+  if (!principal) return undefined;
   const actorId = normalizeReadAgentId(row.author.actor?.id) ?? undefined;
-  const fallbackAgentName = row.by_agent ? row.author.agent?.name?.trim() || null : null;
-  if (!principal && !fallbackAgentName) return undefined;
   return {
     principal,
     ...(actorId && { actorId }),
     byAgent: row.by_agent,
-    ...(fallbackAgentName && { fallbackAgentName }),
   };
 }
 
@@ -184,10 +179,7 @@ function resolveEventAuthorName(
     const profile = profiles?.agentPairs?.[actorPairKey(ref.principal, actorId)];
     return profile?.displayName?.trim() || null;
   }
-  if (ref.byAgent) {
-    const explicit = ref.fallbackAgentName?.trim();
-    if (explicit) return explicit;
-  }
+  if (ref.byAgent) return null;
   if (!ref.principal) return null;
   const profile = profiles?.users[ref.principal];
   return profile?.displayName?.trim() || null;
@@ -232,7 +224,7 @@ export class EventsHost {
       if (!ref.principal) continue;
       const actorId = normalizeReadAgentId(ref.actorId);
       if (actorId) actors.push({ principal: ref.principal, actorId });
-      else if (!ref.byAgent || !ref.fallbackAgentName?.trim()) principals.add(ref.principal);
+      else if (!ref.byAgent) principals.add(ref.principal);
     }
     if (!principals.size && !actors.length) return { users: {}, agents: {} };
     try {
@@ -453,7 +445,7 @@ export class EventsHost {
     // From here to the end nothing awaits but the alarm, so a refresh, an
     // unsubscribe and a new event never interleave with the change.
     const now = this.now();
-    const lease = caller.grantId ? eventBounds.grantLeaseMs : eventBounds.otherLeaseMs;
+    const lease = eventBounds.leaseMs;
     const asked = typeof input.ttlMs === "number" ? input.ttlMs : lease;
     const refreshBefore = webhookRefreshBefore(Math.max(asked, eventBounds.minLeaseMs), {
       now,
@@ -475,7 +467,6 @@ export class EventsHost {
         ? now + eventBounds.rotationMs
         : (held?.previousSecretUntil ?? 0),
       beta: caller.beta,
-      grantId: caller.grantId,
       createdAt: held?.createdAt ?? now,
       expiresAt: Date.parse(refreshBefore),
       // A live subscription keeps its place whatever cursor the client sends.
@@ -707,56 +698,17 @@ export class EventsHost {
     await this.#arm();
   }
 
-  /** The subscriptions with a message due whose grant still stands. */
+  /** The live subscriptions with a message due. */
   async #admitted(): Promise<Map<string, Subscription>> {
     const now = this.now();
     const due = new Set(
       dueDeliveries(this.storage, now, eventBounds.batch).map((row) => row.subscriptionId),
     );
-    const subscriptions = liveSubscriptions(this.storage, now).filter(({ id }) => due.has(id));
-    const grants = [
-      ...new Set(subscriptions.flatMap(({ grantId }) => (grantId === null ? [] : [grantId]))),
-    ];
-    const standing = new Map(
-      await boundedMap(
-        grants,
-        eventBounds.concurrency,
-        async (grantId): Promise<[string, boolean | null]> => {
-          try {
-            return [grantId, await this.options.grantActive(grantId)];
-          } catch (error) {
-            this.options.onError?.(error);
-            return [grantId, null];
-          }
-        },
-      ),
-    );
     const admitted = new Map<string, Subscription>();
-    for (const subscription of subscriptions) {
-      const stands = subscription.grantId === null || standing.get(subscription.grantId);
-      if (stands) admitted.set(subscription.id, subscription);
-      else if (stands === null)
-        postpone(this.storage, subscription.id, now, now + eventBounds.recheckMs);
-      else await this.#terminate(subscription);
+    for (const subscription of liveSubscriptions(this.storage, now)) {
+      if (due.has(subscription.id)) admitted.set(subscription.id, subscription);
     }
     return admitted;
-  }
-
-  /** End a subscription whose access is gone. A beta endpoint is told once;
-   * the draft has no such message. */
-  async #terminate(subscription: Subscription) {
-    if (!deleteSubscription(this.storage, subscription.id) || !subscription.beta) return;
-    await this.options.send(
-      subscription.url,
-      await this.#sign(
-        subscription,
-        random("msg_terminated_"),
-        JSON.stringify({
-          type: "terminated",
-          error: { code: -32024, message: "Forbidden", data: { reason: "Access revoked" } },
-        }),
-      ),
-    );
   }
 
   #sign(subscription: Subscription, messageId: string, body: string) {

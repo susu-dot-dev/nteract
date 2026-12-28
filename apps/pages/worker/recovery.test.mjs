@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import { readRevision } from "./operation-journal.ts";
 import { test } from "node:test";
 import * as A from "@automerge/automerge";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { Catalog, Page } from "./index.ts";
 import { documentMutation, operationKey, recoverDocumentMutations } from "./mutations.ts";
 import { headsFor } from "./revisions.ts";
 import { plainStub } from "./plain-stub.mjs";
 import { MEMBER_FORMATS } from "../model/document-types.ts";
+import { sqliteD1 } from "../test/sqlite-d1.mjs";
+import { browserSession, SESSION_SECRET } from "./browser-session-fixture.mjs";
 
 class Storage {
   values = new Map();
@@ -207,9 +209,17 @@ test("the base barrier precedes intent storage without dropping a concurrent edi
 });
 
 test("unknown Page lookups write no plain storage, repository, or host state", async (t) => {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
-  const token = auth.apiKey();
+  const env = {
+    ...auth.env,
+    DB: sqliteD1(t).open(),
+    NOTEBOOK_CLOUD_APP_SESSION_SECRET: SESSION_SECRET,
+  };
+  const browser = await browserSession(env, `${auth.namespace}:${auth.subject}`, {
+    origin: "https://pages.invalid",
+  });
+  const token = auth.token();
   for (const [path, body, status] of [
     // Admission routes answer a missing Page exactly as an unreadable one.
     ["/api/connect", undefined, 403],
@@ -218,9 +228,16 @@ test("unknown Page lookups write no plain storage, repository, or host state", a
     ["/internal/tool", { operation: "read_page", arguments: { page_id: pageId } }, 404],
   ]) {
     const storage = new Storage();
-    const page = new Page(contextFor(storage), auth.env);
+    const page = new Page(contextFor(storage), env);
     await page.ready;
-    const response = await page.fetch(requestFor(token, path, body));
+    const request = path.startsWith("/api/")
+      ? new Request(`https://pages.invalid${path}`, {
+          method: body === undefined ? "GET" : "POST",
+          headers: browser,
+          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        })
+      : requestFor(token, path, body);
+    const response = await page.fetch(request);
     assert.equal(response.status, status, path);
     if (status === 403)
       assert.deepEqual(await response.json(), {
@@ -235,7 +252,7 @@ test("unknown Page lookups write no plain storage, repository, or host state", a
 });
 
 test("valid creation and concurrent initialization share one plain boot", async (t) => {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   const storage = new Storage();
   const page = new Page(contextFor(storage), auth.env);
@@ -257,7 +274,7 @@ test("valid creation and concurrent initialization share one plain boot", async 
     return get(key);
   };
   const creating = page.fetch(
-    requestFor(auth.apiKey(), "/internal/create", {
+    requestFor(auth.token(), "/internal/create", {
       page_id: pageId,
       title: "Created lazily",
       markdown: "Content",
@@ -280,9 +297,9 @@ test("valid creation and concurrent initialization share one plain boot", async 
 });
 
 test("a new purge key completes failed deletion barriers before clearing its catalog row", async (t) => {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
-  const token = auth.apiKey();
+  const token = auth.token();
   const storage = new Storage();
   let failing = false;
   storage.sync = async () => {
@@ -373,7 +390,7 @@ test("a new purge key completes failed deletion barriers before clearing its cat
 });
 
 test("deleting a missing Page durably removes only the caller's stale catalog entry", async (t) => {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   const storage = new Storage();
   await storage.put(`page/${pageId}`, { page_id: pageId, title: "Stale" });
@@ -390,7 +407,7 @@ test("deleting a missing Page durably removes only the caller's stale catalog en
     },
   );
   const response = await catalog.fetch(
-    requestFor(auth.apiKey(), "/internal/catalog", {
+    requestFor(auth.token(), "/internal/catalog", {
       operation: "delete_page",
       arguments: { page_id: pageId, nonce: "missing-delete" },
     }),
@@ -446,7 +463,7 @@ test("cached tool receipts retry a failed final durability barrier", async () =>
 
 for (const fault of ["prefix-read", "prefix-write"]) {
   test(`create retries ${fault} initialization failure with its exact recorded history`, async (t) => {
-    const auth = await createAuthFixture();
+    const auth = createAuthsuFixture();
     t.mock.method(globalThis, "fetch", auth.fetch);
     const storage = new Storage();
     const page = new Page(contextFor(storage), auth.env);
@@ -469,7 +486,7 @@ for (const fault of ["prefix-read", "prefix-write"]) {
         return original(...args);
       };
     }
-    const owner = auth.apiKey();
+    const owner = auth.token();
     const args = { page_id: pageId, title: "Original title", markdown: "Original content" };
     assert.equal((await page.fetch(requestFor(owner, "/internal/create", args))).status, 500);
     const intent = await storage.get("host/creation");
@@ -479,7 +496,7 @@ for (const fault of ["prefix-read", "prefix-write"]) {
     assert.equal(page.plain, undefined);
     assert.equal(page.repo, undefined);
     failing = false;
-    const attacker = auth.apiKey({ userId: "another-account" });
+    const attacker = auth.token({ userId: "another-account" });
     assert.equal((await page.fetch(requestFor(attacker, "/internal/create", args))).status, 403);
     assert.equal(attempts, 1);
     assert.deepEqual(await storage.get("host/creation"), intent);

@@ -32,41 +32,25 @@ import {
   resolveAndCopySources,
   sourceCopyRefusal,
 } from "./source-copies.ts";
-import { bodyAgent } from "./page-request.ts";
 import { hasNonce } from "../model/nonce.ts";
-import { handleLocalOidcRequest } from "@nteract/local-oidc";
 import {
   assertSessionKeyring,
-  beginServerOidcLogin,
-  completeServerOidcLogin,
   deleteServerOidcSession,
   loadServerSession,
   SERVER_SESSION_COOKIE,
 } from "@nteract/session";
 import { sessionKeysFailure } from "./session-keys.ts";
-import { PagesSecretsError, withPagesSecrets } from "./sts-secrets.ts";
-import type { BundleBinding } from "./sts-secrets.ts";
-import { handleLocalAuthsuBackfill } from "./authsu-backfill.ts";
+import { handleLocalAuthsuBackfill, LOCAL_AUTHSU_BACKFILL_PATH } from "./authsu-backfill.ts";
 import { handleAuthsuSyncQueue, handleLocalAuthsuSync } from "./authsu-sync-queue.ts";
 import type { AuthsuQueueBatch } from "./authsu-sync-queue.ts";
-import {
-  authsuConfigFailure,
-  clientProvenanceDisabled,
-  withoutClientLabels,
-} from "./authsu-config.ts";
-import { earlyFailureResponse } from "./error-page.ts";
+type ServerSessionEnvironment = import("@nteract/session").ServerSessionEnvironment;
+type ServerOidcEnvironment = import("@nteract/session").ServerOidcEnvironment;
+import { authsuConfigFailure, withoutClientLabels } from "./authsu-config.ts";
 import { httpsRedirect, withTransportSecurity } from "./transport-security.ts";
-import {
-  browserAccountMenu,
-  browserSessionStatus,
-  localPictureOrigin,
-  oidcUserProfileInitializer,
-} from "./browser-account.ts";
+import { browserAccountMenu, browserSessionStatus, localPictureOrigin } from "./browser-account.ts";
 import { logAuthEvent, sessionRowPrincipal } from "./auth-events.ts";
-import { connectedAgentOf } from "./oauth-store.ts";
 import { checkInlineBatchSize } from "../model/sources-doc.ts";
 import { handleMcp } from "../mcp.ts";
-import { withMcpAgent } from "./client-provenance.ts";
 import {
   declaredLabels,
   logUsage,
@@ -95,11 +79,7 @@ import { connectAgentResponse } from "../connect-agent.ts";
 import { handleOAuth, mcpAuthChallenge, withAuthsuChallenge } from "./oauth.ts";
 import { handleAccountAuth } from "./account-auth.ts";
 import { openCatalog } from "./catalog-recipients.ts";
-import {
-  cookieSessionIds,
-  forgetServerAppSession,
-  rememberedServerAppSession,
-} from "./session-memo.ts";
+import { forgetServerAppSession, rememberedServerAppSession } from "./session-memo.ts";
 import {
   ASSET_UPLOAD_OPERATION,
   uploadSource,
@@ -114,8 +94,6 @@ import {
   handleProviderDocument,
   handleProviderSignIn,
 } from "./custom-providers.ts";
-import { signInCallbackOptions } from "./sign-in-failure.ts";
-import { localOidcStore } from "./local-oidc-store.ts";
 import {
   authenticate,
   accountIdentity,
@@ -162,9 +140,7 @@ import {
 } from "./render-links.ts";
 import { setResponseHeaders } from "./response-headers.ts";
 import { pagesPublicOrigin } from "../shared/public-origin.ts";
-import { ORGANIZATION_MEMBERS_PATH, organizationMembersRoute } from "./organization-members.ts";
 import { holdUntilSettled } from "./request-hold.ts";
-import { handleAgentAvatarRead, handleAgentProfileRoutes } from "./agent-profiles.ts";
 import { enrichAccessProfiles, tryReadProfiles, tryReadUserProfile } from "./profile-display.ts";
 import { handleProfileRoutes } from "./profile-routes.ts";
 import {
@@ -190,7 +166,7 @@ import {
   withServerTiming,
 } from "./server-timing.ts";
 import { listArguments, tagFromSegment } from "./rest-api.ts";
-import { catalogIndexTimeouts, withTimeout } from "./catalog-index.ts";
+import { catalogIndexTimeouts } from "./catalog-index.ts";
 import { validPageId } from "./registration.ts";
 import { authenticateAssets, handleImageAssets, privateImageResponse } from "./image-assets.ts";
 import {
@@ -234,9 +210,7 @@ type Timing = import("./server-timing.ts").ServerTimingRecorder;
 type Context = import("./request-hold.ts").WaitUntilContext;
 type Seen = { identity?: Identity };
 type GatewayEnv = import("./project-content.ts").ProjectContentEnv &
-  import("./library-catalog.ts").LibraryCatalogEnv &
-  Parameters<typeof handleLocalOidcRequest>[1] &
-  Parameters<typeof beginServerOidcLogin>[1] & {
+  import("./library-catalog.ts").LibraryCatalogEnv & {
     DB?: import("../types/pages.d.ts").PagesD1Database;
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: string;
     PAGES_LIBRARY_ORIGIN?: string;
@@ -247,9 +221,7 @@ type GatewayEnv = import("./project-content.ts").ProjectContentEnv &
     PAGES_BRAND_NAME?: string;
     PAGES_BRAND_MARK_URL?: string;
     PAGES_BRAND_MARK_DARK_URL?: string;
-    STS?: BundleBinding;
     NOTEBOOK_CLOUD_APP_SESSION_KEYS?: string;
-    PAGES_KILO_EXCHANGE_SECRET?: string;
     PAGES_SLACK_BOT_TOKEN?: string;
     PAGES_SLACK_SIGNING_SECRET?: string;
   };
@@ -502,11 +474,7 @@ async function invoke(
     throw unknownOperation(operation, operations);
   if (!isMap(input)) throw invalidArguments();
   let args = hostArguments(operation, input);
-  const identity = await authenticate(
-    request,
-    env,
-    operation === "report_comment_activity" ? { oauthRoutes: ["/api/tools"] } : undefined,
-  );
+  const identity = await authenticate(request, env);
   if (seen) seen.identity = identity;
   if (
     [
@@ -1494,35 +1462,19 @@ export default {
       // build's revision past the response.
       const library = await libraryCatalogResponse(request, env, ctx);
       if (library) return withTransportSecurity(request, library);
-      // The governed runtime secrets come from the STS bundle on a deployment
-      // that binds it; a bundle this build cannot read fails the request
-      // instead of falling back to a Worker secret.
-      let secured: GatewayEnv;
-      try {
-        secured = await withPagesSecrets(env);
-      } catch (error) {
-        if (!(error instanceof PagesSecretsError)) throw error;
-        console.error("[pages-native]", {
-          service: "nteract-pages-native",
-          event: "config.secrets_unavailable",
-          reason: error.message,
-          transient: error.transient,
-          timestamp: new Date().toISOString(),
-        });
-        const retryAfterSeconds = error.retryAfterSeconds ?? 5;
-        return withTransportSecurity(
-          request,
-          error.transient
-            ? earlyFailureResponse(request, {
-                code: "secrets_unavailable",
-                retryAfterSeconds,
-              })
-            : earlyFailureResponse(request, { code: "server_misconfigured" }),
-        );
-      }
-      const misconfigured = sessionKeysFailure(secured, request);
+      const misconfigured = sessionKeysFailure(env, request);
       if (misconfigured) return withTransportSecurity(request, misconfigured);
-      const authsuMisconfigured = authsuConfigFailure(secured, request);
+      const url = new URL(request.url);
+      // Health already works without an issuer; keep the local backfill
+      // diagnostic able to report its missing configuration too. Neither is
+      // a general auth bypass, and an invalid configured issuer still fails.
+      const missingIssuerException =
+        !env.PAGES_AUTHSU_URL &&
+        (url.pathname === "/health" ||
+          (url.pathname === LOCAL_AUTHSU_BACKFILL_PATH &&
+            env.NOTEBOOK_CLOUD_LOCAL_OIDC === "true" &&
+            isLoopbackHost(url.hostname)));
+      const authsuMisconfigured = missingIssuerException ? null : authsuConfigFailure(env, request);
       if (authsuMisconfigured) return withTransportSecurity(request, authsuMisconfigured);
       return withTransportSecurity(
         request,
@@ -1530,10 +1482,8 @@ export default {
           request,
           await challengeAuthsuRefusal(
             request,
-            secured,
-            // Where authsu verifies agents, what a client says about itself
-            // is removed here, once, before anything reads the request.
-            await gateway.fetch(withoutClientLabels(request, secured), legibleEnv(secured), ctx),
+            env,
+            await gateway.fetch(withoutClientLabels(request, env), legibleEnv(env), ctx),
           ),
         ),
       );
@@ -1542,13 +1492,11 @@ export default {
     }
   },
   async scheduled(controller: Parameters<typeof runScheduled>[0], env: GatewayEnv) {
-    const secured = await withPagesSecrets(env);
-    assertSessionKeyring(secured);
-    await runScheduled(controller, secured);
+    assertSessionKeyring(env);
+    await runScheduled(controller, env);
   },
   async queue(batch: AuthsuQueueBatch, env: GatewayEnv) {
-    const secured = await withPagesSecrets(env);
-    await handleAuthsuSyncQueue(batch, secured);
+    await handleAuthsuSyncQueue(batch, env);
   },
 };
 
@@ -1560,10 +1508,6 @@ function privateHome(response: Response): Response {
   return new Response(response.body, { status: response.status, headers });
 }
 
-/** How long `/api/auth/session` waits for the connected-agent lookup once the
- * rest of its answer is ready. Mutable so tests can shorten it. */
-export const connectedAgentBounds = { graceMs: 150 };
-
 const gateway = {
   async fetch(request: Request, env: GatewayEnv, ctx: Context): Promise<Response> {
     try {
@@ -1571,8 +1515,6 @@ const gateway = {
       // The test issuer is never mounted on a public hostname, even if a local
       // environment flag is accidentally copied into deployment configuration.
       if (env.NOTEBOOK_CLOUD_LOCAL_OIDC === "true" && isLoopbackHost(url.hostname)) {
-        const local = await handleLocalOidcRequest(request, env, { store: localOidcStore(env.DB) });
-        if (local) return local;
         const backfill = await handleLocalAuthsuBackfill(request, env);
         if (backfill) return backfill;
         const sync = await handleLocalAuthsuSync(request, env);
@@ -1617,8 +1559,6 @@ const gateway = {
         const art = await emptyStateArt(request, url, env);
         if (art) return art;
       }
-      const agentAvatarRoute = url.pathname.match(/^\/api\/agent-avatars\/([^/]+)$/);
-      if (agentAvatarRoute) return await handleAgentAvatarRead(request, env, agentAvatarRoute[1]!);
       if (url.pathname === SOCIAL_CARD_PATH) return await socialCardResponse(request, env);
       if (url.pathname === "/api/slack/events")
         return await handleSlackPreview(request, env, {
@@ -1668,7 +1608,11 @@ const gateway = {
         return admissionErrorResponse(error, { stage: "gateway" });
       }
       if (signInHome) {
-        const session = await loadServerSession(env, request, Math.floor(Date.now() / 1000));
+        const session = await loadServerSession(
+          env as unknown as ServerSessionEnvironment,
+          request,
+          Math.floor(Date.now() / 1000),
+        );
         if (!session)
           return privateHome(
             new Response(null, {
@@ -1680,10 +1624,8 @@ const gateway = {
       }
       const providerDocument = handleProviderDocument(request, env);
       if (providerDocument) return providerDocument;
-      const oauth = await handleOAuth(request, env, ctx, () =>
-        browserSessionProvider(env, request, ctx),
-      );
-      if (oauth) return await decorateHtmlResponse(oauth, env, url, { anyStatus: true });
+      const oauth = await handleOAuth(request, env);
+      if (oauth) return oauth;
       if (url.pathname === "/whoami") {
         if (request.method !== "GET") {
           const response = json({ error: "Use GET" }, 405);
@@ -1700,39 +1642,21 @@ const gateway = {
           credential: { kind: identity.credentialKind, can_write: identity.canWrite },
         });
       }
-      // A provider that names the person early gets their Catalog a head start:
-      // Home asks for it moments after this answer. A sign-in that then fails
-      // leaves an empty Catalog, which their next one finds.
-      let opening = false;
-      const providerSignIn = await handleProviderSignIn(request, env, ctx, (principal) => {
-        if (!env.CATALOGS) return;
-        opening = true;
-        openInBackground(env, principal, ctx);
-      });
-      if (providerSignIn)
-        return opening ? providerSignIn : openAfterSignIn(request, env, providerSignIn, ctx);
-      if (url.pathname === "/api/auth/login" && request.method === "GET")
-        return beginServerOidcLogin(request, env);
-      if (url.pathname === "/oidc")
-        return openAfterSignIn(
-          request,
-          env,
-          await completeServerOidcLogin(
-            request,
-            env,
-            oidcUserProfileInitializer(env, undefined, ctx),
-            signInCallbackOptions(env),
-          ),
-          ctx,
-        );
+      const providerSignIn = await handleProviderSignIn(request, env, ctx);
+      if (providerSignIn) return openAfterSignIn(request, env, providerSignIn, ctx);
       if (url.pathname === "/api/auth/logout" && request.method === "POST") {
         requireSameOrigin(request, env);
         // The audit line names who signed out; a missing or unreadable
         // session still signs out.
-        const signedIn = await loadServerSession(env, request, Math.floor(Date.now() / 1000)).catch(
-          () => null,
+        const signedIn = await loadServerSession(
+          env as unknown as ServerSessionEnvironment,
+          request,
+          Math.floor(Date.now() / 1000),
+        ).catch(() => null);
+        const signedOut = await deleteServerOidcSession(
+          request,
+          env as unknown as ServerOidcEnvironment,
         );
-        const signedOut = await deleteServerOidcSession(request, env);
         await forgetServerAppSession(env, request);
         if (signedIn)
           await logAuthEvent({
@@ -1746,16 +1670,10 @@ const gateway = {
       if (account) return account;
       if (url.pathname === "/api/auth/session" && request.method === "GET") {
         let refreshed;
-        // For the header's Connect agent button. It starts with the first of
-        // the session's own reads, so the answer rarely waits for it.
-        let agent: ReturnType<typeof connectedAgentOf> | undefined;
         if (!request.headers.has("authorization")) {
-          agent = cookieSessionIds(env, request).then((ids) => connectedAgentOf(env, ids));
           refreshed = await sessionTiming.measure("status", () =>
-            browserSessionStatus(request, env, browserSessionProvider(env, request, ctx), ctx),
+            browserSessionStatus(request, env, browserSessionProvider(env, request), ctx),
           );
-          // A renewal may have changed or ended the session; the expiry
-          // below comes from the row as it is now.
           await forgetServerAppSession(env, request);
           if (!refreshed.ok) return refreshed;
         }
@@ -1767,9 +1685,9 @@ const gateway = {
         }
         let sessionBody: Record<string, unknown> = { identity: null, canWrite: false };
         if (identity) {
-          const accountControls = identity.credentialKind === "oidc";
+          const isBrowserSession = identity.credentialKind === "oidc";
           const organizationRefs =
-            accountControls && identity.organizations?.length
+            isBrowserSession && identity.organizations?.length
               ? identity.organizations
                   .filter((org) => typeof org?.id === "string" && org.id.length > 0)
                   .map((org) => ({
@@ -1779,23 +1697,15 @@ const gateway = {
                       Number.isFinite(org.expiresAt) && { expiresAt: org.expiresAt }),
                   }))
               : [];
-          const [sessionProfiles, known] = await Promise.all([
-            tryReadProfiles(env, {
-              principals: [identity.principal],
-              ...(organizationRefs.length > 0 && {
-                organizations: {
-                  provider: identityProvider(env).id,
-                  ids: organizationRefs.map((org) => org.id),
-                },
-              }),
+          const sessionProfiles = await tryReadProfiles(env, {
+            principals: [identity.principal],
+            ...(organizationRefs.length > 0 && {
+              organizations: {
+                provider: identityProvider(env).id,
+                ids: organizationRefs.map((org) => org.id),
+              },
             }),
-            // Without an answer the button stays hidden, so a slow one is dropped.
-            accountControls && agent
-              ? sessionTiming
-                  .measure("agent", () => withTimeout(agent, connectedAgentBounds.graceMs))
-                  .catch(() => null)
-              : null,
-          ]);
+          });
           const profile = sessionProfiles.users.get(identity.principal) ?? null;
           const accountMenu = await browserAccountMenu(
             request,
@@ -1804,10 +1714,6 @@ const gateway = {
             profile,
             sessionProfiles.organizations,
           );
-          const hasConnectedAgent =
-            known && (known.principal === null || known.principal === identity.principal)
-              ? known.connected
-              : undefined;
           sessionBody = {
             identity: {
               ...publicIdentity(identity),
@@ -1817,11 +1723,6 @@ const gateway = {
             ...(organizationRefs.length > 0 && { organizationRefs }),
             canWrite: identity.canWrite,
             expiresAt: identity.expiresAt,
-            // This host serves account-auth.ts, which only a browser
-            // session may call. A viewer shows Connected agents and Sign
-            // out everywhere only when this is true.
-            accountControls,
-            ...(typeof hasConnectedAgent === "boolean" && { hasConnectedAgent }),
           };
         }
         const response = json(sessionBody);
@@ -1846,16 +1747,13 @@ const gateway = {
         const identity = await beforeAnyChange(authenticate(request, env));
         return await handleMcp(
           request,
-          async (operation, args, { kind = "tool", agent, client } = {}) => {
+          async (operation, args, { kind = "tool", client } = {}) => {
             // A 2026-07-28 request (client present, possibly null) names its
             // client per request, never by a session it was issued.
             const mcpRequest =
               client === undefined ? request : await withModernMcpClient(request, client);
             const timing = serverTimingEnabled(env) ? createTiming() : NO_TIMING;
-            const invocationRequest = attachTiming(
-              withMcpAgent(mcpRequest, clientProvenanceDisabled(env) ? undefined : agent),
-              timing,
-            );
+            const invocationRequest = attachTiming(mcpRequest, timing);
             const usage = toolUsage(mcpRequest, "mcp", operation, args, kind, env, timing);
             // A refusal before invoke() authenticates still names the caller,
             // with the session the invocation request carries: for a
@@ -1967,10 +1865,7 @@ const gateway = {
             env,
             timing,
           );
-          const invocationRequest = attachTiming(
-            withMcpAgent(request, clientProvenanceDisabled(env) ? undefined : bodyAgent(body)),
-            timing,
-          );
+          const invocationRequest = attachTiming(request, timing);
           const operation = body.operation;
           if (typeof operation !== "string") throw unknownOperation(operation, operations);
           response = await invokeProjectApi(
@@ -2220,10 +2115,6 @@ const gateway = {
         endTotal();
         return authenticated ? withServerTiming(answer, timing) : answer;
       }
-      if (url.pathname === "/api/agents" || url.pathname.startsWith("/api/agents/")) {
-        const response = await handleAgentProfileRoutes(request, env, url.pathname);
-        if (response) return response;
-      }
       if (url.pathname === "/api/link-preview") {
         await authenticate(request, env);
         const pageId = url.searchParams.get("page");
@@ -2241,16 +2132,22 @@ const gateway = {
           );
         return env.PAGES.getByName(pageId).fetch(internal);
       }
-      if (url.pathname === ORGANIZATION_MEMBERS_PATH)
-        return await organizationMembersRoute(request, env, await authenticate(request, env));
       if (url.pathname === "/api/access") {
-        await authenticate(request, env);
+        const identity = await authenticate(request, env);
         const pageId = url.searchParams.get("page");
         if (!validPageId(pageId)) throw new HttpError(400, "Invalid page_id", "invalid_page_id");
         if (!["GET", "POST"].includes(request.method)) throw new HttpError(405, "Use GET or POST");
         // This route forwards without invoke(), so it applies the same
         // argument step invoke() does: a role of CLEAR reaches the Page as null.
         const accessArgs = request.method === "POST" ? await readJson(request) : {};
+        if (request.method === "POST") {
+          if (!isMap(accessArgs))
+            throw new HttpError(400, "Invalid sharing arguments", "invalid_arguments");
+          checkArguments(
+            { transport: "http-tools", operation: "manage_page_access", args: accessArgs },
+            identity,
+          );
+        }
         const internal = forwarded(request, "/internal/access", {
           ...hostArguments("manage_page_access", isMap(accessArgs) ? accessArgs : {}),
           read: request.method === "GET",

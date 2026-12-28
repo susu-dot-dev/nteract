@@ -2,7 +2,7 @@ import { placeCatalog } from "./catalog-recipients.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as A from "@automerge/automerge";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import { Catalog, Page } from "./index.ts";
 import { DocumentPolicy } from "./policy.ts";
@@ -324,8 +324,7 @@ test("delayed reports from an older ACL revision change nothing", async (t) => {
 
 test("restrictions are delete-only; only a durable retirement writes the deleted tombstone", async (t) => {
   const { db, env } = await seededIndex(t);
-  env.PAGES_COMPANY_VIEW_DOMAINS = "anaconda.com";
-  env.NOTEBOOK_CLOUD_OIDC_PRINCIPAL_NAMESPACE = namespace;
+  env.PAGES_AUTHSU_PRINCIPAL_NAMESPACE = namespace;
   const metadata = {
     pageId: id(1),
     owner,
@@ -333,7 +332,7 @@ test("restrictions are delete-only; only a durable retirement writes the deleted
     acl: {
       revision: 2,
       members: { [member]: { role: "viewer", generation: 1 } },
-      domainView: { domain: "anaconda.com", namespace },
+      organizationAccess: { id: "org-1", name: "Acme", namespace, role: "viewer" },
     },
   };
   const reader = `${namespace}:reader`;
@@ -341,7 +340,7 @@ test("restrictions are delete-only; only a durable retirement writes the deleted
     metadata,
     title: "Plan",
     observedAt: at(1),
-    reader: { principal: reader, domain: "anaconda.com" },
+    reader: { principal: reader, domain: "org:org-1" },
   });
   const rows = () =>
     db
@@ -352,7 +351,10 @@ test("restrictions are delete-only; only a durable retirement writes the deleted
     rows(),
     [`owner:${owner}`, `member:${member}`, `domain_opened:${reader}`].sort(),
   );
-  const cleared = { ...metadata, acl: { ...metadata.acl, revision: 3, domainView: null } };
+  const cleared = {
+    ...metadata,
+    acl: { ...metadata.acl, revision: 3, organizationAccess: null },
+  };
   assert.equal(listingRestricted(metadata, cleared, env), true);
   await restrictPageIndex(env, testCtx, cleared);
   assert.ok(!rows().includes(`domain_opened:${reader}`));
@@ -395,7 +397,7 @@ const LISTING_VARIANTS = [
 ];
 
 async function catalogFixture(t, { index = "1" } = {}) {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   const db = sqliteD1(t).open();
   const pages = new Map();
@@ -423,9 +425,9 @@ async function catalogFixture(t, { index = "1" } = {}) {
     },
   };
   const tokens = {
-    [owner]: auth.apiKey(),
-    [member]: auth.apiKey({ userId: "member" }),
-    [stranger]: auth.apiKey({ userId: "stranger" }),
+    [owner]: auth.token(),
+    [member]: auth.token({ userId: "member" }),
+    [stranger]: auth.token({ userId: "stranger" }),
   };
   const catalog = (principal) => env.CATALOGS.getByName(principal);
   const request = (principal, path, body) =>

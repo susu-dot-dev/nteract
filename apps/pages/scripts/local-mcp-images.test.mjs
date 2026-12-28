@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { fixtureFetch } from "./fixtures/local-api-keys.mjs";
+import { APP_CLIENT_SECRET, fixtureAuthsuFetch } from "./fixtures/local-authsu.mjs";
 import { startImageSource } from "./fixtures/local-mcp-image-source.mjs";
 import {
   fixtureImageFetch,
@@ -15,10 +15,16 @@ test("MCP image fixture forwards only well-formed synthetic URLs and never reach
   const calls = [],
     forwarded = [];
   const fetchImage = fixtureImageFetch(
-    fixtureFetch("http://localhost:1234", {}, async (url) => {
-      calls.push(url);
-      return new Response("local");
-    }),
+    fixtureAuthsuFetch(
+      "http://localhost:1234",
+      "http://127.0.0.1:4321",
+      APP_CLIENT_SECRET,
+      {},
+      async (url) => {
+        calls.push(url);
+        return new Response("local");
+      },
+    ),
     {
       source: "http://127.0.0.1:5678",
       identity: "fixture-a",
@@ -49,8 +55,8 @@ test("MCP image fixture forwards only well-formed synthetic URLs and never reach
     /unexpected credential/,
   );
   assert.equal(forwarded.length, 1);
-  assert.equal((await fetchImage("http://localhost:1234/health")).status, 200);
-  assert.deepEqual(calls, ["http://localhost:1234/health"]);
+  assert.equal((await fetchImage("http://localhost:1234/api/ping")).status, 200);
+  assert.deepEqual(calls, ["http://localhost:1234/api/ping"]);
 });
 
 test("image source serves each token's behavior and counts downloads by token", async () => {

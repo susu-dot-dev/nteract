@@ -3,10 +3,8 @@
 // storage: a dataset on one Page or Project placed on another.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { secretHash } from "@nteract/session";
 import worker from "./index.ts";
 import { world } from "./projects-fixture.mjs";
-import { exchangeAuthorizationCode, issueAuthorizationCode } from "./oauth-store.ts";
 import { imageAssetKey } from "./image-assets.ts";
 import { MAX_DATASET_COPIES, takeAssetHints } from "./dataset-copies.ts";
 import { DATASET_MAX_BYTES, PARQUET_MEDIA_TYPE } from "../shared/dataset-assets.ts";
@@ -96,13 +94,13 @@ async function setup(t) {
     assert.equal(created.status, 200, JSON.stringify(created.body));
     return created.body.page_id;
   };
-  /** Upload bytes to `/api/pages/<id>` or `/api/projects/<id>` with an API key. */
+  /** Upload bytes to `/api/pages/<id>` or `/api/projects/<id>` with a browser session. */
   const upload = async (path, bytes = parquet, who = "owner") => {
     const response = await worker.fetch(
       new Request(`${origin}${path}/assets`, {
         method: "POST",
         headers: {
-          authorization: `Bearer ${w.token(who)}`,
+          ...(await w.credential(who, path, undefined, true)),
           "content-type": bytes === png ? "image/png" : PARQUET_MEDIA_TYPE,
         },
         body: bytes,
@@ -126,25 +124,10 @@ async function setup(t) {
       nonce: nonce ?? w.key(),
       operations,
     });
-  /** Give `w.member` a role on a Page (expected_revision counts its grants). */
-  const share = (pageId, role, expected_revision = 0) =>
-    w.call("owner", "manage_page_access", {
-      page_id: pageId,
-      action: "set_role",
-      principal: w.member,
-      role,
-      expected_revision,
-      nonce: w.key(),
-    });
-  const shareProject = (projectId, role, expected_revision = 0) =>
-    w.call("owner", "manage_project_access", {
-      project_id: projectId,
-      action: "set_role",
-      principal: w.member,
-      role,
-      expected_revision,
-      nonce: w.key(),
-    });
+  /** Seed legacy ACL records; null leaves a revoked tombstone. */
+  const share = (pageId, role) => w.seedPageMember(pageId, w.member, role ?? "none");
+  const shareProject = (projectId, role) =>
+    w.seedProjectMember(projectId, w.member, role ?? "none");
   /** Requests the hosts of `ids` received since `from`. */
   const reached = (ids, from = 0) => hosts.slice(from).filter((entry) => ids.includes(entry.id));
   /** Storage calls on `pageId`'s assets since `from`. */
@@ -154,7 +137,12 @@ async function setup(t) {
     (
       await worker.fetch(
         new Request(`${origin}/api/pages/${pageId}/assets/${assetId}`, {
-          headers: { authorization: `Bearer ${w.token(who)}` },
+          headers: await w.credential(
+            who,
+            `/api/pages/${pageId}/assets/${assetId}`,
+            undefined,
+            true,
+          ),
         }),
         w.env,
       )
@@ -256,14 +244,8 @@ test("the destination's edit check comes first; the source isn't asked without i
   const a = await create("Source");
   const b = await create("Destination");
   const assetId = await upload(`/api/pages/${a}`);
-  {
-    const shared = await share(a, "viewer");
-    assert.equal(shared.status, 200, JSON.stringify(shared.body));
-  }
-  {
-    const shared = await share(b, "viewer");
-    assert.equal(shared.status, 200, JSON.stringify(shared.body));
-  }
+  await share(a, "viewer");
+  await share(b, "viewer");
   const from = hosts.length;
   const calls = bucket.calls.length;
   const refused = await edit({ page_id: b }, [dataframe(assetId, a)], { who: "member" });
@@ -279,10 +261,7 @@ test("a source the caller can't read is refused the same whether the dataset is 
   const a = await create("Source");
   const b = await create("Destination");
   const assetId = await upload(`/api/pages/${a}`);
-  {
-    const shared = await share(b, "editor");
-    assert.equal(shared.status, 200, JSON.stringify(shared.body));
-  }
+  await share(b, "editor");
   const answers = [];
   for (const [asset, from] of [
     [assetId, a],
@@ -456,14 +435,8 @@ test("a retry with the same nonce replays without the source; a new nonce checks
   const b = await create("Destination");
   const first = await upload(`/api/pages/${a}`);
   const second = await upload(`/api/pages/${a}`, variant(2));
-  {
-    const shared = await share(a, "viewer");
-    assert.equal(shared.status, 200, JSON.stringify(shared.body));
-  }
-  {
-    const shared = await share(b, "editor");
-    assert.equal(shared.status, 200, JSON.stringify(shared.body));
-  }
+  await share(a, "viewer");
+  await share(b, "editor");
   const request = {
     page_id: b,
     revision: await revision({ page_id: b }, "member"),
@@ -473,10 +446,7 @@ test("a retry with the same nonce replays without the source; a new nonce checks
   const applied = await w.call("member", "edit_page", request);
   assert.equal(applied.status, 200, JSON.stringify(applied.body));
   // The source closes to the member.
-  {
-    const shared = await share(a, null, 1);
-    assert.equal(shared.status, 200, JSON.stringify(shared.body));
-  }
+  await share(a, null);
   const from = hosts.length;
   const replay = await w.call("member", "edit_page", request);
   assert.equal(replay.status, 200, JSON.stringify(replay.body));
@@ -548,10 +518,7 @@ test("a Project shelves datasets for its members' Pages, inside it and out", asy
   const project = await w.createProject("Shelf");
   const assetId = await upload(`/api/projects/${project.project_id}`);
   assert.ok(bucket.objects.has(imageAssetKey(project.document_id, assetId)));
-  {
-    const shared = await shareProject(project.project_id, "editor");
-    assert.equal(shared.status, 200, JSON.stringify(shared.body));
-  }
+  await shareProject(project.project_id, "editor");
   const inside = await create("Inside", "member", { project_id: project.project_id });
   const outside = await create("Outside", "member");
   for (const page of [inside, outside]) {
@@ -574,10 +541,7 @@ test("a Project shelves datasets for its members' Pages, inside it and out", asy
   }
   // A removed member is refused.
   const second = await upload(`/api/projects/${project.project_id}`, variant(3));
-  {
-    const shared = await shareProject(project.project_id, null, 1);
-    assert.equal(shared.status, 200, JSON.stringify(shared.body));
-  }
+  await shareProject(project.project_id, null);
   const removed = await edit({ page_id: outside }, [dataframe(second, project.project_id)], {
     who: "member",
   });
@@ -610,30 +574,13 @@ test("an OAuth MCP client takes a dataset with asset_from", async (t) => {
   const a = await create("Source");
   const b = await create("Destination");
   const assetId = await upload(`/api/pages/${a}`);
-  const clientId = "https://chatgpt.com/oauth/client.json";
-  const redirectUri = "https://chatgpt.com/connector_platform_oauth_redirect";
-  const verifier = "v".repeat(43);
-  const { code } = await issueAuthorizationCode(w.env, {
-    clientId,
-    redirectUri,
-    resource: `${origin}/mcp`,
-    scope: "pages:read pages:write offline_access",
-    codeChallenge: await secretHash(verifier),
-    identity: { principal: w.owner, namespace: "user:anaconda-fixture", displayName: "Fixture" },
-  });
-  const tokens = await exchangeAuthorizationCode(w.env, {
-    code,
-    clientId,
-    redirectUri,
-    resource: `${origin}/mcp`,
-    codeVerifier: verifier,
-  });
+  const accessToken = w.auth.token({ agentId: "019e2a000001" });
   const call = async (args) => {
     const response = await worker.fetch(
       new Request(`${origin}/mcp`, {
         method: "POST",
         headers: {
-          authorization: `Bearer ${tokens.access_token}`,
+          authorization: `Bearer ${accessToken}`,
           "content-type": "application/json",
           accept: "application/json, text/event-stream",
         },

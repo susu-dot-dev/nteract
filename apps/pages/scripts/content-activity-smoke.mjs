@@ -33,6 +33,7 @@ import {
   createSharer,
   createStepLogger,
   launchSmokeBrowser,
+  sharePageViaProject,
   signIn as signInLocal,
   smokeEnv,
 } from "./smoke-harness.ts";
@@ -224,10 +225,12 @@ const FILLER = Array.from(
   (_, index) => `Filler paragraph ${index + 1}, which pushes the passage down the Page.`,
 ).join("\n\n");
 
+let sharedProjectId;
+
 /** Another account comments on `passage`, a paragraph added at the end of
  * the owner's Page, the owner's agent replies, and the other account answers
  * with `reply`: the thread waits on the owner. Returns its thread id. */
-async function waitingThread(pageId, alice, { passage, body, reply }) {
+async function waitingThread(pageId, _alice, { passage, body, reply }) {
   const read = await mcp("read_page", { page_id: pageId, comments: "none" });
   await mcp("edit_page", {
     page_id: pageId,
@@ -236,15 +239,12 @@ async function waitingThread(pageId, alice, { passage, body, reply }) {
     operations: [{ op: "insert_markdown", markdown: `${FILLER}\n\n${passage}` }],
   });
   share ??= createSharer(browser, origin);
-  await share("manage_page_access", {
-    page_id: pageId,
-    action: "set_role",
-    principal: alice,
+  const shared = await sharePageViaProject(share, pageId, {
     role: "commenter",
-    // The Page's first grant.
-    expected_revision: 0,
-    nonce: crypto.randomUUID(),
+    title: "Content activity shared",
+    projectId: sharedProjectId,
   });
+  sharedProjectId = shared.projectId;
   const { blocks, revision } = await mcp(
     "read_page",
     { page_id: pageId, search: [passage], context_nodes: 0 },

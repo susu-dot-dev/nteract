@@ -14,7 +14,6 @@ import { codeTextUnmarked, markerParents } from "./richtext-format.ts";
 import { isKnownBlock, markerType } from "./node-registry.ts";
 import { unknownNodeNotice } from "./richtext-notices.ts";
 import { actorPairKey, normalizeReadAgentId } from "./agent-id.ts";
-import { isAgentAuthor } from "./comment-actor.ts";
 
 export type Span = import("@automerge/automerge/slim").Span;
 export type MarkSet = import("@automerge/automerge/slim").MarkSet;
@@ -25,7 +24,6 @@ export type ProjectedCommentAuthor = {
   principal?: string | null;
   driver?: string | null;
   actor?: { id?: unknown } | null;
-  agent?: { name?: unknown; model?: unknown; icon?: unknown } | null;
 };
 export type ProjectedCommentMessage = {
   id: string;
@@ -138,7 +136,6 @@ function commentAuthorName(
     const agentName = singleLine(agentProfile?.displayName ?? "") || "Agent";
     return person ? `${agentName} for ${person}` : agentName;
   }
-  if (isAgentAuthor(author)) return person ? `Agent for ${person}` : "Agent";
   return person || "Collaborator";
 }
 

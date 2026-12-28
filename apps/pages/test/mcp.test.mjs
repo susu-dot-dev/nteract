@@ -64,7 +64,7 @@ test("tool schemas use only the JSON Schema subset clients forward as written", 
 // does not edit this line. Raise it only as a decision about what agents pay.
 // Connections a person granted sharing carry two more tools and pay for them.
 const TOOL_CATALOG_BUDGET = 20_500;
-const SHARING_CATALOG_BUDGET = 21_800;
+const SHARING_CATALOG_BUDGET = 22_200;
 const INSTRUCTIONS_BUDGET = 1_400;
 
 test("the tool catalog and instructions fit their budgets", async () => {
@@ -518,14 +518,14 @@ test("sharing tools preserve access guards and require separate OAuth consent", 
     const internalName = `manage_${target}_access`;
     const args = {
       [`${target}_id`]: target === "page" ? pageId : "prj_fixture",
-      action: "set_role",
-      principal: "anaconda:recipient",
+      action: target === "page" ? "set_people_role_override" : "set_organization_access",
+      ...(target === "project" ? { organization_id: "org_fixture" } : {}),
       role: "commenter",
       expected_revision: 3,
       nonce: "share-test-0001",
     };
     const req = request("tools/call", { name: "manage_access", arguments: args });
-    req.headers.set("authorization", "Bearer pages_at_fixture");
+    req.headers.set("authorization", `Bearer susu_at_${"fixture".padEnd(43, "0")}`);
     const response = await handleMcp(
       req,
       async (operation, received) => {
@@ -548,10 +548,6 @@ test("sharing tools preserve access guards and require separate OAuth consent", 
   assert.deepEqual(descriptor.inputSchema.properties.action, {
     type: "string",
     enum: [
-      "invite",
-      "set_role",
-      "revoke_invite",
-      "set_domain_view",
       "set_organization_access",
       "set_agent_policy",
       "set_agent_role_override",
@@ -570,7 +566,7 @@ test("sharing tools preserve access guards and require separate OAuth consent", 
       nonce: "policy-nonce",
     },
   });
-  policyReq.headers.set("authorization", "Bearer pages_at_fixture");
+  policyReq.headers.set("authorization", `Bearer susu_at_${"fixture".padEnd(43, "0")}`);
   const policyRes = await handleMcp(
     policyReq,
     async () =>
@@ -581,7 +577,6 @@ test("sharing tools preserve access guards and require separate OAuth consent", 
         },
         { status: 403 },
       ),
-    {},
     { canShare: true, canManagePolicy: false },
   );
   const policyResult = (await policyRes.json()).result;
@@ -592,10 +587,11 @@ test("sharing tools preserve access guards and require separate OAuth consent", 
   );
 });
 
-test("Project discovery descriptions distinguish claim reads from Page listings", () => {
+test("Project discovery descriptions distinguish Project and Page listings", () => {
   const descriptor = (name) => tools.find((tool) => tool.name === name);
-  assert.match(descriptor("list_projects").description, /claims pending invites/);
+  assert.match(descriptor("list_projects").description, /Projects/);
   assert.match(descriptor("list_projects").description, /\/project\/ url/);
+  assert.doesNotMatch(descriptor("list_projects").description, /invites/);
   assert.match(descriptor("list_pages").description, /unopened Project Pages may be omitted/);
   assert.match(
     descriptor("list_pages").inputSchema.properties.project_id.description,
@@ -604,36 +600,60 @@ test("Project discovery descriptions distinguish claim reads from Page listings"
   assert.match(descriptor("get_access").description, /sharing revision/);
 });
 
-test("Project email invitations forward exact email without requiring principal lookup", async () => {
+test("access tools advertise authsu sharing and policy actions", () => {
   const descriptor = tools.find((tool) => tool.name === "manage_access");
-  assert.ok(!descriptor.inputSchema.required.includes("principal"));
   assert.ok(!descriptor.inputSchema.required.includes("role"));
-  assert.match(descriptor.description, /no invite email sent/);
-  for (const fields of [
-    { action: "invite", email: "known.person@example.com", role: "commenter" },
-    { action: "revoke_invite", invite_id: "invite-fixture" },
+  assert.ok(!descriptor.inputSchema.properties.email);
+  assert.ok(!descriptor.inputSchema.properties.principal);
+  assert.ok(!descriptor.inputSchema.properties.invite_id);
+  assert.match(descriptor.description, /pages:policy/);
+  for (const role of [
+    "viewer",
+    "commenter",
+    "contractor",
+    "editor",
+    "read",
+    "comment",
+    "own_pages",
+    "user_pages",
+    "edit",
+    "none",
+  ])
+    assert.ok(descriptor.inputSchema.properties.role.enum.includes(role), role);
+});
+
+test("MCP forwards a custom Project agent policy and a Page agent preset", async () => {
+  const policy = {
+    create: true,
+    self: "editor",
+    own_user: "commenter",
+    other_agent: "viewer",
+    other_user: "viewer",
+  };
+  for (const [target, action, fields] of [
+    ["project", "set_agent_policy", { policy }],
+    ["page", "set_agent_role_override", { role: "user_pages" }],
   ]) {
     const args = {
-      project_id: "prj_fixture",
-      expected_revision: 7,
-      nonce: `project-${fields.action}-fixture`,
+      [`${target}_id`]: target === "page" ? pageId : "prj_fixture",
+      action,
       ...fields,
+      expected_revision: 3,
+      nonce: "policy-test-0001",
     };
-    const receipt = { project_id: args.project_id, revision: 8, members: {}, invites: [] };
+    let invoked = false;
     const response = await handleMcp(
       request("tools/call", { name: "manage_access", arguments: args }),
       async (operation, received) => {
-        assert.equal(operation, "manage_project_access");
+        invoked = true;
+        assert.equal(operation, `manage_${target}_access`);
         assert.deepEqual(received, args);
-        assert.equal(received.principal, undefined);
-        return Response.json(receipt);
+        return Response.json({ revision: 4 });
       },
-      { canShare: true },
+      { canShare: false, canManagePolicy: true },
     );
-    const result = (await response.json()).result;
-    assert.equal(result.isError, undefined);
-    assert.deepEqual(result.structuredContent.invites, []);
-    assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
+    assert.equal(invoked, true);
+    assert.equal((await response.json()).result.isError, undefined);
   }
 });
 
@@ -1156,6 +1176,17 @@ test("MCP tool metadata declares the OAuth scopes needed by each operation", asy
             ...(["get_access", "manage_access"].includes(tool.name) ? ["pages:share"] : []),
           ],
         },
+        ...(["get_access", "manage_access"].includes(tool.name)
+          ? [
+              {
+                type: "oauth2",
+                scopes: [
+                  ...(tool.name === "get_access" ? ["pages:read"] : ["pages:read", "pages:write"]),
+                  "pages:policy",
+                ],
+              },
+            ]
+          : []),
       ],
       tool.name,
     );
@@ -1247,7 +1278,7 @@ test("MCP lists create_page_asset_upload for any client with write scope, and po
   assert.equal(descriptor.inputSchema.properties.size.type, "integer");
   assert.match(descriptor.inputSchema.properties.file.description, /never build one/);
   for (const fact of [
-    /never send your own API key/,
+    /never send your own OAuth token/,
     /\/llms\/views\.txt/,
     /\/llms\/assets-and-sources\.txt/,
     /client-attached file/,
@@ -1323,11 +1354,12 @@ test("file import failures distinguish storage retries from document edits witho
 });
 
 test("only verified OAuth credential failures produce tool reauthorization challenges", async () => {
+  const fixtureOAuthToken = `susu_at_${"fixture".padEnd(43, "0")}`;
   for (const [token, status, code, expected] of [
-    ["pages_at_fixture", 401, "oauth_invalid_token", "invalid_token"],
-    ["pages_at_fixture", 403, "oauth_insufficient_scope", "insufficient_scope"],
-    ["pages_at_fixture", 403, undefined, undefined],
-    ["pages_at_fixture", 409, "oauth_insufficient_scope", undefined],
+    [fixtureOAuthToken, 401, "oauth_invalid_token", "invalid_token"],
+    [fixtureOAuthToken, 403, "oauth_insufficient_scope", "insufficient_scope"],
+    [fixtureOAuthToken, 403, undefined, undefined],
+    [fixtureOAuthToken, 409, "oauth_insufficient_scope", undefined],
     ["anaconda-fixture-key", 403, "oauth_insufficient_scope", undefined],
     ["anaconda-fixture-key", 401, undefined, undefined],
   ]) {
@@ -1617,7 +1649,7 @@ test("pages:share scope gating omits sharing tools from tools/list while keeping
       headers: {
         accept: "application/json, text/event-stream",
         "content-type": "application/json",
-        authorization: "Bearer pages_token_without_share",
+        authorization: `Bearer susu_at_${"no_share".padEnd(43, "0")}`,
       },
       body: JSON.stringify({
         jsonrpc: "2.0",
@@ -1627,8 +1659,7 @@ test("pages:share scope gating omits sharing tools from tools/list while keeping
           name: "manage_access",
           arguments: {
             page_id: "33333333-3333-4333-8333-333333333333",
-            action: "invite",
-            email: "a@example.com",
+            action: "set_people_role_override",
             role: "viewer",
             expected_revision: 1,
             nonce: "n1",
@@ -1766,7 +1797,7 @@ test("consolidated access and project tools route cleanly and retired names retu
     ["get_access", { page_id: pageId, project_id: "prj_1" }, /never both$/],
     [
       "manage_access",
-      { action: "invite", expected_revision: 1, nonce: "n" },
+      { action: "set_agent_policy", expected_revision: 1, nonce: "n" },
       /requires page_id or project_id$/,
     ],
     ["list_projects", { project_id: "prj_1", limit: 5 }, /does not take cursor or limit/],
@@ -1786,7 +1817,7 @@ test("consolidated access and project tools route cleanly and retired names retu
       await handleMcp(
         request("tools/call", { name, arguments: args }),
         async () => assert.fail("must not invoke"),
-        { canShare: true },
+        { canShare: true, canManagePolicy: true },
       )
     ).json();
     assert.equal(res.result.isError, true);

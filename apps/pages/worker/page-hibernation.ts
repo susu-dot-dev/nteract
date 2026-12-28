@@ -1,6 +1,5 @@
 import type { DurableObjectState, WebSocket as WorkerSocket } from "@cloudflare/workers-types";
 import type { HostEnv } from "./host-env.ts";
-import { PagesSecretsError, withPagesSecrets } from "./sts-secrets.ts";
 import { isMap } from "../model/view-record.ts";
 import { commentsDocumentId } from "./comments-store.ts";
 import { logUsage } from "./usage.ts";
@@ -938,7 +937,6 @@ export async function alarm(host: PageHibernationHost): Promise<void> {
     return;
   }
   try {
-    host.env = await withPagesSecrets(host.env);
     await host.alarmPass();
     host.alarmFailures = 0;
   } catch (error) {
@@ -951,7 +949,6 @@ export async function alarm(host: PageHibernationHost): Promise<void> {
     host.alarmFailures = failures;
     const retryAt = Date.now() + alarmRetryDelay(failures);
     host.alarmRetryAt = retryAt;
-    if (error instanceof PagesSecretsError) sweepAlarmDeadlines(host, retryAt, retryAt);
     host.scheduledAlarmAt = retryAt;
     try {
       await host.ctx.storage.transaction(async (txn) => {
@@ -1109,7 +1106,9 @@ export async function resolveProjectAccessFor(
   let scan: string | undefined;
   let unavailable = false;
   try {
-    const inherited = await resolveInheritedAccess(host.env, metadata);
+    const inherited = await resolveInheritedAccess(host.env, metadata, Date.now(), {
+      includeTrashed: pageState(metadata) === "trashed",
+    });
     snapshot = inherited.project;
     scan = inherited.scan;
   } catch (error) {

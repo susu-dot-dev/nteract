@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { randomSecret, SERVER_SESSION_COOKIE } from "@nteract/session";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { authenticate } from "./auth.ts";
 import {
   beforeAnyChange,
@@ -278,38 +278,24 @@ test("a single-flight caller starts its work only after the earlier call settles
   assert.deepEqual(started, ["owner", "other", "waiter"]);
 });
 
-test("concurrent requests with one API key do not share a pending provider lookup", async (t) => {
-  const fixture = await createAuthFixture();
-  const lookup = deferred();
+test("concurrent requests with one authsu bearer token each introspect live", async (t) => {
+  const fixture = createAuthsuFixture();
   let lookups = 0;
-  const looked = deferred();
   t.mock.method(globalThis, "fetch", async (url, options) => {
     lookups++;
-    looked.resolve();
-    await lookup.promise;
     return fixture.fetch(url, options);
   });
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  const secondWaits = timerScheduled(isolateSetupTimeouts.poll);
-  const token = fixture.apiKey();
+  const token = fixture.token();
   const request = () =>
-    new Request("https://pages.invalid/api/connect?page=test", {
+    new Request("https://pages.invalid/api/pages", {
       headers: { authorization: `Bearer ${token}` },
     });
-  const first = authenticate(request(), fixture.env);
-  const second = authenticate(request(), fixture.env);
-  const waiting = track(second);
-  // The first request is looking up and the second waits on its own timer.
-  await looked.promise;
-  await secondWaits;
-  assert.equal(lookups, 1);
-  lookup.resolve();
-  await first;
-  await turns();
-  assert.equal(waiting.settled, false, "the second request waits on its own timer");
-  t.mock.timers.tick(isolateSetupTimeouts.poll);
-  assert.equal((await second).principal, (await first).principal);
-  assert.equal(lookups, 1, "the second request reads the settled cache entry");
+  const [first, second] = await Promise.all([
+    authenticate(request(), fixture.env),
+    authenticate(request(), fixture.env),
+  ]);
+  assert.equal(second.principal, first.principal);
+  assert.equal(lookups, 2, "authsu access tokens are introspected live on every request");
 });
 
 /** A D1 binding over SQLite whose first session-schema statement waits for `release`. */
@@ -344,7 +330,11 @@ function sessionDatabase(t) {
     },
   };
   return {
-    env: { DB, NOTEBOOK_CLOUD_APP_SESSION_SECRET: "fixture-only-session-secret-".repeat(2) },
+    env: {
+      DB,
+      PAGES_AUTHSU_URL: "https://authsu.example.test",
+      NOTEBOOK_CLOUD_APP_SESSION_SECRET: "fixture-only-session-secret-".repeat(2),
+    },
     held: held.promise,
     release: release.resolve,
     schema,
@@ -410,7 +400,11 @@ test(
         };
       },
     };
-    const env = { DB, NOTEBOOK_CLOUD_APP_SESSION_SECRET: "fixture-only-session-secret-".repeat(2) };
+    const env = {
+      DB,
+      PAGES_AUTHSU_URL: "https://authsu.example.test",
+      NOTEBOOK_CLOUD_APP_SESSION_SECRET: "fixture-only-session-secret-".repeat(2),
+    };
     t.mock.method(console, "error", () => {});
     t.mock.method(console, "warn", () => {});
     t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
@@ -467,38 +461,24 @@ test("an admission request waiting on a stalled session schema gets a retryable 
   assert.equal((await response.json()).code, "temporarily_unavailable");
 });
 
-test("an API key's lookups share one flight whatever the scheme's case", async (t) => {
-  const fixture = await createAuthFixture();
-  const lookup = deferred();
+test("an authsu bearer token is introspected live whatever the scheme's case", async (t) => {
+  const fixture = createAuthsuFixture();
   let lookups = 0;
-  const looked = deferred();
   t.mock.method(globalThis, "fetch", async (url, options) => {
     lookups++;
-    looked.resolve();
-    await lookup.promise;
     return fixture.fetch(url, options);
   });
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  const secondWaits = timerScheduled(isolateSetupTimeouts.poll);
-  const token = fixture.apiKey();
+  const token = fixture.token();
   const request = (scheme) =>
-    new Request("https://pages.invalid/api/connect?page=test", {
+    new Request("https://pages.invalid/api/pages", {
       headers: { authorization: `${scheme} ${token}` },
     });
-  const first = authenticate(request("Bearer"), fixture.env);
-  const second = authenticate(request("bearer"), fixture.env);
-  const waiting = track(second);
-  // The first request is looking up and the second waits on its own timer.
-  await looked.promise;
-  await secondWaits;
-  assert.equal(lookups, 1);
-  lookup.resolve();
-  await first;
-  await turns();
-  assert.equal(waiting.settled, false, "the lower-case request waits on its own timer");
-  t.mock.timers.tick(isolateSetupTimeouts.poll);
-  assert.equal((await second).principal, (await first).principal);
-  assert.equal(lookups, 1);
+  const [first, second] = await Promise.all([
+    authenticate(request("Bearer"), fixture.env),
+    authenticate(request("bearer"), fixture.env),
+  ]);
+  assert.equal(second.principal, first.principal);
+  assert.equal(lookups, 2, "authsu access tokens are introspected live on every request");
 });
 
 test("a single-flight caller whose work stalls gives up, and the key stays held until it settles", async (t) => {

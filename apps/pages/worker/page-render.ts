@@ -4,7 +4,6 @@ import { pageDocuments, recordDocumentFormats } from "../model/document-types.ts
 import { derivedDocumentId } from "./comments-store.ts";
 import { logUsage } from "./usage.ts";
 import { pagesPublicOrigin } from "../shared/public-origin.ts";
-import { oauthGrantActive } from "./oauth-store.ts";
 import { hostUploadCapability } from "./asset-uploads.ts";
 import {
   RENDER_ASSET_PATH,
@@ -362,7 +361,6 @@ export function renderSocketTerms(host: PageRenderHost, request: Request): Socke
             host.ctx.storage,
             renderSessionCandidates(request),
             host.metadata?.pageId,
-            (grant) => oauthGrantActive(host.env, grant),
             Date.now(),
             jti,
           ),

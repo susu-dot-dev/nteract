@@ -19,6 +19,7 @@ import worker from "../worker/gateway.ts";
 const origin = "https://pages.example";
 const env = {
   NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
+  PAGES_AUTHSU_URL: "https://auth.example",
   PAGES_OAUTH_METADATA_EGRESS: "public-https",
   PAGES_BRAND_NAME: 'Docs "team" $HOME',
 };
@@ -35,7 +36,7 @@ test("the public installer follows the plugin's discovery gate and HTTP methods"
   assert.equal((await worker.fetch(new Request(url, { method: "POST" }), env)).status, 405);
   assert.equal(
     (await worker.fetch(new Request(url), { NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin })).status,
-    404,
+    500,
   );
   const authsu = await worker.fetch(new Request(url), {
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,

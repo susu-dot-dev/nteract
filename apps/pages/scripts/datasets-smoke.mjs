@@ -4,15 +4,15 @@ import { writeFile } from "node:fs/promises";
 import { expect } from "@playwright/test";
 import { purgeTrashedFixture } from "./purge-fixture.mjs";
 import {
-  api,
   createStepLogger,
   launchSmokeBrowser,
+  sharePageViaProject,
   signIn as signInLocal,
   smokeEnv,
   tool,
 } from "./smoke-harness.ts";
 
-const { origin, output, keys } = await smokeEnv({ requireOrigin: true, requireKeys: true });
+const { origin, output } = await smokeEnv({ requireOrigin: true });
 const browser = await launchSmokeBrowser({ isolateNetwork: true });
 const PARQUET = "application/vnd.apache.parquet";
 // A real two-row, three-column table (day, surface, events) written by pyarrow.
@@ -100,41 +100,29 @@ try {
   pageId = createdPage.body.page_id;
   created.push(pageId);
   report.pageId = pageId;
-  const current = await api(owner, `/api/access?page=${pageId}`);
-  const invited = await api(owner, `/api/access?page=${pageId}`, {
-    action: "invite",
-    email: "bob@localhost",
-    role: "viewer",
-    expected_revision: current.body.access.revision,
-    nonce: crypto.randomUUID(),
-  });
-  assert.equal(invited.status, 200, JSON.stringify(invited.body));
+  await sharePageViaProject(owner, pageId, { role: "viewer", title: "Datasets shared" });
   complete("Owner and viewer sessions on a new Page");
 
-  // An agent's path: raw bytes with an API key, then insert_node.
-  const uploaded = await fetch(`${origin}/api/pages/${pageId}/assets`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${keys.owner}`, "Content-Type": PARQUET },
-    body: parquetBytes,
+  // Raw bytes uploaded through the owner's browser session, then insert_node.
+  const uploaded = await owner.context().request.post(`${origin}/api/pages/${pageId}/assets`, {
+    headers: { Origin: origin, "Content-Type": PARQUET },
+    data: parquetBytes,
   });
-  assert.equal(uploaded.status, 201, await uploaded.clone().text());
+  assert.equal(uploaded.status(), 201, await uploaded.text());
   const dataset = await uploaded.json();
   assert.equal(dataset.mime_type, PARQUET);
   assert.equal(dataset.size, parquetBytes.length);
-  const read = await fetch(origin + dataset.asset_url, {
-    headers: { Authorization: `Bearer ${keys.viewer}` },
+  const read = await viewer.context().request.get(origin + dataset.asset_url);
+  assert.equal(read.status(), 200);
+  assert.equal(read.headers()["content-type"], PARQUET);
+  assert.match(read.headers()["content-disposition"], /^attachment;/);
+  assert.deepEqual(await read.body(), parquetBytes);
+  const denied = await viewer.context().request.post(`${origin}/api/pages/${pageId}/assets`, {
+    headers: { Origin: origin, "Content-Type": PARQUET },
+    data: parquetBytes,
   });
-  assert.equal(read.status, 200);
-  assert.equal(read.headers.get("content-type"), PARQUET);
-  assert.match(read.headers.get("content-disposition"), /^attachment;/);
-  assert.deepEqual(Buffer.from(await read.arrayBuffer()), parquetBytes);
-  const denied = await fetch(`${origin}/api/pages/${pageId}/assets`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${keys.viewer}`, "Content-Type": PARQUET },
-    body: parquetBytes,
-  });
-  assert.equal(denied.status, 403);
-  complete("API-key Parquet upload; viewer reads it as a download and cannot upload");
+  assert.equal(denied.status(), 403);
+  complete("Owner Parquet upload; viewer reads it as a download and cannot upload");
 
   const inserted = await editPage([dataframe(dataset.asset_id, "Usage by day")]);
   assert.equal(inserted.status, 200, JSON.stringify(inserted.body));
@@ -202,12 +190,11 @@ try {
     assert.equal(long.status, 200, JSON.stringify(long.body));
     const longId = long.body.page_id;
     created.push(longId);
-    const copy = await fetch(`${origin}/api/pages/${longId}/assets`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${keys.owner}`, "Content-Type": PARQUET },
-      body: parquetBytes,
+    const copy = await owner.context().request.post(`${origin}/api/pages/${longId}/assets`, {
+      headers: { Origin: origin, "Content-Type": PARQUET },
+      data: parquetBytes,
     });
-    assert.ok([200, 201].includes(copy.status), await copy.clone().text());
+    assert.ok([200, 201].includes(copy.status()), await copy.text());
     const asset = await copy.json();
     const before = (await tool(owner, "read_page", { page_id: longId })).body;
     const placed = await tool(owner, "edit_page", {
@@ -283,12 +270,13 @@ try {
     const followId = made.body.page_id;
     created.push(followId);
     const upload = async (bytes) => {
-      const response = await fetch(`${origin}/api/pages/${followId}/assets`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${keys.owner}`, "Content-Type": PARQUET },
-        body: bytes,
-      });
-      assert.ok([200, 201].includes(response.status), await response.clone().text());
+      const response = await owner
+        .context()
+        .request.post(`${origin}/api/pages/${followId}/assets`, {
+          headers: { Origin: origin, "Content-Type": PARQUET },
+          data: bytes,
+        });
+      assert.ok([200, 201].includes(response.status()), await response.text());
       return response.json();
     };
     const first = await upload(parquetBytes);
@@ -496,12 +484,13 @@ try {
     const csvPageId = made.body.page_id;
     created.push(csvPageId);
     const upload = async (text) => {
-      const response = await fetch(`${origin}/api/pages/${csvPageId}/assets`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${keys.owner}`, "Content-Type": CSV },
-        body: text,
-      });
-      assert.ok([200, 201].includes(response.status), await response.clone().text());
+      const response = await owner
+        .context()
+        .request.post(`${origin}/api/pages/${csvPageId}/assets`, {
+          headers: { Origin: origin, "Content-Type": CSV },
+          data: Buffer.from(text),
+        });
+      assert.ok([200, 201].includes(response.status()), await response.text());
       const asset = await response.json();
       assert.equal(asset.mime_type, CSV);
       return asset;
@@ -606,15 +595,14 @@ try {
   assert.equal(kept.status, 200, JSON.stringify(kept.body));
   await expect(tables(viewer)).toHaveCount(1, { timeout: 15000 });
   await expect(tables(viewer).first()).toContainText("browser", { timeout: 20000 });
-  const image = await fetch(`${origin}/api/pages/${pageId}/assets`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${keys.owner}`, "Content-Type": "image/png" },
-    body: Buffer.from(
+  const image = await owner.context().request.post(`${origin}/api/pages/${pageId}/assets`, {
+    headers: { Origin: origin, "Content-Type": "image/png" },
+    data: Buffer.from(
       "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
       "base64",
     ),
   });
-  assert.ok([200, 201].includes(image.status), await image.clone().text());
+  assert.ok([200, 201].includes(image.status()), await image.text());
   const notDataset = await editPage([dataframe((await image.json()).asset_id)]);
   assert.equal(notDataset.status, 415, JSON.stringify(notDataset.body));
   complete(

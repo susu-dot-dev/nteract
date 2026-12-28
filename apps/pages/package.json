@@ -26,7 +26,6 @@
     "@codemirror/streamparser": "^6.0.0",
     "@modelcontextprotocol/server": "2.4.0",
     "@nteract/identity": "workspace:*",
-    "@nteract/local-oidc": "workspace:*",
     "@nteract/mermaid-renderer": "workspace:*",
     "@nteract/output-frame": "workspace:*",
     "@nteract/session": "workspace:*",

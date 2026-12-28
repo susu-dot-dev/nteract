@@ -1,14 +1,7 @@
 import { isMap } from "../model/view-record.ts";
-import { HttpError } from "./auth.ts";
 import { memberRow, projectObject, type OrganizationAccessRecord } from "./authz.ts";
-import { forwarded } from "./gateway-forward.ts";
 import { projectPolicyUnavailable } from "./policy.ts";
-import {
-  invitationMatches,
-  type SharingIdentity,
-  type StoredInvite,
-  type StoredMemberGrant,
-} from "./sharing.ts";
+import type { StoredInvite } from "./sharing.ts";
 
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
 export type PagesDurableObjectStub = import("../types/pages.d.ts").PagesDurableObjectStub;
@@ -71,7 +64,7 @@ export function aclHasSharedAccess(
   now: number = Date.now(),
 ): boolean {
   if (!acl) return false;
-  if (acl.domainView || acl.organizationAccess) return true;
+  if (acl.organizationAccess) return true;
   if (acl.members) {
     for (const principal of Object.keys(acl.members)) {
       const row = memberRow(acl.members, principal);
@@ -140,12 +133,15 @@ export async function resolveInheritedAccess(
   env: ProjectAccessEnv,
   metadata: PageMetadataRecord | null | undefined,
   now: number = Date.now(),
+  options: { includeTrashed?: boolean } = {},
 ): Promise<InheritedAccessSnapshot> {
   if (!metadata?.owner || !env.CATALOGS || !env.PROJECTS) return { project: null };
+  const includeTrashed = options.includeTrashed === true;
   const owner = metadata.owner;
   const { location, stamp } = await placement(env, metadata);
-  if (!location.complete || (location.state && location.state !== "active"))
-    return { project: null };
+  const allowedState = (state: string | undefined) =>
+    !state || state === "active" || (includeTrashed && state === "trashed");
+  if (!location.complete || !allowedState(location.state)) return { project: null };
   const spaceId =
     typeof location.space_id === "string" && location.space_id ? location.space_id : null;
   if (!spaceId) {
@@ -162,11 +158,7 @@ export async function resolveInheritedAccess(
   const { location: current, stamp: after } = await placement(env, metadata);
   const currentSpace =
     typeof current.space_id === "string" && current.space_id ? current.space_id : null;
-  if (
-    !current.complete ||
-    (current.state && current.state !== "active") ||
-    currentSpace !== spaceId
-  )
+  if (!current.complete || !allowedState(current.state) || currentSpace !== spaceId)
     throw projectPolicyUnavailable();
   const serialized = JSON.stringify({ space_id: spaceId, content: current.content === true });
   const scan =
@@ -382,80 +374,6 @@ export function listingSnapshot(
       valid_until: project.valid_until,
     },
   };
-}
-
-/**
- * Whether `snapshot` carries a pending Project invitation that `identity` can
- * claim when opening a child Page. Project content documents (`snapshot.content`)
- * never claim invitations, matching `/internal/space/read` with `claim: false`.
- * Mirrors `claimInvitation`'s matching and revision guards so callers without a
- * matching invite never trigger a Project read.
- */
-export async function hasClaimableProjectInvitation(
-  snapshot: ProjectAccessSnapshot | null | undefined,
-  identity: SharingIdentity,
-  env: PagesEnv,
-  now: number = Date.now(),
-): Promise<boolean> {
-  if (
-    !snapshot?.id ||
-    snapshot.content ||
-    !snapshot.invites ||
-    snapshot.relations?.owner?.some((subject) => subject.id === identity.principal)
-  )
-    return false;
-  for (const invite of Object.values(snapshot.invites)) {
-    if (!(await invitationMatches(identity, invite, env, now))) continue;
-    const previous = snapshot.members?.[identity.principal] as StoredMemberGrant | undefined;
-    if (
-      typeof previous?.changedAtRevision === "number" &&
-      previous.changedAtRevision > (invite.issuedRevision ?? 0)
-    )
-      continue;
-    return true;
-  }
-  return false;
-}
-
-/**
- * Ask the Project host to claim a matching invitation for `identity` via its
- * authoritative `/internal/space/read` path. Returns true when the Project
- * answered OK so the caller can refresh its Project access snapshot.
- */
-export async function claimProjectInvitation(
-  env: ProjectAccessEnv,
-  request: Request,
-  snapshot: ProjectAccessSnapshot | null | undefined,
-  identity: SharingIdentity,
-): Promise<boolean> {
-  if (!env.PROJECTS || !snapshot?.id) return false;
-  if (!request.headers.has("authorization") && !request.headers.has("cookie")) return false;
-  if (!(await hasClaimableProjectInvitation(snapshot, identity, env))) return false;
-  const internal = forwarded(request, "/internal/space/read", { space_id: snapshot.id });
-  // The inbound request already passed authentication/origin checks (including
-  // cookie-authenticated GETs like /api/connect that carry no Origin header).
-  if (!internal.headers.has("origin")) {
-    const publicOrigin =
-      typeof env.NOTEBOOK_CLOUD_PUBLIC_ORIGIN === "string" ? env.NOTEBOOK_CLOUD_PUBLIC_ORIGIN : "";
-    internal.headers.set("origin", new URL(publicOrigin || request.url).origin);
-  }
-  const response = await env.PROJECTS.getByName(snapshot.id).fetch(internal);
-  if (response.ok) {
-    await response.body?.cancel();
-    return true;
-  }
-  if (response.status === 404 || response.status === 403) {
-    await response.body?.cancel();
-    return false;
-  }
-  const body: unknown = await response.json().catch(() => undefined);
-  throw new HttpError(
-    response.status,
-    isMap(body) && typeof body.error === "string"
-      ? body.error
-      : "Project is temporarily unavailable",
-    isMap(body) && typeof body.code === "string" ? body.code : undefined,
-  );
 }
 
 /**

@@ -1,11 +1,7 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import {
-  REVOKED_GRANT_GRACE_SECONDS,
-  authSweepMachine,
-  runAuthMaintenance,
-} from "./auth-maintenance.ts";
+import { authSweepMachine, runAuthMaintenance } from "./auth-maintenance.ts";
 import { runTable } from "../shared/machine-test.ts";
 import { runScheduled } from "./scheduled.ts";
 import { AUTH_CRON, USAGE_CRON, scheduledTasks } from "../shared/schedule.ts";
@@ -68,14 +64,6 @@ async function fixture() {
   await runAuthMaintenance(env, { now: NOW_MS, log: quiet });
   return { db, env };
 }
-function login(db, id, expiresAt) {
-  db.exec(
-    `INSERT INTO oidc_login_transactions (state_hash, binding_hash, context, sealed, expires_at)
-    VALUES (?, 'b', 'c', 's', ?)`,
-    id,
-    expiresAt,
-  );
-}
 function session(db, id, idle, absolute) {
   db.exec(
     `INSERT INTO oidc_server_sessions (id, context, session_json, sealed, access_expires_at,
@@ -86,61 +74,6 @@ function session(db, id, idle, absolute) {
     absolute,
   );
 }
-function grant(db, id, expiresAt, revokedAt = null) {
-  db.exec(
-    `INSERT INTO pages_oauth_grants (id, context, client_id, resource, scope, identity_json,
-    expires_at, revoked_at) VALUES (?, 'c', 'client', 'r', 'pages:read', '{}', ?, ?)`,
-    id,
-    expiresAt,
-    revokedAt,
-  );
-}
-function access(db, hash, grantId, expiresAt) {
-  db.exec(
-    `INSERT INTO pages_oauth_access_tokens (token_hash, grant_id, scope, expires_at)
-    VALUES (?, ?, 'pages:read', ?)`,
-    hash,
-    grantId,
-    expiresAt,
-  );
-}
-function refresh(db, hash, grantId, expiresAt, consumedBy = null) {
-  db.exec(
-    `INSERT INTO pages_oauth_refresh_tokens (token_hash, grant_id, scope, expires_at, consumed_by)
-    VALUES (?, ?, 'pages:read', ?, ?)`,
-    hash,
-    grantId,
-    expiresAt,
-    consumedBy,
-  );
-}
-function code(db, hash, expiresAt, consumedBy = null) {
-  db.exec(
-    `INSERT INTO pages_oauth_codes (code_hash, context, client_id, redirect_uri, resource, scope,
-    challenge, identity_json, expires_at, consumed_by) VALUES (?, 'c', 'client', 'u', 'r',
-    'pages:read', 'x', '{}', ?, ?)`,
-    hash,
-    expiresAt,
-    consumedBy,
-  );
-}
-function consent(db, hash, expiresAt) {
-  db.exec(
-    `INSERT INTO pages_oauth_consents (id_hash, context, session_id, principal, csrf_hash,
-    request_json, expires_at) VALUES (?, 'c', 's', 'p', 'h', '{}', ?)`,
-    hash,
-    expiresAt,
-  );
-}
-function invitation(db, inviteId, expiresAtMs, email = "invitee@example.com") {
-  db.exec(
-    `INSERT INTO pages_project_invitations (project_id, invite_id, email, namespace, expires_at)
-    VALUES ('prj_1', ?, ?, 'user:anaconda', ?)`,
-    inviteId,
-    email,
-    expiresAtMs,
-  );
-}
 function authsuLogin(db, id, expiresAt) {
   db.exec(
     `INSERT INTO authsu_login_transactions (state_hash, binding_hash, sealed, expires_at)
@@ -149,118 +82,35 @@ function authsuLogin(db, id, expiresAt) {
     expiresAt,
   );
 }
-function kiloHandoff(db, id, expiresAt) {
-  db.exec(
-    `INSERT INTO kilo_handoffs (state_hash, binding_hash, return_to, expires_at)
-    VALUES (?, 'b', '/', ?)`,
-    id,
-    expiresAt,
-  );
-}
 
 test("expired auth rows go and live rows stay", async () => {
   const { db, env } = await fixture();
-  login(db, "login-expired", NOW);
-  login(db, "login-live", NOW + 60);
   session(db, "session-idle", NOW - 1, NOW + 1000);
   session(db, "session-absolute", NOW + 1000, NOW);
   session(db, "session-live", NOW + 60, NOW + 1000);
-  consent(db, "consent-expired", NOW - 1);
-  consent(db, "consent-live", NOW + 60);
-  grant(db, "grant-expired", NOW - 1);
-  grant(db, "grant-live", NOW + 3600);
-  access(db, "access-expired", "grant-live", NOW - 1);
-  access(db, "access-live", "grant-live", NOW + 60);
-  refresh(db, "refresh-expired", "grant-expired", NOW - 1);
-  refresh(db, "refresh-live", "grant-live", NOW + 3600);
-  code(db, "code-expired", NOW - 1);
-  code(db, "code-of-expired-grant", NOW - 1, "grant-expired");
-  // Replay evidence: an exchanged code stays while its grant is live.
-  code(db, "code-of-live-grant", NOW - 1, "grant-live");
-  code(db, "code-live", NOW + 60);
-  invitation(db, "invite-expired", NOW_MS);
-  invitation(db, "invite-live", NOW_MS + 1);
+  authsuLogin(db, "authsu-expired", NOW);
+  authsuLogin(db, "authsu-live", NOW + 60);
 
   const logs = [];
   const state = await runAuthMaintenance(env, { now: NOW_MS, log: (r) => logs.push(r) });
 
   assert.equal(state.outcome, "complete");
-  assert.deepEqual(db.ids("oidc_login_transactions", "state_hash"), ["login-live"]);
   assert.deepEqual(db.ids("oidc_server_sessions", "id"), ["session-live"]);
-  assert.deepEqual(db.ids("pages_oauth_consents", "id_hash"), ["consent-live"]);
-  assert.deepEqual(db.ids("pages_oauth_grants", "id"), ["grant-live"]);
-  assert.deepEqual(db.ids("pages_oauth_access_tokens", "token_hash"), ["access-live"]);
-  assert.deepEqual(db.ids("pages_oauth_refresh_tokens", "token_hash"), ["refresh-live"]);
-  assert.deepEqual(db.ids("pages_oauth_codes", "code_hash"), ["code-live", "code-of-live-grant"]);
-  assert.deepEqual(db.ids("pages_project_invitations", "invite_id"), ["invite-live"]);
+  assert.deepEqual(db.ids("authsu_login_transactions", "state_hash"), ["authsu-live"]);
   assert.equal(logs.length, 1);
-  assert.equal(logs[0].rows, 10);
-  assert.equal(logs[0].counts.pages_project_invitations, 1);
+  assert.equal(logs[0].rows, 3);
   assert.equal(logs[0].counts.oidc_server_sessions, 2);
-  // Counts and enums only: no row ids, hashes or emails.
+  assert.equal(logs[0].counts.authsu_login_transactions, 1);
+  // Counts and enums only: no row ids or hashes.
   const text = JSON.stringify(logs);
-  for (const secret of ["login-expired", "session-idle", "code-expired", "invitee@", "grant-"])
+  for (const secret of ["authsu-expired", "session-idle"])
     assert.equal(text.includes(secret), false, secret);
-});
-
-test("revoked grants wait out the grace period, then go with their tokens and codes", async () => {
-  const { db, env } = await fixture();
-  const recent = NOW - REVOKED_GRANT_GRACE_SECONDS + 1;
-  const old = NOW - REVOKED_GRANT_GRACE_SECONDS;
-  for (const [id, revokedAt] of [
-    ["recent", recent],
-    ["old", old],
-    ["active", null],
-  ]) {
-    grant(db, id, NOW + 30 * 86400, revokedAt);
-    access(db, `${id}-access`, id, NOW + 600);
-    refresh(db, `${id}-refresh`, id, NOW + 30 * 86400);
-    refresh(db, `${id}-refresh-consumed`, id, NOW + 30 * 86400, "claim");
-    code(db, `${id}-code`, NOW - 1, id);
-  }
-
-  const state = await runAuthMaintenance(env, { now: NOW_MS, log: quiet });
-
-  assert.equal(state.outcome, "complete");
-  assert.deepEqual(db.ids("pages_oauth_grants", "id"), ["active", "recent"]);
-  assert.equal(db.count("pages_oauth_access_tokens", "grant_id = 'old'"), 0);
-  assert.equal(db.count("pages_oauth_refresh_tokens", "grant_id = 'old'"), 0);
-  assert.equal(db.count("pages_oauth_codes", "consumed_by = 'old'"), 0);
-  for (const id of ["recent", "active"]) {
-    assert.equal(db.count("pages_oauth_access_tokens", `grant_id = '${id}'`), 1);
-    assert.equal(db.count("pages_oauth_refresh_tokens", `grant_id = '${id}'`), 2);
-    assert.equal(db.count("pages_oauth_codes", `consumed_by = '${id}'`), 1);
-  }
-  assert.equal(state.counts["revoked:pages_oauth_grants"], 1);
-  assert.equal(state.counts["revoked:pages_oauth_refresh_tokens"], 2);
-});
-
-test("a revoked grant outlives a run that could not clear all of its tokens", async () => {
-  const { db, env } = await fixture();
-  grant(db, "old", NOW + 86400, NOW - 2 * REVOKED_GRANT_GRACE_SECONDS);
-  for (let i = 0; i < 5; i++) refresh(db, `r${i}`, "old", NOW + 86400, "claim");
-  const options = { now: NOW_MS, log: quiet, rowBudget: 3, batchLimit: 3 };
-
-  const first = await runAuthMaintenance(env, options);
-  assert.equal(first.outcome, "row_budget");
-  assert.equal(db.count("pages_oauth_refresh_tokens"), 2);
-  assert.equal(db.count("pages_oauth_grants"), 1, "never orphans the remaining tokens");
-
-  // The grant's turn comes before the refresh tokens' in the second run, so
-  // the third run removes the grant once its last tokens are gone.
-  await runAuthMaintenance(env, options);
-  assert.equal(db.count("pages_oauth_refresh_tokens"), 0);
-  assert.equal(db.count("pages_oauth_grants"), 1);
-  const third = await runAuthMaintenance(env, options);
-  assert.equal(db.count("pages_oauth_grants"), 0);
-  assert.deepEqual(third.counts, { "revoked:pages_oauth_grants": 1 });
 });
 
 test("the row budget bounds each run and the next run resumes where it stopped", async () => {
   const { db, env } = await fixture();
-  for (let i = 0; i < 7; i++) login(db, `login-${i}`, NOW - i);
-  for (let i = 0; i < 4; i++) session(db, `session-${i}`, NOW - 1, NOW + 100);
-  for (let i = 0; i < 3; i++) invitation(db, `invite-${i}`, NOW_MS - i);
+  for (let i = 0; i < 7; i++) session(db, `session-${i}`, NOW - 1, NOW + 100);
+  for (let i = 0; i < 3; i++) authsuLogin(db, `authsu-${i}`, NOW - i);
   const logs = [];
   const options = { now: NOW_MS, rowBudget: 5, batchLimit: 2, log: (r) => logs.push(r) };
 
@@ -275,18 +125,15 @@ test("the row budget bounds each run and the next run resumes where it stopped",
   for (const log of logs) assert.ok(log.rows <= 5, `run deleted ${log.rows}`);
   // Phases take one batch per turn, so the first run reaches the last phase.
   assert.deepEqual(logs[0].counts, {
-    oidc_login_transactions: 2,
-    oidc_server_sessions: 2,
-    pages_project_invitations: 1,
+    oidc_server_sessions: 3,
+    authsu_login_transactions: 2,
   });
-  // It stopped in the last phase, so the next turn wraps to logins.
-  assert.equal(logs[0].next_phase, "oidc_login_transactions");
-  assert.equal(db.count("oidc_login_transactions"), 0);
+  assert.equal(logs[0].next_phase, "authsu_login_transactions");
   assert.equal(db.count("oidc_server_sessions"), 0);
-  assert.equal(db.count("pages_project_invitations"), 0);
+  assert.equal(db.count("authsu_login_transactions"), 0);
   assert.equal(
     logs.reduce((total, log) => total + log.rows, 0),
-    14,
+    10,
   );
   assert.ok(logs.every((log) => log.cursor === "written"));
 });
@@ -298,7 +145,7 @@ test("a persisted profile picture cursor falls back to the first phase", async (
     "pages_profile_pictures",
     42,
   );
-  login(db, "expired", NOW);
+  session(db, "expired", NOW, NOW + 100);
 
   const state = await runAuthMaintenance(env, {
     now: NOW_MS,
@@ -308,13 +155,13 @@ test("a persisted profile picture cursor falls back to the first phase", async (
   });
 
   assert.equal(state.outcome, "row_budget");
-  assert.deepEqual(state.counts, { oidc_login_transactions: 1 });
-  assert.equal(state.nextPhase, "oidc_server_sessions");
+  assert.deepEqual(state.counts, { oidc_server_sessions: 1 });
+  assert.equal(state.nextPhase, "authsu_login_transactions");
   assert.equal(state.cursor, "written");
   const cursor = db.sqlite
     .prepare("SELECT next_phase, generation FROM pages_auth_maintenance")
     .get();
-  assert.equal(cursor.next_phase, "oidc_server_sessions");
+  assert.equal(cursor.next_phase, "authsu_login_transactions");
   assert.equal(cursor.generation, 43);
   assert.equal(
     db.sqlite
@@ -341,7 +188,7 @@ test("a table with a standing backlog does not starve the phases after it", asyn
 
 test("the time budget stops between statements and the next run resumes there", async () => {
   const { db, env } = await fixture();
-  for (let i = 0; i < 4; i++) login(db, `login-${i}`, NOW - 1);
+  for (let i = 0; i < 4; i++) session(db, `session-${i}`, NOW - 1, NOW + 100);
   let time = 0;
   const clock = () => (time += 10);
   const first = await runAuthMaintenance(env, {
@@ -351,14 +198,14 @@ test("the time budget stops between statements and the next run resumes there", 
     batchLimit: 2,
     log: quiet,
   });
-  // Deadline 35: logins at t=20, sessions at t=30, stop at t=40.
+  // Deadline 35: sessions at t=20, authsu logins at t=30, stop at t=40.
   assert.equal(first.outcome, "time_budget");
-  assert.deepEqual(first.counts, { oidc_login_transactions: 2 });
-  assert.equal(first.nextPhase, "revoked:pages_oauth_access_tokens");
+  assert.deepEqual(first.counts, { oidc_server_sessions: 2 });
+  assert.equal(first.nextPhase, "oidc_server_sessions");
   const second = await runAuthMaintenance(env, { now: NOW_MS, batchLimit: 2, log: quiet });
   assert.equal(second.outcome, "complete");
-  assert.deepEqual(second.counts, { oidc_login_transactions: 2 });
-  assert.equal(db.count("oidc_login_transactions"), 0);
+  assert.deepEqual(second.counts, { oidc_server_sessions: 2 });
+  assert.equal(db.count("oidc_server_sessions"), 0);
 });
 
 test("a failing phase does not stop the others, and the run rejects after logging", async () => {
@@ -641,19 +488,15 @@ test("a Worker without the auth database skips the sweep", async () => {
   assert.equal(state.outcome, "unavailable");
 });
 
-test("expired authsu login transactions and kilo handoffs are swept with indexed expiry queries", async () => {
+test("expired authsu login transactions are swept with indexed expiry queries", async () => {
   const { db, env } = await fixture();
   authsuLogin(db, "authsu-expired", NOW);
   authsuLogin(db, "authsu-live", NOW + 60);
-  kiloHandoff(db, "kilo-expired", NOW - 1);
-  kiloHandoff(db, "kilo-live", NOW + 60);
 
   const state = await runAuthMaintenance(env, { now: NOW_MS, log: quiet });
   assert.equal(state.outcome, "complete");
   assert.deepEqual(db.ids("authsu_login_transactions", "state_hash"), ["authsu-live"]);
-  assert.deepEqual(db.ids("kilo_handoffs", "state_hash"), ["kilo-live"]);
   assert.equal(state.counts.authsu_login_transactions, 1);
-  assert.equal(state.counts.kilo_handoffs, 1);
 
   const authsuPlan = db.sqlite
     .prepare(
@@ -663,13 +506,4 @@ test("expired authsu login transactions and kilo handoffs are swept with indexed
     .map((row) => row.detail)
     .join(" ");
   assert.match(authsuPlan, /authsu_login_transactions_expiry/);
-
-  const kiloPlan = db.sqlite
-    .prepare(
-      "EXPLAIN QUERY PLAN SELECT state_hash FROM kilo_handoffs WHERE expires_at <= ? ORDER BY expires_at LIMIT 10",
-    )
-    .all(NOW)
-    .map((row) => row.detail)
-    .join(" ");
-  assert.match(kiloPlan, /kilo_handoffs_expiry/);
 });

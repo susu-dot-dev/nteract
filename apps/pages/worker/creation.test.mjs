@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as A from "@automerge/automerge";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { initializePage } from "../model/page.ts";
 import { nodeAddresses } from "../model/addresses.ts";
 import { Page } from "./index.ts";
@@ -51,7 +51,7 @@ const title = "Launch plan for Pages: scope, owners, and the open decisions we h
 
 for (const fault of ["metadata", "flush", "final-sync"]) {
   test(`create retries ${fault} failure before returning its original receipt`, async (t) => {
-    const auth = await createAuthFixture();
+    const auth = createAuthsuFixture();
     t.mock.method(globalThis, "fetch", auth.fetch);
     const storage = new Storage();
     storage.fault = fault;
@@ -79,7 +79,7 @@ for (const fault of ["metadata", "flush", "final-sync"]) {
         return plainStub(this.repo);
       },
     });
-    const token = auth.apiKey();
+    const token = auth.token();
     const request = () =>
       new Request("https://pages.invalid/internal/create", {
         method: "POST",
@@ -112,6 +112,7 @@ for (const fault of ["metadata", "flush", "final-sync"]) {
     if (recordedCreation)
       assert.deepEqual(recordedCreation.creatorReference, {
         principal: `user:anaconda-fixture:${auth.subject}`,
+        agentId: `agent:authsu:${auth.agentId}`,
       });
     assert.deepEqual(
       recordedCreation?.metadata.createdReceipt ??
@@ -292,16 +293,19 @@ test("delegated creation pins the actual verified creator rather than the owner"
   assert.deepEqual((await storage.get("host/creation")).creatorReference, intent.creatorReference);
 });
 
-test("creationReference canonicalizes legacy bare agent ids and rejects un-canonicalizable actor ids", async () => {
+test("creationReference keeps canonical actor ids and rejects legacy bare or unknown ones", async () => {
   const { creationReference } = await import("./page-host-types.ts");
-  assert.deepEqual(creationReference({ principal: "creator", actor: { id: "agent/1" } }), {
+  const agentId = formatAgentId(IDENTITY_PROVIDER.AUTHSU, "agent/1");
+  assert.deepEqual(creationReference({ principal: "creator", actor: { id: agentId } }), {
     principal: "creator",
-    agentId: formatAgentId(IDENTITY_PROVIDER.AUTHSU, "agent/1"),
+    agentId,
   });
-  assert.throws(
-    () => creationReference({ principal: "creator", actor: { id: "agent:unknown:1" } }),
-    (error) => error?.status === 401 && error?.code === "actor_invalid",
-  );
+  for (const id of ["agent/1", "agent:unknown:1"])
+    assert.throws(
+      () => creationReference({ principal: "creator", actor: { id } }),
+      (error) => error?.status === 401 && error?.code === "actor_invalid",
+      id,
+    );
 });
 
 test("Page deletion retries private reference purge after a restart", async () => {

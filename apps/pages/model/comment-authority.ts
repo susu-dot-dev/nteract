@@ -12,7 +12,6 @@ import {
 } from "./comments-doc.ts";
 import { COMMENTING_ROLES, commentDecision } from "./comment-rules.ts";
 import { BUILD_FEATURES, documentFeatures } from "./schema-features.ts";
-import { normalizeAgentAssertions } from "../shared/client-provenance.ts";
 
 export type CommentsDoc = import("./comments-doc.ts").CommentsDoc;
 export type CommentThread = import("./comments-doc.ts").CommentThread;
@@ -206,66 +205,25 @@ function validateAnchor(anchor: unknown, features: readonly string[]): boolean {
   return false;
 }
 
-/**
- * `author.agent` is `{ name?, model?, icon? }` in the bounds of the request
- * assertions it came from, with no other key and no untrimmed text.
- */
-function validateAgent(agent: unknown, where: Record<string, unknown>): void {
-  function invalid(): never {
-    return reject(
-      REJECTION.INVALID_VALUE,
-      "author.agent must be { name?, model?, icon? } within bounds",
-      where,
-    );
-  }
-  if (!isMap(agent)) invalid();
-  const keys = Object.keys(agent);
-  if (!keys.length || keys.some((k) => !["name", "model", "icon"].includes(k))) invalid();
-
-  const plain: Record<string, string> = {};
-  for (const key of keys) {
-    const text = scalar(agent[key]);
-    if (text === undefined) invalid();
-    plain[key] = text;
-  }
-
-  let normalized: Record<string, unknown> | undefined;
-  try {
-    normalized = normalizeAgentAssertions(plain) as Record<string, unknown> | undefined;
-  } catch {
-    invalid();
-  }
-  if (keys.some((key) => normalized?.[key] !== plain[key])) invalid();
-}
-
 function validateAuthor(
   author: unknown,
   principal: string,
   where: Record<string, unknown>,
-  stamped: boolean,
+  _stamped: boolean,
 ): void {
   if (
     !isMap(author) ||
-    Object.keys(author).some((k) => !["principal", "displayName", "driver", "agent"].includes(k))
+    Object.keys(author).some((k) => !["principal", "displayName", "driver"].includes(k))
   )
     reject(
       REJECTION.INVALID_VALUE,
       own(author, "actor")
         ? "A synced author cannot carry an actor"
-        : "author must be { principal, displayName, driver, agent? }",
+        : own(author, "agent")
+          ? "Client-asserted author.agent is not accepted"
+          : "author must be { principal, displayName, driver }",
       where,
     );
-  if (own(author, "agent")) {
-    validateAgent(author.agent, where);
-    // A build without the feature gates on the stamp, so an agent never lands
-    // in a document that lacks it.
-    if (!stamped)
-      reject(
-        REJECTION.INVALID_VALUE,
-        `author.agent needs the ${COMMENT_AGENT_FEATURE} stamp`,
-        where,
-      );
-  }
   if (scalar(author.principal) !== principal)
     reject(REJECTION.AUTHOR_MISMATCH, "A new entry's author must be the acting principal", where);
   // Builds before synced profiles wrote the account's name here. It is accepted

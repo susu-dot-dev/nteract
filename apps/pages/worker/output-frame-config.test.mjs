@@ -75,7 +75,7 @@ test("a configured shell delivers one URL and matching CSP without stale validat
   );
   assert.equal(
     response.headers.get("content-security-policy"),
-    VIEWER_CSP.replace("https://pages.kilousercontent.com", "https://widgets.example"),
+    VIEWER_CSP.replace("https://pages.sususercontent.com", "https://widgets.example"),
   );
   assert.equal(response.headers.get("cache-control"), "no-store");
   assert.equal(response.headers.get("etag"), null);
@@ -102,6 +102,7 @@ test("gateway applies runtime frame configuration to root, bare and slugged Page
   for (const level of ["log", "info", "warn", "error"]) t.mock.method(console, level, () => {});
   const env = {
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
+    PAGES_AUTHSU_URL: "https://auth.example.org",
     PAGES_OUTPUT_FRAME_URL: frame,
     ASSETS: { fetch: async () => asset() },
     PAGES: { getByName: () => ({ fetch: async () => Response.json(null) }) },
@@ -128,6 +129,7 @@ test("only opted-in viewer shells admit the Cloudflare Web Analytics beacon", as
   for (const setting of [undefined, "0", "1"]) {
     const shell = await worker.fetch(new Request(origin + "/pages"), {
       NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
+      PAGES_AUTHSU_URL: "https://auth.example.org",
       PAGES_CLOUDFLARE_WEB_ANALYTICS: setting,
       ASSETS: { fetch: async () => asset() },
     });
@@ -218,6 +220,7 @@ test("gateway applies PAGES_LIBRARY_ORIGIN to Page shells and refuses a malforme
   for (const level of ["log", "info", "warn", "error"]) t.mock.method(console, level, () => {});
   const env = {
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
+    PAGES_AUTHSU_URL: "https://auth.example.org",
     PAGES_LIBRARY_ORIGIN: "https://libraries.example",
     ASSETS: { fetch: async () => asset() },
     PAGES: { getByName: () => ({ fetch: async () => Response.json(null) }) },
@@ -265,7 +268,7 @@ test("a host without asset headers still gets the complete viewer CSP", async ()
   const response = await assets.fetch(new Request(origin));
   assert.equal(
     response.headers.get("content-security-policy"),
-    VIEWER_CSP.replace("https://pages.kilousercontent.com", "https://widgets.example"),
+    VIEWER_CSP.replace("https://pages.sususercontent.com", "https://widgets.example"),
   );
 });
 

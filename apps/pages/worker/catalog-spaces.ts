@@ -46,7 +46,6 @@ import {
 import { fingerprint, operationKey } from "./mutations.ts";
 import type { OperationEntry } from "./operation-journal.ts";
 import { inspectOperation, reserveOperation } from "./operation-journal.ts";
-import { invitedProjects } from "./project-invitations.ts";
 import { openedProjects } from "./project-opened.ts";
 import type { projectReads } from "./project-read-memo.ts";
 import { accessBasis } from "./project-read-memo.ts";
@@ -1046,21 +1045,6 @@ export async function listSpaces(
         forwarded(request, "/internal/space/read", { space_id: spaceId }),
       ),
     );
-  for (const spaceId of await timing.measure("invites", () =>
-    invitedProjects(host.env, identity, timing),
-  )) {
-    // A read here may claim the invitation on the Project's side, so it
-    // runs on every listing and is never answered from memory.
-    // An invitation is an untrusted candidate, not an existing membership.
-    // Capacity conflicts or unavailable candidate hosts must not prevent
-    // this account from listing unrelated Projects. The next listing retries.
-    try {
-      const response = await readSpace(spaceId);
-      await response.body?.cancel();
-    } catch {
-      // Nothing from a failed candidate, including its title, is disclosed.
-    }
-  }
   const endDiscovery = timing.start("discovery");
   const discovered = await storage.list<{ space_id: string; owner: string }>({
     prefix: "project-discovery/",

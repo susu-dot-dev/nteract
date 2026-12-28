@@ -21,7 +21,6 @@ import { migrateSchema } from "./d1-schema.ts";
 import { bookmarkOf, openSession, readReplica, timeQuery } from "./d1-sessions.ts";
 import { migrateQuotaRules, pageQuotaBounds, resolvePageQuota } from "./page-quota.ts";
 import { migratePageTags } from "./page-tags-store.ts";
-import { invitedProjects } from "./project-invitations.ts";
 import { Storage } from "./projects-fixture.mjs";
 import { NO_TIMING, createTiming } from "./server-timing.ts";
 import { homeComparisonBounds } from "./catalog-home.ts";
@@ -93,35 +92,6 @@ test("a replica may say a schema is current, and only the primary may say it isn
   const current = await served(db, () => migrate(MIGRATIONS));
   assert.equal(current.result, 2);
   assert.deepEqual(current.by, ["replica"]);
-});
-
-const invitee = {
-  principal: "user:anaconda:one",
-  namespace: "user:anaconda",
-  verifiedEmail: "one@example.com",
-};
-const invite = (db, project) =>
-  db
-    .prepare("INSERT INTO pages_project_invitations VALUES (?, ?, ?, ?, ?)")
-    .bind(project, "invite-1", invitee.verifiedEmail, invitee.namespace, Date.now() + 60_000)
-    .run();
-
-test("invitations come from a replica, late but never lost", async (t) => {
-  const db = replicatedD1(t);
-  db.primary.sqlite.exec("CREATE TABLE unrelated (id INTEGER)");
-  db.version++;
-  db.replicate();
-  // The primary creates the table; the replica doesn't have it yet.
-  const first = await served(db, () => invitedProjects({ DB: db }, invitee));
-  assert.deepEqual(first.result, []);
-  assert.deepEqual(first.by.slice(-2), ["replica", "primary"]);
-
-  db.replicate();
-  await invite(db, "prj_1");
-  const lagging = await served(db, () => invitedProjects({ DB: db }, invitee));
-  assert.deepEqual(lagging, { result: [], by: ["replica"] });
-  db.replicate();
-  assert.deepEqual(await invitedProjects({ DB: db }, invitee), ["prj_1"]);
 });
 
 test("quota rules come from a replica, and a failing one never lifts a limit", async (t) => {

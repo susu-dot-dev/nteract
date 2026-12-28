@@ -10,15 +10,16 @@ import { decodeFrame } from "../sync/wire.ts";
 import { parquetPairs } from "../test/parquet-fixture.mjs";
 import { purgeTrashedFixture } from "./purge-fixture.mjs";
 import {
-  api,
   createStepLogger,
   launchSmokeBrowser,
+  setProjectOrgRole,
+  sharePageViaProject,
   signIn as signInLocal,
   smokeEnv,
   tool,
 } from "./smoke-harness.ts";
 
-const { origin, output, keys } = await smokeEnv({ requireOrigin: true, requireKeys: true });
+const { origin, output } = await smokeEnv({ requireOrigin: true });
 
 const PARQUET = "application/vnd.apache.parquet";
 const VEGA_LITE = "application/vnd.vegalite.v6+json";
@@ -114,12 +115,11 @@ async function editOk(pageId, operations) {
   return result.body;
 }
 async function upload(pageId, bytes) {
-  const uploaded = await fetch(`${origin}/api/pages/${pageId}/assets`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${keys.owner}`, "Content-Type": PARQUET },
-    body: bytes,
+  const uploaded = await owner.context().request.post(`${origin}/api/pages/${pageId}/assets`, {
+    headers: { Origin: origin, "Content-Type": PARQUET },
+    data: bytes,
   });
-  assert.ok([200, 201].includes(uploaded.status), await uploaded.clone().text());
+  assert.ok([200, 201].includes(uploaded.status()), await uploaded.text());
   return (await uploaded.json()).asset_id;
 }
 const setSource = (pageId, source_id, asset_id, source_revision = null) =>
@@ -641,19 +641,19 @@ try {
     complete(
       "chart comments: exact chart anchor, normal composer, persistence after reload, and phone sheet",
     );
+    let viewsProjectId;
     for (const [email, role] of [
       ["alice@localhost", "commenter"],
       ["bob@localhost", "viewer"],
     ]) {
-      const access = await api(owner, `/api/access?page=${pageA}`);
-      const invited = await api(owner, `/api/access?page=${pageA}`, {
-        action: "invite",
-        email,
-        role,
-        expected_revision: access.body.access.revision,
-        nonce: crypto.randomUUID(),
-      });
-      assert.equal(invited.status, 200, JSON.stringify(invited.body));
+      if (!viewsProjectId) {
+        ({ projectId: viewsProjectId } = await sharePageViaProject(owner, pageA, {
+          role,
+          title: "Views shared",
+        }));
+      } else {
+        await setProjectOrgRole(owner, viewsProjectId, role);
+      }
       const guest = await signIn(email);
       await guest.goto(`${origin}/p/${pageA}`);
       await expectDrawn(embed(guest, "follows"), ["east", "west", "north"]);

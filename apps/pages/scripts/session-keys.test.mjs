@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseSessionKeyring, SERVER_SESSION_ABSOLUTE_SECONDS } from "@nteract/session";
-import { OAUTH_REFRESH_SECONDS } from "../shared/oauth-grant.ts";
 import {
   DEFAULT_OVERLAP_DAYS,
   OAUTH_OVERLAP_DAYS,
@@ -60,7 +59,7 @@ test("the helper and the Worker accept and refuse the same keyrings", () => {
 
 test("the overlap constants match the session and OAuth grant lifetimes they stand for", () => {
   assert.equal(SESSION_OVERLAP_DAYS * DAY, SERVER_SESSION_ABSOLUTE_SECONDS * 1000);
-  assert.equal(OAUTH_OVERLAP_DAYS * DAY, OAUTH_REFRESH_SECONDS * 1000);
+  assert.equal(OAUTH_OVERLAP_DAYS, 30);
   assert.equal(DEFAULT_OVERLAP_DAYS, OAUTH_OVERLAP_DAYS);
 });
 

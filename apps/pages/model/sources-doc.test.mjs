@@ -40,7 +40,12 @@ const op = (fields = {}) => ({
 });
 const AT = "2026-11-12T10:00:00.000Z";
 const writer = (principal, agent) =>
-  authorOf({ principal, displayName: "Owner", driver: "MCP" }, agent);
+  authorOf({
+    principal,
+    displayName: "Owner",
+    driver: "MCP",
+    ...(agent && { actor: { id: `agent:authsu:${encodeURIComponent(agent.name)}` } }),
+  });
 const OWNER = writer("user:test:owner");
 const write = (doc, operations, by = OWNER, at = AT) =>
   A.change(doc, (draft) => {
@@ -48,34 +53,47 @@ const write = (doc, operations, by = OWNER, at = AT) =>
   });
 const initial = () => write(A.clone(sourcesGenesis(uuid)), [op()]);
 
-test("source reads normalize actors only after checking raw history and preserve writes", () => {
-  const legacy = { principal: "u", displayName: "Old", driver: "Agent", actor: { id: "legacy" } };
-  let doc = write(A.clone(sourcesGenesis(uuid)), [op()], legacy);
+test("source reads normalize historical authsu actors after checking raw history", () => {
+  const verified = { principal: "u", displayName: "", driver: "Agent", actor: { id: "one" } };
+  let doc = write(A.clone(sourcesGenesis(uuid)), [op()], verified);
   const heads = A.getHeads(doc);
   const projected = readSource(doc, "usage");
-  assert.equal(projected.producer.by.actor.id, "agent:authsu:legacy");
-  assert.equal(projected.history[0].by.actor.id, "agent:authsu:legacy");
-  assert.equal(doc.sources.usage.producer.by.actor.id, "legacy");
+  assert.deepEqual(projected.producer.by, { ...verified, actor: { id: "agent:authsu:one" } });
+  assert.deepEqual(projected.history[0].by, projected.producer.by);
   assert.deepEqual(A.getHeads(doc), heads);
-  doc = write(doc, [op({ source_revision: "1" })], legacy);
-  assert.equal(doc.sources.usage.history[0].by.actor.id, "legacy");
-  assert.equal(doc.sources.usage.history[1].by.actor.id, "legacy");
+  doc = write(doc, [op({ source_revision: "1" })], verified);
   const mismatch = A.change(A.clone(doc), (draft) => {
-    draft.sources.usage.producer.by.actor.id = "agent:authsu:legacy";
+    draft.sources.usage.producer.by.actor.id = "agent:authsu:another";
   });
   assert.throws(() => readSource(mismatch, "usage"), { code: "invalid_source" });
   const malformed = A.change(A.clone(doc), (draft) => {
     draft.sources.usage.producer.by.actor.id = "agent:unknown:x";
     draft.sources.usage.history[1].by.actor.id = "agent:unknown:x";
   });
-  assert.equal(readSource(malformed, "usage").producer.by.actor.id, "agent:unknown:x");
+  assert.equal(readSource(malformed, "usage").producer.by.actor, undefined);
+  const labelled = A.change(A.clone(doc), (draft) => {
+    draft.sources.usage.producer.by.agent = { name: "Untrusted" };
+    draft.sources.usage.history[1].by.agent = { name: "Untrusted" };
+  });
+  assert.deepEqual(readSource(labelled, "usage").producer.by, projected.producer.by);
+  assert.equal(listSources(labelled).length, 1);
+  const updated = write(A.clone(labelled), [op({ source_revision: "2" })]);
+  assert.equal(readSource(updated, "usage").source_revision, "3");
+  const labelMismatch = A.change(A.clone(labelled), (draft) => {
+    draft.sources.usage.producer.by.agent.name = "Different";
+  });
+  assert.throws(() => readSource(labelMismatch, "usage"), { code: "invalid_source" });
+  assert.throws(
+    () =>
+      write(A.clone(doc), [op({ source_revision: "2" })], { ...verified, agent: { name: "x" } }),
+    /writer and time/,
+  );
   const deleted = write(
     doc,
     [{ op: "delete_source", source_id: "usage", source_revision: "2" }],
-    legacy,
+    verified,
   );
-  assert.equal(deletedSource(deleted, "usage").by.actor.id, "agent:authsu:legacy");
-  assert.equal(deleted.sources.usage.by.actor.id, "legacy");
+  assert.deepEqual(deletedSource(deleted, "usage").by, projected.producer.by);
 });
 
 test("retired IDs are bounded without preventing an existing source's update or deletion", () => {
@@ -106,7 +124,7 @@ test("a delete records the batch's time and writer in the tombstone", () => {
     principal: "user:test:editor",
     displayName: "",
     driver: "MCP",
-    agent: { name: "Claude", model: "opus" },
+    actor: { id: "agent:authsu:Claude" },
   };
   assert.deepEqual(
     { ...doc.sources.usage, by: { ...doc.sources.usage.by } },
@@ -205,7 +223,7 @@ test("create, rename and refresh mint one revision per write and survive save an
     principal: "user:b",
     displayName: "",
     driver: "MCP",
-    agent: { name: "Release bot", model: "m-1" },
+    actor: { id: "agent:authsu:Release%20bot" },
   };
   const { history, ...present } = readSource(loaded, "usage");
   assert.deepEqual(present, {
@@ -260,7 +278,7 @@ test("a write records the media type it is given, not one the caller names", () 
     );
 });
 
-test("a writer's display name is cut to its bound; over-long driver and agent labels are refused", () => {
+test("a writer's display name is cut to its bound; over-long drivers are refused", () => {
   const long = { principal: "user:long", displayName: "x".repeat(6000), driver: "MCP" };
   let doc = write(A.clone(sourcesGenesis(uuid)), [op()], long);
   const stored = readSource(doc, "usage");
@@ -272,15 +290,14 @@ test("a writer's display name is cut to its bound; over-long driver and agent la
   assert.equal(readSource(doc, "usage").producer.by.displayName, "x".repeat(199));
   for (const by of [
     authorOf({ principal: "p", displayName: "d", driver: "D".repeat(WRITER_LIMITS.driver + 1) }),
-    writer("p", { name: "N".repeat(WRITER_LIMITS.agentName + 1) }),
-    writer("p", { model: "M".repeat(WRITER_LIMITS.agentModel + 1) }),
+    { ...OWNER, agent: { name: "unverified" } },
   ])
     assert.throws(() => write(A.clone(doc), [op({ source_revision: "2" })], by), /writer and time/);
   // At their bounds they are stored.
-  const widest = authorOf(
-    { principal: "p", displayName: "d", driver: "D".repeat(WRITER_LIMITS.driver) },
-    { name: "N".repeat(WRITER_LIMITS.agentName), model: "M".repeat(WRITER_LIMITS.agentModel) },
-  );
+  const widest = {
+    ...authorOf({ principal: "p", displayName: "d", driver: "D".repeat(WRITER_LIMITS.driver) }),
+    actor: { id: "agent:authsu:one" },
+  };
   doc = write(doc, [op({ source_revision: "2" })], widest);
   assert.deepEqual(readSource(doc, "usage").producer.by, widest);
   // A stored label over its bound is not one a host write stores.

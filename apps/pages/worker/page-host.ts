@@ -8,7 +8,6 @@ import {
 import { listOperationEntries } from "./operation-journal.ts";
 import type { HostEnv } from "./host-env.ts";
 import { ActiveNodes, activeNodesEnabled } from "./active-nodes.ts";
-import { prepareQueuedPagesSecrets } from "./sts-secrets.ts";
 import { pageDocument } from "./page-document.ts";
 import type { DurableObjectState, WebSocket as WorkerSocket } from "@cloudflare/workers-types";
 import * as A from "@automerge/automerge";
@@ -28,7 +27,6 @@ import {
 import { storedFormUnsupported } from "../model/stored-form.ts";
 import { RECORD_STORAGE_MODES } from "../shared/record-storage.ts";
 import { BrowserWrites } from "./usage-session.ts";
-import { oauthGrantActive } from "./oauth-store.ts";
 import {
   hostUploadCapability,
   openUploadCapability,
@@ -96,7 +94,7 @@ import { DocumentPolicy, PermissionDenied } from "./policy.ts";
 import { withAdmissionReason } from "./admission-reasons.ts";
 import type { ProjectLease } from "./project-lease.ts";
 import { COMMENTS_DOC, PAGE_DOC, SOURCES_DOC, recoverDocumentMutations } from "./mutations.ts";
-import { claimInvitation, rememberDirectMemberName } from "./sharing.ts";
+import { rememberDirectMemberName } from "./sharing.ts";
 import { openedAudienceKey } from "./organization-access.ts";
 import {
   isUnconditionalPageOwner,
@@ -145,7 +143,6 @@ import { isPlaced, placedAccounts } from "./catalog-recipients.ts";
 import { validPageId } from "./registration.ts";
 import { deleteUploadedAssets } from "./image-assets.ts";
 import {
-  hasClaimableProjectInvitation,
   LISTING_HEADER,
   listingProject,
   listingSnapshot,
@@ -604,13 +601,11 @@ export class Page {
       ? null
       : await this.projectAccessFor(identity, metadata);
     const effective = { ...metadata, projectAccess };
-    const hidden = this.hiddenRefusal(identity, false, metadata);
+    const hidden = this.hiddenRefusal(identity, false, effective);
     if (hidden) throw hidden;
     const deleted = this.deletedRefusal(identity, false, metadata);
     if (deleted) throw deleted;
     if (pageState(metadata) === "trashed") return null;
-    if (await claimInvitation(metadata, identity, this.env)) return null;
-    if (await hasClaimableProjectInvitation(projectAccess, identity, this.env)) return null;
     new DocumentPolicy({
       metadata: () => effective,
       projectUnavailable: (who) => this.projectUnavailable(who),
@@ -695,7 +690,6 @@ export class Page {
     const capability = hostUploadCapability(request);
     const path = new URL(request.url).pathname;
     const download = path === DOWNLOAD_AUTHORIZE_PATH;
-    const grantActive = (grant: string) => oauthGrantActive(this.env, grant);
     // A render route's caller is the minter its capability names, and
     // nothing else the request carries.
     const render = RENDER_HOST_PATHS.includes(path)
@@ -706,7 +700,6 @@ export class Page {
                   this.ctx.storage,
                   request.headers.get(RENDER_LINK_HEADER),
                   this.metadata?.pageId,
-                  grantActive,
                 )
               : this.admitRenderSession(
                   request,
@@ -714,7 +707,6 @@ export class Page {
                     this.ctx.storage,
                     renderSessionCandidates(request),
                     this.metadata?.pageId,
-                    grantActive,
                   ),
                 ),
           ),
@@ -731,7 +723,6 @@ export class Page {
                 request.headers.get("x-pages-download") ?? "",
                 this.metadata?.pageId,
                 request.headers.get("x-pages-download-asset"),
-                (grant) => oauthGrantActive(this.env, grant),
               ),
             ),
             this.env,
@@ -742,7 +733,6 @@ export class Page {
               uploadIdentity(
                 await verifyAssetUpload(this.ctx.storage, capability, {
                   pageId: this.metadata?.pageId,
-                  grantActive: (grantId) => oauthGrantActive(this.env, grantId),
                 }),
               ),
               this.env,
@@ -2093,7 +2083,7 @@ export class Page {
       [this.serverSenderId ?? HOST_SENDER_ID]: {
         principal: "service:pages",
         displayName: "Pages",
-        driver: "API",
+        driver: "Pages",
       },
     };
   }
@@ -2268,10 +2258,11 @@ export class Page {
     // projected, and nothing when it never projected one.
     if (!this.handle && this.pageTitle() === undefined) return;
     const title = catalogTitle(this.pageTitle());
-    // A link audience's reader: someone who opened the Page through company
-    // view or its organization grant.
+    // A link audience's reader: someone who opened the Page through its
+    // organization grant or its Project's organization grant.
+    const enforced = identity ? this.enforcedMetadata(identity) : this.metadata;
     const audience = identity
-      ? openedAudienceKey(this.metadata, identity, pageAccess(this.metadata, identity))
+      ? openedAudienceKey(enforced, identity, pageAccess(enforced, identity))
       : null;
     const observedReader = audience && identity ? identity.principal : null;
     const effects = this.advanceTitleProjection({
@@ -2803,12 +2794,11 @@ export class Page {
     const endQueue = timingFor(request).start("queue");
     const next = this.tail.then(() => {
       endQueue();
-      return this.run(request, prepared, secrets);
+      return this.run(request, prepared);
     });
     this.tail = next.catch(() => {});
     const answer = next.then(finishPageRequest);
     holdUntilSettled(this.ctx, answer);
-    const secrets = prepareQueuedPagesSecrets(this.env);
     return answer;
   }
 
@@ -2897,12 +2887,8 @@ export class Page {
     await this.ctx.storage.delete("host/signer");
   }
 
-  run(
-    request: Request,
-    prepared?: PreparedAccess,
-    secrets?: () => Promise<HostEnv>,
-  ): Promise<Response | AfterQueue<Response>> {
-    return pageRouter.run(this, request, prepared, secrets);
+  run(request: Request, prepared?: PreparedAccess): Promise<Response | AfterQueue<Response>> {
+    return pageRouter.run(this, request, prepared);
   }
 
   requireDelegatedCreation(owner: unknown, pageId: unknown, identity: PageIdentity) {
@@ -2975,12 +2961,16 @@ export class Page {
     return pageRelation(metadata, principal) !== "none";
   }
 
-  /** A trashed Page is disclosed like a deleted one: only to its owner and
-   * current viewer/editor grant holders. */
+  /** A trashed Page is disclosed to its owner, current direct/Project grant
+   * holders, and organization members who currently hold read access through
+   * the Page or its Project. Everyone else sees the missing-Page response. */
   hiddenWhileTrashed(identity: Partial<CompactIdentity>, metadata = this.metadata) {
-    return (
-      pageState(metadata) === "trashed" && !this.disclosesDeletion(identity?.principal, metadata)
-    );
+    if (pageState(metadata) !== "trashed") return false;
+    if (this.disclosesDeletion(identity?.principal, metadata)) return false;
+    const enforced = metadata === this.metadata ? this.enforcedMetadata(identity) : metadata;
+    if (!enforced) return true;
+    const active = { ...enforced, deleted: false, trash: undefined, purged: undefined };
+    return !pageAccess(active, identity, { now: Date.now() }).canRead;
   }
 
   /** The refusal for a Page this caller can't know about, or undefined:

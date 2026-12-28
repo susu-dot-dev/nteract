@@ -40,8 +40,6 @@ export type OrganizationProfileRef = {
   expiresAt?: number;
 };
 
-const AGENT_AVATAR_PATH = /^\/api\/agent-avatars\/av_[A-Za-z0-9_-]{22}$/;
-
 function isBrowserSession(value: unknown): value is BrowserSessionValue {
   if (
     !isResponseObject(value) ||
@@ -57,9 +55,7 @@ function isBrowserSession(value: unknown): value is BrowserSessionValue {
         o.id.length > 0 &&
         (o.expiresAt === undefined ||
           (typeof o.expiresAt === "number" && Number.isFinite(o.expiresAt))),
-    ) ||
-    !optionalFlag(value.accountControls) ||
-    !optionalFlag(value.hasConnectedAgent)
+    )
   )
     return false;
   const menu = value.accountMenu;
@@ -104,8 +100,6 @@ export type SubjectProfiles = {
   agents: Record<string, SubjectProfile>;
   /** Page lookups carry exact host-admitted pairs; inbox responses do not. */
   agentPairs?: Record<string, SubjectProfile>;
-  /** Registered custom avatar paths (`/api/agent-avatars/av_…`) for unverified agents, keyed by `agentPictureKey`. */
-  agentAvatars?: Record<string, string>;
   /** Live synced organization profiles for the signed-in reader, keyed by organization id. */
   organizations?: Record<string, SubjectProfile>;
 };
@@ -153,13 +147,6 @@ export function readProfiles(value: unknown): SubjectProfiles {
     const agentPairs: Record<string, SubjectProfile> = Object.create(null);
     readRecord(value.agentPairs, agentPairs);
     result.agentPairs = agentPairs;
-  }
-  if (isResponseObject(value.agentAvatars)) {
-    const agentAvatars: Record<string, string> = Object.create(null);
-    for (const [key, url] of Object.entries(value.agentAvatars)) {
-      if (typeof url === "string" && AGENT_AVATAR_PATH.test(url)) agentAvatars[key] = url;
-    }
-    if (Object.keys(agentAvatars).length > 0) result.agentAvatars = agentAvatars;
   }
   if (isResponseObject(value.organizations)) {
     const organizations: Record<string, SubjectProfile> = Object.create(null);

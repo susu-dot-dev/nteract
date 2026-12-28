@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { expect } from "@playwright/test";
 import {
-  api,
+  sharePageViaProject,
   signIn,
   launchSmokeBrowser,
   localSmokeOrigin,
@@ -99,16 +99,7 @@ try {
     viewport: { width: 390, height: 844 },
     contextOptions: { hasTouch: true },
   });
-  const accessPath = "/api/access?page=" + page_id;
-  const access = await api(page, accessPath);
-  const share = await api(page, accessPath, {
-    action: "invite",
-    email: "alice@localhost",
-    role: "viewer",
-    expected_revision: access.body.access.revision,
-    nonce: crypto.randomUUID(),
-  });
-  assert.equal(share.status, 200, JSON.stringify(share.body));
+  await sharePageViaProject(page, page_id, { role: "viewer", title: "Footnotes shared" });
   await reader.goto(origin + "/p/" + page_id);
   await reader.getByRole("button", { name: "Footnote 1." }).tap();
   const readOnly = reader.getByRole("dialog", { name: "Footnote 1" });

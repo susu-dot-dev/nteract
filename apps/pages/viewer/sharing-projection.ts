@@ -12,21 +12,10 @@ export type StoredOrganizationAccess = { id: string; name: string; role: LinkRol
 export type SharingProjectionInput = {
   access?: { canManageAccess?: boolean };
   emailInvitationsClaimable?: boolean;
-  domainOptions?: readonly unknown[];
-  domainProof?: Record<string, unknown> | null;
-  domainView?: { domain?: unknown; role?: unknown } | null;
-  domainViewOwnerVerified?: boolean;
   organizationOptions?: readonly unknown[];
   organizationProof?: Record<string, unknown> | null;
   organizationAccess?: { id?: unknown; name?: unknown; role?: unknown } | null;
   organizationAccessOwnerVerified?: boolean;
-};
-export type DomainSharingProjection = {
-  selected: string;
-  role: LinkRole | null;
-  unverified: boolean;
-  expired: string | null;
-  options: { value: string; label: string; disabled: boolean }[];
 };
 export type OrganizationSharingProjection = {
   selected: string;
@@ -39,18 +28,16 @@ export type LinkAccessOption = {
   value: string;
   label: string;
   disabled: boolean;
-  kind?: "organization" | "domain";
+  kind?: "organization";
   id?: string;
   name?: string;
 };
 export type LinkAccessProjection = {
   selected: string;
   organization: StoredOrganizationAccess | null;
-  domain: string | null;
   role: LinkRole | null;
   unverified: boolean;
-  narrowOnly: boolean;
-  expired: { kind: "organization" | "domain"; name: string } | null;
+  expired: { kind: "organization"; name: string } | null;
   options: LinkAccessOption[];
 };
 
@@ -109,33 +96,6 @@ export function directMemberLabel(
   };
 }
 
-// Host-owned options only. The host offers a company domain only when the
-// owner's own verified email proves it; the viewer never derives a choice from
-// an email or provider, and the server remains the authorization authority.
-//
-// domainProof reports each host-allowed domain as verified, expired or missing.
-// An expired proof keeps the company choice visible but disabled, with a way
-// to sign in again. A missing proof (a personal account) shows nothing.
-//
-// A stored company audience the owner cannot currently prove still applies to
-// readers. It stays visible with `unverified: true` so the owner can see it
-// and switch to Restricted; choosing it again needs fresh proof.
-/**
- * Authsu can share by organization when the signed-in owner has membership proof.
- */
-export function emailInvitationNote(
-  value: SharingProjectionInput | null | undefined,
-): string | null {
-  if (value?.emailInvitationsClaimable !== false) return null;
-  const limitation =
-    "Email invitations cannot be claimed here because this sign-in service does not verify email addresses.";
-  return value.organizationOptions?.length
-    ? limitation +
-        " To share with your organization, choose a role under Link access and send the link."
-    : limitation;
-}
-
-const domainName = (domain: unknown): domain is string => typeof domain === "string" && !!domain;
 /**
  * The roles a link audience grants, weakest first.
  */
@@ -144,52 +104,11 @@ const LINK_ROLES: readonly LinkRole[] = ["viewer", "commenter", "editor"];
 const isLinkRole = (role: unknown): role is LinkRole =>
   typeof role === "string" && LINK_ROLES.includes(role as LinkRole);
 
-export function domainSharingProjection(
-  value: SharingProjectionInput | null | undefined,
-): DomainSharingProjection | null {
-  if (!value?.access?.canManageAccess || !Array.isArray(value.domainOptions)) return null;
-  const verified = [...new Set(value.domainOptions.filter(domainName))];
-  const proof =
-    value.domainProof && typeof value.domainProof === "object" && !Array.isArray(value.domainProof)
-      ? value.domainProof
-      : {};
-  const expired = Object.keys(proof).filter(
-    (domain) => domainName(domain) && proof[domain] === "expired" && !verified.includes(domain),
-  );
-  const rawStored = value.domainView?.domain;
-  const stored = domainName(rawStored) ? rawStored : null;
-  // Only the host's explicit flag surfaces a stored domain outside the offered
-  // options; the host projects domainView only for host-allowed domains.
-  const unverified = stored !== null && value.domainViewOwnerVerified === false;
-  const choices = [...verified, ...expired];
-  if (unverified && !choices.includes(stored)) choices.push(stored);
-  if (!choices.length) return null;
-  const selected = stored !== null && choices.includes(stored) ? stored : "";
-  const storedRole = value.domainView?.role;
-  return {
-    selected,
-    // The stored grant's role; a grant without one is a viewer grant.
-    role: selected ? (isLinkRole(storedRole) ? storedRole : "viewer") : null,
-    unverified,
-    // The domain whose proof a fresh sign-in with the same account restores.
-    expired: stored !== null && expired.includes(stored) ? stored : (expired[0] ?? null),
-    options: [
-      { value: "", label: "Restricted", disabled: false },
-      ...choices.map((domain) => ({
-        value: domain,
-        label: `Anyone at ${domain} with the link`,
-        disabled: !verified.includes(domain),
-      })),
-    ],
-  };
-}
-
-// Organizations follow the same host-owned rules. organizationOptions are the
+// Organizations follow host-owned rules. organizationOptions are the
 // organizations the owner proves membership in now; organizationProof reports
 // each option and the stored grant as verified, expired or missing. A stored
 // grant the owner can't prove now stays visible, flagged and withdrawable.
-// An option's value is its listing audience key, `org:<encoded id>`, which no
-// domain can equal.
+// An option's value is its listing audience key, `org:<encoded id>`.
 
 const organizationValue = (id: string) => `org:${encodeURIComponent(id)}`;
 
@@ -250,51 +169,30 @@ export function organizationSharingProjection(
 }
 
 /**
- * The owner's one "Link access" control: Restricted, then each organization,
- * then each company domain. A Page has one link audience at a time, so while
- * one kind is stored the other kind's options are disabled; choosing
- * Restricted clears whichever is stored. `organization` is the stored
- * organization grant, `domain` the stored company domain, `role` the stored
- * audience's role (null when Restricted), and `expired` names the audience
- * whose proof a fresh sign-in restores. `narrowOnly` is true for a stored
- * company domain the owner can't prove now: the host still lets the owner
- * lower its role (or choose Restricted), never raise it.
+ * The owner's "Link access" control: Restricted, then each organization.
+ * `organization` is the stored organization grant, `role` its role (null when
+ * Restricted), and `expired` names the organization whose proof a fresh
+ * sign-in restores.
  */
 export function linkAccessProjection(
   value: SharingProjectionInput | null | undefined,
 ): LinkAccessProjection | null {
-  const domain = domainSharingProjection(value);
   const organization = organizationSharingProjection(value);
-  if (!domain && !organization) return null;
-  const storedDomain = domain?.selected || null;
-  const stored = organization?.stored ?? null;
+  if (!organization) return null;
+  const stored = organization.stored ?? null;
   return {
-    selected: organization?.selected || storedDomain || "",
+    selected: organization.selected || "",
     organization: stored,
-    domain: storedDomain,
-    role: stored?.role ?? domain?.role ?? null,
-    unverified: stored ? Boolean(organization?.unverified) : !!domain?.unverified,
-    narrowOnly: !stored && !!storedDomain && !!domain?.unverified,
-    expired: organization?.expired
-      ? { kind: "organization", name: organization.expired }
-      : domain?.expired && !stored
-        ? { kind: "domain", name: domain.expired }
-        : null,
+    role: stored?.role ?? null,
+    unverified: Boolean(organization.unverified),
+    expired: organization.expired ? { kind: "organization", name: organization.expired } : null,
     options: [
       { value: "", label: "Restricted", disabled: false },
-      ...(organization?.options ?? []).map(
+      ...organization.options.map(
         (option): LinkAccessOption => ({
           ...option,
           kind: "organization",
-          disabled: option.disabled || !!storedDomain,
-        }),
-      ),
-      ...(domain?.options.slice(1) ?? []).map(
-        (option): LinkAccessOption => ({
-          ...option,
-          kind: "domain",
-          name: option.value,
-          disabled: option.disabled || !!stored,
+          disabled: option.disabled,
         }),
       ),
     ],

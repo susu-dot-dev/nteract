@@ -4,7 +4,7 @@
 // /pages and /projects on a phone-sized screen, filter, sort and group the
 // Pages library as an account with its own and shared Pages, add Pages
 // from a Project at the 640px breakpoint and from the picker,
-// check a direct-grant editor gets no create affordances, a Project editor
+// check a Page-override editor gets no create affordances, a Project editor
 // adds Pages the owner owns while a Project viewer can't, and trash and
 // restore Pages one at a time.
 import assert from "node:assert/strict";
@@ -19,6 +19,8 @@ import {
   launchSmokeBrowser,
   hideRail,
   keepListView,
+  setPagePeopleRoleOverride,
+  setProjectOrgRole,
   smokeEnv,
 } from "./smoke-harness.ts";
 import { pageUrl, projectUrl } from "../shared/routes.ts";
@@ -130,6 +132,7 @@ try {
     action: "create",
     title,
     description: "Where the launch lives.",
+    visibility: "private",
     nonce: crypto.randomUUID(),
   });
   assert.match(project.project_id, /^prj_/);
@@ -399,22 +402,15 @@ try {
   await owner.keyboard.press("Escape");
   await owner.getByRole("button", { name: "Share", exact: true }).click();
   const sharing = owner.getByRole("dialog", { name: "Share Project", exact: true });
-  const inviteEmail = sharing.getByLabel("Invite by email", { exact: true });
-  await expect(inviteEmail).toBeVisible();
-  await expect(sharing.getByRole("button", { name: "Invite", exact: true })).toBeDisabled();
-  await inviteEmail.fill("pending-project@localhost");
-  await sharing.getByRole("combobox", { name: "Access", exact: true }).selectOption("editor");
-  await sharing.getByRole("button", { name: "Invite", exact: true }).click();
-  // Match on the state label: hovering unmasks the email and changes the text.
-  const pendingRow = sharing.locator("[data-sharing-row]").filter({ hasText: "Pending" });
-  await expect(pendingRow).toContainText("p•••@localhost");
-  await expect(pendingRow).toContainText("Can edit");
-  await expect(sharing).not.toContainText("pending-project@localhost");
-  await pendingRow.hover();
-  await expect(pendingRow).toContainText("pending-project@localhost");
+  await expect(sharing).toContainText("This project is private.");
+  await expect(sharing.getByLabel("Invite by email", { exact: true })).toHaveCount(0);
+  await sharing.getByRole("button", { name: "Change?", exact: true }).click();
+  await sharing.getByRole("radio", { name: /^Shared with / }).click();
+  const peopleSelect = sharing.locator("select.page-organization-role");
+  await expect(peopleSelect).toBeVisible();
+  await peopleSelect.selectOption("editor");
+  await expect(sharing.getByRole("combobox", { name: "Agents", exact: true })).toBeVisible();
   await owner.screenshot({ path: `${output}/project-sharing-desktop.png` });
-  await owner.mouse.move(0, 0);
-  await expect(pendingRow).toContainText("p•••@localhost");
   await owner.emulateMedia({ colorScheme: "dark" });
   await owner.screenshot({ path: `${output}/project-sharing-desktop-dark.png` });
   await owner.emulateMedia({ colorScheme: "light" });
@@ -429,10 +425,6 @@ try {
     sharingBounds.x >= 0 && sharingBounds.x + sharingBounds.width <= 390,
     `Project sharing panel outside mobile viewport: ${JSON.stringify(sharingBounds)}`,
   );
-  await sharing
-    .getByRole("button", { name: "Remove pending-project@localhost", exact: true })
-    .click();
-  await expect(pendingRow).toHaveCount(0);
   await owner.keyboard.press("Escape");
   await owner.setViewportSize({ width: 1280, height: 900 });
   complete("The browser opened the unified Project editor and Page tree");
@@ -446,40 +438,27 @@ try {
   await expect(crumbs).toContainText(title);
   await expect(crumbs).toContainText("Roadmap");
   await owner.screenshot({ path: `${output}/projects-breadcrumbs.png` });
-  // A Page in a Project hides empty Manage access until a direct grant or
-  // invite exists; with one present, the Project note sits inside the panel's
-  // gutter.
+  // A Page in an org-shared Project shows People and Agents override controls
+  // and links back to the Project, with no per-user invite input.
   await owner.getByRole("button", { name: "Share", exact: true }).click();
   const pageSharing = owner.getByRole("dialog", { name: "Share Page", exact: true });
+  const pagePeopleRole = pageSharing.getByRole("combobox", {
+    name: "People role on this Page",
+    exact: true,
+  });
+  await expect(pagePeopleRole).toBeVisible();
   await expect(
     pageSharing.getByRole("combobox", { name: "Agents role on this Page", exact: true }),
   ).toBeVisible();
-  await expect(pageSharing.getByRole("button", { name: /^Manage access/ })).toHaveCount(0);
-  await pageSharing.getByLabel("Add a person").fill("pending-page@localhost");
-  await pageSharing.getByLabel("Access", { exact: true }).selectOption("viewer");
-  await pageSharing.getByRole("button", { name: "Add", exact: true }).click();
-  await pageSharing.getByRole("button", { name: /^Manage access/ }).click();
-  const projectNote = pageSharing
-    .locator(".page-sharing-note")
-    .filter({ hasText: "Manage Project visibility in the Project" });
-  await expect(projectNote).toBeVisible();
-  const padding = await projectNote.evaluate((node) => {
-    const style = getComputedStyle(node);
-    return [parseFloat(style.paddingLeft), parseFloat(style.paddingRight)];
-  });
-  assert.ok(
-    padding.every((value) => value >= 12),
-    `Project note text runs to the Share Page edge: ${padding}`,
-  );
+  await expect(pageSharing.getByLabel("Add a person")).toHaveCount(0);
+  await expect(pageSharing.getByRole("link", { name: "Go to project", exact: true })).toBeVisible();
+  await pagePeopleRole.selectOption("viewer");
+  await expect(pageSharing).toContainText("Page override");
   await owner.emulateMedia({ colorScheme: "dark" });
   await owner.screenshot({ path: `${output}/page-sharing-in-project-dark.png` });
   await owner.emulateMedia({ colorScheme: "light" });
-  await pageSharing
-    .getByRole("button", { name: "Remove pending-page@localhost", exact: true })
-    .click();
-  await expect(
-    pageSharing.locator("[data-sharing-row]").filter({ hasText: "Pending" }),
-  ).toHaveCount(0);
+  await pagePeopleRole.selectOption("");
+  await expect(pageSharing).toContainText("From project");
   await owner.keyboard.press("Escape");
   await expect(pageSharing).toHaveCount(0);
   await crumbs.getByRole("link", { name: title }).click();
@@ -1094,23 +1073,29 @@ try {
   await phone.keyboard.press("Escape");
   complete("On a phone ⋯ offers New sub-page on a Project's Page, not on the Project itself");
 
-  // Owner-only: alice holds direct grants on the content document (by its
-  // document_id, as grants on existing content documents do) and on Roadmap,
-  // but doesn't own the Project. She sees no chip, no Project Pages, no New
-  // sub-page and a plain New Page, and the API refuses her creates in the
-  // Project. Direct access never reveals the Project.
+  // Individual invites are unsupported; verify they return invalid_arguments,
+  // then set the Project's org role to viewer and
+  // give Roadmap a Page-level People override of editor. Alice (org-e2e) can
+  // edit Roadmap, but as a Project viewer gets no create affordances in the
+  // Project, and outsider (org-outsider / keys.consumer) sees no Project.
   for (const pageId of [project.document_id, roadmap.page_id]) {
     const current = await browserApi(owner, `/api/access?page=${pageId}`);
     assert.equal(current.status, 200);
-    const invited = await browserApi(owner, `/api/access?page=${pageId}`, {
+    const blocked = await browserApi(owner, `/api/access?page=${pageId}`, {
       action: "invite",
       email: "alice@localhost",
       role: "editor",
       expected_revision: current.body.access.revision,
       nonce: crypto.randomUUID(),
     });
-    assert.equal(invited.status, 200, JSON.stringify(invited.body));
+    assert.equal(blocked.status, 400, JSON.stringify(blocked.body));
+    assert.equal(blocked.body.code, "invalid_arguments");
   }
+  await setProjectOrgRole(owner, project.project_id, "viewer");
+  await setPagePeopleRoleOverride(owner, roadmap.page_id, "editor");
+  const outsiderByProject = await mcp("consumer", "read_page", { project_id: project.project_id });
+  assert.equal(outsiderByProject.isError, true);
+  assert.equal(outsiderByProject.body.code, "project_not_found");
   const aliceContext = await browser.newContext({ viewport: { width: 1280, height: 900 } });
   await aliceContext.addInitScript(hideRail);
   await aliceContext.addInitScript(keepListView);
@@ -1128,26 +1113,6 @@ try {
   });
   const documentActions = (tab) =>
     tab.locator(".document-actions .menu-popover").getByRole("button");
-  await alice.goto(`${origin}/p/${project.document_id}`);
-  await expect(alice.locator("wg-content").first()).toContainText("Where the launch lives.", {
-    timeout: 30000,
-  });
-  await expect(alice.locator("wg-content").first()).toHaveAttribute("contenteditable", "true");
-  await expect(alice).toHaveURL(pageAddress(origin, project.document_id), {
-    timeout: 30000,
-  });
-  await expect(alice.getByRole("navigation", { name: "Project", exact: true })).toHaveCount(0);
-  await expect(alice.getByRole("navigation", { name: `Pages in ${title}` })).toHaveCount(0);
-  // "editor" is alice's fixture API key.
-  const aliceContent = await ok("editor", "read_page", {
-    page_id: project.document_id,
-    include_content: false,
-  });
-  assert.equal(aliceContent.kind, "page", "a direct grantee sees a Page, not the Project");
-  assert.equal(aliceContent.project_id, undefined);
-  const aliceByProject = await mcp("editor", "read_page", { project_id: project.project_id });
-  assert.equal(aliceByProject.isError, true);
-  assert.equal(aliceByProject.body.code, "project_not_found");
   await alice.goto(`${origin}/p/${roadmap.page_id}`);
   await expect(alice.locator("wg-content").first()).toContainText("What ships when", {
     timeout: 30000,
@@ -1252,7 +1217,7 @@ try {
   await expect(alice.getByRole("heading", { level: 1, name: /^All Pages/ })).toBeAttached({
     timeout: 60000,
   });
-  for (const name of ["Alpha survey", "Zeta loose note", "Roadmap", title])
+  for (const name of ["Alpha survey", "Zeta loose note", "Roadmap"])
     await expect(rowLink(name)).toBeVisible({ timeout: 30000 });
   await expect(listHeading("All Pages")).toBeVisible();
   await expect(listHeading("All Pages").locator(".library-list-note")).toHaveText(/^\d+ Pages$/);
@@ -1700,21 +1665,44 @@ try {
     project_id: project.project_id,
     nonce: crypto.randomUUID(),
   });
-  assert.equal(intoProject.isError, true, "alice can't create at the Project's top level");
-  assert.equal(intoProject.body.code, "project_not_found");
+  assert.equal(
+    intoProject.isError,
+    true,
+    "alice (viewer in Project) can't create at the Project's top level",
+  );
+  assert.equal(intoProject.body.code, "project_create_forbidden");
   const underRoadmap = await mcp("editor", "create_page", {
     title: "Not hers",
     parent_id: roadmap.page_id,
     nonce: crypto.randomUUID(),
   });
-  assert.equal(underRoadmap.isError, true, "alice can't create under a Page she edits");
-  assert.equal(underRoadmap.body.code, "parent_unavailable");
+  assert.equal(
+    underRoadmap.isError,
+    true,
+    "alice can't create under a Page whose Project role is viewer",
+  );
+  assert.equal(underRoadmap.body.code, "project_create_forbidden");
+  const outsiderIntoProject = await mcp("consumer", "create_page", {
+    title: "Not theirs",
+    project_id: project.project_id,
+    nonce: crypto.randomUUID(),
+  });
+  assert.equal(outsiderIntoProject.isError, true);
+  assert.equal(outsiderIntoProject.body.code, "project_not_found");
+  const outsiderUnderRoadmap = await mcp("consumer", "create_page", {
+    title: "Not theirs",
+    parent_id: roadmap.page_id,
+    nonce: crypto.randomUUID(),
+  });
+  assert.equal(outsiderUnderRoadmap.isError, true);
+  assert.equal(outsiderUnderRoadmap.body.code, "parent_unavailable");
   complete(
-    "A shared editor sees no create affordances in someone else's Project, and the API refuses her creates",
+    "A Project viewer with a Page editor override gets no create affordances, and outsider sees no Project",
   );
 
-  // Project members: alice is the Project's editor and bob its viewer. Alice
-  // adds Pages, which the owner owns; bob is refused and sees no New Page.
+  // Project org sharing: first share team at editor role so alice adds Pages
+  // (which the owner owns), then switch to viewer role so bob is refused and
+  // sees no New Page.
   const teamTitle = "Team notes " + Date.now();
   const team = await ok("owner", "manage_project", {
     action: "create",
@@ -1722,28 +1710,10 @@ try {
     description: "Where the team writes.",
     nonce: crypto.randomUUID(),
   });
-  let teamRevision = 0;
-  for (const [email, role] of [
-    ["alice@localhost", "editor"],
-    ["bob@localhost", "viewer"],
-  ]) {
-    const invited = await share("manage_project_access", {
-      project_id: team.project_id,
-      action: "invite",
-      email,
-      role,
-      expected_revision: teamRevision,
-      nonce: crypto.randomUUID(),
-    });
-    teamRevision = invited.revision;
-  }
+  await setProjectOrgRole(share, team.project_id, "editor");
   assert.equal(
     (await ok("editor", "list_projects", { project_id: team.project_id })).role,
     "editor",
-  );
-  assert.equal(
-    (await ok("viewer", "list_projects", { project_id: team.project_id })).role,
-    "viewer",
   );
   const aliceTop = await ok("editor", "create_page", {
     title: "Alice's agenda",
@@ -1765,13 +1735,6 @@ try {
     ),
     "the owner lists the Pages alice added",
   );
-  const bobCreate = await mcp("viewer", "create_page", {
-    title: "Not his",
-    project_id: team.project_id,
-    nonce: crypto.randomUUID(),
-  });
-  assert.equal(bobCreate.isError, true);
-  assert.equal(bobCreate.body.code, "project_create_forbidden");
   const memberTab = async (email) => {
     const memberContext = await browser.newContext({ viewport: { width: 1280, height: 900 } });
     await memberContext.addInitScript(hideRail);
@@ -1797,19 +1760,6 @@ try {
     return { memberContext, tab, teamList };
   };
   {
-    const { memberContext, tab, teamList } = await memberTab("bob@localhost");
-    await teamList.getByRole("button", { name: /\d+ Pages?/ }).click();
-    await expect(teamList.getByRole("button", { name: "New Page" })).toHaveCount(0);
-    // A viewer's Project filter makes no Page: no New Page in its head, and
-    // no Add Page in the banner.
-    await tab.goto(`${origin}/?show=owned&project=${team.project_id}`);
-    await expect(tab.getByRole("link", { name: "Open Project", exact: true })).toBeVisible();
-    await expect(tab.getByRole("heading", { level: 1, name: /^Project Pages/ })).toBeVisible();
-    await expect(tab.getByRole("button", { name: "New Page", exact: true })).toHaveCount(0);
-    await expect(tab.getByRole("button", { name: "Add Page", exact: true })).toHaveCount(0);
-    await memberContext.close();
-  }
-  {
     const { memberContext, tab, teamList } = await memberTab("alice@localhost");
     await teamList.getByRole("button", { name: /\d+ Pages?/ }).click();
     const newPage = teamList.getByRole("button", { name: "New Page" });
@@ -1830,6 +1780,31 @@ try {
       listedTeam.pages.some((page) => page.page_id === created),
       "the owner lists the Page alice added in the browser",
     );
+    await memberContext.close();
+  }
+  await setProjectOrgRole(share, team.project_id, "viewer");
+  assert.equal(
+    (await ok("viewer", "list_projects", { project_id: team.project_id })).role,
+    "viewer",
+  );
+  const bobCreate = await mcp("viewer", "create_page", {
+    title: "Not his",
+    project_id: team.project_id,
+    nonce: crypto.randomUUID(),
+  });
+  assert.equal(bobCreate.isError, true);
+  assert.equal(bobCreate.body.code, "project_create_forbidden");
+  {
+    const { memberContext, tab, teamList } = await memberTab("bob@localhost");
+    await teamList.getByRole("button", { name: /\d+ Pages?/ }).click();
+    await expect(teamList.getByRole("button", { name: "New Page" })).toHaveCount(0);
+    // A viewer's Project filter makes no Page: no New Page in its head, and
+    // no Add Page in the banner.
+    await tab.goto(`${origin}/?show=owned&project=${team.project_id}`);
+    await expect(tab.getByRole("link", { name: "Open Project", exact: true })).toBeVisible();
+    await expect(tab.getByRole("heading", { level: 1, name: /^Project Pages/ })).toBeVisible();
+    await expect(tab.getByRole("button", { name: "New Page", exact: true })).toHaveCount(0);
+    await expect(tab.getByRole("button", { name: "Add Page", exact: true })).toHaveCount(0);
     await memberContext.close();
   }
   complete(
@@ -2190,15 +2165,7 @@ try {
     project_id: leaseProject.project_id,
     nonce: crypto.randomUUID(),
   });
-  const grant = await share("get_project_access", { project_id: leaseProject.project_id });
-  await share("manage_project_access", {
-    project_id: leaseProject.project_id,
-    action: "invite",
-    email: "alice@localhost",
-    role: "editor",
-    expected_revision: grant.revision,
-    nonce: crypto.randomUUID(),
-  });
+  await setProjectOrgRole(share, leaseProject.project_id, "editor");
   const leaseContext = await browser.newContext();
   await leaseContext.addInitScript(() => {
     window.__leaseEvents = [];
@@ -2242,9 +2209,7 @@ try {
     member.getByRole("link", { name: "Inherited lease Page", exact: true }),
   ).toBeVisible();
   const claimed = await share("get_project_access", { project_id: leaseProject.project_id });
-  const memberPrincipal = (await browserApi(member, "/api/auth/session")).body.identity.principal;
-  assert.equal(claimed.members[memberPrincipal]?.role, "editor");
-  assert.equal(claimed.invites.length, 0, "verified login claims the Project email invitation");
+  assert.equal(claimed.organizationAccess?.role, "editor");
   await member.goto(`${origin}/p/${leasePage.page_id}`);
   const leaseContent = member.locator(".page-block wg-content").first();
   await expect(leaseContent).toHaveAttribute("contenteditable", "true");
@@ -2276,18 +2241,8 @@ try {
   await member.keyboard.press("End");
   await member.keyboard.insertText(" Unsynced lease recovery.");
   await expect(leaseContent).toContainText("Unsynced lease recovery.");
-  const latestAccess = await share("get_project_access", {
-    project_id: leaseProject.project_id,
-  });
   const revokedAt = Date.now();
-  await share("manage_project_access", {
-    project_id: leaseProject.project_id,
-    action: "set_role",
-    principal: memberPrincipal,
-    role: null,
-    expected_revision: latestAccess.revision,
-    nonce: crypto.randomUUID(),
-  });
+  await setProjectOrgRole(share, leaseProject.project_id, null);
   await expect(member.getByRole("heading", { name: "You no longer have access" })).toBeVisible({
     timeout: 17000,
   });

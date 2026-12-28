@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import { sqliteObject } from "../test/sqlite-object.mjs";
+import { proposeAccessUpdate } from "./access.ts";
 import { SEARCH_PUSH_KEY } from "./search-push.ts";
 import { Page } from "./index.ts";
 import { Storage } from "./trash-fixture.mjs";
-import { browserSession, SESSION_SECRET } from "./browser-session-fixture.mjs";
+import { SESSION_SECRET } from "./browser-session-fixture.mjs";
 import { pageState } from "./authz.ts";
 import {
   applyPagePush,
@@ -38,7 +39,7 @@ const contextFor = (storage, held) => ({
  * PAGES_SEARCH_INDEX unset, so search is on as by default; `gate: false`
  * sets it to `false`. */
 async function host(t, { gate }) {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   const storage = new Storage();
   const calls = [];
@@ -98,7 +99,7 @@ async function host(t, { gate }) {
   pages.push(page);
   await page.ready;
   await page.documentReady();
-  const owner = auth.apiKey();
+  const owner = auth.token();
   const call = async (path, body, token = owner) => {
     const response = await page.fetch(requestFor(token, path, body));
     return { status: response.status, body: await response.json() };
@@ -153,22 +154,18 @@ async function host(t, { gate }) {
     assert.equal(edit.status, 200, JSON.stringify(edit.body));
     await settle();
   };
-  const setRole = async (role, nonce) => {
-    // The owner shares from the browser; their API key can't.
-    const session = await browserSession(env, `user:anaconda-fixture:${auth.subject}`, {
-      origin: "https://pages.invalid",
-    });
-    const shared = requestFor("", "/internal/access", {
-      action: "set_role",
+  const setRole = async (role) => {
+    const ownerIdentity = {
+      principal: `user:anaconda-fixture:${auth.subject}`,
+      canWrite: true,
+      expiresAt: Date.now() + 60_000,
+    };
+    const { acl } = proposeAccessUpdate(page.metadata, ownerIdentity, {
       principal: VIEWER,
       role,
       expected_revision: page.metadata.acl?.revision ?? 0,
-      nonce,
     });
-    shared.headers.delete("authorization");
-    for (const [name, value] of Object.entries(session)) shared.headers.set(name, value);
-    const response = await page.fetch(shared);
-    assert.equal(response.status, 200, await response.clone().text());
+    await page.installAccess({ ...page.metadata, acl });
     await settle();
   };
   const hostSync = (headers = {}, body) =>
@@ -212,7 +209,7 @@ test("with the gate off the host calls no search route and stores no search reco
   const h = await host(t, { gate: false });
   await h.create();
   await h.editText("search-push-host-off-edit");
-  await h.setRole("viewer", "search-push-host-off-share");
+  await h.setRole("viewer");
   assert.equal(h.page.searchPush, null);
   assert.deepEqual(h.searchCalls(), []);
   assert.equal(await h.storage.get(SEARCH_PUSH_KEY), undefined);
@@ -232,14 +229,14 @@ test("with the gate on, edits, shares, revocations, Trash and restore reach the 
   const record = await h.storage.get(SEARCH_PUSH_KEY);
   assert.deepEqual(record.held, { [owner]: record.revision });
 
-  await h.setRole("viewer", "search-push-host-share");
+  await h.setRole("viewer");
   const shared = h.searchCalls().filter(({ principal }) => principal === VIEWER);
   assert.equal(shared[0].path, "/internal/search-push");
   assert.equal(shared[0].body.source, "shared");
   assert.deepEqual(h.indexed(VIEWER), ["We ship on Monday."]);
 
   const before = h.searchCalls().length;
-  await h.setRole(null, "search-push-host-revoke");
+  await h.setRole(null);
   const [removal] = h.searchCalls().slice(before);
   assert.equal(removal.principal, VIEWER);
   assert.equal(removal.path, "/internal/search-remove");
@@ -314,7 +311,7 @@ test("a purge repeats until every reader's index has removed the Page", async (t
   const h = await host(t, { gate: true });
   await h.create();
   const owner = h.page.metadata.owner;
-  await h.setRole("viewer", "search-push-host-purge-share");
+  await h.setRole("viewer");
   assert.deepEqual(h.indexed(VIEWER), ["We ship on Friday."]);
   // The viewer's Catalog is down when the Page goes to Trash.
   h.down.add(VIEWER);
@@ -352,7 +349,7 @@ test("a purge repeats until every reader's index has removed the Page", async (t
 test("a deleted Page answers from its record and sends the removals its record still names", async (t) => {
   const h = await host(t, { gate: true });
   await h.create();
-  await h.setRole("viewer", "search-push-host-deleted-share");
+  await h.setRole("viewer");
   assert.deepEqual(h.indexed(VIEWER), ["We ship on Friday."]);
   // The gate was off when the Page was purged: no removal left the host,
   // and its record still names both readers.

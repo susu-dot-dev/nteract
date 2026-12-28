@@ -1,25 +1,14 @@
-// Scheduled sweep of expired and revoked auth rows in the auth D1 (env.DB).
+// Scheduled sweep of expired auth rows in the auth D1 (env.DB).
 //
-// Request paths clean up only opportunistically: OAuth expiry runs when a
-// consent or code is issued, and sign-in rows when a login starts. This sweep
+// Request paths clean up only opportunistically when a login starts. This sweep
 // covers the rest on the cron. Each run has a row and a time budget. A
 // persisted cursor names the phase the last run stopped in, so the next run
 // starts there and a backlog in one table never starves the others.
 //
 // Every row deleted here is one that the request paths already refuse:
-// expired sign-in rows, expired OAuth rows (with the replay-evidence rule of
-// cleanupOAuthStore), rows of grants revoked more than REVOKED_GRANT_GRACE_SECONDS
-// ago, and invitation index rows past their expiry.
+// expired browser sessions and expired authsu login transactions.
 import { deleteExpiredOidcRows } from "@nteract/session";
 import { deleteExpiredAuthsuLoginTransactions } from "./authsu-signin.ts";
-import { deleteExpiredKiloHandoffs } from "./kilo-handoff.ts";
-import {
-  cleanupOAuthTable,
-  deleteRevokedGrantRows,
-  OAUTH_EXPIRY_TABLES,
-  OAUTH_REVOKED_TABLES,
-} from "./oauth-store.ts";
-import { deleteExpiredProjectInvitations } from "./project-invitations.ts";
 import { defineMachine } from "../shared/machine.ts";
 
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
@@ -86,8 +75,6 @@ export type AuthMaintenanceLogRecord = {
   failed: Record<string, string>;
 };
 
-/** Revoked grants and their tokens and codes stay this long before deletion. */
-export const REVOKED_GRANT_GRACE_SECONDS = 60 * 60;
 /** Rows deleted per run, across all phases. */
 export const AUTH_SWEEP_ROW_BUDGET = 5000;
 /** Rows one statement may delete. */
@@ -102,16 +89,6 @@ const seconds = (ms: number) => Math.floor(ms / 1000);
  */
 export const AUTH_SWEEP_PHASES: readonly AuthSweepPhase[] = Object.freeze([
   {
-    name: "oidc_login_transactions",
-    run: (env, { now, limit }) =>
-      deleteExpiredOidcRows(
-        env as unknown as ServerSessionEnvironment,
-        "oidc_login_transactions",
-        seconds(now),
-        limit,
-      ),
-  },
-  {
     name: "oidc_server_sessions",
     run: (env, { now, limit }) =>
       deleteExpiredOidcRows(
@@ -121,34 +98,10 @@ export const AUTH_SWEEP_PHASES: readonly AuthSweepPhase[] = Object.freeze([
         limit,
       ),
   },
-  ...OAUTH_REVOKED_TABLES.map(
-    (table): AuthSweepPhase => ({
-      name: `revoked:${table}`,
-      run: (env, { now, limit }) =>
-        deleteRevokedGrantRows(env, table, {
-          revokedBefore: Math.max(0, seconds(now) - REVOKED_GRANT_GRACE_SECONDS),
-          limit,
-        }),
-    }),
-  ),
-  ...OAUTH_EXPIRY_TABLES.map(
-    (table): AuthSweepPhase => ({
-      name: `expired:${table}`,
-      run: (env, { now, limit }) => cleanupOAuthTable(env, table, { now: seconds(now), limit }),
-    }),
-  ),
   {
     name: "authsu_login_transactions",
     run: (env, { now, limit }) =>
       deleteExpiredAuthsuLoginTransactions(env, { now: seconds(now), limit }),
-  },
-  {
-    name: "kilo_handoffs",
-    run: (env, { now, limit }) => deleteExpiredKiloHandoffs(env, { now: seconds(now), limit }),
-  },
-  {
-    name: "pages_project_invitations",
-    run: (env, { now, limit }) => deleteExpiredProjectInvitations(env, { now, limit }),
   },
 ]);
 

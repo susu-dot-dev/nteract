@@ -13,9 +13,9 @@
  * under the same CSP.
  *
  * Reloading is safe only where the refusal comes before the route takes a
- * one-time value. The sign-in callbacks (`/oidc`, the Kilo callback) wait for
- * their setup before they take their `state`; a refusal after that is caught
- * by the route and answered with its own sign-in failure page. A new route
+ * one-time value. The sign-in callback (`/oidc`) waits for its setup before it
+ * takes its `state`; a refusal after that is caught by the route and answered
+ * with its own sign-in failure page. A new route
  * that takes a one-time value before an `isolateSetup` wait must catch the
  * refusal itself, or this page would send the spent value again.
  *
@@ -82,7 +82,7 @@ function browserPath(pathname: string): boolean {
   if (pathname === "/mcp" || pathname.startsWith("/internal/")) return false;
   if (pathname.startsWith("/.well-known/")) return false;
   if (pathname.startsWith("/api/")) return pathname.startsWith("/api/auth/");
-  if (pathname.startsWith("/oauth/")) return pathname === "/oauth/authorize";
+  if (pathname.startsWith("/oauth/")) return false;
   return true;
 }
 

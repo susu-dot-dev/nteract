@@ -352,12 +352,11 @@ async function widgetPage(owner) {
     "base64",
   );
   const upload = async (bytes, type) => {
-    const response = await fetch(`${origin}/api/pages/${pageId}/assets`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${keys.owner}`, "Content-Type": type },
-      body: bytes,
+    const response = await owner.context().request.post(`${origin}/api/pages/${pageId}/assets`, {
+      headers: { Origin: origin, "Content-Type": type },
+      data: bytes,
     });
-    assert.ok([200, 201].includes(response.status), await response.clone().text());
+    assert.ok([200, 201].includes(response.status()), await response.text());
     return (await response.json()).asset_id;
   };
   const image = await upload(png, "image/png");

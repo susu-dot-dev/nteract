@@ -75,7 +75,12 @@ test("people and agents read differently, with the full form kept for tooltips",
   assert.equal(person.initials, "AL");
   assert.match(person.color, /^#/);
   const agent = attribution(
-    { principal: "a:2", displayName: "Old snapshot", driver: "Kilo" },
+    {
+      principal: "a:2",
+      displayName: "Old snapshot",
+      driver: "Agent",
+      actor: { id: "agent:authsu:kilo" },
+    },
     profiles,
   );
   assert.deepEqual(
@@ -99,7 +104,12 @@ test("relative times step from minutes to days to dates", () => {
 
 test("consecutive messages from one author within five minutes share a run", () => {
   const kyle = { principal: "k", displayName: "Kyle Kelley", driver: "Browser" };
-  const kilo = { principal: "k", displayName: "Kyle Kelley", driver: "Kilo" };
+  const kilo = {
+    principal: "k",
+    displayName: "Kyle Kelley",
+    driver: "Agent",
+    actor: { id: "agent:authsu:kilo" },
+  };
   const runs = messageRuns([
     { id: 1, author: kyle, createdAt: "2026-11-05T05:41:00Z" },
     { id: 2, author: kyle, createdAt: "2026-11-05T05:44:00Z" },
@@ -275,22 +285,22 @@ test("only current profile tables supply author names", () => {
   assert.equal(bylineText(author), "Agent for Collaborator");
 });
 
-test("client-reported model remains metadata, not an agent profile name", () => {
+test("client-reported agent labels and model are ignored in attribution", () => {
   const base = { principal: "a:2", displayName: "Old", driver: "Kilo" };
   const named = attribution({ ...base, agent: { name: "Untrusted", model: "gpt-5" } });
-  assert.equal(named.name, "Agent");
-  assert.equal(modelLabel(named), "gpt-5");
-  assert.equal(modelNote(named), "Model reported by the client: gpt-5");
+  assert.equal(named.name, "Collaborator");
+  assert.equal(named.via, null);
+  assert.equal(named.model, null);
+  assert.equal(modelLabel(named), null);
+  assert.equal(modelNote(named), null);
   assert.equal(modelLabel(attribution(base)), null);
   assert.equal(
     modelLabel(attribution({ ...base, driver: "Browser", agent: { model: "m" } })),
     null,
   );
-  const long = "m".repeat(120);
-  assert.equal(modelLabel(attribution({ ...base, agent: { model: long } })), long);
-  assert.notEqual(
+  assert.equal(
     attribution({ ...base, agent: { name: "A" } }).key,
     attribution({ ...base, agent: { name: "B" } }).key,
-    "distinct unverified session labels still group separately without being rendered",
+    "unverified client agent labels do not alter attribution keys",
   );
 });

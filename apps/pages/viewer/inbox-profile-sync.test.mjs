@@ -10,7 +10,6 @@ import { createRoot } from "react-dom/client";
 import { IDENTITY_PROVIDER } from "../identity-provider-id.ts";
 import { actorPairKey, formatAgentId } from "../model/agent-id.ts";
 import { agentProfileKey, userProfileKey } from "../model/profile-subject.ts";
-import { agentPictureKey } from "../shared/agent-avatars.ts";
 import { DEFAULT_PROFILE_SHARD, signProfileGrant } from "../worker/profile-grants.ts";
 import { openProfilesSync, upsertProfiles } from "../worker/profiles-client.ts";
 import {
@@ -32,7 +31,6 @@ const ALICE_AGENT_ID = formatAgentId(
   IDENTITY_PROVIDER.AUTHSU,
   "019c0000-0000-7000-8000-00000000a001",
 );
-const AVATAR_PATH = "/api/agent-avatars/av_1234567890123456789012";
 
 let dbSeq = 0;
 const makeStore = () => new LocalStore({ database: `inbox-profile-sync-test-${++dbSeq}` });
@@ -231,7 +229,7 @@ function setupDom() {
   };
 }
 
-test("inboxProfileAuthors and mergeInboxProfiles overlay live updates while preserving agentAvatars and agentPairs", () => {
+test("inboxProfileAuthors and mergeInboxProfiles overlay live updates while preserving agentPairs", () => {
   const rows = [
     {
       page_id: "page-1",
@@ -276,7 +274,6 @@ test("inboxProfileAuthors and mergeInboxProfiles overlay live updates while pres
   );
 
   const pairKey = actorPairKey(ALICE, ALICE_AGENT_ID);
-  const avatarKey = agentPictureKey(CAROL, "claude");
   const base = {
     users: {
       [ALICE]: { displayName: "Alice Static", pictureUrl: null, removed: false },
@@ -288,12 +285,9 @@ test("inboxProfileAuthors and mergeInboxProfiles overlay live updates while pres
     agentPairs: {
       [pairKey]: { displayName: "Bot Static", pictureUrl: null, removed: false },
     },
-    agentAvatars: {
-      [avatarKey]: AVATAR_PATH,
-    },
   };
 
-  // Overlay live updates for Alice and her agent; Carol's static profile and D1 avatar stay intact.
+  // Overlay live updates for Alice and her agent; Carol's static profile stays intact.
   const merged = mergeInboxProfiles(base, {
     users: {
       [ALICE]: {
@@ -315,7 +309,6 @@ test("inboxProfileAuthors and mergeInboxProfiles overlay live updates while pres
   assert.equal(merged.users[CAROL].displayName, "Carol Static");
   assert.equal(merged.users[READER].displayName, "Self Live");
   assert.equal(merged.agentPairs[pairKey].displayName, "Bot Live");
-  assert.equal(merged.agentAvatars[avatarKey], AVATAR_PATH);
 
   // Empty live agentPairs must not shadow static agents when base has no agentPairs.
   const legacyBase = {
@@ -427,7 +420,7 @@ test("ProfileSyncClient inbox scope batches grants, caches in IndexedDB, reuses 
   assert.equal(harness.socketCount, 1);
 });
 
-test("Inbox component renders live profile updates while preserving D1 agentAvatars and releases scope on unmount", async (t) => {
+test("Inbox component renders live profile updates and releases scope on unmount", async (t) => {
   const Inbox = await loadInboxComponent();
   const dom = setupDom();
   t.after(() => dom.teardown());
@@ -448,7 +441,6 @@ test("Inbox component renders live profile updates while preserving D1 agentAvat
   const store = makeStore();
   t.after(() => store.close());
 
-  const claudeKey = agentPictureKey(CAROL, "claude");
   const pairKey = actorPairKey(ALICE, ALICE_AGENT_ID);
   const tool = async (operation) => {
     if (operation === "list_comment_inbox") {
@@ -468,9 +460,6 @@ test("Inbox component renders live profile updates while preserving D1 agentAvat
           },
           agentPairs: {
             [pairKey]: { displayName: "Alice Bot Static", pictureUrl: null, removed: false },
-          },
-          agentAvatars: {
-            [claudeKey]: AVATAR_PATH,
           },
         },
         threads: [
@@ -638,15 +627,6 @@ test("Inbox component renders live profile updates while preserving D1 agentAvat
       `initial live inbox profiles in DOM (text=${JSON.stringify(dom.dom.window.document.body.textContent)}, grants=${harness.grantRequests.length}, bridge=${JSON.stringify(latestProfilesState)})`,
   );
 
-  // Unverified D1 agent avatar is preserved alongside live synced profiles!
-  const avatarImgs = [...dom.dom.window.document.querySelectorAll("img")].map((img) =>
-    img.getAttribute("src"),
-  );
-  assert.ok(
-    avatarImgs.includes(AVATAR_PATH),
-    `expected ${AVATAR_PATH} in ${JSON.stringify(avatarImgs)}`,
-  );
-
   // Push live updates for both Alice and Alice's verified agent while viewing /inbox.
   await upsertProfiles(harness.fixture.env, {
     users: [{ principal: ALICE, displayName: "Alice Renamed Live" }],
@@ -663,12 +643,6 @@ test("Inbox component renders live profile updates while preserving D1 agentAvat
     const text = dom.dom.window.document.body.textContent ?? "";
     return text.includes("Alice Bot v2") && text.includes("Alice Renamed Live");
   }, "live inbox profile update in DOM");
-
-  // D1 agentAvatar is STILL preserved after live updates arrive.
-  const avatarImgsAfter = [...dom.dom.window.document.querySelectorAll("img")].map((img) =>
-    img.getAttribute("src"),
-  );
-  assert.ok(avatarImgsAfter.includes(AVATAR_PATH));
 
   // Leave /inbox -> unmount Inbox and switch SubjectProfilesBridge out of inbox mode.
   const aliceKey = await userProfileKey(ALICE);

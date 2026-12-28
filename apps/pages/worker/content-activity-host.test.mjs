@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import { CONTENT_ACTIVITY_KEY } from "./content-activity.ts";
 import { Page } from "./index.ts";
@@ -28,7 +28,7 @@ const contextFor = (storage, held) => ({
 /** A real Page host over in-memory storage and a SQLite D1, with a Catalog
  * namespace that records every call. `catalog(path, body)` answers them. */
 async function host(t, { catalog = () => Response.json({ ok: true }) } = {}) {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   const storage = new Storage();
   const db = sqliteD1(t).open();
@@ -68,7 +68,7 @@ async function host(t, { catalog = () => Response.json({ ok: true }) } = {}) {
     if (boot) await page.documentReady();
     return page;
   };
-  const owner = auth.apiKey();
+  const owner = auth.token();
   const call = async (page, path, body) => {
     const response = await page.fetch(requestFor(owner, path, body));
     return { status: response.status, body: await response.json() };

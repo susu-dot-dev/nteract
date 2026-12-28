@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import worker from "./index.ts";
+import { browserSession } from "./browser-session-fixture.mjs";
 import { world } from "./projects-fixture.mjs";
 import { cardBucket } from "./card-bucket-fixture.mjs";
 import { imageAssetKey } from "./image-assets.ts";
@@ -44,14 +45,17 @@ async function fixture(t) {
   assert.equal(created.status, 200, JSON.stringify(created.body));
   const id = created.body.page_id;
   await w.env.PAGES_ASSETS.put(imageAssetKey(id, asset), image);
-  const token = w.auth.apiKey();
+  const ownerHeaders = await browserSession(w.env, w.owner, { origin });
   const send = (path, options = {}) => worker.fetch(new Request(origin + path, options), w.env);
-  const manage = (body, credential = token) =>
+  const manage = (body, credential = ownerHeaders) =>
     send(`/api/link-preview?page=${id}`, {
       ...(body && { method: "POST", body: JSON.stringify(body) }),
-      headers: credential
-        ? { authorization: `Bearer ${credential}`, "content-type": "application/json" }
-        : {},
+      headers:
+        credential === null
+          ? {}
+          : typeof credential === "string"
+            ? { authorization: `Bearer ${credential}`, "content-type": "application/json" }
+            : { ...credential, origin, "content-type": "application/json" },
     });
   const command = (revision = 0) => ({
     action: "publish",
@@ -71,8 +75,11 @@ test("private Pages get generic OG; only the owner can publish an independent sn
   assert.doesNotMatch(html, /Secret actual title/);
   assert.equal((await send(`/p/${id}/preview.json`)).status, 404);
   assert.equal((await manage(command(), null)).status, 401);
-  assert.equal((await manage(command(), w.auth.apiKey({ userId: "stranger" }))).status, 403);
-  assert.equal((await manage(command(), w.auth.apiKey({ scopes: ["cloud:read"] }))).status, 403);
+  const strangerHeaders = await browserSession(w.env, "user:anaconda-fixture:stranger-user", {
+    origin,
+  });
+  assert.equal((await manage(command(), strangerHeaders)).status, 403);
+  assert.equal((await manage(command(), w.auth.token({ scopes: ["pages:read"] }))).status, 403);
   const result = await manage(command());
   assert.equal(result.status, 200, await result.clone().text());
   const settings = await result.json();
@@ -430,11 +437,11 @@ test("Project previews resolve through host mappings without leaking document_id
 
   // Publish a snapshot on the Project's content Page.
   await w.env.PAGES_ASSETS.put(imageAssetKey(pageId, asset), image);
-  const token = w.auth.apiKey();
+  const ownerHeaders = await browserSession(w.env, w.owner, { origin });
   const manageProject = (body) =>
     send(`/api/link-preview?page=${pageId}`, {
       ...(body && { method: "POST", body: JSON.stringify(body) }),
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      headers: { ...ownerHeaders, origin, "content-type": "application/json" },
     });
   const published = await manageProject({
     ...command(0),

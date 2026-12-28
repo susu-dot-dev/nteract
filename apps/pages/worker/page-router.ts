@@ -5,7 +5,6 @@ import type { DurableObjectState } from "@cloudflare/workers-types";
 import * as A from "@automerge/automerge";
 import type { HostEnv } from "./host-env.ts";
 import type { ActiveNodes } from "./active-nodes.ts";
-import { withPagesSecrets } from "./sts-secrets.ts";
 import { pageDocument, commentsDocument } from "./page-document.ts";
 import { isMap, readView, type ViewRecordDoc } from "../model/view-record.ts";
 import { normalizeReadAgentId, type AgentId } from "../model/agent-id.ts";
@@ -21,9 +20,6 @@ import {
 } from "../model/page.ts";
 import { atOperation, refusingOperation, withRefusal } from "../model/edit-refusals.ts";
 import { insertOperation } from "../model/node-registry.ts";
-import { isAgentAuthor } from "../model/comment-actor.ts";
-import { agentPictureKey, agentProfileLabel, agentProfileSlug } from "../shared/agent-avatars.ts";
-import { withRegisteredAgentProfile } from "./agent-profiles-store.ts";
 import { commentThreads } from "../model/comments-doc.ts";
 import { listSources, readSource } from "../model/sources-doc.ts";
 import { boundVersion } from "../model/view-doc.ts";
@@ -32,7 +28,6 @@ import { commentsDocUuid, commentsDocumentId, derivedDocumentId } from "./commen
 import { MEMBER_FORMATS, pageDocuments, recordDocumentFormats } from "../model/document-types.ts";
 import { readTargets, writeTargets } from "../model/agent-presence.ts";
 import { assertDocumentLimits, assertIntentSize } from "../model/limits.ts";
-import { agentFromProvenance } from "./client-provenance.ts";
 import { flushUsage } from "./usage-store.ts";
 import { pagesPublicOrigin } from "../shared/public-origin.ts";
 import {
@@ -72,14 +67,7 @@ import type { DocumentPolicy } from "./policy.ts";
 import { ADMISSION_ROUTES, admissionErrorResponse } from "./admission-reasons.ts";
 import type { ProjectLease } from "./project-lease.ts";
 import { COMMENTS_DOC, PAGE_DOC, documentMutation, fingerprint } from "./mutations.ts";
-import {
-  claimInvitation,
-  pickNeedsResolving,
-  proposeSharingMutation,
-  sharingProjection,
-  type SharingIdentity,
-} from "./sharing.ts";
-import { resolveOrganizationMember } from "./organization-members.ts";
+import { proposeSharingMutation, sharingProjection } from "./sharing.ts";
 import { pageRelation, pageState } from "./access.ts";
 import { memberRow } from "./authz.ts";
 import { PREVIEW_READ, PREVIEW_MANAGE, publicationHost } from "./published-preview.ts";
@@ -99,7 +87,6 @@ import { validPageId } from "./registration.ts";
 import { DatasetCopyRequired, checkHintedAssets, copyRequiredResponse } from "./dataset-copies.ts";
 import { SourceCopyRequired, sourceCopyRequiredResponse } from "./source-copies.ts";
 import {
-  claimProjectInvitation,
   resolveInheritedAccess,
   type ProjectAccessEnv,
   LISTING_HEADER,
@@ -371,12 +358,12 @@ const hasActiveProjectAccess = (
   Boolean(project && project.lifecycle === "active" && project.valid_until > now);
 
 /**
- * Admit only principals, verified `(principal, actorId)` pairs, and unverified
- * `(principal, agent)` pairs that are the caller, the Page or Project owner, or
- * have live presence/activity, historical references, comments, sources, views,
- * or document history here. Membership alone is evidence only for a caller who
- * can see the member list, and only for rows that list discloses: a grant must
- * not reveal more than the sharing response (profile-display.ts).
+ * Admit only principals and verified `(principal, actorId)` pairs that are the
+ * caller, the Page or Project owner, or have live presence/activity, historical
+ * references, comments, sources, views, or document history here. Membership
+ * alone is evidence only for a caller who can see the member list, and only for
+ * rows that list discloses: a grant must not reveal more than the sharing
+ * response (profile-display.ts).
  */
 async function admitSubjectProfiles(
   host: PageRouterHost,
@@ -385,9 +372,8 @@ async function admitSubjectProfiles(
 ): Promise<{
   principals: string[];
   actors: Array<{ principal: string; actorId: string }>;
-  agents?: Array<{ principal: string; agent: string }>;
 }> {
-  const { principals, actors, agents } = parseSubjectProfileRequest(await pageArguments(request));
+  const { principals, actors } = parseSubjectProfileRequest(await pageArguments(request));
   const wanted = new Set<string>(principals);
   const pairs = new Map<string, { principal: string; actorId: AgentId }>();
   for (const pair of actors) {
@@ -395,16 +381,8 @@ async function admitSubjectProfiles(
     if (actorId)
       pairs.set(actorPairKey(pair.principal, actorId), { principal: pair.principal, actorId });
   }
-  const wantedAgents = new Map<string, { principal: string; agent: string }>();
-  for (const pair of agents) {
-    const slug = agentProfileSlug(pair.agent);
-    const key = slug ? agentPictureKey(pair.principal, slug) : null;
-    if (slug && key && !wantedAgents.has(key))
-      wantedAgents.set(key, { principal: pair.principal, agent: slug });
-  }
   const admittedUsers = new Set<string>();
   const admittedActors = new Map<string, { principal: string; actorId: string }>();
-  const admittedAgents = new Map<string, { principal: string; agent: string }>();
   const admitPrincipal = (principal: unknown) => {
     if (typeof principal === "string" && wanted.has(principal)) admittedUsers.add(principal);
   };
@@ -435,35 +413,14 @@ async function admitSubjectProfiles(
     if (actorId && key && pairs.has(key)) {
       admittedActors.set(key, { principal: value.principal, actorId });
     }
-    if (!actorId && wantedAgents.size > 0 && isAgentAuthor(value)) {
-      const agentName =
-        typeof value.agent === "string"
-          ? value.agent
-          : isMap(value.agent)
-            ? value.agent.name
-            : undefined;
-      const label = agentProfileLabel({ agentName, driver: value.driver });
-      const agentKey = label ? agentPictureKey(value.principal, label) : null;
-      const target = agentKey ? wantedAgents.get(agentKey) : undefined;
-      if (agentKey && target) admittedAgents.set(agentKey, target);
-    }
   };
-  const complete = () =>
-    wanted.size === admittedUsers.size &&
-    pairs.size === admittedActors.size &&
-    wantedAgents.size === admittedAgents.size;
-  const result = () => {
-    const agentsList = [...admittedAgents.values()].sort(
-      (a, b) => compareStrings(a.principal, b.principal) || compareStrings(a.agent, b.agent),
-    );
-    return {
-      principals: [...admittedUsers].sort(),
-      actors: [...admittedActors.values()].sort(
-        (a, b) => compareStrings(a.principal, b.principal) || compareStrings(a.actorId, b.actorId),
-      ),
-      ...(agentsList.length > 0 && { agents: agentsList }),
-    };
-  };
+  const complete = () => wanted.size === admittedUsers.size && pairs.size === admittedActors.size;
+  const result = () => ({
+    principals: [...admittedUsers].sort(),
+    actors: [...admittedActors.values()].sort(
+      (a, b) => compareStrings(a.principal, b.principal) || compareStrings(a.actorId, b.actorId),
+    ),
+  });
   if (complete()) return result();
 
   admitPrincipal(identity.principal);
@@ -658,9 +615,7 @@ export async function run(
   host: PageRouterHost,
   request: Request,
   prepared?: PreparedAccess,
-  secrets?: () => Promise<HostEnv>,
 ): Promise<Response | AfterQueue<Response>> {
-  host.env = await (secrets?.() ?? withPagesSecrets(host.env));
   const url = new URL(request.url);
   const admissionRoute = ADMISSION_ROUTES.includes(url.pathname);
   let admissionIdentity: PageIdentity | undefined;
@@ -1063,35 +1018,13 @@ export async function run(
         more: modules.length > limit,
       });
     }
-    // claimInvitation ignores trashed records, so the ACL stays unchanged.
-    // A render route writes nothing but its consumed id, and its identity
-    // stands for a minter, never a person accepting an invitation. An
-    // index report still owed waits for the next request of another kind.
+    // A render route writes nothing but its consumed id. An index report still
+    // owed waits for the next request of another kind.
     if (
       !["/api/sync", "/api/saved", "/internal/subject-profiles"].includes(url.pathname) &&
       !RENDER_HOST_PATHS.includes(url.pathname)
     ) {
       await host.repairIndex();
-      const metadata = loadedPageValue(host.metadata, "metadata");
-      const claimed = await claimInvitation(metadata, identity, host.env);
-      if (claimed) await host.installAccess(claimed);
-      if (
-        state === "active" &&
-        url.pathname !== DOWNLOAD_AUTHORIZE_PATH &&
-        identity.credentialKind !== UPLOAD_CREDENTIAL &&
-        identity.principal !== metadata.owner
-      ) {
-        const project = host.projectAccessForCaller(identity);
-        const projectClaimed = await claimProjectInvitation(
-          host.env as ProjectAccessEnv,
-          request,
-          project,
-          identity as SharingIdentity,
-        );
-        if (projectClaimed) {
-          await host.refreshProjectAccessFor(identity, metadata);
-        }
-      }
     }
     loadedPageValue(host.policy, "access policy").account(identity);
     // A record in a format this build doesn't write opens no document. The
@@ -1272,34 +1205,7 @@ export async function run(
       }
       if (state === "trashed")
         throw new HttpError(409, "Restore this Page before changing access", "page_trashed");
-      // A pick the Page holds no receipt for is resolved with the
-      // organization directory after the queue releases this request, so
-      // a slow directory holds no other request on this Page. The request
-      // then queues again with the answer, and this pass checks it against
-      // the record and receipts as they are by then.
-      if (prepared?.pickError) throw prepared.pickError;
-      const picked = prepared?.picked;
-      if (!picked && (await pickNeedsResolving(effective, identity, args)))
-        return new AfterQueue(async () => {
-          let pick;
-          try {
-            pick = {
-              picked: await resolveOrganizationMember(
-                host.env,
-                identity,
-                args,
-                Date.now(),
-                host.ctx,
-              ),
-            };
-          } catch (error) {
-            pick = { pickError: error };
-          }
-          return host.enqueue(request, { identity, args, ...pick });
-        });
-      const result = await proposeSharingMutation(effective, identity, args, Date.now(), host.env, {
-        picked,
-      });
+      const result = await proposeSharingMutation(effective, identity, args, Date.now(), host.env);
       // Replays repeat persistence: an earlier barrier may have failed after
       // installing the in-memory ACL and receipt.
       await host.installAccess({ ...metadata, acl: result.metadata.acl });
@@ -1540,9 +1446,8 @@ export async function run(
           // Browser edits can land while the revision is named. Capture the
           // targets on the revision the agent read; cursors carry them forward.
           const heads = result.heads;
-          const presenceIdentity = await withRegisteredAgentProfile(identity, host.env.DB);
           host.publishAgentPresence(
-            presenceIdentity,
+            identity,
             "read",
             (doc: A.Doc<import("../types/pages.d.ts").PageDoc>) =>
               readTargets(A.view(doc, heads), body.arguments ?? {}, result.body),
@@ -1562,11 +1467,8 @@ export async function run(
       if (body.operation === "report_comment_activity") {
         loadedPageValue(host.policy, "access policy").account(identity, "comment");
         const commentsDoc = host.commentsView();
-        const [registered, profile] = await Promise.all([
-          withRegisteredAgentProfile(identity, host.env.DB),
-          tryReadUserProfile(host.env, identity.principal),
-        ]);
-        const presenceIdentity = withLiveDisplayName(registered, profile);
+        const profile = await tryReadUserProfile(host.env, identity.principal);
+        const presenceIdentity = withLiveDisplayName(identity, profile);
         return json(
           host
             .activityState()
@@ -1603,11 +1505,8 @@ export async function run(
         // The targets' revision resolves before the snapshot it is checked in.
         const heads =
           revision === undefined ? undefined : await headsFor(host.ctx.storage, PAGE_DOC, revision);
-        const [registered, profile] = await Promise.all([
-          withRegisteredAgentProfile(identity, host.env.DB),
-          tryReadUserProfile(host.env, identity.principal),
-        ]);
-        const presenceIdentity = withLiveDisplayName(registered, profile);
+        const profile = await tryReadUserProfile(host.env, identity.principal);
+        const presenceIdentity = withLiveDisplayName(identity, profile);
         return json(
           host
             .activityState()
@@ -1709,12 +1608,6 @@ export async function run(
         operation: body.operation,
         args: editArgs,
         identity,
-        // The edit's writer keeps what the client said about itself. The
-        // labels stay out of the fingerprint: a retry under the same nonce
-        // replays the first attempt and keeps its writer.
-        writerAgent: agentFromProvenance(
-          "clientProvenance" in identity ? identity.clientProvenance : undefined,
-        ),
         prepare: inserts.length
           ? async () => {
               if (inserts.length > 100)
@@ -1907,7 +1800,6 @@ export async function run(
           kind: "tool-edit",
           identity: {
             ...publicIdentity(identity),
-            ...("agent" in identity && identity.agent && { agent: identity.agent }),
             ...("session" in identity && identity.session && { session: identity.session }),
           },
           heads: presence.changeHashes,
@@ -1915,9 +1807,8 @@ export async function run(
         });
       const caret = presence.caret;
       if (caret) {
-        const presenceIdentity = await withRegisteredAgentProfile(identity, host.env.DB);
         host.publishAgentPresence(
-          presenceIdentity,
+          identity,
           "write",
           () =>
             caret.map((target) =>

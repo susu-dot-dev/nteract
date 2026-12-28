@@ -53,13 +53,11 @@ export type InboxEvent = import("./comment-inbox-machine.ts").InboxEvent;
 export type InboxEffect = import("./comment-inbox-machine.ts").InboxEffect;
 export type InboxView = import("./comment-inbox-machine.ts").InboxView;
 export type ToolCall = import("./comment-inbox-count.ts").ToolCall;
-export type InboxAgent = { name?: string; model?: string; icon?: string };
 export type InboxAuthor = {
   principal: string;
   displayName: string;
   driver: string;
   actor?: { id?: string } | null;
-  agent?: InboxAgent;
 };
 /** One row of list_comment_inbox (worker/comment-inbox-read.ts). */
 export type InboxRow = {
@@ -107,7 +105,6 @@ function mergeRecord<T>(
 
 function mergeProfiles(current: SubjectProfiles, next: SubjectProfiles): SubjectProfiles {
   const agentPairs = mergeRecord(current.agentPairs, next.agentPairs);
-  const agentAvatars = mergeRecord(current.agentAvatars, next.agentAvatars);
   const organizations = mergeRecord(current.organizations, next.organizations);
   return {
     users: Object.assign(
@@ -121,7 +118,6 @@ function mergeProfiles(current: SubjectProfiles, next: SubjectProfiles): Subject
       next.agents,
     ),
     ...(agentPairs !== undefined && { agentPairs }),
-    ...(agentAvatars !== undefined && { agentAvatars }),
     ...(organizations !== undefined && { organizations }),
   };
 }
@@ -145,9 +141,8 @@ export function inboxProfileAuthors(rows: readonly InboxRow[]): InboxAuthor[] {
 
 /**
  * Overlay live synced profiles on top of `list_comment_inbox`'s static
- * snapshot while preserving `agentAvatars` (unverified D1 agent avatars) and
- * `agentPairs` (without letting an empty live `agentPairs` map shadow static
- * `agents`).
+ * snapshot while preserving `agentPairs` (without letting an empty live
+ * `agentPairs` map shadow static `agents`).
  */
 export function mergeInboxProfiles(
   base: SubjectProfiles,
@@ -157,7 +152,6 @@ export function mergeInboxProfiles(
   const liveAgentPairs =
     live.agentPairs && Object.keys(live.agentPairs).length > 0 ? live.agentPairs : undefined;
   const agentPairs = mergeRecord(base.agentPairs, liveAgentPairs);
-  const agentAvatars = mergeRecord(base.agentAvatars, live.agentAvatars);
   const organizations = mergeRecord(base.organizations, live.organizations);
   return {
     users: Object.assign(
@@ -171,7 +165,6 @@ export function mergeInboxProfiles(
       live.agents,
     ),
     ...(agentPairs !== undefined && { agentPairs }),
-    ...(agentAvatars !== undefined && { agentAvatars }),
     ...(organizations !== undefined && { organizations }),
   };
 }

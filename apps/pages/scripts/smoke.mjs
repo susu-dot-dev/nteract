@@ -8,7 +8,7 @@ export async function login(user) {
   const cookies = new Map();
   let url = `${origin}/api/auth/login`;
   for (let i = 0; i < 12; i++) {
-    if (new URL(url).pathname === "/dev/oidc/authorize" && user) {
+    if (new URL(url).pathname === "/oauth/authorize" && user) {
       const next = new URL(url);
       next.searchParams.set("login_hint", user);
       url = next.href;
@@ -27,7 +27,8 @@ export async function login(user) {
       return [...cookies].map(([k, v]) => `${k}=${v}`).join("; ");
     }
     url = new URL(response.headers.get("location"), url).href;
-    assert.equal(new URL(url).origin, origin);
+    const host = new URL(url).hostname;
+    assert.ok(host === "localhost" || host === "127.0.0.1", `unexpected redirect host: ${url}`);
   }
   throw Error("OIDC did not finish");
 }

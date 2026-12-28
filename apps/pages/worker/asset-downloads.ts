@@ -1,5 +1,6 @@
 /** Short-lived read capabilities. The Page host signs and rechecks access;
  * only the gateway streams bytes. No capability is persisted in room state. */
+import { isAgentId } from "../model/agent-id.ts";
 import { HttpError } from "./auth.ts";
 import { openCapability, signCapability } from "./operation-journal.ts";
 import { uploadVerdict, uploadIdentity } from "./asset-uploads.ts";
@@ -43,14 +44,11 @@ export async function verifyAssetDownload(
   token: string,
   pageId: string | undefined,
   assetId: unknown,
-  grantActive: (grant: string) => Promise<boolean>,
   now = Date.now(),
 ) {
   const claims = await openDownloadCapability(storage, token);
   if (!downloadVerdict(claims, pageId, assetId, now)) throw downloadRefusal();
-  const c = claims as DownloadClaims;
-  if (c.kind === "oauth" && !(await grantActive(c.grant!))) throw downloadRefusal();
-  return c;
+  return claims as DownloadClaims;
 }
 export function downloadIdentity(claims: DownloadClaims) {
   return { ...uploadIdentity(claims), canWrite: false, credentialKind: "download-capability" };
@@ -64,31 +62,22 @@ export async function issueAssetDownload(
   now = Date.now(),
 ) {
   const kind = identity.credentialKind;
-  if (kind !== "api-key" && kind !== "oauth" && kind !== "kilo-token")
+  if (kind !== "oauth")
     throw new HttpError(403, "This credential cannot issue download URLs", "access_denied");
-  if (kind === "oauth" && (typeof identity.grantId !== "string" || !identity.grantId))
-    throw new Error("OAuth identity has no grant");
+  const actor = identity.actor?.id;
+  if (!isAgentId(actor))
+    throw new HttpError(403, "This credential cannot issue download URLs", "access_denied");
   const exp = Math.min(now + DOWNLOAD_TTL_MS, identity.expiresAt ?? Infinity);
   if (!Number.isSafeInteger(exp) || exp <= now) throw downloadRefusal();
-  const domain = identity.domainAccess;
   const claims: DownloadClaims = {
     page: pageId,
     asset: assetId,
     principal: identity.principal,
     kind,
+    actor,
     iat: now,
     exp,
     ...(identity.namespace !== undefined && { namespace: identity.namespace }),
-    ...(kind === "oauth" && { grant: identity.grantId as string }),
-    ...(typeof identity.namespace === "string" &&
-      domain &&
-      typeof domain.domain === "string" &&
-      typeof domain.expiresAt === "number" &&
-      Number.isSafeInteger(domain.expiresAt) &&
-      domain.namespace === identity.namespace && {
-        domain: domain.domain,
-        domain_exp: Math.min(domain.expiresAt, exp),
-      }),
   };
   const token = await signCapability(storage, {
     purpose: PURPOSE,

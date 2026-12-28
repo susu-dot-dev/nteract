@@ -5,6 +5,7 @@ import {
   createServerAppSession,
   oidcDatabase,
   randomSecret,
+  secretHash,
   sealServerSecret,
   serverSessionContext,
   serverSessionId,
@@ -14,7 +15,7 @@ import worker from "./index.ts";
 import { PRODUCT_NAME } from "../shared/product.ts";
 
 const origin = "https://page10.example";
-const LOGIN_COOKIE = "__Host-nteract_cloud_oidc_login";
+const LOGIN_COOKIE = "__Host-pages_authsu_login";
 
 class SqliteD1 {
   constructor() {
@@ -32,15 +33,17 @@ class SqliteD1 {
     });
     return build();
   }
+  async batch(statements) {
+    const results = [];
+    for (const statement of statements) results.push(await statement.run());
+    return results;
+  }
 }
 
 function fixture(t) {
   const env = {
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
-    NOTEBOOK_CLOUD_OIDC_FLOW: "server",
-    NOTEBOOK_CLOUD_OIDC_ISSUER: "https://issuer.example",
-    NOTEBOOK_CLOUD_OIDC_CLIENT_ID: "oidc-client",
-    NOTEBOOK_CLOUD_OIDC_PRINCIPAL_NAMESPACE: "user:anaconda",
+    PAGES_AUTHSU_URL: "https://issuer.example",
     NOTEBOOK_CLOUD_APP_SESSION_SECRET: "sign-in-failure-fixture-".repeat(3),
     DB: new SqliteD1(),
   };
@@ -57,8 +60,8 @@ async function signedIn(env) {
   const app = await createServerAppSession(
     env,
     {
-      principal: "user:anaconda:person",
-      metadata: { provider: "oidc", principalNamespace: "user:anaconda" },
+      principal: "user:authsu:person",
+      metadata: { provider: "oidc", principalNamespace: "user:authsu" },
     },
     id,
     now + 3600,
@@ -70,8 +73,8 @@ async function signedIn(env) {
     .bind(
       id,
       context,
-      JSON.stringify(app),
-      await sealServerSecret(env, {}, `session:${id}:${context}`),
+      JSON.stringify({ ...app, bundleKind: "authsu" }),
+      await sealServerSecret(env, { kind: "authsu" }, `session:${id}:${context}`),
       now + 3600,
       now + 7200,
       now + 86400,
@@ -93,58 +96,69 @@ const callback = (cookie) =>
     },
   });
 
-test("a refused sign-in callback is a Pages HTML page with same-origin ways back, not a download", async (t) => {
+test("a refused sign-in callback is a Pages HTML page with a same-origin retry, not a download", async (t) => {
   const env = fixture(t);
   const records = [];
-  t.mock.method(console, "warn", (_prefix, record) => records.push(record));
-  for (const cookie of [undefined, `${LOGIN_COOKIE}=${"b".repeat(43)}`]) {
+  t.mock.method(console, "info", (line) => records.push(JSON.parse(line)));
+  const stateHash = await secretHash(state);
+  const cookieName = `${LOGIN_COOKIE}_${stateHash}`;
+  for (const cookie of [undefined, `${cookieName}=${"b".repeat(43)}`]) {
+    if (cookie) {
+      await env.DB.prepare(
+        "INSERT INTO authsu_login_transactions (state_hash, binding_hash, sealed, expires_at) VALUES (?, ?, ?, ?)",
+      )
+        .bind(
+          stateHash,
+          `state:${await secretHash("a".repeat(43))}`,
+          "unused",
+          Math.floor(Date.now() / 1000) + 600,
+        )
+        .run();
+    }
     const response = await worker.fetch(callback(cookie), env);
     assert.equal(response.status, 400);
     assert.equal(response.headers.get("content-type"), "text/html; charset=utf-8");
     assert.equal(response.headers.get("content-disposition"), null);
     assert.equal(response.headers.get("cache-control"), "no-store");
     assert.match(response.headers.get("content-security-policy"), /default-src 'none'/);
-    assert.match(
-      response.headers.getSetCookie().join("\n"),
-      new RegExp(`${LOGIN_COOKIE}=;.*Max-Age=0`),
-    );
+    assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+    if (cookie)
+      assert.match(
+        response.headers.getSetCookie().join("\n"),
+        new RegExp(`${cookieName}=;.*Max-Age=0`),
+      );
     const body = await response.text();
     assert.match(body, /^<!doctype html>/);
     assert.ok(body.includes(`<title>Sign-in didn&#39;t finish · ${PRODUCT_NAME}</title>`));
-    // The two actions sit in one row with a gap, not touching.
     assert.match(body, /<p class="setup-actions"><a class="primary setup-action"/);
     assert.match(
       body,
-      /<a class="primary setup-action" href="\/api\/auth\/login\?return_to=%2Fpages">Sign in again<\/a>/,
+      /<a class="primary setup-action" href="\/api\/auth\/login\?return_to=%2F">Try again<\/a>/,
     );
-    assert.match(body, /<a href="\/pages">Back to Pages<\/a>/);
     assert.doesNotMatch(body, /notebook site/);
     for (const detail of [state, "provider-code", "login_", "callback_"])
       assert.equal(body.includes(detail), false, `the page must not reveal ${detail}`);
   }
   assert.deepEqual(
     records
-      .filter((record) => record.event === "auth.server_callback.failed")
+      .filter((record) => record.action === "sign_in.failed")
       .map(({ phase, kind, reason }) => ({ phase, kind, reason })),
     [
-      { phase: "callback_transaction", kind: "callback_rejected", reason: "login_binding_missing" },
-      {
-        phase: "callback_transaction",
-        kind: "callback_rejected",
-        reason: "login_transaction_missing",
-      },
+      { phase: "authsu", kind: "authsu", reason: "transaction_missing" },
+      { phase: "authsu", kind: "authsu", reason: "binding_mismatch" },
     ],
   );
 });
 
-test("a stale callback in a browser that is already signed in goes to the Pages index", async (t) => {
+test("a stale callback in a browser that is already signed in goes to the Pages home", async (t) => {
   const env = fixture(t);
   t.mock.method(console, "warn", () => {});
   const session = await signedIn(env);
-  for (const cookie of [session, `${LOGIN_COOKIE}=${"b".repeat(43)}; ${session}`]) {
+  const cookieName = `${LOGIN_COOKIE}_${await secretHash(state)}`;
+  for (const cookie of [session, `${cookieName}=${"b".repeat(43)}; ${session}`]) {
     const response = await worker.fetch(callback(cookie), env);
     assert.equal(response.status, 303);
-    assert.equal(response.headers.get("location"), "/pages");
+    assert.equal(response.headers.get("location"), "/");
     assert.equal(
       response.headers
         .getSetCookie()

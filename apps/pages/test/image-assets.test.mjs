@@ -1,18 +1,10 @@
 import assert from "node:assert/strict";
-import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import {
-  createServerAppSession,
-  oidcDatabase,
-  randomSecret,
-  SERVER_SESSION_COOKIE,
-  sealServerSecret,
-  serverSessionContext,
-  serverSessionId,
-} from "@nteract/session";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { sqliteD1 } from "./sqlite-d1.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { MEMBER_FORMATS } from "../model/document-types.ts";
 import worker, { Page } from "../worker/index.ts";
+import { browserSession } from "../worker/browser-session-fixture.mjs";
 import { DocumentPolicy } from "../worker/policy.ts";
 import {
   inspectImage,
@@ -82,68 +74,20 @@ class Bucket {
 }
 
 async function fixture(t) {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture({ appOrigin: publicOrigin });
   t.mock.method(globalThis, "fetch", auth.fetch);
-  const sqlite = new DatabaseSync(":memory:");
-  t.after(() => sqlite.close());
   const env = {
     ...auth.env,
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: publicOrigin,
     NOTEBOOK_CLOUD_APP_SESSION_SECRET: "fixture-only-session-secret-".repeat(2),
     PAGES_ASSETS: new Bucket(),
-    DB: {
-      prepare(sql) {
-        const statement = sqlite.prepare(sql);
-        let bindings = [];
-        return {
-          bind(...values) {
-            bindings = values;
-            return this;
-          },
-          async first() {
-            return statement.get(...bindings) ?? null;
-          },
-          async run() {
-            statement.run(...bindings);
-            return { success: true };
-          },
-        };
-      },
-    },
+    DB: sqliteD1(t).open(),
   };
-  await oidcDatabase(env);
   const principal = `user:anaconda-fixture:${auth.subject}`;
-  const token = randomSecret(),
-    now = Math.floor(Date.now() / 1000);
-  const session = await createServerAppSession(
-    env,
-    {
-      principal,
-      metadata: {
-        provider: "oidc",
-        principalNamespace: "user:anaconda-fixture",
-        displayName: "Fixture Person",
-      },
-    },
-    "fixture-session",
-    now + 300,
-    now,
-  );
-  const id = await serverSessionId(env, token);
-  const context = serverSessionContext(env, publicOrigin);
-  sqlite
-    .prepare(`INSERT INTO oidc_server_sessions
-    (id, context, session_json, sealed, access_expires_at, idle_expires_at, absolute_expires_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)`)
-    .run(
-      id,
-      context,
-      JSON.stringify(session),
-      await sealServerSecret(env, {}, `session:${id}:${context}`),
-      now + 300,
-      now + 300,
-      now + 300,
-    );
+  const session = await browserSession(env, principal, {
+    origin: publicOrigin,
+    displayName: "Fixture Person",
+  });
   const pages = new Map();
   for (const id of [pageId, otherId]) {
     const page = Object.assign(Object.create(Page.prototype), {
@@ -170,8 +114,8 @@ async function fixture(t) {
       };
     },
   };
-  const bearer = `Bearer ${auth.apiKey()}`,
-    cookie = `${SERVER_SESSION_COOKIE}=${token}`;
+  const bearer = `Bearer ${auth.token()}`,
+    cookie = session.cookie;
   return {
     env,
     auth,
@@ -188,12 +132,15 @@ async function fixture(t) {
       body = method === "POST" ? bytesFor() : undefined,
       authenticated = true,
     } = {}) {
+      const hasAuthHeader = Object.keys(headers).some(
+        (name) => name.toLowerCase() === "authorization",
+      );
       return new Request(
         `http://127.0.0.1:9477/api/pages/${id}/assets${asset ? "/" + asset : ""}`,
         {
           method,
           headers: {
-            ...(authenticated && { authorization: bearer }),
+            ...(authenticated && !hasAuthHeader && session),
             ...(method === "POST" && { "content-type": "image/png" }),
             ...headers,
           },
@@ -344,14 +291,29 @@ test("ACL and credential ceilings apply before storage, and revocation blocks su
   page.metadata.acl.members[f.principal].role = "editor";
   assert.equal((await run(f)).status, 200);
   before = f.env.PAGES_ASSETS.calls.length;
+  // Verify the gateway still refuses an authsu agent bearer on the raw upload route,
+  // and that /internal/assets/authorize enforces the read-only agent scope ceiling.
+  const readOnlyAgentToken = f.auth.token({ scopes: ["pages:read"], agentId: "agent-1" });
   assert.equal(
     (
       await run(f, {
-        headers: { authorization: `Bearer ${f.auth.apiKey({ scopes: ["cloud:read"] })}` },
+        headers: { authorization: `Bearer ${readOnlyAgentToken}` },
       })
     ).status,
     403,
   );
+  const readOnlyAuthorize = await f.pages.get(pageId).fetch(
+    new Request("https://pages.invalid/internal/assets/authorize", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${readOnlyAgentToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ page_id: pageId, write: true }),
+    }),
+  );
+  assert.equal(readOnlyAuthorize.status, 403);
+  assert.match((await readOnlyAuthorize.json()).error, /read-only|write/i);
   assert.equal(f.env.PAGES_ASSETS.calls.length, before);
   page.metadata.acl.members[f.principal].role = "none";
   for (const method of ["GET", "HEAD"]) {
@@ -377,7 +339,9 @@ test("served asset bytes are immutable in the reader's cache; every refusal is u
     "bad reference": await run(f, { asset: "not-a-hash" }),
     "wrong method": await run(f, { asset: image.asset_id, method: "DELETE" }),
   };
-  const unrelated = { authorization: `Bearer ${f.auth.apiKey({ userId: "unrelated-person" })}` };
+  const unrelated = await browserSession(f.env, "user:anaconda-fixture:unrelated-person", {
+    origin: publicOrigin,
+  });
   refusals["no access"] = await run(f, { asset: image.asset_id, headers: unrelated });
   f.pages.get(pageId).metadata.deleted = true;
   refusals["deleted Page"] = await run(f, { asset: image.asset_id });
@@ -396,7 +360,9 @@ test("Page deletion and unrelated principals cannot read or overwrite an existin
   const f = await fixture(t),
     image = await upload(f);
   const before = f.env.PAGES_ASSETS.calls.length;
-  const headers = { authorization: `Bearer ${f.auth.apiKey({ userId: "unrelated-person" })}` };
+  const headers = await browserSession(f.env, "user:anaconda-fixture:unrelated-person", {
+    origin: publicOrigin,
+  });
   assert.equal((await run(f, { asset: image.asset_id, headers })).status, 403);
   assert.equal((await run(f, { headers })).status, 403);
   f.pages.get(pageId).metadata.deleted = true;
@@ -818,72 +784,31 @@ test("a copy needs edit access to the destination and read access to the source"
     body: JSON.stringify({ from_page_id: otherId }),
   });
   assert.ok([401, 403].includes(crossSite.status), await crossSite.clone().text());
-  // A read-only credential can't copy, even for the owner of both Pages.
+  // A read-only agent credential can't copy, even for the owner of both Pages.
   for (const id of [pageId, otherId]) f.pages.get(id).metadata.owner = f.principal;
+  const readOnlyAgentToken = f.auth.token({ scopes: ["pages:read"], agentId: "agent-1" });
   const readOnly = await copyRequest(f, dataset.asset_id, {
-    headers: { authorization: `Bearer ${f.auth.apiKey({ scopes: ["cloud:read"] })}` },
+    headers: { authorization: `Bearer ${readOnlyAgentToken}` },
   });
   assert.equal(readOnly.status, 403);
+  const readOnlyAuthorize = await f.pages.get(pageId).fetch(
+    new Request("https://pages.invalid/internal/assets/authorize", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${readOnlyAgentToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ page_id: pageId, write: true }),
+    }),
+  );
+  assert.equal(readOnlyAuthorize.status, 403);
+  assert.match((await readOnlyAuthorize.json()).error, /read-only|write/i);
   // Neither does an upload capability, which authorizes only a byte upload.
   const capability = await copyRequest(f, dataset.asset_id, {
     headers: { authorization: "Pages-Upload pu1.forged" },
   });
   assert.equal(capability.status, 401);
   assert.equal((await capability.json()).code, "upload_capability_invalid");
-});
-
-test("a company domain grant copies as its role: an editor into the destination, any role out of the source", async (t) => {
-  const f = await fixture(t),
-    dataset = await sourceDataset(f);
-  f.env.PAGES_COMPANY_VIEW_DOMAINS = "anaconda.com";
-  const companyKey = `Bearer ${f.auth.apiKey({ email: "person@anaconda.com" })}`;
-  const shareWithCompany = (id, role) => {
-    const page = f.pages.get(id);
-    page.metadata.owner = "user:someone-else";
-    page.metadata.acl = {
-      revision: 1,
-      members: {},
-      invites: {},
-      domainView: { domain: "anaconda.com", namespace: "user:anaconda-fixture", role },
-    };
-  };
-  const cases = [
-    // [destination role, source role, status]
-    ["viewer", "editor", 403],
-    ["commenter", "editor", 403],
-    ["editor", "viewer", 201],
-    ["editor", "commenter", 200],
-    ["editor", "editor", 200],
-  ];
-  for (const [target, source, status] of cases) {
-    shareWithCompany(pageId, target);
-    shareWithCompany(otherId, source);
-    const before = puts(f);
-    const response = await copyRequest(f, dataset.asset_id, {
-      headers: { authorization: companyKey },
-    });
-    assert.equal(
-      response.status,
-      status,
-      `${target} → ${source}: ${await response.clone().text()}`,
-    );
-    // The copy answers with the asset alone; it hands out no capability.
-    if (status !== 403)
-      assert.deepEqual(Object.keys(await response.json()).sort(), [
-        "asset_id",
-        "asset_url",
-        "insert",
-        "mime_type",
-        "size",
-        "url",
-      ]);
-    else assert.equal(puts(f), before, `${target}/${source}`);
-  }
-  // The same grants give an account without a company email nothing.
-  const outsider = await copyRequest(f, "0".repeat(64), {
-    headers: { authorization: `Bearer ${f.auth.apiKey({ email: "person@gmail.com" })}` },
-  });
-  assert.equal(outsider.status, 403);
 });
 
 test("a source the caller can't read answers the same whether the dataset is there", async (t) => {
@@ -976,7 +901,7 @@ test("an asset path that names no asset is refused as JSON with a code, for ever
       const response = await worker.fetch(
         new Request(`http://127.0.0.1:9477/api/pages/${pageId}/assets/${asset}`, {
           method,
-          headers: { authorization: f.bearer, "content-type": "application/json" },
+          headers: { cookie: f.cookie, origin: publicOrigin, "content-type": "application/json" },
           ...(method === "POST" && { body: JSON.stringify({ from_page_id: otherId }) }),
         }),
         f.env,

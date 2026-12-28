@@ -10,6 +10,7 @@ import { HORIZON, inspectOperation, RECEIPT_LIFETIME_MS } from "./operation-jour
 import { countCapacity, lifecycleSlot } from "./catalog.ts";
 import { PURGE_PREVIEW_TTL_MS } from "./trash.ts";
 import { Storage, coldPage, fixture, pageId, trashArgs } from "./trash-fixture.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 
 /** The Page limit these tests set for the account. */
 const LIMIT = 100;
@@ -281,7 +282,10 @@ test("the owner reads a trashed Page but cannot edit, comment, share or report p
   assert.equal(sharing.status, 409);
   assert.equal(sharing.body.code, "page_trashed");
   assert.equal((await f.pageCall("owner", "/internal/access", { read: true })).status, 200);
-  const connect = await f.pageCall("owner", "/api/connect?page=" + pageId);
+  const connectRes = await f.page.fetch(
+    await f.asPerson("owner", f.request(f.tokens.owner, "/api/connect?page=" + pageId)),
+  );
+  const connect = { status: connectRes.status, body: await connectRes.json() };
   assert.equal(connect.status, 200);
   assert.equal(connect.body.canWrite, false);
   assert.deepEqual(
@@ -317,13 +321,19 @@ test("members and strangers lose access and listings while trashed", async (t) =
   const memberRead = await f.tool("member", "read_page");
   assert.equal(memberRead.status, 403);
   assert.equal(memberRead.body.code, "page_trashed");
-  const memberConnect = await f.pageCall("member", "/api/connect?page=" + pageId);
+  const memberConnectRes = await f.page.fetch(
+    await f.asPerson("member", f.request(f.tokens.member, "/api/connect?page=" + pageId)),
+  );
+  const memberConnect = { status: memberConnectRes.status, body: await memberConnectRes.json() };
   assert.equal(memberConnect.status, 403);
   assert.equal(memberConnect.body.code, "page_trashed");
   // Without a current grant, a trashed Page is indistinguishable from a
   // missing one.
   // Admission answers it exactly like a missing Page.
-  const stranger = await f.pageCall("stranger", "/api/connect?page=" + pageId);
+  const strangerRes = await f.page.fetch(
+    await f.asPerson("stranger", f.request(f.tokens.stranger, "/api/connect?page=" + pageId)),
+  );
+  const stranger = { status: strangerRes.status, body: await strangerRes.json() };
   assert.equal(stranger.status, 403);
   assert.equal(stranger.body.code, "page_access_denied");
   assert.deepEqual((await f.tool("stranger", "read_page")).body, {
@@ -864,7 +874,7 @@ test("a permanent delete by a build without Trash leaves no phantom Trash entry"
   const read = await cold.fetch(
     new Request("https://pages.invalid/internal/tool", {
       method: "POST",
-      headers: { authorization: `Bearer ${f.auth.apiKey()}`, "x-pages-driver": "ChatGPT" },
+      headers: { authorization: `Bearer ${f.auth.token()}`, "x-pages-driver": "ChatGPT" },
       body: JSON.stringify({ operation: "read_page", arguments: { page_id: pageId } }),
     }),
   );
@@ -952,7 +962,9 @@ test("a retried trash superseded by a restore never applies, even after its rece
 });
 
 test("a forwarded restore keeps its slot past expiry until the Page state reconciles it", async (t) => {
-  const f = await fixture(t, { env: { PAGES_DEFAULT_PAGE_QUOTA: String(LIMIT) } });
+  const auth = createAuthsuFixture({ now: () => Date.now() });
+  t.mock.method(globalThis, "fetch", auth.fetch);
+  const f = await fixture(t, { auth, env: { PAGES_DEFAULT_PAGE_QUOTA: String(LIMIT) } });
   // Writes through the Catalog's storage keep its key counts.
   const counted = f.catalogOf(f.owner).catalog.storage;
   const owned = f.catalogOf(f.owner).storage;
@@ -983,7 +995,9 @@ test("a forwarded restore keeps its slot past expiry until the Page state reconc
 });
 
 test("only never-forwarded slots expire, and a resume without room only replays", async (t) => {
-  const f = await fixture(t, { env: { PAGES_DEFAULT_PAGE_QUOTA: String(LIMIT) } });
+  const auth = createAuthsuFixture({ now: () => Date.now() });
+  t.mock.method(globalThis, "fetch", auth.fetch);
+  const f = await fixture(t, { auth, env: { PAGES_DEFAULT_PAGE_QUOTA: String(LIMIT) } });
   // Writes through the Catalog's storage keep its key counts.
   const counted = f.catalogOf(f.owner).catalog.storage;
   const owned = f.catalogOf(f.owner).storage;
@@ -996,7 +1010,7 @@ test("only never-forwarded slots expire, and a resume without room only replays"
       fingerprint: await fingerprint(
         "restore_page",
         { page_id: pageId, nonce: "stranded-restore" },
-        { principal: f.owner, driver: "ChatGPT" },
+        { principal: f.owner, driver: "Agent", actor: { id: `agent:authsu:${auth.agentId}` } },
       ),
       pending: true,
       pageId,
@@ -1100,7 +1114,9 @@ test("a resumed lifecycle request checks the tombstone and completes as deleted"
 });
 
 test("an expired slot for a restore whose barrier failed never lets the quota pass 100", async (t) => {
-  const f = await fixture(t, { env: { PAGES_DEFAULT_PAGE_QUOTA: String(LIMIT) } });
+  const auth = createAuthsuFixture({ now: () => Date.now() });
+  t.mock.method(globalThis, "fetch", auth.fetch);
+  const f = await fixture(t, { auth, env: { PAGES_DEFAULT_PAGE_QUOTA: String(LIMIT) } });
   // Writes through the Catalog's storage keep its key counts.
   const counted = f.catalogOf(f.owner).catalog.storage;
   const owned = f.catalogOf(f.owner).storage;

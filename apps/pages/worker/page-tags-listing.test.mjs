@@ -190,6 +190,41 @@ test("a malformed expression is refused with its position", async (t) => {
   }
 });
 
+/** Fail only `page_tags` / `page_tags_schema` SQL, leaving auth tables working. */
+function failPageTags(db) {
+  const prepare = db.prepare.bind(db);
+  const batch = db.batch.bind(db);
+  const failing = new WeakSet();
+  db.prepare = (sql) => {
+    const isTags = /\bpage_tags(?:_|\b)/.test(sql);
+    const wrap = (st) => {
+      if (!isTags) return st;
+      const wrapped = {
+        bind: (...values) => wrap(st.bind(...values)),
+        first: async () => {
+          throw new Error("injected D1 outage");
+        },
+        all: async () => {
+          throw new Error("injected D1 outage");
+        },
+        run: async () => {
+          throw new Error("injected D1 outage");
+        },
+        execute: () => {
+          throw new Error("injected D1 outage");
+        },
+      };
+      failing.add(wrapped);
+      return wrapped;
+    };
+    return wrap(prepare(sql));
+  };
+  db.batch = async (statements) => {
+    if (statements.some((st) => failing.has(st))) throw new Error("injected D1 outage");
+    return batch(statements);
+  };
+}
+
 test("a tag filter never falls back to entries that have no tags", async (t) => {
   // The catalog index flag is off, so D1 is not reachable. Tags live only in
   // D1 (the normative page_tags table), so the Catalog entries cannot stand in.
@@ -200,9 +235,9 @@ test("a tag filter never falls back to entries that have no tags", async (t) => 
   assert.equal(refused.body.retryable, true);
   // The same listing without a filter still works from the entries.
   assert.equal((await off.listRaw(member)).status, 200);
-  // D1 is failing.
+  // D1 tag queries are failing.
   const down = await world(t);
-  down.db.mode = "fail";
+  failPageTags(down.db);
   const failed = await down.listRaw(member, { tags: "code" });
   assert.equal(failed.status, 503);
   assert.equal(failed.body.code, "tags_unavailable");
@@ -432,7 +467,7 @@ test("a tag filter on a shared parent's children matches NOT and OR over the rea
 
 test("a tag filter with no tag database refuses the listing of a shared parent's children", async (t) => {
   const { f } = await sharedParent(t, [201]);
-  f.db.mode = "fail";
+  failPageTags(f.db);
   const refused = await f.listRaw(member, { parent_id: id(PARENT), tags: "x" });
   assert.equal(refused.status, 503);
   assert.equal(refused.body.code, "tags_unavailable");

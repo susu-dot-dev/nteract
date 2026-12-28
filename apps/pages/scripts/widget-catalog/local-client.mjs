@@ -20,12 +20,19 @@ export function record(value) {
 export async function localClient(page, origin) {
   const login = await page.request.get(origin + "/api/auth/login", { maxRedirects: 0 });
   await page.goto(login.headers().location);
+  const metadataResponse = await page.request.get(
+    origin + "/.well-known/oauth-protected-resource/mcp",
+  );
+  assert.ok(metadataResponse.ok(), "Expected protected-resource metadata");
+  const metadata = await metadataResponse.json();
+  const issuer = metadata.authorization_servers?.[0];
+  assert.ok(typeof issuer === "string" && issuer, "Expected authsu authorization server");
   const callback = origin + "/oauth/test/callback";
   const verifier = randomBytes(32).toString("base64url");
   const state = crypto.randomUUID();
   const oauth = { client_id: "pages-local-e2e", redirect_uri: callback, resource: origin + "/mcp" };
-  await page.goto(
-    origin +
+  const authorized = await page.request.get(
+    issuer +
       "/oauth/authorize?" +
       new URLSearchParams({
         ...oauth,
@@ -35,15 +42,14 @@ export async function localClient(page, origin) {
         scope: "pages:read pages:write",
         state,
       }),
+    { maxRedirects: 0 },
   );
-  await page.getByRole("button", { name: "Allow access" }).click();
-  await page.getByRole("link", { name: /^Return to / }).click();
-  await page.waitForURL((url) => url.pathname === "/oauth/test/callback");
-  const returned = new URL(page.url()).searchParams;
+  assert.equal(authorized.status(), 302, "Local authsu authorize should redirect");
+  const returned = new URL(authorized.headers().location).searchParams;
   assert.equal(returned.get("state"), state);
   const code = returned.get("code");
   assert.ok(code, "Local OAuth callback needs a code");
-  const response = await page.request.post(origin + "/oauth/token", {
+  const response = await page.request.post(issuer + "/oauth/token", {
     form: {
       ...oauth,
       grant_type: "authorization_code",

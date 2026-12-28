@@ -8,6 +8,7 @@ import {
   createMcpClient,
   createStepLogger,
   launchSmokeBrowser,
+  sharePageViaProject,
   signIn as signInLocal,
   smokeEnv,
   tool,
@@ -60,15 +61,7 @@ try {
     body: "Keep this comment",
   });
   assert.equal(commented.status, 200);
-  const current = await api(owner, `/api/access?page=${pageId}`);
-  const invite = await api(owner, `/api/access?page=${pageId}`, {
-    action: "invite",
-    email: "alice@localhost",
-    role: "editor",
-    expected_revision: current.body.access.revision,
-    nonce: crypto.randomUUID(),
-  });
-  assert.equal(invite.status, 200);
+  await sharePageViaProject(owner, pageId, { role: "editor", title: "Trash shared" });
   await editor.goto(`${origin}/p/${pageId}`);
   await expect(content(editor)).toContainText("Trash keeps this sentence.");
   await expect(content(editor)).toHaveAttribute("contenteditable", "true");
@@ -193,7 +186,7 @@ try {
   await row.getByRole("button", { name: "Delete permanently" }).click();
   const review = owner.locator(".purge-confirmation");
   await expect(review).toContainText("1 comment will be deleted.");
-  await expect(review).toContainText("1 collaborator will lose access");
+  await expect(review).toContainText("No collaborators will lose access.");
   await owner.screenshot({ path: `${output}/trash-purge-review.png` });
   await review.getByRole("button", { name: "Delete permanently", exact: true }).click();
   await expect(owner.getByText("Page deleted permanently")).toBeVisible();

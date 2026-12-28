@@ -93,7 +93,6 @@ export type CatalogEnv = import("@nteract/session").SessionKeyringEnvironment & 
   DB?: D1Database;
 };
 export type MemberRow = import("./authz.ts").MemberRow;
-export type DomainViewRecord = import("./authz.ts").DomainViewRecord;
 export type OrganizationAccessRecord = import("./authz.ts").OrganizationAccessRecord;
 export type CatalogMigration = {
   readonly version: number;
@@ -128,7 +127,6 @@ export type PageHostMetadata = {
   acl?: {
     revision?: number;
     members?: Record<string, MemberRow>;
-    domainView?: DomainViewRecord | null;
     organizationAccess?: OrganizationAccessRecord | null;
   } | null;
   trash?: {
@@ -946,7 +944,7 @@ export function accessRows(
     if (role === "viewer" || role === "editor" || role === "commenter")
       rows.push({ principal, role: listedRole(role), source: "member", domain: null });
   }
-  const audience = pageAudience(metadata, env);
+  const audience = pageAudience(metadata, env as import("../types/pages.d.ts").PagesEnv);
   const domain = audience?.key ?? null;
   if (
     reader &&

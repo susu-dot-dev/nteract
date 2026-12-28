@@ -19,8 +19,6 @@ import { INLINE_SOURCE_MEDIA_TYPES } from "./shared/sources.ts";
 import { DATAFRAME_MEDIA_TYPES } from "./shared/dataset-assets.ts";
 import { RENAMED_TOOLS, refusalCode, withBrowserLinks } from "./worker/project-api.ts";
 import { mcpSessionId, usageDropped } from "./worker/usage.ts";
-import { normalizeAgentAssertions } from "./shared/client-provenance.ts";
-import { clientProvenanceDisabled } from "./worker/authsu-config.ts";
 import { PROJECT_CONTENT_OPERATIONS } from "./worker/project-content.ts";
 import { fitActiveNodes } from "./worker/active-nodes-fit.ts";
 import { searchIndexEnabled } from "./worker/search-gate.ts";
@@ -75,12 +73,14 @@ export type McpToolDescriptor = {
     required: string[];
   };
   annotations: ToolAnnotations;
-  securitySchemes: [{ type: "oauth2"; scopes: string[] }];
+  securitySchemes: [
+    { type: "oauth2"; scopes: string[] },
+    ...{ type: "oauth2"; scopes: string[] }[],
+  ];
   _meta?: Record<string, unknown>;
 };
 export type McpInvokeOptions = {
   kind?: "tool" | "resource" | "event";
-  agent?: ReturnType<typeof normalizeAgentAssertions>;
   client?: Record<string, unknown> | null;
 };
 export type McpInvokeFn = (
@@ -343,8 +343,17 @@ const WRITE: ToolAnnotations = {
 
 const DESTRUCTIVE: ToolAnnotations = { ...WRITE, destructiveHint: true };
 const accessRevision = { ...integer, description: "From get_access." };
-const accessPrincipal = { ...string, description: "From access read; never guess." };
-const accessRole = clearable(["viewer", "commenter", "contractor", "editor"]);
+const accessRole = clearable([
+  "viewer",
+  "commenter",
+  "contractor",
+  "editor",
+  "read",
+  "comment",
+  "own_pages",
+  "user_pages",
+  "edit",
+]);
 
 const tool = (
   name: string,
@@ -376,6 +385,17 @@ const tool = (
           ...(share ? ["pages:share"] : []),
         ],
       },
+      ...(share
+        ? [
+            {
+              type: "oauth2" as const,
+              scopes: [
+                ...(annotations.readOnlyHint ? ["pages:read"] : ["pages:read", "pages:write"]),
+                "pages:policy",
+              ],
+            },
+          ]
+        : []),
     ],
   };
 };
@@ -383,7 +403,7 @@ const tool = (
 export const tools: McpToolDescriptor[] = [
   tool(
     "get_access",
-    "Read Page/Project access, sharing revision, members, invites, policy, domain/org options (pages:share|pages:policy). Pass page_id or project_id.",
+    "Read Page/Project access, sharing revision, policy and organization options (pages:share or pages:policy). Pass page_id or project_id.",
     {
       page_id: page,
       project_id: project,
@@ -394,28 +414,31 @@ export const tools: McpToolDescriptor[] = [
   ),
   tool(
     "manage_access",
-    "Share or set agent policy on Page/Project as owner (pages:share|pages:policy). role:'none' removes; no invite email sent.",
+    "Set Project organization access or agent policy, or Page policy overrides. Requires pages:share for people access or pages:policy for agent policy. role:'none' clears an override.",
     {
       page_id: page,
       project_id: project,
       action: choice(
-        "invite",
-        "set_role",
-        "revoke_invite",
-        "set_domain_view",
         "set_organization_access",
         "set_agent_policy",
         "set_agent_role_override",
         "set_people_role_override",
       ),
-      email: string,
-      principal: accessPrincipal,
-      role: accessRole,
-      invite_id: string,
-      domain: nullableString,
+      role: {
+        ...accessRole,
+        description:
+          "Project organization role: viewer, commenter, contractor or editor. Page People override: viewer, commenter or editor. Page agent override also accepts agent presets. Use 'none' to reset an override.",
+      },
       organization_id: nullableString,
-      preset: choice("read", "comment", "own_pages", "user_pages", "edit"),
-      policy: { type: "object" },
+      preset: {
+        ...choice("read", "comment", "own_pages", "user_pages", "edit"),
+        description: "Project agent policy or Page agent override preset.",
+      },
+      policy: {
+        type: "object",
+        description:
+          "Project agent policy: boolean create and viewer/commenter/editor roles for self, own_user, other_agent and other_user.",
+      },
       expected_revision: accessRevision,
       nonce,
     },
@@ -529,7 +552,7 @@ export const tools: McpToolDescriptor[] = [
   {
     ...tool(
       ASSET_UPLOAD_OPERATION,
-      "Request upload URL (never send your own API key) or import client-attached file. Pass page_id or project_id, never both. Prefer a view (/llms/views.txt) or Mermaid over images; /llms/assets-and-sources.txt.",
+      "Request upload URL (never send your own OAuth token) or import client-attached file. Pass page_id or project_id, never both. Prefer a view (/llms/views.txt) or Mermaid over images; /llms/assets-and-sources.txt.",
       {
         page_id: page,
         content_type: choice(...ASSET_UPLOAD_TYPES),
@@ -604,7 +627,7 @@ export const tools: McpToolDescriptor[] = [
   ),
   tool(
     "list_projects",
-    "List your Projects or read one Project's metadata + document_id with project_id (claims pending invites; share /project/ url). Content: read_page with project_id.",
+    "List your Projects or read one Project's metadata + document_id with project_id (share its /project/ url). Content: read_page with project_id.",
     {
       project_id: project,
       cursor: string,
@@ -1306,18 +1329,6 @@ export async function handleMcp(
       }
       if (!descriptor) return failed({ error: "Unknown tool", code: "unknown_tool" });
 
-      let agent: ReturnType<typeof normalizeAgentAssertions>;
-      try {
-        // Where authsu verifies agents, `_meta.agent` is not read, so a
-        // malformed one cannot fail the call either (clientProvenanceDisabled).
-        agent = clientProvenanceDisabled(env)
-          ? undefined
-          : normalizeAgentAssertions(params._meta?.["agent"]);
-      } catch (error) {
-        const err = error as Error & { code?: string };
-        return failed({ error: err.message, code: err.code });
-      }
-
       const policyAction =
         params.name === "manage_access" &&
         typeof params.arguments?.["action"] === "string" &&
@@ -1349,7 +1360,7 @@ export async function handleMcp(
         const result = await invoke(
           dispatched.operation,
           dispatched.args,
-          withClient(agent ? { agent } : undefined, ctx),
+          withClient(undefined, ctx),
         );
         const received = await result.json();
         const images =
@@ -1376,8 +1387,7 @@ export async function handleMcp(
         // ACL denial cannot be repaired by granting broader OAuth scopes.
         const authHeader = request.headers.get("authorization") ?? "";
         const oauthError =
-          (/^Bearer pages_\S+$/i.test(authHeader) ||
-            /^Bearer susu_at_[A-Za-z0-9_-]{43}$/i.test(authHeader)) &&
+          /^Bearer susu_at_[A-Za-z0-9_-]{43}$/i.test(authHeader) &&
           (result.status === 401 && body["code"] === "oauth_invalid_token"
             ? "invalid_token"
             : result.status === 403 && body["code"] === "oauth_insufficient_scope"

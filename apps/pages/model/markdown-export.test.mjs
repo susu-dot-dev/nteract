@@ -194,7 +194,7 @@ test("unsent comments resolve authors from synced profiles only and handle agent
     },
     {
       id: "m4",
-      body: "Unverified agent never trusts client-asserted name",
+      body: "Client-asserted name does not make a browser author an agent",
       createdAt: "4",
       author: {
         principal: "user:ada",
@@ -205,7 +205,7 @@ test("unsent comments resolve authors from synced profiles only and handle agent
     },
     {
       id: "m5",
-      body: "Malformed actor stays an agent, never degrades to person",
+      body: "Malformed actor is not a verified agent",
       createdAt: "5",
       author: {
         principal: "user:ada",
@@ -226,8 +226,8 @@ test("unsent comments resolve authors from synced profiles only and handle agent
   assert.match(withProfiles, /\*\*Ada Lovelace\*\* · comment · 1/);
   assert.match(withProfiles, /\*\*Reviewer for Ada Lovelace\*\* · reply · 2/);
   assert.match(withProfiles, /\*\*Agent\*\* · reply · 3/);
-  assert.match(withProfiles, /\*\*Agent for Ada Lovelace\*\* · reply · 4/);
-  assert.match(withProfiles, /\*\*Agent for Ada Lovelace\*\* · reply · 5/);
+  assert.match(withProfiles, /\*\*Ada Lovelace\*\* · reply · 4/);
+  assert.match(withProfiles, /\*\*Ada Lovelace\*\* · reply · 5/);
   assert.match(withProfiles, /\*\*Collaborator\*\* · reply · 6/);
   assert.doesNotMatch(withProfiles, /Stale Snapshot Name|Unpaired Bot|Untrusted Label|Forged/);
 

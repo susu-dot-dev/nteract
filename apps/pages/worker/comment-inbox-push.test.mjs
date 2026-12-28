@@ -18,7 +18,12 @@ const OWNER = "user:fixture:owner";
 const GUEST = "user:fixture:guest";
 const owner = { principal: OWNER, displayName: "Olive Owner", driver: "Browser" };
 const guest = { principal: GUEST, displayName: "Gus Guest", driver: "Browser" };
-const ownersAgent = { principal: OWNER, displayName: "Olive Owner", driver: "Claude Code" };
+const ownersAgent = {
+  principal: OWNER,
+  displayName: "Olive Owner",
+  driver: "Agent",
+  actor: { id: "agent:authsu:one" },
+};
 
 const page = A.change(A.from(createPageData({ pageId, title: "Plan" })), (draft) =>
   initializePage(draft),
@@ -65,9 +70,7 @@ const active = (members = {}) => ({
 test("a row is a thread: its first message, its newest, and who wrote in it", () => {
   const c = conversation();
   const thread = c.start("Is the   date\nright?", guest);
-  c.reply(thread.thread_id, "Checking.", ownersAgent, {
-    agent: { name: "Claude", model: "claude-fable-5-2" },
-  });
+  c.reply(thread.thread_id, "Checking.", ownersAgent);
   const last = c.reply(thread.thread_id, "Yes, the 14th.", owner);
   c.change((draft) => {
     draft.threads[thread.thread_id].target.quote = "ships on the 14th";
@@ -83,7 +86,7 @@ test("a row is a thread: its first message, its newest, and who wrote in it", ()
     message_count: 3,
     actors: [
       { ...guest, displayName: "" },
-      { ...ownersAgent, displayName: "", agent: { name: "Claude", model: "claude-fable-5-2" } },
+      { ...ownersAgent, displayName: "" },
       { ...owner, displayName: "" },
     ],
     last: {
@@ -98,12 +101,11 @@ test("a row is a thread: its first message, its newest, and who wrote in it", ()
 
 test("inbox projection keeps and distinguishes verified agent identities", () => {
   const c = conversation();
-  const thread = c.start("First", { ...ownersAgent, actor: { id: "one" } });
+  const thread = c.start("First", ownersAgent);
   const second = c.reply(thread.thread_id, "Second", {
     ...ownersAgent,
-    actor: { id: "two" },
+    actor: { id: "agent:authsu:two" },
   });
-  // Old comments retain a bare ID; projection fixes it without changing the document.
   c.change((draft) => {
     draft.threads[thread.thread_id].messages[thread.message_id].author.actor.id = "one";
   });

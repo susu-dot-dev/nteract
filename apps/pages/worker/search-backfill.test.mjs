@@ -232,7 +232,7 @@ test("the alarm asks Page hosts to sync; a Page that stays missing backs off unt
   const f = await catalogFixture(t, { sql: true });
   const catalog = f.catalog(owner);
   const storage = catalog.ctx.storage;
-  const token = f.auth.apiKey();
+  const token = f.auth.token();
   for (const n of [1, 2, 3])
     await storage.put(`page/${id(n)}`, {
       page_id: id(n),
@@ -392,7 +392,7 @@ async function backfillWorld(t) {
   const f = await catalogFixture(t, { sql: true });
   const catalog = f.catalog(owner);
   const storage = catalog.ctx.storage;
-  const token = f.auth.apiKey();
+  const token = f.auth.token();
   const asked = [];
   const host = (n, answer) =>
     f.pages.set(id(n), {

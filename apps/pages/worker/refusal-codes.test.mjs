@@ -283,16 +283,29 @@ test("a receipt for edits the native gate refused answers schema_unsupported at 
   });
   const f = await fixture(t, { auth: plain.auth, docBytes: A.save(doc) });
   A.free(doc);
+  const saved = async (body) => {
+    const response = await f.page.fetch(
+      await f.asPerson(
+        "owner",
+        new Request("https://pages.invalid/api/saved", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+      ),
+    );
+    return { status: response.status, body: await response.json() };
+  };
   const missing = ["e".repeat(64)];
   for (const body of [{ heads: missing }, { heads: missing, schema_features: ["other"] }]) {
-    const refused = await f.pageCall("owner", "/api/saved", body);
+    const refused = await saved(body);
     assert.equal(refused.status, 409);
     assert.deepEqual(refused.body, {
       error: "This Page uses features this version doesn't support. Reload to update.",
       code: "schema_unsupported",
     });
   }
-  const malformed = await f.pageCall("owner", "/api/saved", {
+  const malformed = await saved({
     heads: missing,
     schema_features: ["Not An Id"],
   });

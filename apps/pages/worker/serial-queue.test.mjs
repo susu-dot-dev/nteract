@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { Catalog, Page } from "./index.ts";
 import { serialQueue, serialQueueBounds } from "./serial-queue.ts";
 import { Space } from "./spaces.ts";
@@ -125,7 +125,7 @@ test("the bound counts from when a request starts, not when it queues", async (t
 
 test("a Catalog stuck on a Page fetch resets, and listings queued behind it do not run", async (t) => {
   quietLogs(t);
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   const values = new Map();
   const storage = {
@@ -152,7 +152,7 @@ test("a Catalog stuck on a Page fetch resets, and listings queued behind it do n
       }),
     },
   });
-  const token = auth.apiKey();
+  const token = auth.token();
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
   const request = (operation, args) =>
     new Request("https://pages.invalid/internal/catalog", {

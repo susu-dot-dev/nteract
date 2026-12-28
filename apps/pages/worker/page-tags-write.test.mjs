@@ -2,7 +2,7 @@
 // and the REST routes' side (PUT and DELETE /api/pages/<id>/tags/<tag>).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import { catalogIndexTimeouts, migrateCatalogIndex, reportPageIndex } from "./catalog-index.ts";
 import worker from "./index.ts";
@@ -337,47 +337,6 @@ test("an organization link grants tag changes by its role, only to that organiza
   );
 });
 
-test("a company-domain link grants tag changes by its role; one stored without a role only views", async (t) => {
-  const principal = `${namespace}:employee`;
-  const lease = { domainAccess: { domain: "anaconda.com", namespace, expiresAt: future() } };
-  for (const [role, status] of [
-    ["editor", 200],
-    ["commenter", 403],
-    ["viewer", 403],
-    [undefined, 403],
-  ]) {
-    const { f, rows } = await tagged(t);
-    f.page.metadata.acl.domainView = {
-      domain: "anaconda.com",
-      namespace,
-      ...(role && { role }),
-    };
-    actingAs(f, principal, lease);
-    // The link opens the Page to every role: they can read it.
-    const read = await f.tool("stranger", "read_page", { comments: "none" });
-    assert.equal(read.status, 200, JSON.stringify(read.body));
-    const changed = await add(f, "stranger", "Plan");
-    assert.equal(changed.status, status, `${role}: ${JSON.stringify(changed.body)}`);
-    assert.deepEqual(rows(), status === 200 ? [{ tag: "plan", added_by: principal }] : []);
-  }
-  // Another domain's lease, a lapsed lease and no lease get nothing from an
-  // editor link, and a removal tombstone beats it.
-  for (const [label, identity, members] of [
-    ["other domain", { domainAccess: { ...lease.domainAccess, domain: "example.com" } }, {}],
-    ["lapsed", { domainAccess: { ...lease.domainAccess, expiresAt: Date.now() - 1 } }, {}],
-    ["no lease", {}, {}],
-    ["removed", lease, { [principal]: { role: "none", generation: 2 } }],
-  ]) {
-    const { f, rows } = await tagged(t);
-    f.page.metadata.acl.domainView = { domain: "anaconda.com", namespace, role: "editor" };
-    f.page.metadata.acl.members = { ...f.page.metadata.acl.members, ...members };
-    actingAs(f, principal, identity);
-    const refused = await add(f, "stranger", "shared");
-    assert.equal(refused.status, 403, `${label}: ${JSON.stringify(refused.body)}`);
-    assert.deepEqual(rows(), []);
-  }
-});
-
 test("without the catalog index flag (no D1 binding), a tag change is refused and nothing is written", async (t) => {
   const off = await fixture(t);
   const refused = await add(off, "owner", "code");
@@ -395,7 +354,7 @@ test("without the catalog index flag (no D1 binding), a tag change is refused an
 /** The gateway over a Page namespace that answers like a tag write, recording
  * what reached it. */
 async function gatewayOver(t) {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture({ appOrigin: "https://page10.runtimed.run" });
   t.mock.method(globalThis, "fetch", auth.fetch);
   const calls = [];
   const namespace = {
@@ -413,7 +372,7 @@ async function gatewayOver(t) {
     CATALOGS: namespace,
     PAGES: namespace,
   };
-  const send = (method, path, token = auth.apiKey(), body) =>
+  const send = (method, path, token = auth.token(), body) =>
     worker.fetch(
       new Request(`http://127.0.0.1:9477${path}`, {
         method,
@@ -478,7 +437,7 @@ test("a tag route refuses another method, a bad encoding and a bad Page ID befor
 
 test("a read-only credential can't change a tag, and a Kilo-style bearer is checked first", async (t) => {
   const { auth, calls, send } = await gatewayOver(t);
-  const readOnly = auth.apiKey({ scopes: ["cloud:read"] });
+  const readOnly = auth.token({ scopes: ["pages:read"] });
   for (const method of ["PUT", "DELETE"])
     assert.equal((await send(method, `/api/pages/${pageId}/tags/code`, readOnly)).status, 403);
   const anonymous = await worker.fetch(

@@ -72,7 +72,6 @@ import {
 } from "./profiles-client.ts";
 import { holdUntilSettled } from "./request-hold.ts";
 import { socketPair } from "./socket-upgrade.ts";
-import { withPagesSecrets } from "./sts-secrets.ts";
 
 type PagesIdentity = import("../types/pages.d.ts").PagesIdentity;
 type PagesSessionCheck = import("../types/pages.d.ts").PagesSessionCheck;
@@ -1421,7 +1420,7 @@ export class Profiles {
           let fetched: AuthsuSyncProfile | null;
           try {
             if (expectedIdentities.length) {
-              checkExpectedIdentities((await withPagesSecrets(this.env)) as PagesEnv);
+              checkExpectedIdentities(this.env as PagesEnv);
             }
             fetched = await readAuthsuSyncProfile(env, subject, this.#fetcher);
           } catch (error) {
@@ -1437,7 +1436,7 @@ export class Profiles {
           let result: { changed: boolean; removed: boolean; version?: number };
           try {
             if (expectedIdentities.length) {
-              checkExpectedIdentities((await withPagesSecrets(this.env)) as PagesEnv);
+              checkExpectedIdentities(this.env as PagesEnv);
             }
             result = this.#commitAuthsuProfile(namespace, subject, subjectKey, fetched);
           } catch (error) {
@@ -1466,7 +1465,7 @@ export class Profiles {
   async #handleRefreshAuthsu(body: unknown): Promise<Response> {
     const subject = parseAuthsuSubject(body);
     const expectedIdentity = parseExpectedAuthsuIdentity(body as Record<string, unknown>);
-    const securedEnv = (await withPagesSecrets(this.env)) as PagesEnv;
+    const securedEnv = this.env as PagesEnv;
     if (expectedIdentity) assertExpectedAuthsuIdentity(securedEnv, expectedIdentity);
     const namespace = authsuPrincipalNamespace(securedEnv);
     const slotKey = `${subject.kind}:${subject.id}`;
@@ -1520,7 +1519,7 @@ export class Profiles {
       cursor = { kind: value.kind, after: value.after };
     }
 
-    const securedEnv = (await withPagesSecrets(this.env)) as PagesEnv;
+    const securedEnv = this.env as PagesEnv;
     const expectedIdentity = parseExpectedAuthsuIdentity(body);
     if (expectedIdentity) assertExpectedAuthsuIdentity(securedEnv, expectedIdentity);
     const namespace = authsuPrincipalNamespace(securedEnv);
@@ -1695,9 +1694,7 @@ export class Profiles {
       if (prev === undefined || exp > prev) toGrant.set(key, exp);
     };
 
-    const needsEnv = Boolean(msg.auto || (msg.grants && msg.grants.length > 0));
-    const securedEnv = needsEnv ? await withPagesSecrets(this.env) : null;
-    const pagesEnv = securedEnv as PagesEnv | null;
+    const pagesEnv = this.env as PagesEnv | null;
 
     let effectiveExpiresAt = entry.attachment.expiresAt;
     let nextAttachment: SocketAttachment | null = null;
@@ -1769,10 +1766,10 @@ export class Profiles {
     }
 
     const rejectedGrants: string[] = [];
-    if (msg.grants && msg.grants.length > 0 && securedEnv) {
+    if (msg.grants && msg.grants.length > 0 && pagesEnv) {
       for (const token of msg.grants) {
         const claims = await verifyProfileGrant(
-          securedEnv,
+          pagesEnv as unknown as Parameters<typeof verifyProfileGrant>[0],
           token,
           entry.attachment.principal,
           now,
@@ -1984,12 +1981,7 @@ export class Profiles {
     }
 
     if (dueEntries.length > 0) {
-      let securedEnv: PagesEnv | null = null;
-      try {
-        securedEnv = (await withPagesSecrets(this.env)) as PagesEnv;
-      } catch (error) {
-        logFailure(error, "profiles");
-      }
+      const securedEnv: PagesEnv | null = this.env as PagesEnv;
       const byCheckKey = new Map<
         string,
         { check: PagesSessionCheck; entries: LiveSocketEntry[] }

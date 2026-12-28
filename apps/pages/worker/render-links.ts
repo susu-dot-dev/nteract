@@ -31,6 +31,7 @@
  * payload, consumeRenderLink the pure decision on an exchange, and
  * renderOriginRefusal the pure decision on a request's origin.
  */
+import { isAgentId } from "../model/agent-id.ts";
 import { withAdmissionReason } from "./admission-reasons.ts";
 import { HttpError } from "./auth.ts";
 import { ISSUING_KINDS } from "./asset-uploads.ts";
@@ -112,10 +113,8 @@ export type RenderClaims = {
   page: string;
   principal: string;
   namespace?: string;
-  domain?: string;
-  domain_exp?: number;
+  actor: string;
   kind: IssuingCredentialKind;
-  grant?: string;
   iat: number;
   exp: number;
   jti: string;
@@ -133,16 +132,20 @@ export function renderLinksEnabled(
   return typeof raw === "string" && raw.trim() === "true";
 }
 
-/** Whether `identity` can mint a render link: an agent credential (API key,
- * OAuth connection or Kilo agent token), not a browser session or capability. */
-export const canIssueRenderLink = (identity: Pick<PagesIdentity, "credentialKind">): boolean =>
-  typeof identity.credentialKind === "string" && ISSUING_KINDS.has(identity.credentialKind);
+/** Whether `identity` can mint a render link: an OAuth credential, not a
+ * browser session or capability. */
+export const canIssueRenderLink = (
+  identity: Pick<PagesIdentity, "credentialKind" | "actor">,
+): boolean =>
+  typeof identity.credentialKind === "string" &&
+  ISSUING_KINDS.has(identity.credentialKind) &&
+  isAgentId(identity.actor?.id);
 
 /** The refusal for a credential `canIssueRenderLink` turns away. */
 export const renderLinkIneligible = () =>
   new HttpError(
     403,
-    "Only an agent credential (an API key, an OAuth connection or a Kilo agent token) makes render links. A browser session opens the Page itself and needs none.",
+    "Only an OAuth credential makes render links. A browser session opens the Page itself and needs none.",
     "access_denied",
   );
 
@@ -184,16 +187,18 @@ export const renderSessionRefusal = () =>
 
 /**
  * The decision on a payload this Page signed: `valid`, `expired`, or
- * `invalid` (malformed, or for another Page). Pure: the signature, the OAuth
- * grant and Page access are checked around it.
+ * `invalid` (malformed, or for another Page). Pure: the signature and Page
+ * access are checked around it.
  */
 export function renderVerdict(
   claims: unknown,
   { pageId, now }: { pageId?: string; now: number },
 ): RenderVerdict {
   if (!claims || typeof claims !== "object" || Array.isArray(claims)) return "invalid";
-  const { page, principal, namespace, kind, grant, iat, exp, jti, domain, domain_exp } =
-    claims as Record<string, unknown>;
+  const { page, principal, namespace, actor, kind, iat, exp, jti } = claims as Record<
+    string,
+    unknown
+  >;
   if (
     typeof pageId !== "string" ||
     page !== pageId ||
@@ -201,18 +206,9 @@ export function renderVerdict(
     !principal ||
     principal.length > 1024 ||
     (namespace !== undefined && (typeof namespace !== "string" || namespace.length > 512)) ||
-    (domain !== undefined &&
-      (namespace === undefined ||
-        typeof domain !== "string" ||
-        domain.length > 253 ||
-        typeof domain_exp !== "number" ||
-        !Number.isSafeInteger(domain_exp) ||
-        typeof exp !== "number" ||
-        domain_exp > exp)) ||
-    (domain === undefined && domain_exp !== undefined) ||
+    !isAgentId(actor) ||
     typeof kind !== "string" ||
     !ISSUING_KINDS.has(kind) ||
-    (kind === "oauth") !== (typeof grant === "string" && grant.length > 0) ||
     typeof jti !== "string" ||
     !JTI.test(jti) ||
     typeof iat !== "number" ||
@@ -254,71 +250,46 @@ export async function screenRenderSession(
   return null;
 }
 
-async function liveGrant(
-  claims: RenderClaims | null,
-  grantActive: (grant: string) => Promise<boolean>,
-): Promise<RenderClaims | null> {
-  if (!claims) return null;
-  if (claims.kind === "oauth" && !(await grantActive(claims.grant as string))) return null;
-  return claims;
-}
-
-/** A link token's claims for an exchange, its OAuth grant rechecked. */
+/** A link token's claims for an exchange. */
 export async function verifyRenderLink(
   storage: PagesDurableObjectStorage,
   token: unknown,
   pageId: string | undefined,
-  grantActive: (grant: string) => Promise<boolean>,
   now = Date.now(),
 ): Promise<RenderClaims> {
-  const claims = await liveGrant(
-    await screenRenderLink(storage, token, { pageId, now }),
-    grantActive,
-  );
+  const claims = await screenRenderLink(storage, token, { pageId, now });
   if (!claims) throw renderLinkRefusal();
   return claims;
 }
 
-/** A render session's claims for a connect, asset read or socket, its OAuth
- * grant rechecked. With `jti`, only the session that carries that id counts
- * (a socket's renewal). */
+/** A render session's claims for a connect, asset read or socket. With `jti`,
+ * only the session that carries that id counts (a socket's renewal). */
 export async function verifyRenderSession(
   storage: PagesDurableObjectStorage,
   candidates: readonly string[],
   pageId: string | undefined,
-  grantActive: (grant: string) => Promise<boolean>,
   now = Date.now(),
   jti?: string,
 ): Promise<RenderClaims> {
-  const claims = await liveGrant(
-    await screenRenderSession(storage, candidates, { pageId, now, jti }),
-    grantActive,
-  );
+  const claims = await screenRenderSession(storage, candidates, { pageId, now, jti });
   if (!claims) throw renderSessionRefusal();
   return claims;
 }
 
 /**
  * The identity a verified render capability stands for: its minter's
- * principal (and namespace), read-only, until the capability expires. A
- * capability that names a company domain carries it as `domainEvidence`,
- * which domain-access.ts turns into a lease while the deployment still
- * allows the domain. It decides nothing itself; the Page's record decides
- * access.
+ * principal, namespace when present, and verified agent actor, read-only,
+ * until the capability expires. It decides nothing itself; the Page's record
+ * decides access.
  */
 export function renderIdentity(claims: RenderClaims) {
   return Object.freeze({
     principal: claims.principal,
     ...(claims.namespace !== undefined && { namespace: claims.namespace }),
-    ...(claims.domain !== undefined && {
-      domainEvidence: Object.freeze({
-        domain: claims.domain,
-        expiresAt: claims.domain_exp as number,
-      }),
-    }),
+    actor: Object.freeze({ id: claims.actor }),
     displayName: claims.principal,
     accountDisplayName: null,
-    driver: "API",
+    driver: "Agent",
     canWrite: false,
     credentialKind: RENDER_CREDENTIAL,
     expiresAt: claims.exp,
@@ -330,15 +301,8 @@ const base64url = (bytes: Uint8Array) =>
 
 /**
  * Sign a render link for `identity` on this Page, after the caller's read
- * check. `exp` is ten minutes away, or the credential's own lease when that
- * comes first: an OAuth token's or a Kilo agent token's. An API key
- * identity's `expiresAt` is the life of its verification, not a lease, so it
- * does not bound the link.
- *
- * The domain claim is the minter's company domain lease, copied when it is
- * for the minter's own namespace. It ends at the lease's expiry; for an API
- * key, at `verifiedEmailUntil`, when the verified email stops being evidence
- * (domain-access.ts), and with no such time there is no claim.
+ * check. `exp` is ten minutes away, or the credential's own expiry when that
+ * comes first.
  */
 export async function issueRenderLink(
   storage: PagesDurableObjectStorage,
@@ -357,38 +321,22 @@ export async function issueRenderLink(
   },
 ) {
   if (!canIssueRenderLink(identity)) throw renderLinkIneligible();
+  const actor = identity.actor?.id;
+  if (!isAgentId(actor)) throw renderLinkIneligible();
   const kind = identity.credentialKind as IssuingCredentialKind;
-  if (kind === "oauth" && (typeof identity.grantId !== "string" || !identity.grantId))
-    throw new Error("OAuth identity has no grant");
-  const lease = kind === "api-key" ? Infinity : identity.expiresAt;
+  const lease = identity.expiresAt;
   if (typeof lease !== "number") throw new Error("A leased credential has no expiry");
   const exp = Math.floor(Math.min(now + RENDER_LINK_TTL_MS, lease));
   if (!Number.isSafeInteger(exp) || exp <= now) throw renderLinkRefusal();
-  const domain = identity.domainAccess;
-  const deadline = kind === "api-key" ? identity.verifiedEmailUntil : domain?.expiresAt;
-  // Whole milliseconds, as `exp` is: renderVerdict takes integers only.
-  const domainExp =
-    typeof deadline === "number" && Number.isFinite(deadline)
-      ? Math.floor(Math.min(deadline, exp))
-      : NaN;
   const claims: RenderClaims = {
     page: pageId,
     principal: identity.principal,
     kind,
+    actor,
     iat: now,
     exp,
     jti: base64url(crypto.getRandomValues(new Uint8Array(16))),
     ...(identity.namespace !== undefined && { namespace: identity.namespace }),
-    ...(kind === "oauth" && { grant: identity.grantId as string }),
-    ...(typeof identity.namespace === "string" &&
-      domain &&
-      typeof domain.domain === "string" &&
-      domain.namespace === identity.namespace &&
-      Number.isSafeInteger(domainExp) &&
-      domainExp > now && {
-        domain: domain.domain,
-        domain_exp: domainExp,
-      }),
   };
   const token = await signCapability(storage, { ...LINK, payload: claims });
   return {

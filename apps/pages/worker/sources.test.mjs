@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import * as A from "@automerge/automerge";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { MEMBER_FORMATS } from "../model/document-types.ts";
 import { Storage, pageId } from "./trash-fixture.mjs";
 import { derivedDocUuid, derivedDocumentId } from "./comments-store.ts";
@@ -21,6 +21,8 @@ import { write_parquet_ipc } from "@nteract/sift/wasm";
 import "#sift-wasm";
 import { datasetSummaryKey } from "./dataset-summary.ts";
 import { imageAssetKey } from "./image-assets.ts";
+import { sqliteD1 } from "../test/sqlite-d1.mjs";
+import { browserSession, SESSION_SECRET } from "./browser-session-fixture.mjs";
 
 const PARQUET = "application/vnd.apache.parquet";
 const first = "a".repeat(64),
@@ -59,8 +61,8 @@ const parquetHead = (assetId, owner = pageId) => ({
  * With `store`, the asset bucket also stores puts in `assets.objects` and
  * reads them back; a HEAD of a key it holds answers from there.
  * `assets.put(key)` runs before each put, to fail or observe it. */
-async function sourcesHost(t, { profile, store = false } = {}) {
-  const auth = await createAuthFixture();
+async function sourcesHost(t, { agentId, store = false } = {}) {
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   t.mock.method(console, "error", () => {});
   const storage = new PlainStorage();
@@ -73,6 +75,8 @@ async function sourcesHost(t, { profile, store = false } = {}) {
   };
   const env = {
     ...auth.env,
+    DB: sqliteD1(t).open(),
+    NOTEBOOK_CLOUD_APP_SESSION_SECRET: SESSION_SECRET,
     CATALOGS: { getByName: () => ({ fetch: async () => Response.json({ ok: true }) }) },
     PAGES_ASSETS: {
       head: (key) => {
@@ -97,8 +101,10 @@ async function sourcesHost(t, { profile, store = false } = {}) {
       }),
     },
   };
-  // `profile` is the account's provider profile, which names it.
-  const token = auth.apiKey(profile && { profile });
+  const token = auth.token({ agentId });
+  const browser = await browserSession(env, `${auth.namespace}:${auth.subject}`, {
+    origin: "https://pages.invalid",
+  });
   const hosts = [];
   t.after(async () => {
     for (const host of hosts) await host.plain?.close();
@@ -114,10 +120,13 @@ async function sourcesHost(t, { profile, store = false } = {}) {
   // `headers` adds to or replaces the default ones: an agent assertion
   // (`agentHeader`) or another `x-pages-driver`.
   const call = async (host, path, body, headers = {}) => {
+    const authHeaders = path.startsWith("/api/connect")
+      ? browser
+      : { authorization: `Bearer ${token}`, "x-pages-driver": "ChatGPT" };
     const response = await host.fetch(
       new Request(`https://pages.invalid${path}`, {
         method: body === undefined ? "GET" : "POST",
-        headers: { authorization: `Bearer ${token}`, "x-pages-driver": "ChatGPT", ...headers },
+        headers: { ...authHeaders, ...headers },
         ...(body !== undefined && { body: JSON.stringify(body) }),
       }),
     );
@@ -239,7 +248,8 @@ test("a Page has no sources document until its first source write", async (t) =>
   assert.equal(one.body.source.producer.kind, "upload");
   assert.ok(Math.abs(Date.parse(at) - Date.now()) < 60_000, "the host's time of the write");
   assert.equal(by.principal, `user:anaconda-fixture:${h.auth.subject}`);
-  assert.equal(by.driver, "ChatGPT");
+  assert.equal(by.driver, "Agent");
+  assert.deepEqual(by.actor, { id: `agent:authsu:${h.auth.agentId}` });
   assert.equal(by.agent, undefined, "no agent asserted, none stored");
   assert.deepEqual(one.body.source.history, [
     {
@@ -344,7 +354,7 @@ test("a missing dataset with an asset_from hint asks the gateway to copy, before
     const response = await h.host.fetch(
       new Request("https://pages.invalid/internal/tool", {
         method: "POST",
-        headers: { authorization: `Bearer ${h.auth.apiKey()}`, "x-pages-driver": "ChatGPT" },
+        headers: { authorization: `Bearer ${h.auth.token()}`, "x-pages-driver": "ChatGPT" },
         body: JSON.stringify({
           operation: "edit_page",
           arguments: {
@@ -454,7 +464,7 @@ test("each source write stores its writer and time, and the read returns them as
   const loader = { name: "Loader", model: "m-1" };
   const create = await h.setSource(h.host, [usage()], {}, agentHeader(loader));
   assert.equal(create.status, 200, JSON.stringify(create.body));
-  // No agent asserted, and another driver.
+  // Client driver labels do not replace the verified actor.
   const rename = await h.setSource(
     h.host,
     [usage({ name: "Daily", source_revision: "1" })],
@@ -464,7 +474,7 @@ test("each source write stores its writer and time, and the read returns them as
     },
   );
   assert.equal(rename.status, 200, JSON.stringify(rename.body));
-  // A name alone, without a model.
+  // Nor does a client-supplied agent label.
   const refresh = await h.setSource(
     h.host,
     [usage({ name: "Daily", asset_id: second, source_revision: "2" })],
@@ -474,17 +484,18 @@ test("each source write stores its writer and time, and the read returns them as
   assert.equal(refresh.status, 200, JSON.stringify(refresh.body));
 
   const { source } = (await h.tool(h.host, "read_page", { source_id: "usage" })).body;
+  const by = {
+    principal,
+    displayName,
+    driver: "Agent",
+    actor: { id: `agent:authsu:${h.auth.agentId}` },
+  };
   assert.deepEqual(
     source.history.map(({ revision, name, asset_id, by }) => [revision, name, asset_id, by]),
     [
-      ["1", "Usage", first, { principal, displayName, driver: "ChatGPT", agent: loader }],
-      ["2", "Daily", first, { principal, displayName, driver: "Claude Code" }],
-      [
-        "3",
-        "Daily",
-        second,
-        { principal, displayName, driver: "ChatGPT", agent: { name: "Refresher" } },
-      ],
+      ["1", "Usage", first, by],
+      ["2", "Daily", first, by],
+      ["3", "Daily", second, by],
     ],
   );
   const at = source.history.map((state) => Date.parse(state.at));
@@ -499,8 +510,7 @@ test("each source write stores its writer and time, and the read returns them as
   });
   assert.equal(source.history_truncated, false);
 
-  // A retry under the same nonce must assert the same agent: a changed
-  // assertion conflicts instead of replaying, as a comment's does.
+  // Client labels do not change a retry, but a different verified actor does.
   const read = await h.tool(h.host, "read_page", { include_content: false });
   const args = {
     revision: read.body.revision,
@@ -511,24 +521,23 @@ test("each source write stores its writer and time, and the read returns them as
   assert.equal(written.status, 200, JSON.stringify(written.body));
   assert.deepEqual(await h.tool(h.host, "edit_page", args, agentHeader(loader)), written);
   for (const changed of [{ name: "Loader", model: "m-2" }, { name: "Other" }]) {
-    const conflict = await h.tool(h.host, "edit_page", args, agentHeader(changed));
-    assert.equal(conflict.status, 409, JSON.stringify(changed));
-    assert.equal(conflict.body.code, "nonce_conflict");
+    assert.deepEqual(await h.tool(h.host, "edit_page", args, agentHeader(changed)), written);
   }
   const unasserted = await h.tool(h.host, "edit_page", args);
-  assert.equal(unasserted.status, 409);
-  assert.equal(unasserted.body.code, "nonce_conflict");
+  assert.deepEqual(unasserted, written);
+  const conflict = await h.tool(h.host, "edit_page", args, {
+    authorization: `Bearer ${h.auth.token({ agentId: "another-agent" })}`,
+  });
+  assert.equal(conflict.status, 409);
+  assert.equal(conflict.body.code, "nonce_conflict");
   const other = (await h.tool(h.host, "read_page", { source_id: "other" })).body.source;
   assert.equal(other.history.length, 1);
-  assert.deepEqual(other.producer.by.agent, loader);
+  assert.deepEqual(other.producer.by, by);
 });
 
-test("a full history at the longest attribution reads inside the default read budget", async (t) => {
-  // The provider joins profile names with no bound; a control character
-  // costs six bytes once escaped in the JSON a read returns.
-  const h = await sourcesHost(t, {
-    profile: { first_name: "\u0001".repeat(3000), last_name: "\u0001".repeat(3000) },
-  });
+test("a full source history with a long verified actor reads inside the default read budget", async (t) => {
+  const agentId = "a".repeat(200);
+  const h = await sourcesHost(t, { agentId });
   const headers = {
     "x-pages-driver": "D".repeat(80),
     ...agentHeader({ name: "N".repeat(80), model: "M".repeat(120) }),
@@ -549,11 +558,11 @@ test("a full history at the longest attribution reads inside the default read bu
   const { source } = read.body;
   assert.equal(source.history.length, SOURCE_HISTORY_LIMIT);
   assert.equal(source.producer.by.displayName, "");
+  assert.deepEqual(source.producer.by.actor, { id: `agent:authsu:${agentId}` });
   assert.ok(
     source.history.every((state) => state.by.displayName === source.producer.by.displayName),
   );
   const bytes = new TextEncoder().encode(JSON.stringify(read.body)).byteLength;
-  // About 122 KB of the 128 KiB default.
   assert.ok(bytes <= DEFAULT_READ_BYTES, `${bytes} bytes`);
 });
 
@@ -895,7 +904,8 @@ test("stored usage tables follow or pin in place; deletion is fenced, durable an
   assert.deepEqual(tombstone.by, {
     principal: `user:anaconda-fixture:${h.auth.subject}`,
     displayName: "",
-    driver: "ChatGPT",
+    driver: "Agent",
+    actor: { id: `agent:authsu:${h.auth.agentId}` },
   });
   assert.ok(Date.parse(tombstone.at) >= before && Date.parse(tombstone.at) <= Date.now());
   assert.equal((await table(h.host)).node_id, node_id);

@@ -2,9 +2,6 @@ import React, { useEffect, useId, useMemo, useRef, useState, useSyncExternalStor
 import { ArrowLeft, ChevronRight, FolderInput, Link2, Share2, Users } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { CurrentAccess } from "@nteract/sharing-panel";
-import { AddPerson } from "./AddPerson.tsx";
-import { request } from "./request.ts";
-import { isResponseObject } from "./response-values.ts";
 import {
   PAGE_AGENT_PRESET_DESCRIPTIONS,
   PAGE_PEOPLE_ROLES,
@@ -60,7 +57,6 @@ export type PageSharingAccessValue = {
   owner?: { principal?: string; displayName?: string | null; imageUrl?: string | null };
   members?: readonly PageSharingMember[];
   invites?: readonly PageSharingInvite[];
-  memberSearch?: boolean;
   emailInvitationsClaimable?: boolean;
   individualSharing?: boolean;
   standaloneSharing?: boolean;
@@ -77,10 +73,6 @@ export type PageSharingAccessValue = {
   organizationProof?: Record<string, unknown> | null;
   organizationAccess?: { id: string; name: string; role: string } | null;
   organizationAccessOwnerVerified?: boolean;
-  domainOptions?: readonly unknown[];
-  domainProof?: Record<string, unknown> | null;
-  domainView?: { domain?: unknown; role?: unknown } | null;
-  domainViewOwnerVerified?: boolean;
   [key: string]: unknown;
 };
 export type SharingControlsSession = import("./sharing-access.ts").SharingSessionLike & {
@@ -113,7 +105,6 @@ export type SharingControlsProps = {
 };
 
 const ROLE_MAP: Record<string, string> = ROLE_LABELS;
-const ROLE_OPTIONS = Object.entries(ROLE_LABELS).map(([value, label]) => ({ value, label }));
 
 const roleLabel = (role: string): string => ROLE_MAP[role] ?? ROLE_LABELS.viewer;
 
@@ -160,8 +151,7 @@ function accessRows(value: PageSharingAccessValue): PageSharingRow[] {
         principal: member.principal,
         ...directMemberLabel(member.principal, member, { duplicateNames }),
         badge: roleLabel(member.role),
-        role: Object.hasOwn(ROLE_LABELS, member.role) ? member.role : undefined,
-        removable: true,
+        removable: false,
       }),
     );
   for (const invite of value?.invites ?? [])
@@ -173,7 +163,7 @@ function accessRows(value: PageSharingAccessValue): PageSharingRow[] {
         badge: roleLabel(invite.role),
         stateLabel: "Pending",
         stateTone: "pending",
-        removable: true,
+        removable: false,
       }),
     );
   return rows;
@@ -185,80 +175,6 @@ const roleNames = new Map([
   ["commenter", "Commenter"],
   ["owner", "Owner"],
 ]);
-
-// A live OAuth grant is a hint about setup only. An empty or missing list
-// says nothing about other credentials or access in a particular chat.
-function agentHint(body: unknown) {
-  if (!isResponseObject(body) || !Array.isArray(body.agents)) return "guide";
-  const agents = body.agents.filter(
-    (agent) => isResponseObject(agent) && typeof agent.id === "string",
-  );
-  if (agents.some((agent) => agent.reconnect_recommended === true)) return "reconnect";
-  return agents.length ? "connected" : "guide";
-}
-
-function useAgentHint(open: boolean) {
-  const [hint, setHint] = useState<ReturnType<typeof agentHint>>("guide");
-  useEffect(() => {
-    if (!open) return;
-    const controller = new AbortController();
-    void request("/api/auth/grants", { signal: controller.signal }).then(
-      (body) => {
-        if (!controller.signal.aborted) setHint(agentHint(body));
-      },
-      () => {
-        if (!controller.signal.aborted) setHint("guide");
-      },
-    );
-    return () => controller.abort();
-  }, [open]);
-  return hint;
-}
-
-function AgentHint({ hint }: { hint: ReturnType<typeof agentHint> }) {
-  const label =
-    hint === "connected"
-      ? "Check agent setup"
-      : hint === "reconnect"
-        ? "Reconnect an agent"
-        : "Connect an agent";
-  const guide = (
-    <a href="/connect" target="_blank" rel="noopener noreferrer">
-      {label}
-    </a>
-  );
-  return (
-    <div className="share-agent">
-      {/* Keep the robot in the editor chunk, off the home route. */}
-      <svg
-        width="18"
-        height="18"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="2"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden="true"
-      >
-        <rect x="4" y="8" width="16" height="12" rx="3" />
-        <path d="M12 8V4H9 M2 14h2 M20 14h2 M9 13v2 M15 13v2" />
-      </svg>
-      <div>
-        Use Copy link to open this Page with your agent.
-        <p>
-          {hint === "connected" ? (
-            <>Can’t open it? {guide}</>
-          ) : hint === "reconnect" ? (
-            <>New sign-in available. {guide}</>
-          ) : (
-            <>Need to set one up? {guide}.</>
-          )}
-        </p>
-      </div>
-    </div>
-  );
-}
 
 type ShareView = "share" | "access";
 
@@ -314,7 +230,6 @@ function PageSharing({
   const loading = owner && !value && !state.error;
   const controlled = requested !== undefined;
   const open = controlled ? requested : own;
-  const hint = useAgentHint(open && available);
 
   const setOpen: (next: boolean) => void = controlled
     ? (next) => onOpenChange?.(next)
@@ -452,24 +367,14 @@ function PageSharing({
     }
   }
   const manage = owner && !!value?.access?.canManageAccess;
-  const showInvite =
-    manage ||
-    (!value &&
-      owner &&
-      session.access?.role === "owner" &&
-      ![401, 403, 404].includes(stateError?.status ?? -1));
   const linkAccess = manage ? linkAccessProjection(value) : null;
   proofExpired.current = !!linkAccess?.expired;
-  const audience = linkAccess?.organization?.name ?? linkAccess?.domain;
+  const audience = linkAccess?.organization?.name;
   const pending = value?.invites?.length ?? 0;
-  const standaloneLocked = manage && value?.standaloneSharing === false && !inheritedProject;
+  const standaloneLocked = manage && !inheritedProject;
   const hasManageableAccess = Boolean(linkAccess || value?.members?.length || pending > 0);
   const showManageAccess = manage && hasManageableAccess;
-  const simplifiedView =
-    manage &&
-    value !== null &&
-    !hasManageableAccess &&
-    (value.individualSharing === false || value.standaloneSharing === false);
+  const simplifiedView = manage && value !== null && !hasManageableAccess;
   const rawProjectPeopleRole =
     value?.projectPeopleRole ?? value?.projectOrganizationAccess?.role ?? null;
   const projectPeopleRole: PeopleRole | null =
@@ -771,22 +676,6 @@ function PageSharing({
                     Copy link
                   </button>
                 </header>
-                {available && <AgentHint hint={hint} />}
-                {showInvite && value?.individualSharing !== false && (
-                  <AddPerson
-                    organizations={
-                      manage && value?.memberSearch ? (value.organizationOptions ?? []) : []
-                    }
-                    preferred={value?.organizationAccess?.id}
-                    emailAllowed={value?.emailInvitationsClaimable !== false}
-                    busy={busy}
-                    hasLinkAccess={!!linkAccess}
-                    ready={manage}
-                    onAdd={(change) =>
-                      mutate(change, change.action === "invite" ? "invite" : "pick")
-                    }
-                  />
-                )}
                 {standaloneLocked && (
                   <section className="share-role-section" aria-label="Standalone Page sharing">
                     <p>
@@ -872,25 +761,8 @@ function PageSharing({
                   accessProjection={{ accessRows: accessRows(value), accessSummary: null }}
                   busyAction={busy}
                   emptyAccessMessage="No direct collaborators are listed."
-                  roleOptions={ROLE_OPTIONS}
                   concealEmails
-                  onRemoveAccessRow={(row) =>
-                    void mutate(
-                      row.kind === "invite"
-                        ? { action: "revoke_invite", invite_id: row.id }
-                        : { action: "set_role", principal: row.principal, role: null },
-                      row.id,
-                    )
-                  }
-                  onChangeAccessRowRole={
-                    value?.individualSharing === false
-                      ? undefined
-                      : (row, role) =>
-                          void mutate(
-                            { action: "set_role", principal: row.principal, role },
-                            row.id,
-                          )
-                  }
+                  onRemoveAccessRow={() => {}}
                 />
               </div>
               {inheritedProject && (

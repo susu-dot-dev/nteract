@@ -8,6 +8,8 @@ import { eventually, plainPeer } from "./plain-peer.mjs";
 import {
   launchSmokeBrowser,
   restartHost,
+  setProjectOrgRole,
+  sharePageViaProject,
   signIn as signInLocal,
   smokeEnv,
 } from "./smoke-harness.ts";
@@ -19,7 +21,7 @@ assert.equal(typeof process.send, "function", "run through local-sharing-e2e.mjs
 
 const report = { completed: [], errors: [], closes: {} };
 const browser = await launchSmokeBrowser();
-let pageId, owner, member, stranger;
+let pageId, sharedProjectId, owner, member, stranger;
 
 async function api(page, path, body, headers = {}) {
   return page.evaluate(
@@ -42,16 +44,17 @@ async function api(page, path, body, headers = {}) {
 }
 const tool = (page, operation, args = {}) =>
   api(page, "/api/tools", { operation, arguments: args });
-async function setRole(principal, role) {
-  const current = await api(owner, `/api/access?page=${pageId}`);
-  const result = await api(owner, `/api/access?page=${pageId}`, {
-    action: "set_role",
-    principal,
-    role,
-    expected_revision: current.body.access.revision,
-    nonce: crypto.randomUUID(),
-  });
-  assert.equal(result.status, 200, JSON.stringify(result.body));
+async function setRole(role) {
+  if (!sharedProjectId) {
+    assert.ok(role !== null, "Cannot revoke before sharing");
+    const shared = await sharePageViaProject(owner, pageId, {
+      role,
+      title: "Admission shared",
+    });
+    sharedProjectId = shared.projectId;
+    return;
+  }
+  await setProjectOrgRole(owner, sharedProjectId, role);
 }
 const cookieFor = async (page) =>
   (await page.context().cookies(origin)).map(({ name, value }) => `${name}=${value}`).join("; ");
@@ -108,8 +111,7 @@ async function admissionLogs() {
 try {
   owner = await signIn("dev@localhost");
   member = await signIn("alice@localhost");
-  stranger = await signIn("bob@localhost");
-  const memberPrincipal = (await api(member, "/api/auth/session")).body.identity.principal;
+  stranger = await signIn("outsider@personal.test");
   const created = await tool(owner, "create_page", {
     title: `Admission fixture ${Date.now()}`,
     markdown: "Reconnect garden.",
@@ -144,7 +146,7 @@ try {
   );
 
   // Sync refusals close with an application code after the upgrade.
-  await setRole(memberPrincipal, "viewer");
+  await setRole("viewer");
   const ownerCookie = await cookieFor(owner);
   const discovered = await api(owner, `/api/connect?page=${pageId}`);
   {
@@ -363,13 +365,13 @@ try {
 
   // Revocation while connected closes with access_changed, then the recheck
   // reports page_access_denied and the viewer stops reconnecting.
-  await setRole(memberPrincipal, "editor");
+  await setRole("editor");
   await member.goto(`${origin}/p/${pageId}`);
   await expect(content(member)).toContainText("During restart.");
   await expect(content(member)).toHaveAttribute("contenteditable", "true", {
     timeout: 15000,
   });
-  await setRole(memberPrincipal, null);
+  await setRole(null);
   await expect(member.getByText(/no longer have access/i).first()).toBeVisible({
     timeout: 15000,
   });

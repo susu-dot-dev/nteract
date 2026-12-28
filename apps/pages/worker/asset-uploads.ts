@@ -18,9 +18,8 @@ import {
  * The Page host issues the capability after the same checks as an upload
  * (write scope and current edit access) and signs it with its retry key
  * under a distinct purpose (operation-journal.ts signCapability). It names
- * the Page, the principal, the credential kind (and an OAuth grant), its
- * issue and expiry times, the issuer's company domain lease when it held one,
- * and optionally its content type, size and create-only source declaration.
+ * the Page, the principal, the verified agent, its issue and expiry times, and
+ * optionally its content type, size and create-only source declaration.
  * The upload request carries it as `Authorization: Pages-Upload
  * <token>`. The gateway never passes that header to authenticate(), so it is
  * not sent to the API-key verifier or read as an OAuth token anywhere.
@@ -30,22 +29,21 @@ import {
  * may join the host's queue, `uploadScreen`
  * checks the signature, payload and expiry, so a forged, foreign or expired
  * token never waits behind real work or boots the document. In the queue,
- * `verifyAssetUpload` repeats that and checks an OAuth grant is still live,
- * and the host decides access for the named principal from its current
- * record, so a grant removed after issue refuses the upload. Everything else
+ * `verifyAssetUpload` repeats that and the host decides access for the named
+ * principal and agent from its current record. Everything else
  * about the upload (limits, validation, storage, response) is the byte
  * route's own code in image-assets.ts.
  *
  * Browser sessions don't issue capabilities: the browser uploads to the same
- * route with its own cookie. An API key's revocation isn't seen here (the
- * host never holds the key), so its capabilities end at their expiry, at most
- * ten minutes; removing the principal's Page access or revoking an OAuth
- * connection ends them at once. A caller that edits only through a link
+ * route with its own cookie. OAuth revocation is not checked at use, so an
+ * issued capability can last until its expiry, at most ten minutes; removing
+ * the principal's Page access ends it sooner. A caller that edits through a link
  * audience lease gets a capability that expires with that lease.
  *
  * A capability holds no server state, so it has no lifecycle beyond its
  * expiry. uploadVerdict is the pure decision on a verified payload.
  */
+import { isAgentId } from "../model/agent-id.ts";
 import {
   validSourceId,
   validSourceName,
@@ -62,7 +60,7 @@ import { DATASET_MAX_BYTES, PARQUET_MEDIA_TYPE } from "../shared/dataset-assets.
 export type PagesDurableObjectStorage = import("../types/pages.d.ts").PagesDurableObjectStorage;
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
 export type PagesIdentity = import("../types/pages.d.ts").PagesIdentity;
-export type IssuingCredentialKind = "api-key" | "oauth" | "kilo-token";
+export type IssuingCredentialKind = "oauth";
 export type UploadVerdict = "valid" | "expired" | "invalid";
 export type UploadSourceBinding = { source_id: string; name: string };
 export type UploadBinding = {
@@ -74,10 +72,8 @@ export type UploadCapabilityClaims = {
   page: string;
   principal: string;
   namespace?: string;
-  domain?: string;
-  domain_exp?: number;
+  actor: string;
   kind: IssuingCredentialKind;
-  grant?: string;
   iat: number;
   exp: number;
   content_type?: string;
@@ -108,7 +104,7 @@ const PURPOSE = "pages-asset-upload-v1";
 const PREFIX = "pu1";
 /** Credentials that can issue a capability. A browser session uploads with
  * its own cookie, and a capability can't issue another. */
-export const ISSUING_KINDS: ReadonlySet<string> = new Set(["api-key", "oauth", "kilo-token"]);
+export const ISSUING_KINDS: ReadonlySet<string> = new Set(["oauth"]);
 const ARGUMENTS = new Set(["page_id", "content_type", "size", "source"]);
 
 export const ASSET_EXTENSIONS: Record<string, string> = {
@@ -230,8 +226,8 @@ function storedBinding(claims: Record<string, unknown>): UploadBinding | null {
 
 /**
  * The decision on a payload this Page signed: `valid`, `expired`, or
- * `invalid` (malformed, or for another Page). Pure: the signature, the
- * OAuth grant and Page access are checked around it.
+ * `invalid` (malformed, or for another Page). Pure: the signature and Page
+ * access are checked around it.
  */
 export function uploadVerdict(
   claims: unknown,
@@ -239,7 +235,7 @@ export function uploadVerdict(
 ): UploadVerdict {
   if (!claims || typeof claims !== "object" || Array.isArray(claims)) return "invalid";
   const record = claims as Record<string, unknown>;
-  const { page, principal, namespace, kind, grant, iat, exp, domain, domain_exp } = record;
+  const { page, principal, namespace, actor, kind, iat, exp } = record;
   if (
     typeof pageId !== "string" ||
     page !== pageId ||
@@ -247,18 +243,9 @@ export function uploadVerdict(
     !principal ||
     principal.length > 1024 ||
     (namespace !== undefined && (typeof namespace !== "string" || namespace.length > 512)) ||
-    (domain !== undefined &&
-      (namespace === undefined ||
-        typeof domain !== "string" ||
-        domain.length > 253 ||
-        typeof domain_exp !== "number" ||
-        !Number.isSafeInteger(domain_exp) ||
-        typeof exp !== "number" ||
-        domain_exp > exp)) ||
-    (domain === undefined && domain_exp !== undefined) ||
+    !isAgentId(actor) ||
     typeof kind !== "string" ||
     !ISSUING_KINDS.has(kind) ||
-    (kind === "oauth") !== (typeof grant === "string" && grant.length > 0) ||
     typeof iat !== "number" ||
     !Number.isSafeInteger(iat) ||
     typeof exp !== "number" ||
@@ -335,7 +322,7 @@ export const openUploadCapability = (
  * the token with this Page's key first. It needs no document, so a forged,
  * foreign or expired token never waits behind real work or boots one. A
  * missing Page has no key and no page ID, so it refuses exactly as a forged
- * token does. The OAuth grant and Page access are decided in the queue.
+ * token does. Page access is decided in the queue.
  */
 export function uploadScreen(
   claims: unknown,
@@ -347,8 +334,7 @@ export function uploadScreen(
 
 /**
  * Sign an upload capability for `identity` on `pageId`. The caller has
- * checked write scope and current edit access. An OAuth capability names its
- * grant, checked again at upload. Returns the tool result.
+ * checked write scope and current edit access. Returns the tool result.
  *
  * `accessUntil(claims)` answers when the edit access the capability's own
  * identity would hold ends without renewal: the end of the link audience
@@ -379,33 +365,21 @@ export async function issueAssetUpload(
   if (kind === "oidc")
     throw new HttpError(
       403,
-      "Browser sessions upload directly: use Insert image, or POST the file to the Page's asset route with your session. Upload URLs are for API-key and OAuth clients.",
+      "Browser sessions upload directly: use Insert image, or POST the file to the Page's asset route with your session. Upload URLs are for OAuth clients.",
       "access_denied",
     );
   if (!identity || typeof kind !== "string" || !ISSUING_KINDS.has(kind))
     throw new HttpError(403, "This credential can't issue upload URLs", "access_denied");
+  const actor = identity.actor?.id;
+  if (!isAgentId(actor))
+    throw new HttpError(
+      403,
+      "An agent credential is required to issue upload URLs",
+      "access_denied",
+    );
   const issuingKind = kind as IssuingCredentialKind;
-  const grantId = identity.grantId;
-  if (issuingKind === "oauth" && (typeof grantId !== "string" || !grantId))
-    throw Error("An OAuth identity is missing its grant");
-  // A Kilo agent token's capability ends with the token's lease, so it can't
-  // outlast the check Kilo made of the token.
-  const lifetime =
-    issuingKind === "kilo-token"
-      ? Math.min(now + ASSET_UPLOAD_TTL_MS, identity.expiresAt as number)
-      : now + ASSET_UPLOAD_TTL_MS;
+  const lifetime = Math.min(now + ASSET_UPLOAD_TTL_MS, identity.expiresAt ?? Infinity);
   const namespace = typeof identity.namespace === "string" ? identity.namespace : undefined;
-  // The issuer's company domain lease, which no store holds: its evidence is
-  // the issuer's credential. It ends when the lease does, never later.
-  const domainAccess = identity.domainAccess;
-  const domain =
-    namespace !== undefined &&
-    domainAccess?.namespace === namespace &&
-    typeof domainAccess.domain === "string" &&
-    typeof domainAccess.expiresAt === "number" &&
-    Number.isSafeInteger(domainAccess.expiresAt)
-      ? { domain: domainAccess.domain, expiresAt: domainAccess.expiresAt }
-      : null;
   const uploadId = binding.source && crypto.randomUUID();
 
   const claimsUntil = (exp: number): UploadCapabilityClaims => ({
@@ -414,9 +388,8 @@ export async function issueAssetUpload(
     // The principal's namespace, so the upload's identity can hold the
     // organization leases its evidence supports, as the issuer's did.
     ...(namespace !== undefined && { namespace }),
-    ...(domain && { domain: domain.domain, domain_exp: Math.min(domain.expiresAt, exp) }),
+    actor,
     kind: issuingKind,
-    ...(issuingKind === "oauth" && { grant: grantId as string }),
     iat: now,
     exp,
     ...binding,
@@ -450,10 +423,8 @@ export async function issueAssetUpload(
 
 /**
  * The payload of a valid capability for this Page, or the refusal. Checks
- * the signature with this Page's key, the payload, expiry, and for an OAuth
- * capability that its grant is still live (`grantActive`), so revoking a
- * connection also ends the uploads it started. Page access is decided after
- * this, from the host's current record.
+ * the signature with this Page's key, the payload, and expiry. Page access
+ * is decided after this, from the host's current record.
  */
 export async function verifyAssetUpload(
   storage: PagesDurableObjectStorage,
@@ -461,43 +432,31 @@ export async function verifyAssetUpload(
   {
     pageId,
     now = Date.now(),
-    grantActive,
   }: {
     pageId?: string;
     now?: number;
-    grantActive: (grant: string) => Promise<boolean> | boolean;
   },
 ): Promise<UploadCapabilityClaims> {
   const claims = await openUploadCapability(storage, token);
   const refusal = uploadScreen(claims, { pageId, now });
   if (refusal) throw refusal;
-  const verified = claims as unknown as UploadCapabilityClaims;
-  if (verified.kind === "oauth" && !(await grantActive(verified.grant as string)))
-    throw uploadRefusal("invalid");
-  return verified;
+  return claims as unknown as UploadCapabilityClaims;
 }
 
 /**
  * The identity a verified capability stands for: its principal (and its
- * namespace, when the capability names one) with write scope until the
- * capability expires, and the binding the upload must match. A capability
- * that names a company domain carries it as `domainEvidence`, which
- * domain-access.ts turns into a lease while the deployment still allows the
- * domain. It decides nothing itself; the Page's record decides access.
+ * namespace and verified agent actor) with
+ * write scope until the capability expires, and the binding the upload must
+ * match. It decides nothing itself; the Page's record decides access.
  */
 export function uploadIdentity(claims: UploadCapabilityClaims) {
   return Object.freeze({
     principal: claims.principal,
     ...(claims.namespace !== undefined && { namespace: claims.namespace }),
-    ...(claims.domain !== undefined && {
-      domainEvidence: Object.freeze({
-        domain: claims.domain,
-        expiresAt: claims.domain_exp as number,
-      }),
-    }),
+    actor: Object.freeze({ id: claims.actor }),
     displayName: claims.principal,
     accountDisplayName: null,
-    driver: "API",
+    driver: "Agent",
     canWrite: true,
     credentialKind: UPLOAD_CREDENTIAL,
     expiresAt: claims.exp,

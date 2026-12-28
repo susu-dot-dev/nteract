@@ -17,9 +17,11 @@ import {
   api,
   createStepLogger,
   launchSmokeBrowser,
+  sharePageViaProject,
   signIn as signInLocal,
   smokeEnv,
   tool,
+  unsharePageViaProject,
 } from "./smoke-harness.ts";
 
 const { origin, output } = await smokeEnv({ defaultOutput: "/tmp/pages-card-images" });
@@ -111,7 +113,7 @@ let owner, alice, stranger, phone;
 try {
   owner = await signIn("dev@localhost", undefined, { deviceScaleFactor: 2 });
   alice = await signIn("alice@localhost");
-  stranger = await signIn("bob@localhost");
+  stranger = await signIn("outsider@personal.test");
   const alicePrincipal = (await api(alice, "/api/auth/session")).body.identity.principal;
 
   const created = await tool(owner, "create_page", {
@@ -254,18 +256,9 @@ try {
   assert.equal((await api(stranger, `/api/pages/${pageId}/card-image`)).body.card_hash, undefined);
   complete("A stranger can't fetch the image or its hash");
 
-  // Share with alice; she opens it once, which lists it, then her grid shows
-  // the image.
-  const access = async (action) => {
-    const current = await api(owner, `/api/access?page=${pageId}`);
-    const result = await api(owner, `/api/access?page=${pageId}`, {
-      ...action,
-      expected_revision: current.body.access.revision,
-      nonce: crypto.randomUUID(),
-    });
-    assert.equal(result.status, 200, JSON.stringify(result.body));
-  };
-  await access({ action: "invite", email: "alice@localhost", role: "viewer" });
+  // Share with alice via an org-shared Project; she opens it once, which lists
+  // it, then her grid shows the image.
+  await sharePageViaProject(owner, pageId, { role: "viewer", title: "Card images shared" });
   await alice.goto(`${origin}/p/${pageId}`);
   await expect(alice.locator("wg-content").first()).toContainText("Weekly usage review", {
     timeout: 30000,
@@ -364,7 +357,7 @@ try {
   await alice.unroute("**/api/tools", hold);
   complete("Back reuses the thumbnail only after a fresh listing");
 
-  await access({ action: "set_role", principal: alicePrincipal, role: null });
+  await unsharePageViaProject(owner, pageId);
   // In the running tab, which still remembers the card: Home, then its
   // Shared with you link.
   await alice.locator("main a.index-back-link").click();
@@ -664,18 +657,7 @@ try {
     largeCard(page).evaluate((img) => (img.complete ? img.naturalWidth : 0));
 
   // A viewer's library loads the large image and uploads nothing.
-  const shareLarge = async () => {
-    const current = await api(owner, `/api/access?page=${largeId}`);
-    const result = await api(owner, `/api/access?page=${largeId}`, {
-      action: "invite",
-      email: "alice@localhost",
-      role: "viewer",
-      expected_revision: current.body.access.revision,
-      nonce: crypto.randomUUID(),
-    });
-    assert.equal(result.status, 200, JSON.stringify(result.body));
-  };
-  await shareLarge();
+  await sharePageViaProject(owner, largeId, { role: "viewer", title: "Large card shared" });
   await alice.goto(`${origin}/p/${largeId}`);
   await expect(alice.locator("wg-content").first()).toContainText("Release notes", {
     timeout: 30000,

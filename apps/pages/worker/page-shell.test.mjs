@@ -57,6 +57,7 @@ function harness(t, extra = {}) {
   };
   const env = {
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
+    PAGES_AUTHSU_URL: "https://auth.example.org",
     ASSETS: {
       fetch: async (request) => {
         asked.push(request);
@@ -438,7 +439,10 @@ test("the product's card is served at the URL the tags name", async (t) => {
   const { send } = harness(t);
   const url = socialCardUrl(origin, COMMITTED_CARD);
   assert.equal(url, `${origin}/social-card.png?v=${SOCIAL_CARD_VERSION}`);
-  const response = await worker.fetch(new Request(url), { NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin });
+  const response = await worker.fetch(new Request(url), {
+    NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
+    PAGES_AUTHSU_URL: "https://auth.example.org",
+  });
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("content-type"), "image/png");
   // The versioned URL never changes its bytes.
@@ -459,7 +463,14 @@ test("the product's card is served at the URL the tags name", async (t) => {
     assert.equal(other.status, 200, path);
     assert.equal(other.headers["cache-control"], "public, max-age=300", path);
   }
-  assert.equal((await worker.fetch(new Request(url, { method: "POST" }), {})).status, 405);
+  assert.equal(
+    (
+      await worker.fetch(new Request(url, { method: "POST" }), {
+        PAGES_AUTHSU_URL: "https://auth.example.org",
+      })
+    ).status,
+    405,
+  );
   const head = await send("/social-card.png", { method: "HEAD" });
   assert.equal(head.status, 200);
   assert.equal(head.headers["content-type"], "image/png");
@@ -490,6 +501,7 @@ test("a deployment's own card replaces the committed one on every shell and at i
   }
   const image = await worker.fetch(new Request(url), {
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
+    PAGES_AUTHSU_URL: "https://auth.example.org",
     ...env,
   });
   assert.equal(image.headers.get("cache-control"), "public, max-age=31536000, immutable");

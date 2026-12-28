@@ -8,6 +8,8 @@ import {
   api,
   createStepLogger,
   launchSmokeBrowser,
+  setProjectOrgRole,
+  sharePageViaProject,
   signIn as signInLocal,
   smokeEnv,
   tool,
@@ -20,18 +22,7 @@ const complete = createStepLogger("Revocation E2E", report);
 const BODY = "Only collaborators should read this sentence.";
 const TYPED = " The collaborator typed this.";
 const COMMENT = "A comment the archive keeps.";
-let pageId, owner, collaborator;
-async function access(action) {
-  const current = await api(owner, `/api/access?page=${pageId}`);
-  assert.equal(current.status, 200);
-  const result = await api(owner, `/api/access?page=${pageId}`, {
-    ...action,
-    expected_revision: current.body.access.revision,
-    nonce: crypto.randomUUID(),
-  });
-  assert.equal(result.status, 200, JSON.stringify(result.body));
-  return result;
-}
+let pageId, sharedProjectId, owner, collaborator;
 const content = (page) => page.locator("wg-content");
 const DRAFT = "A comment draft typed before the removal.";
 async function select(page, text) {
@@ -65,7 +56,6 @@ const signIn = (email) =>
 try {
   owner = await signIn("dev@localhost");
   collaborator = await signIn("alice@localhost");
-  const principal = (await api(collaborator, "/api/auth/session")).body.identity.principal;
   const title = "Revocation fixture " + Date.now();
   const created = await tool(owner, "create_page", {
     title,
@@ -85,7 +75,10 @@ try {
     body: COMMENT,
   });
   assert.equal(commented.status, 200);
-  await access({ action: "invite", email: "alice@localhost", role: "editor" });
+  ({ projectId: sharedProjectId } = await sharePageViaProject(owner, pageId, {
+    role: "editor",
+    title: "Revocation shared",
+  }));
   await collaborator.goto(`${origin}/p/${pageId}`);
   await expect(content(collaborator)).toContainText(BODY, { timeout: 30000 });
   await expect(content(collaborator)).toHaveAttribute("contenteditable", "true");
@@ -106,7 +99,7 @@ try {
   await composer.pressSequentially(DRAFT);
   complete("The collaborator left an unsent comment draft open");
 
-  await access({ action: "set_role", principal, role: null });
+  await setProjectOrgRole(owner, sharedProjectId, null);
   const notice = collaborator.getByRole("heading", { name: "You no longer have access" });
   await expect(notice).toBeVisible({ timeout: 30000 });
   await expect(content(collaborator)).toHaveCount(0);
@@ -153,7 +146,7 @@ try {
     if (copy.snapshot !== undefined) assert.equal(typeof copy.snapshot, "string");
   complete("The notice downloaded every archived copy with the edit, the comment and the draft");
 
-  await access({ action: "invite", email: "alice@localhost", role: "editor" });
+  await setProjectOrgRole(owner, sharedProjectId, "editor");
   await collaborator.reload();
   await expect(content(collaborator)).toContainText(BODY, { timeout: 30000 });
   await expect(content(collaborator)).toContainText(TYPED.trim());

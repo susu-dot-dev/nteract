@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { test } from "node:test";
 import * as A from "@automerge/automerge";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { createPageData, initializePage, orderedBlockIds } from "../model/page.ts";
 import { resolvePeerSelection } from "../model/presence.ts";
 import { nodeAddresses } from "../model/addresses.ts";
@@ -44,9 +44,9 @@ class Storage {
 }
 
 async function fixture(t, driver = "Kilo", agent) {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
-  const token = auth.apiKey();
+  const token = auth.token();
   let doc = A.change(A.from(createPageData({ pageId })), (draft) =>
     initializePage(draft, "## Rollout\n\nShip on Monday to five users.\n\nAnother fade here."),
   );
@@ -168,7 +168,7 @@ test("a committed edit_page publishes the agent's caret over its new text", asyn
   assert.equal(receipt.result.edits[0].matched, 1);
   assert.deepEqual(Object.keys(receipt.result.edits[0]).sort(), ["matched", "node_id", "op"]);
   const [agent] = f.agents();
-  assert.equal(agent.driver, "Kilo");
+  assert.equal(agent.driver, "Agent");
   assert.equal(agent.state, "active");
   const [target] = agent.targets;
   assert.equal(target.kind, "text");
@@ -235,12 +235,12 @@ test("block operations target the block; targeted reads show reading markers", a
   assert.equal(presence.agents[0].targets[0].quote, "fade");
 });
 
-test("a session label travels from the header to the caret", async (t) => {
+test("client driver and agent label headers are stripped before reaching the caret", async (t) => {
   const f = await fixture(t, "Kilo", "release agent");
   await f.call("read_page", { search: ["fade"] });
   const [agent] = f.agents();
-  assert.equal(agent.driver, "Kilo");
-  assert.equal(agent.agent, "release agent");
+  assert.equal(agent.driver, "Agent");
+  assert.equal(agent.agent, null);
 });
 
 test("reading markers name what the agent read, even if text lands during the read", async (t) => {

@@ -17,16 +17,13 @@ import { attribution, bylineText } from "../viewer/comment-thread-display.ts";
 
 const UUID = "11111111-1111-4111-8111-111111111111";
 
-test("authorOf prefers verified actor over client-asserted agent, and keeps agent when no actor is present", () => {
-  const verified = authorOf(
-    {
-      principal: "user:authsu:ada",
-      displayName: "Ada",
-      driver: "Agent",
-      actor: { id: "agent-019e2a99" },
-    },
-    { name: "spoofed", model: "spoofed-model" },
-  );
+test("authorOf stores canonical verified actor and omits unverified client agent labels", () => {
+  const verified = authorOf({
+    principal: "user:authsu:ada",
+    displayName: "Ada",
+    driver: "Agent",
+    actor: { id: "agent:authsu:agent-019e2a99" },
+  });
   assert.deepEqual(verified, {
     principal: "user:authsu:ada",
     displayName: "",
@@ -35,21 +32,18 @@ test("authorOf prefers verified actor over client-asserted agent, and keeps agen
   });
   assert.equal("agent" in verified, false);
 
-  const asserted = authorOf(
-    {
-      principal: "user:kilo:ada",
-      displayName: "Ada",
-      driver: "Kilo",
-    },
-    { name: "release agent", model: "claude-opus" },
-  );
-  assert.deepEqual(asserted, {
-    principal: "user:kilo:ada",
-    displayName: "",
-    driver: "Kilo",
-    agent: { name: "release agent", model: "claude-opus" },
+  const withoutActor = authorOf({
+    principal: "user:authsu:ada",
+    displayName: "Ada",
+    driver: "API",
   });
-  assert.equal("actor" in asserted, false);
+  assert.deepEqual(withoutActor, {
+    principal: "user:authsu:ada",
+    displayName: "",
+    driver: "API",
+  });
+  assert.equal("actor" in withoutActor, false);
+  assert.equal("agent" in withoutActor, false);
 });
 
 test("actorOf and requireActor reject malformed actor values with 401 actor_invalid", () => {
@@ -61,12 +55,15 @@ test("actorOf and requireActor reject malformed actor values with 401 actor_inva
   assert.deepEqual(actorOf({ id: "agent-1" }), { id: "agent-1" });
 
   assert.equal(requireActor({ principal: "u" }), undefined);
-  assert.deepEqual(requireActor({ principal: "u", actor: { id: "agent-1" } }), { id: "agent-1" });
+  assert.deepEqual(requireActor({ principal: "u", actor: { id: "agent:authsu:agent-1" } }), {
+    id: "agent:authsu:agent-1",
+  });
   for (const bad of [
     null,
     "",
     {},
     { id: "" },
+    { id: "agent-1" },
     { id: "a", extra: 1 },
     ["a"],
     { id: "agent:unknown:x" },
@@ -96,7 +93,7 @@ test("synced comment changes cannot carry author.actor, while host comments stor
         principal: "user:authsu:ada",
         displayName: "Ada",
         driver: "Agent",
-        actor: { id: "019e2a999999" },
+        actor: { id: "agent:authsu:019e2a999999" },
       },
       null,
       { page, role: "editor", agent: { name: "ignored" } },
@@ -148,7 +145,7 @@ test("synced comment changes cannot carry author.actor, while host comments stor
   assert.match(decision.reason.message, /actor/i);
 });
 
-test("sources-doc validates and preserves both actor and agent writers", () => {
+test("sources-doc preserves historical authsu actors and rejects asserted agent labels", () => {
   let doc = sourcesGenesis(UUID);
   const byActor = {
     principal: "user:authsu:ada",
@@ -178,14 +175,17 @@ test("sources-doc validates and preserves both actor and agent writers", () => {
     driver: "Kilo",
     agent: { name: "release agent", model: "gpt-5" },
   };
-  doc = A.change(doc, (draft) => {
-    setSources(
-      draft,
-      [{ op: "set_source", source_id: "s2", name: "Data 2", asset_id: "b".repeat(64) }],
-      { mediaTypes, by: byAgent, at: "2026-12-08T00:01:00.000Z" },
-    );
-  });
-  assert.deepEqual(readSource(doc, "s2")?.producer.by, byAgent);
+  assert.throws(
+    () =>
+      A.change(doc, (draft) => {
+        setSources(
+          draft,
+          [{ op: "set_source", source_id: "s2", name: "Data 2", asset_id: "b".repeat(64) }],
+          { mediaTypes, by: byAgent, at: "2026-12-08T00:01:00.000Z" },
+        );
+      }),
+    /writer and time/,
+  );
 });
 
 test("withDomainAccess rejects a malformed actor, and fingerprint distinguishes verified actors", async () => {
@@ -234,13 +234,13 @@ test("PageActivity separates verified actors by actor.id and rejects malformed a
     { status: 401, code: "actor_invalid" },
   );
   assert.equal(
-    activity.agentEvent({ ...base, actor: { id: "019e2a111" } }, "read", [
+    activity.agentEvent({ ...base, actor: { id: "agent:authsu:019e2a111" } }, "read", [
       { kind: "block", block_id: "b1" },
     ]),
     true,
   );
   assert.equal(
-    activity.agentEvent({ ...base, actor: { id: "019e2a222" } }, "read", [
+    activity.agentEvent({ ...base, actor: { id: "agent:authsu:019e2a222" } }, "read", [
       { kind: "block", block_id: "b1" },
     ]),
     true,
@@ -252,7 +252,7 @@ test("PageActivity separates verified actors by actor.id and rejects malformed a
     true,
   );
   const snapshot = activity.snapshotOf();
-  assert.equal(snapshot.agents.length, 2, "bare and canonical agent IDs share one activity entry");
+  assert.equal(snapshot.agents.length, 2, "same canonical agent ID shares one activity entry");
   assert.deepEqual(snapshot.agents.map((a) => a.actor?.id).sort(), [
     "agent:authsu:019e2a111",
     "agent:authsu:019e2a222",
@@ -262,13 +262,13 @@ test("PageActivity separates verified actors by actor.id and rejects malformed a
   const keys = [...parsed.agents.values()].map(agentKey);
   assert.notEqual(keys[0], keys[1]);
 
-  // Progress reports normalize actor IDs and reject malformed colon-containing actor IDs.
+  // Progress reports require canonical actor IDs and reject bare or malformed ones.
   const doc = A.change(A.init(), (draft) => {
     draft.blocks = { b1: { kind: "paragraph", richText: "Hello" } };
   });
   const reported = activity.report(
     doc,
-    { ...base, actor: { id: "019e2a111" } },
+    { ...base, actor: { id: "agent:authsu:019e2a111" } },
     {
       page_id: "p1",
       message: "Working",
@@ -276,18 +276,19 @@ test("PageActivity separates verified actors by actor.id and rejects malformed a
   );
   assert.deepEqual(reported.actor, { id: "agent:authsu:019e2a111" });
   assert.deepEqual(activity.snapshotOf().progress[0].actor, { id: "agent:authsu:019e2a111" });
-  assert.throws(
-    () =>
-      activity.report(
-        doc,
-        { ...base, actor: { id: "agent:unknown:x" } },
-        {
-          page_id: "p1",
-          message: "Bad",
-        },
-      ),
-    { status: 401, code: "actor_invalid" },
-  );
+  for (const bad of ["019e2a111", "agent:unknown:x"])
+    assert.throws(
+      () =>
+        activity.report(
+          doc,
+          { ...base, actor: { id: bad } },
+          {
+            page_id: "p1",
+            message: "Bad",
+          },
+        ),
+      { status: 401, code: "actor_invalid" },
+    );
 });
 
 test("viewer attribution uses profile names and never promotes client agent labels", () => {
@@ -338,9 +339,9 @@ test("viewer attribution uses profile names and never promotes client agent labe
     agent: { name: "Reviewer", model: "claude-opus" },
   };
   const kiloAttr = attribution(kiloAuthor, profiles);
-  assert.equal(kiloAttr.agent, true);
-  assert.equal(kiloAttr.name, "Agent");
+  assert.equal(kiloAttr.agent, false);
+  assert.equal(kiloAttr.name, "Ada Lovelace");
   assert.equal(kiloAttr.via, null);
-  assert.equal(kiloAttr.model, "claude-opus");
-  assert.equal(bylineText(kiloAuthor), "Agent for Collaborator");
+  assert.equal(kiloAttr.model, null);
+  assert.equal(bylineText(kiloAuthor), "Collaborator");
 });

@@ -1,18 +1,11 @@
 import { readServerAppSessionByLookup, serverSessionLookup } from "@nteract/session";
 import { pagesPublicOrigin } from "../shared/public-origin.ts";
-import { readAccessToken } from "./oauth-store.ts";
-import { oauthDriverName } from "./oauth-clients.ts";
-import { domainAccessForIdentity } from "./domain-access.ts";
 import { withAdmissionReason } from "./admission-reasons.ts";
-import { verifyApiKey } from "./api-key-verifier.ts";
-import { IDENTITY_PROVIDER, identityProvider } from "../identity-provider.ts";
+import { IDENTITY_PROVIDER } from "../identity-provider.ts";
 import { formatAgentId } from "../model/agent-id.ts";
-import { firstApiKeyUse, logAuthEvent } from "./auth-events.ts";
-import { clientProvenance } from "./client-provenance.ts";
+import { logAuthEvent } from "./auth-events.ts";
 import { REVISION_PATTERN } from "./revisions.ts";
-import { kiloIdentity } from "./kilo-config.ts";
-import { kiloToken, kiloTokenAccount } from "./kilo-token.ts";
-import { authsuIdentity, clientProvenanceDisabled } from "./authsu-config.ts";
+import { authsuIdentity } from "./authsu-config.ts";
 import { requireActor } from "../model/author.ts";
 import {
   AUTHSU_PAGES_POLICY_SCOPE,
@@ -27,43 +20,33 @@ import {
   scopesFor,
   type AuthsuResourceConfig,
 } from "./authsu-resource.ts";
-import { recordAuthsuOrganization } from "./authsu-signin.ts";
-import { tailscalePrincipalAllowed } from "./tailscale-config.ts";
+import { AUTHSU_ORGANIZATION_NAME } from "./authsu-directory.ts";
 import {
-  organizationDirectory,
   earlyEvidence,
   type EarlyEvidence,
   organizationLeases,
-  recordOrganizationMemberships,
 } from "./organization-memberships.ts";
 import { rememberedServerAppSession } from "./session-memo.ts";
 import { timingFor } from "./server-timing.ts";
 import { editRefusalFields } from "./edit-refusal.ts";
 import { BodyTooLargeError, readBoundedText } from "./http-safety.ts";
-import { validPageLimit } from "./quota-rule-match.ts";
 
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
 export type PagesIdentity = import("../types/pages.d.ts").PagesIdentity;
-export type PagesDomainAccess = import("../types/pages.d.ts").PagesDomainAccess;
 export type PagesOrganizationLease = import("../types/pages.d.ts").PagesOrganizationLease;
 export type ServerSessionEnvironment = import("@nteract/session").ServerSessionEnvironment;
 export type ServerSessionLookup = import("@nteract/session").ServerSessionLookup;
-export type DomainIdentity = import("./domain-access.ts").DomainIdentity;
-export type EmailProofMetadata = import("./domain-access.ts").EmailProofMetadata;
-export type KiloTokenAccount = import("./kilo-token.ts").KiloTokenAccount;
+export type DomainIdentity = Partial<PagesIdentity> & {
+  principal: string;
+  namespace?: string;
+  credentialKind?: string;
+};
 export type AuthenticatedPagesIdentity = PagesIdentity & {
   driver: string;
   displayName: string;
   accountDisplayName?: string | null;
   canShare?: boolean;
   canManagePolicy?: boolean;
-  grantId?: string;
-  verifiedEmail?: string;
-  verifiedEmailUntil?: number;
-  emailProof?: EmailProofMetadata;
-  agentIcon?: string;
-  agentAvatar?: string;
-  clientProvenance?: NonNullable<ReturnType<typeof clientProvenance>>;
 };
 export type ErrorLike = {
   name?: unknown;
@@ -89,51 +72,6 @@ export class HttpError extends Error {
     this.status = status;
     this.code = code;
   }
-}
-
-export function driverLabel(request: Request): string {
-  const value =
-    request.headers.get("x-pages-driver") ??
-    new URL(request.url).searchParams.get("driver") ??
-    (request.headers.has("authorization") ? "API" : "Browser");
-  // Reject control characters in labels sent to other clients.
-  // eslint-disable-next-line no-control-regex
-  if (!value.trim() || value.length > 80 || /[\x00-\x1f\x7f]/.test(value))
-    throw new HttpError(400, "Invalid driver label");
-  return value.trim();
-}
-
-/**
- * "Browser" means a person in the Pages web app, signed in with a cookie;
- * viewers show such a session by name alone (viewer/activity.ts). A request
- * that carries a bearer credential (API key, Pages OAuth token or Kilo agent
- * token) is a client acting for the account, so a "Browser" label from it reads as "API".
- * Other labels pass through.
- */
-export function bearerDriver(driver: string): string {
-  return driver.toLowerCase() === "browser" ? "API" : driver;
-}
-
-/** An agent's optional session label, such as "release agent", so two
- * sessions of one account and harness show and key as separate agents. It is
- * trusted like the driver: it always sits under the authenticated account.
- * A blank label means no label. Clients fill the header from config
- * templates such as `{env:PAGES_AGENT}`, which send "" when the variable is
- * unset. */
-const MAX_AGENT_LABEL = 80;
-
-export function agentLabel(request: Request): string | undefined {
-  const value =
-    request.headers.get("x-pages-agent") ?? new URL(request.url).searchParams.get("agent");
-  if (value === null || !value.trim()) return undefined;
-  // eslint-disable-next-line no-control-regex
-  if (value.length > MAX_AGENT_LABEL || /[\x00-\x1f\x7f]/.test(value))
-    throw new HttpError(
-      400,
-      `The X-Pages-Agent label is at most ${MAX_AGENT_LABEL} characters, with no control characters; this one has ${value.length}`,
-      "invalid_agent_label",
-    );
-  return value.trim();
 }
 
 /**
@@ -175,34 +113,27 @@ function connectLink(env: PagesEnv): string {
 }
 
 /**
- * The refusal for a request that presents no credential at all. For a
- * provider with API keys it names the header API clients send and where a
- * person gets a key. For one without, it sends the client to OAuth.
+ * The refusal for a request that presents no credential at all.
  */
-export const credentialRequired = (env: PagesEnv): HttpError => {
-  const key = identityProvider(env).apiKey;
-  return withAdmissionReason(
+export const credentialRequired = (env: PagesEnv): HttpError =>
+  withAdmissionReason(
     new HttpError(
       401,
-      key
-        ? `Send Authorization: Bearer <${key.name}>; see ${connectLink(env)}`
-        : `This deployment has no API keys. Connect your MCP client by OAuth; see ${connectLink(env)}`,
+      `Connect your MCP client by OAuth; see ${connectLink(env)}`,
       "auth_required",
     ),
     "credential_missing",
   );
-};
 
 /**
- * The refusal for a bearer that is not a Pages OAuth access token, on a
- * deployment whose provider has no API keys.
+ * The refusal for a bearer that is not an authsu OAuth access token.
  */
-const apiKeysUnsupported = (env: PagesEnv): HttpError =>
+const invalidOAuthToken = (env: PagesEnv): HttpError =>
   withAdmissionReason(
     new HttpError(
       401,
-      `This deployment does not accept API keys. Connect your MCP client by OAuth; see ${connectLink(env)}`,
-      "api_keys_unsupported",
+      `Connect your MCP client by OAuth; see ${connectLink(env)}`,
+      "oauth_invalid_token",
     ),
     "credential_invalid",
   );
@@ -271,15 +202,12 @@ function onAgentRoute(request: Request, extra: readonly (string | RegExp)[] = []
   );
 }
 
-/** The JSON routes a Kilo agent token or an authsu token may reach beyond
- * /mcp: /api/tools, the page listing, and one tag of one Page (`PUT` or
- * `DELETE`). Pages OAuth grants stay MCP-only. */
-const KILO_ROUTES = Object.freeze([
+/** The JSON routes an authsu token may reach beyond /mcp: /api/tools, the
+ * page listing, and one tag of one Page (`PUT` or `DELETE`). */
+const AGENT_REST_ROUTES = Object.freeze([
   "/api/tools",
   "/api/pages",
   /^\/api\/pages\/[^/]+\/tags\/[^/]+$/,
-  "/api/agents",
-  /^\/api\/agents\/[^/]+(?:\/avatar)?$/,
 ]);
 
 /** Whether `request` carries a bearer shaped like an authsu access token on a
@@ -424,7 +352,7 @@ async function authenticateAuthsuToken(
   token: string,
 ): Promise<AuthenticatedPagesIdentity> {
   const timing = timingFor(request);
-  if (!onAgentRoute(request, KILO_ROUTES))
+  if (!onAgentRoute(request, AGENT_REST_ROUTES))
     throw withAdmissionReason(
       new HttpError(403, "This credential is limited to Pages agent tools"),
       "credential_scope",
@@ -481,6 +409,17 @@ async function authenticateAuthsuToken(
       "credential_invalid",
     );
   }
+  if (!answer.actorId) {
+    void logAuthEvent({
+      action: "oauth.token_refused",
+      credential: "oauth",
+      reason: "actor_invalid",
+    });
+    throw withAdmissionReason(
+      new HttpError(401, "Reconnect your Pages client", "oauth_invalid_token"),
+      "credential_invalid",
+    );
+  }
   const { canRead, canWrite, canShare, canManagePolicy } = scopesFor(answer.scopes);
   if (SHARING_ROUTES.includes(new URL(request.url).pathname) && !canShare && !canManagePolicy)
     throw insufficientScope(SHARING_PERMISSION_REQUIRED);
@@ -489,34 +428,32 @@ async function authenticateAuthsuToken(
     { issuer: authsu.issuer, namespace: authsu.namespace },
     { sub: answer.subject },
   );
+  let actor: { id: string };
   try {
-    await recordAuthsuOrganization(env, identity.principal, answer.organizationId, Date.now());
+    actor = { id: formatAgentId(IDENTITY_PROVIDER.AUTHSU, answer.actorId) };
   } catch {
+    void logAuthEvent({
+      action: "oauth.token_refused",
+      credential: "oauth",
+      reason: "actor_invalid",
+    });
     throw withAdmissionReason(
-      Object.assign(new Error("Susu sign-in is unavailable. Retry the request."), {
-        status: 503,
-        code: "sign_in_unavailable",
-        retryable: true,
-      }),
-      "credential_unverified",
+      new HttpError(401, "Reconnect your Pages client", "oauth_invalid_token"),
+      "credential_invalid",
     );
   }
-  let actor: { id: string } | undefined;
-  if (answer.actorId) {
-    try {
-      actor = { id: formatAgentId(IDENTITY_PROVIDER.AUTHSU, answer.actorId) };
-    } catch {
-      void logAuthEvent({
-        action: "oauth.token_refused",
-        credential: "oauth",
-        reason: "actor_invalid",
-      });
-      throw withAdmissionReason(
-        new HttpError(401, "Reconnect your Pages client", "oauth_invalid_token"),
-        "credential_invalid",
-      );
-    }
-  }
+  // Attach the live organization lease from introspection directly so bearer
+  // requests neither write to nor wait on D1 (browser sign-in owns D1 writes).
+  const organizations = answer.organizationId
+    ? Object.freeze([
+        Object.freeze({
+          id: answer.organizationId,
+          name: AUTHSU_ORGANIZATION_NAME,
+          namespace: authsu.namespace,
+          expiresAt: answer.expiresAt,
+        }),
+      ])
+    : Object.freeze([]);
   return accountAccess(
     request,
     {
@@ -524,17 +461,16 @@ async function authenticateAuthsuToken(
       // authsu's introspection names no person, so the principal stands in.
       displayName: identity.principal,
       accountDisplayName: null,
-      // Host-assigned label: an agent holds this grant when authsu names an
-      // actor, and the person themselves otherwise. Client-supplied headers do
-      // not override verified authsu actor attribution.
-      driver: actor ? "Agent" : "API",
-      ...(actor && { actor }),
+      // Client-supplied headers do not override verified authsu attribution.
+      driver: "Agent",
+      actor,
       ...(await mcpSession(request, identity.principal)),
       canWrite,
       canShare,
       canManagePolicy,
       credentialKind: "oauth",
       namespace: authsu.namespace,
+      organizations,
       ...(answer.pageLimit !== undefined && { entitledPageLimit: answer.pageLimit }),
       expiresAt: answer.expiresAt,
     },
@@ -542,76 +478,17 @@ async function authenticateAuthsuToken(
   );
 }
 
-/** Kilo token answers whose membership evidence is in D1. The token lease
- * hands every request the same answer object until it ends, so once one
- * request's write of an answer succeeds, later requests on it write nothing.
- *
- * Only that settled fact is shared, never a pending write: a gateway request
- * that awaited another request's promise could be cut off when that request
- * responds (isolate-setup.ts says why). So, as with the token lease
- * (kilo-token-lease.ts), each request does its own waiting. A request that
- * finds its answer not yet recorded writes it itself and marks the answer
- * only after its own write succeeds. Requests that arrive together at the
- * start of a lease each write the same answer with the same send time, which
- * the fenced write leaves as it is.
- *
- * A request whose write fails gets a retryable 503 `sign_in_unavailable` and
- * marks nothing, so the next request writes again. It does not go on without
- * organization leases instead: that would answer the person's organization
- * Pages with access denials a retry would reverse. Either way no request
- * authenticates with evidence older than the answer it holds. */
-
-const recordedAnswers: WeakSet<KiloTokenAccount> = new WeakSet();
-
-async function recordExchange(
-  env: PagesEnv,
-  principal: string,
-  account: KiloTokenAccount,
-): Promise<void> {
-  if (recordedAnswers.has(account)) return;
-  try {
-    const directory = organizationDirectory(env);
-    if (!directory) throw new Error("Organization directory unavailable");
-    const { organizations, credential, capabilities } = directory.memberships(account);
-    await recordOrganizationMemberships(
-      env,
-      principal,
-      organizations,
-      account.verifiedAt,
-      credential,
-      capabilities,
-    );
-  } catch (cause) {
-    throw withAdmissionReason(
-      Object.assign(new Error("Kilo sign-in is unavailable. Retry the request."), {
-        status: 503,
-        code: "sign_in_unavailable",
-        retryable: true,
-        cause,
-      }),
-      "credential_unverified",
-    );
-  }
-  recordedAnswers.add(account);
-}
-
 /**
- * The identity with the audience leases its evidence supports: a company
- * domain lease and one lease per organization. Each host derives them again
- * from the credential; no identity carries them between hosts. A Page host
- * applies it to an upload capability's identity too (index.ts `identify`).
- * `early` is a read of the organization evidence that is already under way
- * (`earlyEvidence`).
+ * The identity with the organization leases its evidence supports. Each host
+ * derives them again from the credential; no identity carries them between
+ * hosts. `early` is a read of the organization evidence that is already under
+ * way (`earlyEvidence`).
  */
 export async function withDomainAccess<T extends DomainIdentity>(
   identity: T,
   env: PagesEnv,
   early?: Promise<EarlyEvidence | null>,
-): Promise<
-  Readonly<
-    T & { domainAccess?: PagesDomainAccess; organizations?: readonly PagesOrganizationLease[] }
-  >
-> {
+): Promise<Readonly<T & { organizations?: readonly PagesOrganizationLease[] }>> {
   if ("actor" in identity) {
     try {
       requireActor(identity as { actor?: unknown });
@@ -622,20 +499,17 @@ export async function withDomainAccess<T extends DomainIdentity>(
       );
     }
   }
-  const domainAccess = await domainAccessForIdentity(env, identity);
-  const organizations = await organizationLeases(env, identity, undefined, early);
+  const organizations =
+    identity.credentialKind === "oauth" && Array.isArray(identity.organizations)
+      ? identity.organizations.filter(
+          (lease) => typeof lease.expiresAt === "number" && lease.expiresAt > Date.now(),
+        )
+      : await organizationLeases(env, identity as PagesIdentity, undefined, early);
   return Object.freeze({
     ...identity,
-    ...(domainAccess && { domainAccess }),
     ...(organizations.length && { organizations: Object.freeze(organizations) }),
   });
 }
-
-export type AuthenticateOptions = {
-  /** Extra pathnames a `pages_*` OAuth MCP token may reach on this call
-   * (used by `/api/tools` only for `report_comment_activity`). */
-  oauthRoutes?: readonly (string | RegExp)[];
-};
 
 /**
  * The caller's identity from its credential. On a request the gateway
@@ -645,9 +519,8 @@ export type AuthenticateOptions = {
 export async function authenticate(
   request: Request,
   env: PagesEnv,
-  options?: AuthenticateOptions,
 ): Promise<AuthenticatedPagesIdentity> {
-  return timingFor(request).measure("auth", () => authenticateRequest(request, env, options));
+  return timingFor(request).measure("auth", () => authenticateRequest(request, env));
 }
 
 /**
@@ -665,34 +538,13 @@ const accountAccess = (
 async function authenticateRequest(
   request: Request,
   env: PagesEnv,
-  options?: AuthenticateOptions,
 ): Promise<AuthenticatedPagesIdentity> {
   const timing = timingFor(request);
   requireSameOrigin(request, env);
-  // Where authsu verifies agents, what the client says about itself is not
-  // read at all: a header, a query parameter or `_meta.agent` can neither set
-  // the driver or an agent label nor fail the request (clientProvenanceDisabled).
-  // Only the host's own driver label remains, and the verified actor.
-  const claims = !clientProvenanceDisabled(env);
-  const driver = claims
-    ? driverLabel(request)
-    : request.headers.has("authorization")
-      ? "API"
-      : "Browser";
-  const agent = claims ? agentLabel(request) : undefined;
-  const provenance = claims ? clientProvenance(request, agent) : undefined;
-  const provenanceAssertion = provenance ? { clientProvenance: provenance } : {};
-  const requestAssertions = {
-    ...provenanceAssertion,
-    ...(provenance?.assertions.agent?.icon && { agentIcon: provenance.assertions.agent.icon }),
-  };
   const authorization = request.headers.get("authorization");
-  if (authorization) {
+  if (authorization !== null) {
     if (!/^Bearer \S+$/i.test(authorization)) throw new HttpError(401, "Use a bearer credential");
     const token = authorization.slice(7);
-    // An upload capability (asset-uploads.ts) sent as a bearer credential is
-    // refused here, so it never reaches the API-key provider. API keys are
-    // JWT-shaped and can't start with this prefix.
     if (token.startsWith("pd1."))
       throw new HttpError(
         401,
@@ -705,199 +557,21 @@ async function authenticateRequest(
         "Send an upload capability only to its upload_url, as Authorization: Pages-Upload <token>",
         "upload_capability_invalid",
       );
-    // A render link or render session (render-links.ts) is refused the
-    // same way: the render routes read it, and no route takes it as a bearer.
     if (token.startsWith("pr1.") || token.startsWith("prs1."))
       throw new HttpError(
         401,
         "A render link opens in a browser. It is not an API credential.",
         "render_link_invalid",
       );
-    if (token.startsWith("pages_")) {
-      // Internal routes are only reachable through host namespace forwarding.
-      // An MCP grant cannot be used to change ACLs or open a native sync socket.
-      if (!onAgentRoute(request, options?.oauthRoutes))
-        throw withAdmissionReason(
-          new HttpError(403, "This credential is limited to Pages MCP"),
-          "credential_scope",
-        );
-      const originEnv = env as unknown as { NOTEBOOK_CLOUD_PUBLIC_ORIGIN: string };
-      const grant = await timing.measure("auth_session", () =>
-        readAccessToken(env, token, { resource: pagesPublicOrigin(originEnv) + "/mcp" }),
-      );
-      if (!grant) throw new HttpError(401, "Reconnect your Pages client", "oauth_invalid_token");
-      // A Tailscale deployment admits a grant only while its login is listed.
-      if (!tailscalePrincipalAllowed(env, request, grant.identity.principal)) {
-        await logAuthEvent({
-          action: "oauth.token_refused",
-          principal: grant.identity.principal,
-          credential: "oauth",
-          reason: "tailscale_login_not_listed",
-        });
-        throw new HttpError(401, "Reconnect your Pages client", "oauth_invalid_token");
-      }
-      const scopes = new Set(grant.scope.split(" "));
-      if (
-        ["/internal/space/access", "/internal/access"].includes(new URL(request.url).pathname) &&
-        !scopes.has("pages:share") &&
-        !scopes.has("pages:policy")
-      )
-        throw new HttpError(403, SHARING_PERMISSION_REQUIRED, "oauth_insufficient_scope");
-      if (!scopes.has("pages:read"))
-        throw new HttpError(403, "Pages read permission is required", "oauth_insufficient_scope");
-      return accountAccess(
-        request,
-        {
-          principal: grant.identity.principal,
-          displayName: grant.identity.displayName || grant.identity.principal,
-          // Older consent snapshots filled a missing name with the principal.
-          accountDisplayName:
-            grant.identity.displayName === grant.identity.principal
-              ? null
-              : grant.identity.displayName || null,
-          driver:
-            claims &&
-            (request.headers.has("x-pages-driver") ||
-              new URL(request.url).searchParams.has("driver"))
-              ? bearerDriver(driver)
-              : oauthDriverName(grant.clientId),
-          ...(agent && { agent }),
-          ...requestAssertions,
-          ...(await mcpSession(request, grant.identity.principal)),
-          canWrite: scopes.has("pages:write"),
-          canShare: scopes.has("pages:share"),
-          canManagePolicy: scopes.has("pages:policy"),
-          credentialKind: "oauth",
-          // Host-internal, like emailProof: an upload capability names its
-          // grant so revoking the connection ends it (asset-uploads.ts).
-          grantId: grant.grantId,
-          namespace: grant.identity.namespace,
-          emailProof: grant.identity.emailProof as EmailProofMetadata | undefined,
-          ...(validPageLimit(grant.identity.entitledPageLimit) && {
-            entitledPageLimit: grant.identity.entitledPageLimit as number,
-          }),
-          expiresAt: grant.expiresAt * 1000,
-        },
-        env,
-      );
-    }
-    // A token authsu issued for the Pages app or MCP resource. Pages can't read
-    // it, so it asks authsu on every request (authsu-resource.ts); revoking the
-    // grant ends access at once. Only the shape is checked here: authsu decides
-    // the rest.
     const authsu = isAuthsuAccessToken(token) ? authsuResource(env, request) : null;
     if (authsu) return authenticateAuthsuToken(request, env, authsu, token);
-    // Tested after the prefixes Pages issues, which no JWT carries. A Kilo
-    // deployment has no API keys, so no bearer below is shadowed.
-    const kilo = identityProvider(env).id === "kilo" ? kiloToken(env, request, token) : null;
-    if (kilo) {
-      // The tool routes only, checked before Kilo is asked: no sync socket,
-      // browser route or raw asset read.
-      if (!onAgentRoute(request, KILO_ROUTES))
-        throw withAdmissionReason(
-          new HttpError(403, "This credential is limited to Pages agent tools"),
-          "credential_scope",
-        );
-      const { account, principal, metadata } = await timing.measure("auth_session", async () => {
-        const account = await kiloTokenAccount(kilo, token);
-        const { principal, metadata } = kiloIdentity(kilo.config, account);
-        await recordExchange(env, principal, account);
-        return { account, principal, metadata };
-      });
-      return accountAccess(
-        request,
-        {
-          principal,
-          displayName: metadata.displayName || principal,
-          accountDisplayName: metadata.displayName || null,
-          driver: bearerDriver(driver),
-          ...(agent && { agent }),
-          ...requestAssertions,
-          ...(await mcpSession(request, principal)),
-          canWrite: true,
-          credentialKind: "kilo-token",
-          namespace: metadata.principalNamespace,
-          // Kilo sends it only with proof the account controls it, and the
-          // exchange keeps it only when an invitation could name it
-          // (kilo-exchange.ts). Like an API key's, it lasts as long as this
-          // identity does.
-          verifiedEmail: metadata.emailVerified === true ? metadata.email : undefined,
-          ...(metadata.entitledPageLimit !== undefined && {
-            entitledPageLimit: metadata.entitledPageLimit,
-          }),
-          expiresAt: account.until,
-        },
-        env,
-      );
-    }
-    // The provider has no API keys, so the bearer is not one. Refuse it here:
-    // verifyApiKey would send the token to an account service that cannot know it.
-    if (!identityProvider(env).apiKey) throw apiKeysUnsupported(env);
-    let identity;
-    try {
-      identity = await timing.measure("auth_session", () =>
-        verifyApiKey(request, env, { token, authorization }),
-      );
-    } catch (error) {
-      // A provider outage is not a credential verdict.
-      const err = error && typeof error === "object" ? (error as ErrorLike) : null;
-      const status =
-        typeof err?.status === "number" ? err.status : err?.name === "AuthError" ? 401 : 500;
-      if (status >= 500 && err) withAdmissionReason(err, "credential_unverified");
-      if (status === 401)
-        throw withAdmissionReason(
-          new HttpError(
-            401,
-            `${String(err?.message ?? "")}. Check that the key is current and from this deployment's ${identityProvider(env).label} account, or create a new one at ${connectLink(env)}`,
-            "invalid_api_key",
-          ),
-          "credential_invalid",
-        );
-      throw error;
-    }
-    if (firstApiKeyUse(token))
-      await logAuthEvent({
-        action: "api_key.accepted",
-        principal: identity.principal,
-        credential: "api-key",
-        scope: identity.scope,
-      });
-    return accountAccess(
-      request,
-      {
-        principal: identity.principal,
-        displayName: identity.metadata.displayName || identity.principal,
-        accountDisplayName: identity.metadata.displayName || null,
-        driver: bearerDriver(driver),
-        ...(agent && { agent }),
-        ...requestAssertions,
-        ...(await mcpSession(request, identity.principal)),
-        canWrite: identity.scope === "editor",
-        credentialKind: "api-key",
-        namespace: identity.metadata.principalNamespace,
-        // Same trust contract as notebook invite resolution: the provider's
-        // authenticated account endpoint returns server-verified account email.
-        verifiedEmail:
-          identity.metadata.emailVerified === true ? identity.metadata.email : undefined,
-        // When the provider answer that verified it stops being current; a
-        // cached answer keeps the deadline of the lookup behind it.
-        verifiedEmailUntil:
-          identity.metadata.emailVerified === true
-            ? identity.metadata.emailVerifiedUntil
-            : undefined,
-        expiresAt: Date.now() + 60_000,
-      },
-      env,
-    );
+    throw invalidOAuthToken(env);
   }
   if (!request.headers.has("cookie"))
     throw withAdmissionReason(
       new HttpError(401, "Sign in to Pages", "auth_required"),
       "credential_missing",
     );
-  // One round trip instead of two: a session D1 must answer for has its
-  // organizations read beside it. They count only once the session does, and
-  // only for the account it names.
   const early: { evidence?: Promise<EarlyEvidence | null> } = {};
   try {
     const session = await timing.measure("auth_session", () =>
@@ -905,21 +579,11 @@ async function authenticateRequest(
         early.evidence = earlyEvidence(env, ids);
       }),
     );
-    // An expired, revoked or unrelated cookie: sign in again. The Origin check
-    // already ran for this request.
     if (!session)
       throw withAdmissionReason(
         new HttpError(401, "Sign in to Pages", "auth_required"),
         "credential_expired",
       );
-    // Kept inside the host; publicIdentity never forwards this proof.
-    const emailProof = {
-      provider: "app-session",
-      principalNamespace: session.principalNamespace,
-      identityVerifiedAt: session.identityVerifiedAt,
-      verifiedEmailBinding: session.verifiedEmailBinding,
-      verifiedEmailDomainBinding: session.verifiedEmailDomainBinding,
-    } as unknown as EmailProofMetadata;
     return await accountAccess(
       request,
       {
@@ -927,12 +591,10 @@ async function authenticateRequest(
         displayName: session.displayName || session.principal,
         accountDisplayName: session.displayName || null,
         ...(session.avatarUrl && { avatarUrl: session.avatarUrl }),
-        driver,
-        ...provenanceAssertion,
+        driver: "Browser",
         canWrite: true,
         credentialKind: "oidc",
         namespace: session.principalNamespace,
-        emailProof,
         ...(session.entitledPageLimit !== undefined && {
           entitledPageLimit: session.entitledPageLimit,
         }),
@@ -942,7 +604,6 @@ async function authenticateRequest(
       early.evidence,
     );
   } finally {
-    // A refused or failed request waits for it too (earlyEvidence says why).
     await early.evidence;
   }
 }
@@ -997,8 +658,6 @@ export function accountIdentity(identity: AuthenticatedPagesIdentity) {
   return {
     principal: identity.principal,
     display_name: identity.accountDisplayName ?? null,
-    ...(identity.credentialKind === "api-key" &&
-      identity.verifiedEmail && { email: identity.verifiedEmail }),
   };
 }
 
@@ -1017,9 +676,6 @@ export function requireWrite(identity: { canWrite?: boolean; credentialKind?: st
  * lists every one of these. */
 export const CLIENT_ERROR_CODES = Object.freeze([
   "auth_required",
-  "invalid_api_key",
-  "api_keys_unsupported",
-  "invalid_kilo_token",
   "account_unavailable",
   "unknown_operation",
   "invalid_arguments",
@@ -1030,7 +686,6 @@ export const CLIENT_ERROR_CODES = Object.freeze([
   "oauth_invalid_token",
   "oauth_insufficient_scope",
   "sharing_not_allowed",
-  "individual_sharing_disabled",
   "standalone_sharing_disabled",
   "nonce_conflict",
   "creation_conflict",
@@ -1088,9 +743,7 @@ export const CLIENT_ERROR_CODES = Object.freeze([
   "progress_budget_exceeded",
   "invalid_cursor",
   "invalid_list_arguments",
-  "company_email_proof_required",
   "organization_proof_required",
-  "link_audience_set",
   "project_id_as_page_id",
   "page_id_as_project_id",
   "project_not_found",
@@ -1103,14 +756,6 @@ export const CLIENT_ERROR_CODES = Object.freeze([
   "tool_renamed",
   "argument_renamed",
   "placement_mismatch",
-  "agent_not_found",
-  "agent_profile_limit",
-  "invalid_agent_slug",
-  "invalid_agent_icon",
-  "invalid_avatar",
-  "avatar_too_large",
-  "avatar_not_found",
-  "avatar_conflict",
   "parent_unavailable",
   "nesting_depth_exceeded",
   "project_content_protected",
@@ -1135,10 +780,6 @@ export const CLIENT_ERROR_CODES = Object.freeze([
   "operation_pending",
   "invalid_tag",
   "tag_limit_exceeded",
-  "invalid_agent_label",
-  // Organization member search and picks (organization-members.ts).
-  "member_search_unavailable",
-  "member_not_found",
 ]);
 
 export const RETRYABLE_SERVER_CODES = Object.freeze([
@@ -1149,7 +790,7 @@ export const RETRYABLE_SERVER_CODES = Object.freeze([
   "tags_unavailable",
   // Page profile evidence or display data could not be read reliably.
   "profile_unavailable",
-  // Kilo could not check an agent token (kilo-token.ts).
+  // authsu could not verify a credential or sign-in.
   "sign_in_unavailable",
   // A view slot's release after a failed write hasn't finished
   // (view-lifecycle.ts `releasing`).
@@ -1157,9 +798,6 @@ export const RETRYABLE_SERVER_CODES = Object.freeze([
   // A Page's Project could not be read, so inherited access is unknown
   // (project-access.ts).
   "project_policy_unavailable",
-  // Kilo couldn't search or confirm organization members
-  // (organization-members.ts).
-  "member_search_unavailable",
 ]);
 
 const LOGGED_ERROR_TYPES = [

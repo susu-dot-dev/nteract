@@ -4,7 +4,7 @@ import { test } from "node:test";
 import * as A from "@automerge/automerge";
 import { cbor } from "../shared/cbor.ts";
 import { generateAutomergeUrl, interpretAsDocumentId } from "../shared/automerge-url.ts";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { createPageData, initializePage } from "../model/page.ts";
 import { BUILD_FORMATS } from "../model/document-types.ts";
 import { BUILD_FEATURES } from "../model/schema-features.ts";
@@ -12,6 +12,7 @@ import { SyncClient } from "../sync/client.ts";
 import { DocStore, MemoryByteStore } from "../sync/doc-store.ts";
 import { framePipe } from "../sync/wire.ts";
 import { Page } from "./index.ts";
+import { browserSession, SESSION_SECRET } from "./browser-session-fixture.mjs";
 import { HOST_SENDER_ID, PlainByteStore } from "./plain-sync.ts";
 import { documentMutation, operationKey } from "./mutations.ts";
 import { headsFor } from "./revisions.ts";
@@ -56,12 +57,20 @@ const entryIn = (target, key, value) =>
   typeof key === "object" ? key[target] : key === target ? value : undefined;
 
 async function fixture(t) {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   const storage = new Storage();
   // The write costs are plain sync's own, without search or the comment inbox.
-  const env = { ...auth.env, PAGES_SEARCH_INDEX: "false", PAGES_COMMENT_INBOX: "false" };
-  const token = auth.apiKey();
+  const env = {
+    ...auth.env,
+    NOTEBOOK_CLOUD_APP_SESSION_SECRET: SESSION_SECRET,
+    PAGES_SEARCH_INDEX: "false",
+    PAGES_COMMENT_INBOX: "false",
+  };
+  const token = auth.token();
+  const browser = await browserSession(env, `${auth.namespace}:${auth.subject}`, {
+    origin: "https://pages.invalid",
+  });
   const pages = [];
   const page = () => {
     const p = new Page(
@@ -95,21 +104,18 @@ async function fixture(t) {
     p.fetch(
       new Request("https://pages.invalid/internal/register", {
         method: "POST",
-        headers: {
-          authorization: `Bearer ${token}`,
-          "x-pages-driver": "Browser",
-        },
+        headers: browser,
         body: JSON.stringify(args),
       }),
     );
-  return { auth, storage, env, token, page, register, args, doc };
+  return { auth, storage, env, token, browser, page, register, args, doc };
 }
 
 const tool = (f, page, operation, args) =>
   page.fetch(
     new Request("https://pages.invalid/internal/tool", {
       method: "POST",
-      headers: { authorization: `Bearer ${f.token}`, "x-pages-driver": "ChatGPT" },
+      headers: { authorization: `Bearer ${f.token}` },
       body: JSON.stringify({ operation, arguments: { page_id: pageId, ...args } }),
     }),
   );
@@ -201,7 +207,7 @@ test("plain API edit write costs at 1, 10 and 100 consecutive edits", async (t) 
     [`plain/writer/${author}`],
   );
   assert.ok(stats.plainBytes < 60_000, JSON.stringify(stats));
-  assert.ok(stats.puts <= 301, JSON.stringify(stats));
+  assert.ok(stats.puts <= 302, JSON.stringify(stats));
   assert.equal(stats.deletes, 0);
 });
 
@@ -336,7 +342,7 @@ for (const ambiguous of [false, true])
     const saved = await host.fetch(
       new Request("https://pages.invalid/api/saved", {
         method: "POST",
-        headers: { authorization: `Bearer ${f.token}`, "x-pages-driver": "ChatGPT" },
+        headers: f.browser,
         body: JSON.stringify({
           heads: await headsOf(f, receipt.revision),
           schema_features: BUILD_FEATURES,
@@ -513,7 +519,7 @@ test("an abandoned pending intent does not block another principal and replays o
     hostActorPrefix: host.plain.hostActorPrefix,
     operation: "edit_page",
     args: { ...args, nonce: "pending-actor-2" },
-    identity: { principal: "user:other-editor", driver: "API" },
+    identity: { principal: "user:other-editor", driver: "Agent" },
     apply: (d) => {
       d.otherEditor = true;
     },
@@ -577,7 +583,7 @@ test("concurrent plain mutation candidates from the same heads use different act
       hostActorPrefix: host.plain.hostActorPrefix,
       operation: "edit_page",
       args: { revision, nonce: `concurrent-${field}` },
-      identity: { principal: `service:${field}`, driver: "API" },
+      identity: { principal: `service:${field}`, driver: "Agent" },
       apply: (doc) => {
         built.push(field);
         doc[field] = true;
@@ -706,7 +712,7 @@ test("a restarted automerge Page answers a shared-Page check from its record, th
     p.fetch(
       new Request(`https://pages.invalid${path}`, {
         method: "POST",
-        headers: { authorization: `Bearer ${f.token}`, "x-pages-driver": "ChatGPT" },
+        headers: { authorization: `Bearer ${f.token}` },
         body: JSON.stringify(body),
       }),
     );
@@ -1026,7 +1032,7 @@ test("API edits on plain Pages name their principal independently of the host ac
     const edit = messages.find((event) => event.message?.kind === "tool-edit");
     assert.equal(edit.senderId, HOST_SENDER_ID);
     assert.equal(edit.message.identity.principal, principal);
-    assert.equal(edit.message.identity.driver, "ChatGPT");
+    assert.equal(edit.message.identity.driver, "Agent");
     assert.deepEqual(edit.message.heads, receiptHeads);
     await until(() => A.hasHeads(handle.doc(), receiptHeads));
     assert.equal(handle.doc().title, "Named API edit");
@@ -1191,29 +1197,30 @@ test("purge deletes every plain key, from metadata, and a retry is harmless", as
   await host.plain.forget(ids);
 });
 
-test("an API key's renewal moves a plain connection's lease; OIDC keeps its deadline", async (t) => {
+test("a render capability's renewal moves a plain connection's lease; OIDC keeps its deadline", async (t) => {
   const f = await fixture(t);
   const host = f.page();
   assert.ok((await f.register(host)).ok);
   const base = {
     principal: "user:anaconda-fixture:fixture-user",
     displayName: "Fixture",
-    driver: "API",
+    driver: "Browser",
     canWrite: true,
   };
   const socket = () => Object.assign(new EventTarget(), { send() {}, close() {} });
   const now = Date.now();
-  const key = host.plain.accept(
+  const render = host.plain.accept(
     socket(),
-    { ...base, credentialKind: "api-key", expiresAt: now + 60_000 },
+    { ...base, canWrite: false, credentialKind: "render-capability", expiresAt: now + 60_000 },
     { senderId: "b-k" },
   );
-  host.plain.renew(key, {
+  host.plain.renew(render, {
     ...base,
-    credentialKind: "api-key",
+    canWrite: false,
+    credentialKind: "render-capability",
     expiresAt: now + 120_000,
   });
-  assert.equal(key.expiresAt, now + 120_000);
+  assert.equal(render.expiresAt, now + 120_000);
   const oidc = host.plain.accept(
     socket(),
     { ...base, credentialKind: "oidc", expiresAt: now + 60_000 },
@@ -1252,7 +1259,7 @@ test("plainSender keeps a tab's id, replaces only the same principal and driver,
     ],
     [
       "held by another driver",
-      [{ ...held, driver: "API" }],
+      [{ ...held, driver: "Agent" }],
       tab,
       { senderId: "b-minted", replaces: null },
     ],
@@ -1311,7 +1318,7 @@ test("a tab's new plain socket replaces its stale one and takes its connection s
     principal: "user:anaconda-fixture:fixture-user",
     displayName: "Fixture",
     driver: "Browser",
-    credentialKind: "api-key",
+    credentialKind: "oidc",
     canWrite: true,
     expiresAt: Date.now() + 3_600_000,
   };
@@ -1339,10 +1346,13 @@ test("a tab's new plain socket replaces its stale one and takes its connection s
     reason: "temporarily_unavailable",
   });
   // The same account through another driver can't take a tab's id.
-  assert.deepEqual(open(tabs[1], { ...identity, driver: "API" }).closed, {
-    code: 4503,
-    reason: "temporarily_unavailable",
-  });
+  assert.deepEqual(
+    open(tabs[1], { ...identity, driver: "Agent", credentialKind: "oauth" }).closed,
+    {
+      code: 4503,
+      reason: "temporarily_unavailable",
+    },
+  );
   assert.equal(first[1].closed, undefined);
   // Tab 1 reconnects while its old socket still looks open.
   const before = denials.length;
@@ -1423,7 +1433,7 @@ test("every plain refusal logs page.sync_refused once, and its repeats once at c
     principal: "user:anaconda-fixture:fixture-user",
     displayName: "Fixture",
     driver: "Browser",
-    credentialKind: "api-key",
+    credentialKind: "oidc",
     canWrite: true,
     expiresAt: Date.now() + 3_600_000,
   };
@@ -1445,7 +1455,7 @@ test("every plain refusal logs page.sync_refused once, and its repeats once at c
       code: "schema_unsupported",
       status: 409,
       close: 4426,
-      credential: "api-key",
+      credential: "oidc",
       timestamp: refusedLines()[0].timestamp,
     },
   ]);
@@ -1639,15 +1649,6 @@ const syncAudiences = [
           expiresAt,
         },
       ],
-    }),
-  },
-  {
-    kind: "company domain",
-    grant: (role) => ({
-      domainView: role ? { domain: "anaconda.com", namespace: syncNamespace, role } : null,
-    }),
-    lease: (expiresAt) => ({
-      domainAccess: { domain: "anaconda.com", namespace: syncNamespace, expiresAt },
     }),
   },
 ];

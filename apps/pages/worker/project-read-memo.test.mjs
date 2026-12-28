@@ -7,7 +7,7 @@ import {
   projectReadMemo,
   projectReads,
 } from "./project-read-memo.ts";
-import { invitedProjects } from "./project-invitations.ts";
+import { deliverProjectHint } from "./catalog-recipients.ts";
 import { world } from "./projects-fixture.mjs";
 import { projectReadBounds } from "./index.ts";
 
@@ -60,10 +60,6 @@ test("accessBasis separates credentials that can read differently", () => {
     accessBasis(base),
     accessBasis({ ...base, organizations: [{ namespace: "n", id: "org", expiresAt: 9 }] }),
   );
-  assert.notEqual(
-    accessBasis(base),
-    accessBasis({ ...base, domainAccess: { namespace: "n", domain: "example.com" } }),
-  );
   assert.equal(
     accessBasis({
       ...base,
@@ -99,16 +95,10 @@ test("kept answers are copies", () => {
  */
 async function memberWorld(t) {
   const w = await world(t);
+  await w.arrive("member");
   const project = await w.createProject("Shared");
-  const granted = await w.call("owner", "manage_project_access", {
-    project_id: project.project_id,
-    action: "set_role",
-    principal: w.member,
-    role: "viewer",
-    expected_revision: 0,
-    nonce: w.key(),
-  });
-  assert.equal(granted.status, 200, JSON.stringify(granted.body));
+  await w.seedProjectMember(project.project_id, w.member, "viewer");
+  await deliverProjectHint(w.env, w.member, { space_id: project.project_id, owner: w.owner });
   const reads = [];
   const getByName = w.env.PROJECTS.getByName;
   w.env.PROJECTS.getByName = (id) => {
@@ -128,25 +118,8 @@ async function memberWorld(t) {
   return { w, project, reads, list };
 }
 
-test("two listings inside 30 s read a Project once, and the invitation loop still runs both times", async (t) => {
-  const { w, project, list } = await memberWorld(t);
-  // A stale invitation row for the same Project: the invitation loop reads
-  // its host on every listing (a read that may claim), and finds nothing to
-  // claim. (A lookup creates the invitation table.)
-  await invitedProjects(w.env, { namespace: "none", verifiedEmail: "none@example.invalid" });
-  await w.db
-    .prepare(
-      `INSERT INTO pages_project_invitations
-      (project_id, invite_id, email, namespace, expires_at) VALUES (?, ?, ?, ?, ?)`,
-    )
-    .bind(
-      project.project_id,
-      "000000000000",
-      "fixture@example.invalid",
-      "user:anaconda-fixture",
-      Date.now() + 3_600_000,
-    )
-    .run();
+test("two listings inside 30 s read a Project once, and refresh after TTL", async (t) => {
+  const { project, list } = await memberWorld(t);
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   const first = await list();
   assert.equal(first.status, 200, JSON.stringify(first.body));
@@ -154,14 +127,14 @@ test("two listings inside 30 s read a Project once, and the invitation loop stil
     first.body.projects.map((entry) => entry.project_id),
     [project.project_id],
   );
-  assert.deepEqual(first.reads, [project.project_id, project.project_id], "invitation + list");
+  assert.deepEqual(first.reads, [project.project_id]);
   t.mock.timers.tick(PROJECT_READ_TTL_MS - 1);
   const second = await list();
   assert.deepEqual(second.body, first.body);
-  assert.deepEqual(second.reads, [project.project_id], "the invitation read only");
+  assert.deepEqual(second.reads, []);
   t.mock.timers.tick(1);
   const third = await list();
-  assert.deepEqual(third.reads, [project.project_id, project.project_id], "expired: read again");
+  assert.deepEqual(third.reads, [project.project_id], "expired: read again");
 });
 
 test("a listing reads its Projects six at a time and returns them all, newest first", async (t) => {
@@ -169,15 +142,8 @@ test("a listing reads its Projects six at a time and returns them all, newest fi
   const ids = [project.project_id];
   for (let n = 0; n < 8; n++) {
     const made = await w.createProject(`Shared ${n}`);
-    const granted = await w.call("owner", "manage_project_access", {
-      project_id: made.project_id,
-      action: "set_role",
-      principal: w.member,
-      role: "viewer",
-      expected_revision: 0,
-      nonce: w.key(),
-    });
-    assert.equal(granted.status, 200, JSON.stringify(granted.body));
+    await w.seedProjectMember(made.project_id, w.member, "viewer");
+    await deliverProjectHint(w.env, w.member, { space_id: made.project_id, owner: w.owner });
     ids.push(made.project_id);
   }
   // Each read is held until the next turn of the event loop, so reads that
@@ -244,21 +210,15 @@ test("a discovery message for a Project, added or removed, drops its answer", as
   assert.deepEqual((await list()).reads, []);
   await discovery({ space_id: project.project_id, owner: w.owner });
   assert.deepEqual((await list()).reads, [project.project_id], "added");
-  // The owner removes the member: their own Catalog hears of it.
-  const removed = await w.call("owner", "manage_project_access", {
-    project_id: project.project_id,
-    action: "set_role",
-    principal: w.member,
-    role: null,
-    expected_revision: 1,
-    nonce: w.key(),
-  });
-  assert.equal(removed.status, 200, JSON.stringify(removed.body));
+  // A legacy removal notification invalidates the hint and its cached answer.
+  assert.equal(await w.seedProjectMember(project.project_id, w.member, "none"), 2);
+  const removed = await discovery({ space_id: project.project_id, owner: w.owner, remove: true });
+  assert.equal(removed.status, 200);
   assert.equal(w.catalog(w.member).projectReads.holds(project.project_id), false, "removed");
   assert.deepEqual((await list()).body.projects, []);
 });
 
-test("get_project and access changes this Catalog handles drop the Project's answer", async (t) => {
+test("get_project and supported access changes drop their Catalog's remembered answer", async (t) => {
   const { w, project, list } = await memberWorld(t);
   const catalog = w.catalog(w.member);
   await list();
@@ -268,18 +228,19 @@ test("get_project and access changes this Catalog handles drop the Project's ans
     200,
   );
   assert.equal(catalog.projectReads.holds(project.project_id), false, "get_project (join)");
+  const own = await w.call("member", "create_project", { title: "Mine", nonce: w.key() });
+  assert.equal(own.status, 200, JSON.stringify(own.body));
   await list();
-  assert.ok(catalog.projectReads.holds(project.project_id));
-  // The member leaving goes through their own Catalog; the host decides.
-  await w.call("member", "manage_project_access", {
-    project_id: project.project_id,
-    action: "set_role",
-    principal: w.member,
-    role: null,
-    expected_revision: 1,
+  assert.ok(catalog.projectReads.holds(own.body.project_id));
+  const changed = await w.call("member", "manage_project_access", {
+    project_id: own.body.project_id,
+    action: "set_agent_policy",
+    preset: "edit",
+    expected_revision: 0,
     nonce: w.key(),
   });
-  assert.equal(catalog.projectReads.holds(project.project_id), false, "access change (leave)");
+  assert.equal(changed.status, 200, JSON.stringify(changed.body));
+  assert.equal(catalog.projectReads.holds(own.body.project_id), false, "access change");
 });
 
 test("create, update and delete in this Catalog drop the Project's answer", async (t) => {

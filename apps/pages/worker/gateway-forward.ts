@@ -1,8 +1,7 @@
 import { isMap } from "../model/view-record.ts";
 import { ASSET_AUTHORIZE_PATH, ASSET_UPLOAD_SCHEME } from "./asset-uploads.ts";
-import { agentLabel, driverLabel, HttpError } from "./auth.ts";
+import { HttpError } from "./auth.ts";
 import type { CardImageTheme } from "./card-images.ts";
-import { forwardClientProvenance } from "./client-provenance.ts";
 import { sourceNotReadable, type AssetCopySource } from "./dataset-copies.ts";
 import { upstreamSourceNotReadable, type UpstreamContainer } from "./source-copies.ts";
 import type { ResolvedSourceCopy, SourceFromRef } from "../model/sources-doc.ts";
@@ -53,7 +52,7 @@ export function forwarded(request: Request, path: string, body: unknown) {
   url.pathname = path;
   url.search = "";
   const headers = new Headers();
-  for (const name of ["authorization", "cookie", "origin", "sec-fetch-site", "x-pages-driver"]) {
+  for (const name of ["authorization", "cookie", "origin", "sec-fetch-site"]) {
     const value = request.headers.get(name);
     if (value) headers.set(name, value);
   }
@@ -61,11 +60,6 @@ export function forwarded(request: Request, path: string, body: unknown) {
   const sessionId = request.headers.get("mcp-session-id");
   if (new URL(request.url).pathname === "/mcp" && sessionId !== null)
     headers.set("mcp-session-id", sessionId);
-  if (request.headers.has("x-pages-driver") || new URL(request.url).searchParams.has("driver"))
-    headers.set("x-pages-driver", driverLabel(request));
-  const agent = agentLabel(request);
-  if (agent) headers.set("x-pages-agent", agent);
-  forwardClientProvenance(request, headers);
   headers.set("content-type", "application/json");
   return new Request(url, { method: "POST", headers, body: JSON.stringify(body) });
 }

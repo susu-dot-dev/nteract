@@ -23,8 +23,6 @@
  * confirmed access in the same request.
  */
 import { actorPairKey, normalizeReadAgentId, type AgentId } from "../model/agent-id.ts";
-import { isAgentAuthor } from "../model/comment-actor.ts";
-import { agentPictureKey, agentProfileLabel, agentProfileSlug } from "../shared/agent-avatars.ts";
 import { HttpError } from "./auth.ts";
 import {
   CommentInboxError,
@@ -230,7 +228,6 @@ export async function admitInboxSubjects({
   storage,
   principals,
   actors,
-  agents = [],
   confirm,
   map,
   concurrency,
@@ -238,14 +235,12 @@ export async function admitInboxSubjects({
   storage: InboxStorage;
   principals: readonly string[];
   actors: readonly { principal: string; actorId: string }[];
-  agents?: readonly { principal: string; agent: string }[];
   confirm: Confirm;
   map: BoundedMap;
   concurrency: number;
 }): Promise<{
   principals: string[];
   actors: Array<{ principal: string; actorId: string }>;
-  agents?: Array<{ principal: string; agent: string }>;
 }> {
   const wantedUsers = new Set<string>(principals);
   const wantedActors = new Map<string, { principal: string; actorId: AgentId }>();
@@ -257,33 +252,17 @@ export async function admitInboxSubjects({
         actorId,
       });
   }
-  const wantedAgents = new Map<string, { principal: string; agent: string }>();
-  for (const pair of agents) {
-    const slug = agentProfileSlug(pair.agent);
-    const key = slug ? agentPictureKey(pair.principal, slug) : null;
-    if (slug && key && !wantedAgents.has(key))
-      wantedAgents.set(key, { principal: pair.principal, agent: slug });
-  }
 
   const admittedUsers = new Set<string>();
   const admittedActors = new Map<string, { principal: string; actorId: string }>();
-  const admittedAgents = new Map<string, { principal: string; agent: string }>();
   const complete = () =>
-    wantedUsers.size === admittedUsers.size &&
-    wantedActors.size === admittedActors.size &&
-    wantedAgents.size === admittedAgents.size;
-  const result = () => {
-    const agentsList = [...admittedAgents.values()].sort(
-      (a, b) => compareText(a.principal, b.principal) || compareText(a.agent, b.agent),
-    );
-    return {
-      principals: [...admittedUsers].sort(),
-      actors: [...admittedActors.values()].sort(
-        (a, b) => compareText(a.principal, b.principal) || compareText(a.actorId, b.actorId),
-      ),
-      ...(agentsList.length > 0 && { agents: agentsList }),
-    };
-  };
+    wantedUsers.size === admittedUsers.size && wantedActors.size === admittedActors.size;
+  const result = () => ({
+    principals: [...admittedUsers].sort(),
+    actors: [...admittedActors.values()].sort(
+      (a, b) => compareText(a.principal, b.principal) || compareText(a.actorId, b.actorId),
+    ),
+  });
   if (complete()) return result();
 
   const collect = (
@@ -291,7 +270,6 @@ export async function admitInboxSubjects({
     target: {
       users: Set<string>;
       actors: Map<string, { principal: string; actorId: string }>;
-      agents: Map<string, { principal: string; agent: string }>;
     },
   ) => {
     if (!author.principal) return;
@@ -302,19 +280,11 @@ export async function admitInboxSubjects({
       const key = actorPairKey(author.principal, actorId);
       if (wantedActors.has(key) && !admittedActors.has(key))
         target.actors.set(key, { principal: author.principal, actorId });
-    } else if (!author.actor?.id && wantedAgents.size > 0 && isAgentAuthor(author)) {
-      const label = agentProfileLabel({
-        agentName: author.agent?.name,
-        driver: author.driver,
-      });
-      const key = label ? agentPictureKey(author.principal, label) : null;
-      const want = key ? wantedAgents.get(key) : undefined;
-      if (key && want && !admittedAgents.has(key)) target.agents.set(key, want);
     }
   };
 
   const rows = listInboxAuthors(storage);
-  const ownedTarget = { users: admittedUsers, actors: admittedActors, agents: admittedAgents };
+  const ownedTarget = { users: admittedUsers, actors: admittedActors };
   for (const row of rows) {
     if (row.source !== "owned") continue;
     for (const author of row.authors) collect(author, ownedTarget);
@@ -326,21 +296,20 @@ export async function admitInboxSubjects({
     {
       users: Set<string>;
       actors: Map<string, { principal: string; actorId: string }>;
-      agents: Map<string, { principal: string; agent: string }>;
     }
   >();
   for (const row of rows) {
     if (row.source !== "shared") continue;
     let bucket = sharedHits.get(row.page_id);
     if (!bucket) {
-      bucket = { users: new Set(), actors: new Map(), agents: new Map() };
+      bucket = { users: new Set(), actors: new Map() };
       sharedHits.set(row.page_id, bucket);
     }
     for (const author of row.authors) collect(author, bucket);
   }
 
   const sharedPages = [...sharedHits.entries()]
-    .filter(([, hits]) => hits.users.size > 0 || hits.actors.size > 0 || hits.agents.size > 0)
+    .filter(([, hits]) => hits.users.size > 0 || hits.actors.size > 0)
     .map(([pageId]) => pageId);
   if (sharedPages.length > 0) {
     const answers = await map(sharedPages, concurrency, confirm);
@@ -350,7 +319,6 @@ export async function admitInboxSubjects({
       if (!hits) continue;
       for (const principal of hits.users) admittedUsers.add(principal);
       for (const [key, actor] of hits.actors) admittedActors.set(key, actor);
-      for (const [key, agent] of hits.agents) admittedAgents.set(key, agent);
     }
     // A host that did not answer has not denied its authors. Refuse the pass
     // when one of them has no other evidence, so the client keeps what it has
@@ -360,8 +328,7 @@ export async function admitInboxSubjects({
       const hits = sharedHits.get(pageId)!;
       return (
         [...hits.users].some((principal) => !admittedUsers.has(principal)) ||
-        [...hits.actors.keys()].some((key) => !admittedActors.has(key)) ||
-        [...hits.agents.keys()].some((key) => !admittedAgents.has(key))
+        [...hits.actors.keys()].some((key) => !admittedActors.has(key))
       );
     });
     if (unresolved)

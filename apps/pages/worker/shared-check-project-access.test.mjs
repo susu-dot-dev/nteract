@@ -77,7 +77,7 @@ async function check(t, w, pageId, who) {
   const response = await host.fetch(
     new Request("https://pages.invalid/internal/catalog", {
       method: "POST",
-      headers: { authorization: `Bearer ${w.auth.apiKey(USERS[who])}` },
+      headers: { authorization: `Bearer ${w.auth.token(USERS[who])}` },
       body: "{}",
     }),
   );
@@ -99,19 +99,12 @@ async function projectPage(t) {
   return { w, project, pageId: created.body.page_id };
 }
 
-const setProjectRole = (w, project, role, expected_revision) =>
-  w.call("owner", "manage_project_access", {
-    project_id: project.project_id,
-    action: "set_role",
-    principal: w.member,
-    role,
-    expected_revision,
-    nonce: w.key(),
-  });
+const setProjectRole = (w, project, role) =>
+  w.seedProjectMember(project.project_id, w.member, role ?? "none");
 
 test("a shared check from the record resolves Project access once", async (t) => {
   const { w, project, pageId } = await projectPage(t);
-  assert.equal((await setProjectRole(w, project, "editor", 0)).status, 200);
+  assert.equal(await setProjectRole(w, project, "editor"), 1);
   const resolutions = countResolutions(t, w);
   const inherited = await check(t, w, pageId, "member");
   assert.equal(inherited.status, 200, JSON.stringify(inherited.body));
@@ -131,7 +124,7 @@ test("a shared check from the record answers each relation as before", async (t)
   assert.deepEqual(resolutions.counts, { catalog: 2, project: 1 });
 
   // An inherited Project member.
-  assert.equal((await setProjectRole(w, project, "commenter", 0)).status, 200);
+  assert.equal(await setProjectRole(w, project, "commenter"), 1);
   resolutions.reset();
   const inherited = await check(t, w, pageId, "member");
   assert.equal(inherited.status, 200, JSON.stringify(inherited.body));
@@ -147,7 +140,7 @@ test("a shared check from the record answers each relation as before", async (t)
   resolutions.fail(false);
 
   // Removed from the Project.
-  assert.equal((await setProjectRole(w, project, null, 1)).status, 200);
+  assert.equal(await setProjectRole(w, project, null), 2);
   resolutions.reset();
   assert.equal((await check(t, w, pageId, "member")).status, 403);
   assert.deepEqual(resolutions.counts, { catalog: 2, project: 1 });
@@ -164,12 +157,12 @@ test("a moved Page answers with the Project it is in now", async (t) => {
   assert.equal(moved.status, 200, JSON.stringify(moved.body));
   await w.settle();
   // A member of the Project the Page left.
-  assert.equal((await setProjectRole(w, from, "editor", 0)).status, 200);
+  assert.equal(await setProjectRole(w, from, "editor"), 1);
   const resolutions = countResolutions(t, w);
   assert.equal((await check(t, w, pageId, "member")).status, 403);
   assert.deepEqual(resolutions.counts, { catalog: 2, project: 1 });
   // A member of the Project it is in now.
-  assert.equal((await setProjectRole(w, to, "viewer", 0)).status, 200);
+  assert.equal(await setProjectRole(w, to, "viewer"), 1);
   resolutions.reset();
   const inherited = await check(t, w, pageId, "member");
   assert.equal(inherited.status, 200, JSON.stringify(inherited.body));
@@ -182,15 +175,7 @@ test("a direct Page member outside any Project resolves once", async (t) => {
   const created = await w.createPage({ title: "Direct" });
   assert.equal(created.status, 200, JSON.stringify(created.body));
   const pageId = created.body.page_id;
-  const shared = await w.call("owner", "manage_page_access", {
-    page_id: pageId,
-    action: "set_role",
-    principal: w.member,
-    role: "viewer",
-    expected_revision: 0,
-    nonce: w.key(),
-  });
-  assert.equal(shared.status, 200, JSON.stringify(shared.body));
+  await w.seedPageMember(pageId, w.member, "viewer");
   await w.settle();
   const resolutions = countResolutions(t, w);
   const member = await check(t, w, pageId, "member");

@@ -4,7 +4,7 @@
 import { placeCatalog } from "./catalog-recipients.ts";
 import * as A from "@automerge/automerge";
 import { readRevision } from "./operation-journal.ts";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import { browserSession, SESSION_SECRET, sharesAsPerson } from "./browser-session-fixture.mjs";
 import { createPageData, initializePage } from "../model/page.ts";
@@ -75,14 +75,14 @@ export async function fixture(
   t,
   { env: extraEnv = {}, auth: shared, docBytes, memberRole = "editor", search = false } = {},
 ) {
-  const auth = shared ?? (await createAuthFixture());
+  const auth = shared ?? createAuthsuFixture();
   if (!shared) t.mock.method(globalThis, "fetch", auth.fetch);
   const owner = `user:anaconda-fixture:${auth.subject}`;
   const member = "user:anaconda-fixture:member-user";
   const tokens = {
-    owner: auth.apiKey(),
-    member: auth.apiKey({ userId: "member-user" }),
-    stranger: auth.apiKey({ userId: "stranger-user" }),
+    owner: auth.token(),
+    member: auth.token({ userId: "member-user" }),
+    stranger: auth.token({ userId: "stranger-user" }),
   };
   let doc;
   let commentsDoc = A.clone(commentsGenesis(commentsUuid));

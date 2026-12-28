@@ -1,5 +1,5 @@
 import * as A from "@automerge/automerge/slim";
-import { ACTOR_ID_LIMIT, WRITER_LIMITS, boundedWriter, readAuthor } from "./author.ts";
+import { WRITER_LIMITS, actorOf, boundedWriter, readAuthor } from "./author.ts";
 import { validAssetId } from "../shared/image-assets.ts";
 import { isPageId, isProjectId } from "../shared/routes.ts";
 import {
@@ -105,7 +105,7 @@ export type SourceEditReceipt =
  *       producer: {
  *         kind: "upload",
  *         at: string,              // ISO 8601, the host's clock when it wrote
- *         by: { principal, displayName, driver, agent?: { name?, model? } },
+ *         by: { principal, displayName, driver, actor?: { id } },
  *       },
  *       upstream?: {               // optional provenance stamped by set_source source_from
  *         from: string,            // upstream Project ID (prj_…) or Page UUID
@@ -119,7 +119,7 @@ export type SourceEditReceipt =
  *     } | {
  *       deleted: true,             // a tombstone: the source was deleted
  *       at?: string,               // ISO 8601, the host's clock when it deleted
- *       by?: { principal, displayName, driver, agent?: { name?, model? } },
+ *       by?: { principal, displayName, driver, actor?: { id } },
  *     }
  *   }
  * }
@@ -128,7 +128,7 @@ export type SourceEditReceipt =
  * A source is a stable id, an editable name and the immutable Page asset it
  * currently names. `producer` is the write that set the entry: `by` is the
  * writer in a comment author's shape (author.ts), the account the host
- * authenticated and the labels and agent its client asserted. `current` and
+ * authenticated and its verified actor, if any. `current` and
  * `producer` are each replaced as one map value, so a reader never pairs one
  * write's asset with another's media type, or one write's time with
  * another's writer. Every write is the host's, serialized in the Page's
@@ -223,8 +223,9 @@ const sourceMap = (
 ): Record<string, Record<string, unknown>> =>
   isMap(doc?.sources) ? (doc.sources as Record<string, Record<string, unknown>>) : {};
 
+// Keep old labels only to compare the stored history with its producer.
+// Reads strip them and new writes reject them.
 const AUTHOR_FIELDS = ["principal", "displayName", "driver", "actor", "agent"];
-const AGENT_FIELDS = ["name", "model"];
 
 const validTime = (value: unknown): value is string =>
   typeof value === "string" && value.length <= 64 && !Number.isNaN(Date.parse(value));
@@ -244,28 +245,21 @@ const validWriter = (by: unknown): by is StoredAuthor =>
   typeof by.principal === "string" &&
   within(by.displayName, WRITER_LIMITS.displayName) &&
   within(by.driver, WRITER_LIMITS.driver) &&
-  (by.actor === undefined ||
-    (isMap(by.actor) &&
-      Object.keys(by.actor).length === 1 &&
-      typeof by.actor.id === "string" &&
-      by.actor.id.length > 0 &&
-      by.actor.id.length <= ACTOR_ID_LIMIT)) &&
-  (by.agent === undefined ||
-    (isMap(by.agent) &&
-      Object.keys(by.agent).every((key) => AGENT_FIELDS.includes(key)) &&
-      (by.agent.name === undefined || within(by.agent.name, WRITER_LIMITS.agentName)) &&
-      (by.agent.model === undefined || within(by.agent.model, WRITER_LIMITS.agentModel))));
+  (by.actor === undefined || actorOf(by.actor) !== undefined);
 
 /**
  * A plain copy of a stored writer.
  */
-const writerCopy = (by: StoredAuthor): StoredAuthor => ({
-  principal: by.principal,
-  displayName: by.displayName,
-  driver: by.driver,
-  ...(by.actor && { actor: { id: by.actor.id } }),
-  ...(by.agent && { agent: { ...by.agent } }),
-});
+const writerCopy = (by: StoredAuthor): StoredAuthor => {
+  const legacy = by as StoredAuthor & { agent?: unknown };
+  return {
+    principal: by.principal,
+    displayName: by.displayName,
+    driver: by.driver,
+    ...(by.actor && { actor: { id: by.actor.id } }),
+    ...(Object.hasOwn(legacy, "agent") && { agent: legacy.agent }),
+  };
+};
 
 /** How many states a source's `history` list holds: the newest. */
 export const SOURCE_HISTORY_LIMIT = 50;
@@ -733,7 +727,8 @@ export function setSources(
   },
 ): SourceEditReceipt[] {
   const by = boundedWriter(writer);
-  if (!validWriter(by) || !validTime(at)) throw Error("A source write needs its writer and time");
+  if (!validWriter(by) || Object.hasOwn(by, "agent") || !validTime(at))
+    throw Error("A source write needs its writer and time");
   const { operations } = validatedSourceBatch(batch);
   const previousOf = checkValidatedSources(doc, operations);
   if (!isMap(doc.sources)) doc.sources = {};

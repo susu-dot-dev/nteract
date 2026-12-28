@@ -28,6 +28,8 @@ import {
   createMcpClient,
   createStepLogger,
   launchSmokeBrowser,
+  setPagePeopleRoleOverride,
+  sharePageViaProject,
   signIn,
   smokeEnv,
   tool,
@@ -60,8 +62,8 @@ const nonce = () => crypto.randomUUID();
 
 const ME = "bob@localhost";
 // The accounts that share with ME, and the names the local issuer gives them.
-const ALICE = { email: "alice@localhost", name: "Alice Example", initials: "AE" };
-const DEV = { email: "dev@localhost", name: "Local Developer", initials: "LD" };
+const ALICE = { email: "alice@localhost", name: "Alice", initials: "A" };
+const DEV = { email: "dev@localhost", name: "Dev User", initials: "DU" };
 type Sharer = typeof ALICE;
 const SHARED = "/?show=shared";
 const LOOSE = "/pages?show=owned&project=none";
@@ -110,21 +112,32 @@ try {
     assert.equal(status, 200, `${who.email} ${operation}: ${JSON.stringify(body)}`);
     return body as any;
   };
-  const shareWithMe = async (title: string, role: string, from: Sharer = ALICE) => {
+  const sharedProjects = new Map<string, string>();
+  const shareWithMe = async (
+    title: string,
+    role: "viewer" | "commenter" | "editor",
+    from: Sharer = ALICE,
+  ) => {
     const made = await asPerson(from, "create_page", {
       title,
       markdown: BODY(title),
       nonce: nonce(),
     });
-    await asPerson(from, "manage_page_access", {
-      page_id: made.page_id,
-      action: "set_role",
-      principal: me,
-      role,
-      // The Page's first grant.
-      expected_revision: 0,
-      nonce: nonce(),
-    });
+    const fromPage = await sessions.get(from.email)!;
+    const existingProjectId = sharedProjects.get(from.email);
+    const shared = await sharePageViaProject(
+      fromPage,
+      made.page_id,
+      existingProjectId
+        ? { projectId: existingProjectId }
+        : { role: "editor", title: `Shared by ${from.name}` },
+    );
+    sharedProjects.set(from.email, shared.projectId);
+    if (role !== "editor") {
+      await setPagePeopleRoleOverride(fromPage, made.page_id, role);
+    }
+    // Open the Page as ME so it appears in ME's Shared with you listing.
+    await mcp("read_page", { page_id: made.page_id, include_content: false, comments: "none" });
   };
 
   const view = await signIn(browser, origin, ME, {
@@ -326,7 +339,7 @@ try {
       assert.ok(!shown.includes(who.email), `${who.email} is shown`);
       assert.ok(!listed.includes(who.email), `${who.email} is listed`);
     }
-    assert.match(listed, /"owner":\{"key":"[\w-]{16}","name":"Alice Example"\}/);
+    assert.match(listed, /"owner":\{"key":"[\w-]{16}","name":"Alice"\}/);
     await view.waitForLoadState("networkidle");
     assert.ok(await noSidewaysScroll(view), `no sideways overflow: owners ${width}`);
     await capture(view, `shared-owners-many-${width}-${scheme}`);

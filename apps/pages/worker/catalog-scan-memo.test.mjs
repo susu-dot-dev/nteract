@@ -121,7 +121,7 @@ test("N location reads make one scan, and a listing reuses it", async (t) => {
   const response = await w.catalog().fetch(
     new Request("https://pages.invalid/internal/catalog", {
       method: "POST",
-      headers: { authorization: `Bearer ${w.auth.apiKey()}`, [TIMING_REQUEST_HEADER]: "1" },
+      headers: { authorization: `Bearer ${w.auth.token()}`, [TIMING_REQUEST_HEADER]: "1" },
       body: JSON.stringify({ operation: "list_pages", arguments: {} }),
     }),
   );

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import worker from "./index.ts";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import {
@@ -21,12 +21,12 @@ import {
 } from "./usage.ts";
 
 const identity = {
-  principal: "anaconda:user-1",
+  principal: "user:authsu:user-1",
   displayName: "Kyle",
-  namespace: "anaconda",
-  credentialKind: "api-key",
-  driver: "Kilo",
-  agent: "release agent",
+  namespace: "user:authsu",
+  credentialKind: "oauth",
+  driver: "Agent",
+  actor: { id: "agent:authsu:release-agent" },
   session: "0123456789abcdef",
   canWrite: true,
   verifiedEmail: "kyle@example.com",
@@ -52,12 +52,11 @@ test("usage event has a fixed shape and omits secrets and absent fields", () => 
     event: USAGE_EVENT,
     action: "tool.call",
     surface: "mcp",
-    principal: "anaconda:user-1",
+    principal: "user:authsu:user-1",
     display_name: "Kyle",
-    namespace: "anaconda",
-    credential: "api-key",
-    driver: "Kilo",
-    agent: "release agent",
+    namespace: "user:authsu",
+    credential: "oauth",
+    driver: "Agent",
     session: "0123456789abcdef",
     client: "kilo-cli/1.2.3",
     mcp_client: "kilo/1.2.3",
@@ -213,9 +212,9 @@ test("MCP clientInfo round-trips through the session id within the session id sh
 });
 
 test("MCP clientInfo from initialize is carried onto tool-call usage events", async (t) => {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
-  const token = auth.apiKey();
+  const token = auth.token();
   const env = auth.env;
   env.PAGES_USAGE = sqliteD1(t).open();
   const holds = [];
@@ -267,14 +266,14 @@ test("MCP clientInfo from initialize is carried onto tool-call usage events", as
   const initialized = usage.find((line) => line.action === "mcp.initialize");
   assert.equal(initialized.client, "claude-code/2.1.0");
   assert.equal(initialized.protocol_version, "2025-06-18");
-  assert.equal(initialized.model, "claude-opus-5.5");
+  assert.equal(initialized.model, undefined);
   const tool = usage.find((line) => line.action === "tool.call");
   assert.equal(tool.surface, "mcp");
   assert.equal(tool.operation, "read_page");
   assert.equal(tool.client, "claude-code/2.1.0");
   assert.equal(tool.mcp_client, "claude-code/2.1.0");
-  assert.equal(tool.model, "claude-opus-5.5");
-  assert.equal(tool.driver, "Claude Code");
+  assert.equal(tool.model, undefined);
+  assert.equal(tool.driver, "Agent");
   assert.equal(tool.page_id, pageId);
   assert.equal(tool.outcome, "ok");
   assert.ok(tool.principal);
@@ -311,8 +310,8 @@ test("MCP clientInfo from initialize is carried onto tool-call usage events", as
   const forgedCall = toolCalls().at(-1);
   assert.equal(forgedCall.mcp_client, 'admin{"principal":"x"}');
   assert.equal(forgedCall.principal, tool.principal);
-  assert.equal(forgedCall.driver, "Claude Code");
-  assert.equal(forgedCall.credential, "api-key");
+  assert.equal(forgedCall.driver, "Agent");
+  assert.equal(forgedCall.credential, "oauth");
 
   // A refusal before invoke() authenticates still names the caller.
   const refused = await post({
@@ -372,9 +371,9 @@ test("MCP clientInfo from initialize is carried onto tool-call usage events", as
 });
 
 test("a refused edit's reason and operation reach the caller over HTTP and MCP, and its failure row", async (t) => {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
-  const token = auth.apiKey();
+  const token = auth.token();
   const env = auth.env;
   env.PAGES_USAGE = sqliteD1(t).open();
   env.NOTEBOOK_CLOUD_PUBLIC_ORIGIN ??= "https://pages.invalid";
@@ -525,10 +524,10 @@ test("phasesOf keeps metric names and whole milliseconds, nothing else", () => {
 });
 
 test("a gateway response never awaits a hung or failed usage database", async (t) => {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   t.mock.method(console, "info", () => {});
-  const token = auth.apiKey();
+  const token = auth.token();
   const pageId = "44444444-4444-4444-8444-444444444444";
   for (const mode of ["hang", "fail"]) {
     const db = sqliteD1(t).open();

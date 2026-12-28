@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { PAGES_MCP_ICON_DATA_URL } from "../claude-plugin-icon.ts";
 import { listedTools } from "../mcp.ts";
 import { PAGES_BUILD } from "../shared/build-identity.ts";
@@ -58,9 +58,7 @@ test("2026-07-28 admission matches legacy: only tools/list and ping skip the cre
   t.mock.method(globalThis, "fetch", () => assert.fail("anonymous MCP must stay local"));
   const env = {
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
-    NOTEBOOK_CLOUD_OIDC_ISSUER: "https://issuer.example",
-    NOTEBOOK_CLOUD_OIDC_CLIENT_ID: "oidc-client",
-    NOTEBOOK_CLOUD_OIDC_PRINCIPAL_NAMESPACE: "user:example",
+    PAGES_AUTHSU_URL: "https://issuer.example",
   };
   const clientInfo = { name: "connector", version: "1" };
   const listed = await worker.fetch(modern("tools/list", {}, { clientInfo }), env);
@@ -90,9 +88,9 @@ test("2026-07-28 admission matches legacy: only tools/list and ping skip the cre
 });
 
 test("a 2026-07-28 client's declared clientInfo names it in usage and presence", async (t) => {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture({ appOrigin: origin });
   t.mock.method(globalThis, "fetch", auth.fetch);
-  const token = auth.apiKey();
+  const token = auth.token();
   const env = { ...auth.env, NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin };
   env.PAGES_USAGE = sqliteD1(t).open();
   const forwardedSessions = [];
@@ -177,9 +175,9 @@ test("a modern client id tells apart clients whose display labels truncate alike
 });
 
 test("a refused 2026-07-28 call's usage names the modern client, not a sent session id", async (t) => {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture({ appOrigin: origin });
   t.mock.method(globalThis, "fetch", auth.fetch);
-  const token = auth.apiKey();
+  const token = auth.token();
   const env = { ...auth.env, NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin };
   env.PAGES_USAGE = sqliteD1(t).open();
   const namespace = {
@@ -258,9 +256,9 @@ function connectedClient(env, token, versionNegotiation, methods = []) {
 }
 
 test("the official SDK client speaks 2026-07-28 to the Worker without a handshake", async (t) => {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture({ appOrigin: origin });
   t.mock.method(globalThis, "fetch", auth.fetch);
-  const token = auth.apiKey();
+  const token = auth.token();
   const env = { ...auth.env, NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin };
   const methods = [];
   const namespace = {
@@ -309,10 +307,10 @@ test("the official SDK client speaks 2026-07-28 to the Worker without a handshak
 });
 
 test("the official SDK client in legacy mode still initializes", async (t) => {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture({ appOrigin: origin });
   t.mock.method(globalThis, "fetch", auth.fetch);
   const env = { ...auth.env, NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin };
-  const { client, transport } = connectedClient(env, auth.apiKey());
+  const { client, transport } = connectedClient(env, auth.token());
   await client.connect(transport);
   try {
     assert.equal(client.getProtocolEra(), "legacy");

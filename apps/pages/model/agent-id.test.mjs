@@ -17,7 +17,7 @@ test("agent IDs preserve the provider and opaque upstream ID", () => {
   }
   assert.notEqual(
     formatAgentId(IDENTITY_PROVIDER.AUTHSU, "abc"),
-    formatAgentId(IDENTITY_PROVIDER.KILO, "abc"),
+    formatAgentId(IDENTITY_PROVIDER.AUTHSU, "def"),
   );
 });
 
@@ -51,12 +51,13 @@ test("agent IDs fit the existing actor limit without truncation", () => {
 });
 
 test("read normalization preserves qualified IDs and qualifies only usable historical IDs", () => {
-  assert.equal(normalizeReadAgentId("agent:kilo:a%2Fb"), "agent:kilo:a%2Fb");
+  assert.equal(normalizeReadAgentId("agent:authsu:a%2Fb"), "agent:authsu:a%2Fb");
   assert.equal(normalizeReadAgentId("old:id/%"), "agent:authsu:old%3Aid%2F%25");
   for (const value of [
     null,
     {},
     "",
+    "agent:kilo:a%2Fb",
     "agent:unknown:x",
     "agent:authsu:%ZZ",
     "agent:authsu:a:b",
@@ -66,39 +67,39 @@ test("read normalization preserves qualified IDs and qualifies only usable histo
     assert.equal(normalizeReadAgentId(value), null);
 });
 
-test("new stored authors use only verified actor identity and leave authentication input intact", () => {
+test("new stored authors use only canonical verified actor identity and leave authentication input intact", () => {
   const identity = {
     principal: "u",
     displayName: "Person",
     driver: "Agent",
-    actor: { id: "old-id" },
+    actor: { id: "agent:authsu:old-id" },
   };
-  assert.deepEqual(authorOf(identity, { name: "unverified" }), {
+  assert.deepEqual(authorOf(identity), {
     principal: "u",
     displayName: "",
     driver: "Agent",
     actor: { id: "agent:authsu:old-id" },
   });
-  assert.equal(identity.actor.id, "old-id");
-  assert.deepEqual(authorOf({ principal: "u" }, { name: "label" }), {
+  assert.equal(identity.actor.id, "agent:authsu:old-id");
+  assert.deepEqual(authorOf({ principal: "u" }), {
     principal: "u",
     displayName: "",
     driver: "Browser",
-    agent: { name: "label" },
   });
   for (const id of [
+    "old-id",
+    "agent:kilo:x",
     "agent:unknown:x",
     "agent:chalkie",
     "agent:authsu:a:b",
     "agent:authsu:%ZZ",
     "agent:authsu:",
+    "\uD800",
+    "x".repeat(ACTOR_ID_LIMIT),
   ]) {
     assert.throws(() => authorOf({ principal: "u", actor: { id } }), {
       status: 401,
       code: "actor_invalid",
     });
-  }
-  for (const id of ["\uD800", "x".repeat(ACTOR_ID_LIMIT)]) {
-    assert.deepEqual(authorOf({ principal: "u", actor: { id } }).actor, { id });
   }
 });

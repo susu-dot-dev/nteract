@@ -4,7 +4,8 @@
  * before anything runs. An argument whose name isn't one of them is refused with 400
  * `invalid_arguments`, naming it, so a misspelled or retired guard never
  * turns into a write without its guard. Arguments the hosts add after the
- * boundary (host-to-host calls) are not checked here.
+ * boundary (host-to-host calls) are not checked here. The separate /api/access
+ * proxy uses the same check before forwarding to the Page host.
  *
  * An MCP tool takes the properties of its input schema (mcp.ts). /api/tools
  * takes the same, plus API_ARGUMENTS for the operations the viewer and
@@ -39,19 +40,7 @@ const SCHEMA_ARGUMENTS: Map<string, string[]> = new Map([
   ["get_page_access", ["page_id"]],
   [
     "manage_page_access",
-    [
-      "page_id",
-      "action",
-      "email",
-      "principal",
-      "role",
-      "invite_id",
-      "domain",
-      "organization_id",
-      "preset",
-      "expected_revision",
-      "nonce",
-    ],
+    ["page_id", "action", "role", "organization_id", "preset", "expected_revision", "nonce"],
   ],
   ["get_project_access", ["project_id"]],
   [
@@ -59,9 +48,6 @@ const SCHEMA_ARGUMENTS: Map<string, string[]> = new Map([
     [
       "project_id",
       "action",
-      "email",
-      "invite_id",
-      "principal",
       "role",
       "organization_id",
       "preset",
@@ -117,9 +103,6 @@ export const API_ARGUMENTS: Readonly<Record<string, readonly string[]>> = Object
   delete_page: ["expected_principal", BROWSER_TRASH_GUARD],
   restore_page: ["expected_principal"],
   purge_page: ["expected_principal"],
-  // The share dialog's organization member picker (grant_organization_member,
-  // organization-members.ts). The MCP tool doesn't offer it yet.
-  manage_project_access: ["member_id"],
   // Presence and explicit progress leases are served over /api/tools rather
   // than the MCP tool catalog.
   read_page_presence: ["page_id", "project_id"],

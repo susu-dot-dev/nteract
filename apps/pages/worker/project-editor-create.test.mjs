@@ -14,27 +14,12 @@ const stranger = "user:anaconda-fixture:stranger-user";
 /** A Project the fixture owner owns, shared with the member as `role`. */
 async function sharedProject(w, role, title = "Shared") {
   const project = await w.createProject(title);
-  const granted = await w.call("owner", "manage_project_access", {
-    project_id: project.project_id,
-    action: "set_role",
-    principal: w.member,
-    role,
-    expected_revision: 0,
-    nonce: w.key(),
-  });
-  assert.equal(granted.status, 200, JSON.stringify(granted.body));
+  await w.seedProjectMember(project.project_id, w.member, role);
   return project;
 }
 
-const setRole = (w, project, role, expected_revision) =>
-  w.call("owner", "manage_project_access", {
-    project_id: project.project_id,
-    action: "set_role",
-    principal: w.member,
-    role,
-    expected_revision,
-    nonce: w.key(),
-  });
+const setRole = (w, project, role) =>
+  w.seedProjectMember(project.project_id, w.member, role ?? "none");
 
 const pageCount = async (w, who) => (await w.call(who, "list_pages")).body.quota.count;
 
@@ -99,6 +84,7 @@ test("a Project editor creates Pages the Project owner owns, at the top level an
   assert.equal(host.metadata.ownerName, undefined);
   assert.deepEqual(host.metadata.creator, {
     principal: w.member,
+    agentId: `agent:authsu:${w.auth.agentId}`,
   });
   const entry = await w.catalogStorage(w.owner).get(`page/${top.body.page_id}`);
   assert.equal(entry.creator, w.member);
@@ -207,23 +193,19 @@ test("a full owner quota refuses the editor with the owner's limit, not the edit
 test("editor creation follows changes to the owner's principal quota between owner listings", async (t) => {
   const w = await world(t);
   const project = await sharedProject(w, "editor");
-  // The Project content Page fills the owner's email-based allowance.
-  w.db.sqlite.exec(`INSERT INTO pages_quota_rules VALUES
-    ('domain', 'example.invalid', 1, NULL, 1)`);
+  // Email and domain rules are no longer consulted (page-quota.ts); only principal rules apply.
+  const override = w.db.sqlite.prepare(
+    "INSERT OR REPLACE INTO pages_quota_rules VALUES ('principal', ?, ?, NULL, 2)",
+  );
+  override.run(w.owner, 1);
   resetPageQuotaCache(w.db);
   assert.equal((await w.call("owner", "list_pages")).body.quota.limit, 1);
   const create = () => w.createPage({ project_id: project.project_id }, "member");
   assert.equal((await create()).body.limit, 1);
 
-  const override = w.db.sqlite.prepare(
-    "INSERT OR REPLACE INTO pages_quota_rules VALUES ('principal', ?, ?, NULL, 2)",
-  );
   override.run(w.owner, 5);
   resetPageQuotaCache(w.db);
   assert.equal((await create()).status, 200);
-  // Listing while the override is active must remember the underlying fallback.
-  w.db.sqlite.exec("UPDATE pages_quota_rules SET page_limit = 2 WHERE match_kind = 'domain'");
-  resetPageQuotaCache(w.db);
   assert.equal((await w.call("owner", "list_pages")).body.quota.limit, 5);
   override.run(w.owner, 0);
   resetPageQuotaCache(w.db);
@@ -234,9 +216,8 @@ test("editor creation follows changes to the owner's principal quota between own
     .prepare("DELETE FROM pages_quota_rules WHERE match_kind = 'principal' AND match_value = ?")
     .run(w.owner);
   resetPageQuotaCache(w.db);
-  const removed = await create();
-  assert.equal(removed.body.code, "project_owner_quota_exceeded");
-  assert.equal(removed.body.limit, 2);
+  assert.equal((await w.call("owner", "list_pages")).body.quota.limit, 250);
+  assert.equal((await create()).status, 200);
 });
 
 test("a retried editor creation resumes the same Page, with or without a retry token", async (t) => {
@@ -286,7 +267,7 @@ test("a retry after the editor is removed completes the reserved creation once",
   });
   const args = { title: "Reserved", project_id: project.project_id, nonce: w.key() };
   assert.equal((await w.call("member", "create_page", args)).status, 500);
-  assert.equal((await setRole(w, project, null, 1)).status, 200);
+  assert.equal(await setRole(w, project, null), 2);
   const retried = await w.call("member", "create_page", args);
   assert.equal(retried.status, 200, JSON.stringify(retried.body));
   assert.equal(await pageCount(w, "owner"), ownerBefore + 1);
@@ -308,7 +289,7 @@ test("a downgrade between the editor's decision and the owner's write is refused
   aroundForward(t, w, async (run) => {
     if (downgrade) {
       downgrade = false;
-      assert.equal((await setRole(w, project, "viewer", 1)).status, 200);
+      assert.equal(await setRole(w, project, "viewer"), 2);
     }
     return run();
   });
@@ -348,7 +329,7 @@ test("a Page host refuses a forged owner and a creation reserved for someone els
       new Request("https://pages.invalid/internal/create", {
         method: "POST",
         headers: {
-          authorization: `Bearer ${w.auth.apiKey({ userId: "member-user" })}`,
+          authorization: `Bearer ${w.auth.token({ userId: "member-user" })}`,
           "content-type": "application/json",
         },
         body: JSON.stringify({ page_id: pageId, title: "Forged", owner }),
@@ -373,7 +354,7 @@ test("a Page host refuses a forged owner and a creation reserved for someone els
   const withCredential = await w.env.CATALOGS.getByName(w.owner).fetch(
     new Request("https://pages.invalid/internal/location", {
       method: "POST",
-      headers: { authorization: `Bearer ${w.auth.apiKey({ userId: "member-user" })}` },
+      headers: { authorization: `Bearer ${w.auth.token({ userId: "member-user" })}` },
       body: JSON.stringify({ creation_of: other }),
     }),
   );
@@ -403,7 +384,7 @@ test("a lost Page host answer resumes through the owner's pending entry, after a
   );
   assert.equal(pending.creator, w.member);
   assert.equal(w.page(pending.page_id).metadata.owner, w.owner);
-  assert.equal((await setRole(w, project, null, 1)).status, 200);
+  assert.equal(await setRole(w, project, null), 2);
   const retried = await w.call("member", "create_page", args);
   assert.equal(retried.status, 200, JSON.stringify(retried.body));
   assert.equal(retried.body.page_id, pending.page_id);
@@ -412,7 +393,7 @@ test("a lost Page host answer resumes through the owner's pending entry, after a
   const replay = await get(pending.page_id).fetch(
     new Request("https://pages.invalid/internal/create", {
       method: "POST",
-      headers: { authorization: `Bearer ${w.auth.apiKey({ userId: "member-user" })}` },
+      headers: { authorization: `Bearer ${w.auth.token({ userId: "member-user" })}` },
       body: JSON.stringify({ page_id: pending.page_id, title: "Resumed", owner: w.owner }),
     }),
   );

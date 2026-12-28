@@ -7,6 +7,7 @@ import { nodeAddresses } from "../model/addresses.ts";
 import { stampFeatures } from "../model/schema-features.ts";
 import { world } from "./projects-fixture.mjs";
 import { headsFor } from "./revisions.ts";
+import { deliverProjectHint } from "./catalog-recipients.ts";
 import { PROJECT_CONTENT_OPERATIONS } from "./project-content.ts";
 import { tools } from "../mcp.ts";
 
@@ -41,15 +42,10 @@ const alias = (args, projectId) =>
       key === "page_id" ? ["project_id", projectId] : [key, value],
     ),
   );
-const grant = (w, project, role, direct = false, expected_revision = 0) =>
-  w.call("owner", direct ? "manage_page_access" : "manage_project_access", {
-    ...(direct ? { page_id: project.document_id } : { project_id: project.project_id }),
-    action: "set_role",
-    principal: w.member,
-    role,
-    expected_revision,
-    nonce: w.key(),
-  });
+const grant = (w, project, role, direct = false) =>
+  direct
+    ? w.seedPageMember(project.document_id, w.member, role ?? "none")
+    : w.seedProjectMember(project.project_id, w.member, role ?? "none");
 
 test("content descriptors accept exactly one selector without changing placement tools", () => {
   for (const tool of tools) {
@@ -143,7 +139,7 @@ for (const direct of [false, true])
       const w = await world(t);
       const project = await w.createProject();
       writableContent(w, project);
-      assert.equal((await grant(w, project, role, direct)).status, 200);
+      assert.equal(await grant(w, project, role, direct), 1);
       // A direct grant reads by document ID only, as a plain Page; the
       // project_id selector never widens it to the Project.
       if (direct) {
@@ -158,7 +154,7 @@ for (const direct of [false, true])
       assert.equal(read.status, 200, JSON.stringify(read.body));
       assert.equal(read.body.kind, direct ? "page" : "project");
       assert.equal(read.body.project_id, direct ? undefined : project.project_id);
-      const edited = await w.call("member", "edit_page", {
+      const edited = await w.asPerson("member", "edit_page", {
         ...address,
         revision: read.body.revision,
         nonce: w.key(),
@@ -166,7 +162,7 @@ for (const direct of [false, true])
       });
       assert.equal(edited.status, role === "editor" ? 200 : 403, JSON.stringify(edited.body));
       const doc = w.page(project.document_id).handle.doc();
-      const comment = await w.call("member", "manage_page_comment", {
+      const comment = await w.asPerson("member", "manage_page_comment", {
         ...address,
         action: "add",
         node_id: nodeAddresses(doc, Object.keys(doc.blocks)[0])[0],
@@ -184,7 +180,7 @@ for (const direct of [false, true])
           404,
         );
       }
-      assert.equal((await grant(w, project, null, direct, 1)).status, 200);
+      assert.equal(await grant(w, project, null, direct), 2);
       assert.equal(
         (await w.call("member", "read_page", { project_id: project.project_id })).status,
         404,
@@ -195,44 +191,6 @@ for (const direct of [false, true])
         403,
       );
     });
-
-test("Project lookup neither claims invitations nor creates discovery hints", async (t) => {
-  const w = await world(t);
-  const project = await w.createProject();
-  assert.equal((await grant(w, project, "viewer", true)).status, 200);
-  assert.equal(
-    (
-      await w.call("owner", "manage_project_access", {
-        project_id: project.project_id,
-        action: "invite",
-        email: "fixture@example.invalid",
-        role: "editor",
-        expected_revision: 0,
-        nonce: w.key(),
-      })
-    ).status,
-    200,
-  );
-  const storage = w.projects.get(project.project_id).ctx.storage;
-  const before = await storage.get("space/record");
-  const discovery = await w.catalogStorage(w.member).list({ prefix: "project-discovery/" });
-  // A direct grant plus an unclaimed invitation is not Project read access,
-  // and the selector check never claims the invitation.
-  const selected = await w.call("member", "read_page", { project_id: project.project_id });
-  assert.equal(selected.status, 404, JSON.stringify(selected.body));
-  assert.deepEqual(await storage.get("space/record"), before);
-  assert.deepEqual(
-    await w.catalogStorage(w.member).list({ prefix: "project-discovery/" }),
-    discovery,
-  );
-  // An invitation alone is not a content grant.
-  assert.equal((await grant(w, project, null, true, 1)).status, 200);
-  assert.equal(
-    (await w.call("member", "read_page", { project_id: project.project_id })).status,
-    404,
-  );
-  assert.deepEqual(await storage.get("space/record"), before);
-});
 
 test("alias edits replay the physical journal and keep the stale-revision fence", async (t) => {
   const w = await world(t);
@@ -248,10 +206,13 @@ test("alias edits replay the physical journal and keep the stale-revision fence"
   const first = await w.call("owner", "edit_page", alias(args, project.project_id));
   assert.equal(first.status, 200, JSON.stringify(first.body));
   const second = await w.call("owner", "edit_page", args);
-  // The Project address adds kind and project_id; the receipt is the same.
+  // The Project address adds kind and project_id and links to /project/; the receipt is the same.
   assert.equal(first.body.kind, "project");
-  const { project_id: _id, kind: _kind, ...receipt } = first.body;
-  assert.deepEqual(second.body, receipt);
+  assert.equal(first.body.url, `https://pages.invalid/project/${project.project_id}`);
+  assert.equal(second.body.url, `https://pages.invalid/p/${project.document_id}`);
+  const { project_id: _id, kind: _kind, url: _firstUrl, ...receipt } = first.body;
+  const { url: _secondUrl, ...secondReceipt } = second.body;
+  assert.deepEqual(secondReceipt, receipt);
   assert.deepEqual(
     w.heads(project.document_id),
     await headsFor(w.page(project.document_id).ctx.storage, "page", first.body.revision),
@@ -401,8 +362,12 @@ test("patch, comment and presence tools resolve the same content and receipt sco
   const patched = await w.call("owner", "edit_page", patch);
   assert.equal(patched.status, 200, JSON.stringify(patched.body));
   const replay = await w.call("owner", "edit_page", alias(patch, project.project_id));
-  assert.deepEqual(replay.body, {
-    ...patched.body,
+  assert.equal(patched.body.url, `https://pages.invalid/p/${project.document_id}`);
+  assert.equal(replay.body.url, `https://pages.invalid/project/${project.project_id}`);
+  const { url: _patchedUrl, ...patchedReceipt } = patched.body;
+  const { url: _replayUrl, ...replayReceipt } = replay.body;
+  assert.deepEqual(replayReceipt, {
+    ...patchedReceipt,
     kind: "project",
     project_id: project.project_id,
   });
@@ -421,10 +386,20 @@ test("patch, comment and presence tools resolve the same content and receipt sco
   };
   const commented = await w.call("owner", "manage_page_comment", comment);
   assert.equal(commented.status, 200, JSON.stringify(commented.body));
-  assert.deepEqual(
-    (await w.call("owner", "manage_page_comment", alias(comment, project.project_id))).body,
-    { ...commented.body, kind: "project", project_id: project.project_id },
+  const commentReplay = await w.call(
+    "owner",
+    "manage_page_comment",
+    alias(comment, project.project_id),
   );
+  assert.equal(commented.body.url, `https://pages.invalid/p/${project.document_id}`);
+  assert.equal(commentReplay.body.url, `https://pages.invalid/project/${project.project_id}`);
+  const { url: _commentUrl, ...commentReceipt } = commented.body;
+  const { url: _commentReplayUrl, ...commentReplayReceipt } = commentReplay.body;
+  assert.deepEqual(commentReplayReceipt, {
+    ...commentReceipt,
+    kind: "project",
+    project_id: project.project_id,
+  });
   assert.equal(
     (await w.call("owner", "list_page_comments", { project_id: project.project_id })).status,
     200,
@@ -472,30 +447,39 @@ test("content mapping endpoints reject caller credentials and public HTTP routes
     ],
   ];
   for (const [host, path, body] of paths) {
+    const cookie = await w.credential("owner", path, undefined, true);
     const request = new Request(`https://pages.invalid${path}`, {
       method: "POST",
-      headers: { authorization: `Bearer ${w.auth.apiKey()}` },
+      headers: cookie,
       body: JSON.stringify(body),
     });
     assert.equal((await host.fetch(request.clone())).status, 404, path);
     assert.equal((await worker.fetch(request, w.env)).status, 404, path);
+
+    const tokenRequest = new Request(`https://pages.invalid${path}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${w.auth.token()}` },
+      body: JSON.stringify(body),
+    });
+    assert.equal((await host.fetch(tokenRequest.clone())).status, 404, path);
+    assert.equal((await worker.fetch(tokenRequest, w.env)).status, 404, path);
   }
 });
 
 test("revocation during alias resolution is enforced by final Page admission", async (t) => {
   const w = await world(t);
   const project = await w.createProject();
-  assert.equal((await grant(w, project, "editor")).status, 200);
+  assert.equal(await grant(w, project, "editor"), 1);
   const host = w.projects.get(project.project_id);
   const fetch = host.fetch.bind(host);
   t.mock.method(host, "fetch", async (request) => {
     const response = await fetch(request);
     if (new URL(request.url).pathname === "/internal/space/content") {
-      assert.equal((await grant(w, project, null, false, 1)).status, 200);
+      assert.equal(await grant(w, project, null), 2);
     }
     return response;
   });
-  const result = await w.call("member", "edit_page", {
+  const result = await w.asPerson("member", "edit_page", {
     project_id: project.project_id,
     revision: await w.revision(project.document_id),
     nonce: w.key(),
@@ -532,7 +516,7 @@ test("Project file imports preserve Page asset identity and recheck edit access"
     if (String(url).startsWith("https://files.oaiusercontent.com/")) {
       downloads++;
       assert.equal(options.headers.authorization, undefined);
-      if (revokeOnDownload) assert.equal((await grant(w, project, null, false, 2)).status, 200);
+      if (revokeOnDownload) assert.equal(await grant(w, project, null), 4);
       return new Response(png, { headers: { "content-type": "image/png" } });
     }
     return w.auth.fetch(url, options);
@@ -555,17 +539,30 @@ test("Project file imports preserve Page asset identity and recheck edit access"
     file,
   });
   assert.equal(replay.status, 200);
-  const { kind: _kind, project_id: _project, ...asset } = first.body;
-  assert.deepEqual(replay.body, asset);
+  assert.equal(first.body.url, `https://pages.invalid/project/${project.project_id}`);
+  assert.equal(replay.body.url, `https://pages.invalid/p/${project.document_id}`);
+  const { kind: _kind, project_id: _project, url: _assetUrl, ...asset } = first.body;
+  const { url: _replayAssetUrl, ...replayAsset } = replay.body;
+  assert.deepEqual(replayAsset, asset);
   assert.equal(objects.size, 1);
-  assert.equal((await grant(w, project, "commenter")).status, 200);
+  // File imports use an agent credential, so grant it edit policy before
+  // testing the member's changing Project role and the download-time fence.
+  const policy = await w.call("owner", "manage_project_access", {
+    project_id: project.project_id,
+    action: "set_agent_policy",
+    preset: "edit",
+    expected_revision: 0,
+    nonce: w.key(),
+  });
+  assert.equal(policy.status, 200, JSON.stringify(policy.body));
+  assert.equal(await grant(w, project, "commenter"), 2);
   assert.equal(
     (await w.call("member", "create_page_asset_upload", { project_id: project.project_id, file }))
       .status,
     403,
   );
   assert.equal(downloads, 2, "commenter cannot start a download");
-  assert.equal((await grant(w, project, "editor", false, 1)).status, 200);
+  assert.equal(await grant(w, project, "editor"), 3);
   revokeOnDownload = true;
   assert.equal(
     (await w.call("member", "create_page_asset_upload", { project_id: project.project_id, file }))
@@ -580,13 +577,13 @@ test("membership removal never removes an independent direct content grant", asy
   const w = await world(t);
   const project = await w.createProject();
   writableContent(w, project);
-  assert.equal((await grant(w, project, "editor")).status, 200);
-  assert.equal((await grant(w, project, "viewer", true)).status, 200);
+  assert.equal(await grant(w, project, "editor"), 1);
+  assert.equal(await grant(w, project, "viewer", true), 1);
   assert.equal(
     (await w.call("member", "read_page", { project_id: project.project_id })).status,
     200,
   );
-  assert.equal((await grant(w, project, null, false, 1)).status, 200);
+  assert.equal(await grant(w, project, null), 2);
   // No longer a Project reader: the selector is closed, the direct grant isn't.
   assert.equal(
     (await w.call("member", "read_page", { project_id: project.project_id })).status,
@@ -613,37 +610,13 @@ test("reply_page_comment takes the content selector too", () => {
   assert.ok(PROJECT_CONTENT_OPERATIONS.has("reply_page_comment"));
 });
 
-test("reading content by project_id never claims a member's pending invitation", async (t) => {
-  const w = await world(t);
-  const project = await w.createProject();
-  assert.equal((await grant(w, project, "viewer")).status, 200);
-  const invited = await w.call("owner", "manage_project_access", {
-    project_id: project.project_id,
-    action: "invite",
-    email: "fixture@example.invalid",
-    role: "editor",
-    expected_revision: 1,
-    nonce: w.key(),
-  });
-  assert.equal(invited.status, 200, JSON.stringify(invited.body));
-  const storage = w.projects.get(project.project_id).ctx.storage;
-  const before = await storage.get("space/record");
-  for (const address of [{ project_id: project.project_id }, { page_id: project.document_id }]) {
-    const read = await w.call("member", "read_page", address);
-    assert.equal(read.status, 200, JSON.stringify(read.body));
-    assert.equal(read.body.kind, "project");
-  }
-  // The explicit Project read can fill the existing viewer grant's name.
-  // The pending editor invitation, role, revision and generation all survive.
-  before.acl.members[w.member].displayName = "Fixture Person";
-  assert.deepEqual(await storage.get("space/record"), before);
-});
-
 test("renaming Project content updates list_projects, get_project, D1 space index and breadcrumbs", async (t) => {
   const w = await world(t);
   const project = await w.createProject("Launch");
   writableContent(w, project);
-  assert.equal((await grant(w, project, "editor")).status, 200);
+  assert.equal(await grant(w, project, "editor"), 1);
+  await w.arrive("member");
+  await deliverProjectHint(w.env, w.member, { space_id: project.project_id, owner: w.owner });
   // Seed the D1 space index and member listing before the rename.
   assert.equal((await w.call("owner", "list_projects")).body.projects[0].title, "Launch");
   assert.equal(
@@ -680,7 +653,7 @@ test("renaming Project content updates list_projects, get_project, D1 space inde
   ]);
 
   // A Project editor's rename projects through the owner's Catalog to the Project host.
-  const editorEdit = await w.call("member", "edit_page", {
+  const editorEdit = await w.asPerson("member", "edit_page", {
     project_id: project.project_id,
     revision: reread.body.revision,
     nonce: w.key(),

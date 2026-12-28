@@ -9,9 +9,7 @@
 import { BRAND_MARK_HTML, FAVICON_LINK } from "../shared/brand-mark.ts";
 import { PRODUCT_NAME, tabTitle } from "../shared/product.ts";
 
-export type EarlyFailure =
-  | { code: "server_misconfigured" }
-  | { code: "secrets_unavailable"; retryAfterSeconds: number };
+export type EarlyFailure = { code: "server_misconfigured" };
 
 const ERROR_PAGE_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; frame-ancestors 'none'";
@@ -128,11 +126,6 @@ a:focus-visible {
 `.trim();
 
 const COPY = {
-  secrets_unavailable: {
-    title: "Pages is temporarily unavailable",
-    message:
-      "Pages couldn't load its runtime configuration right now. This usually clears up in a moment.",
-  },
   server_misconfigured: {
     title: "Pages is unavailable right now",
     message:
@@ -191,7 +184,6 @@ function errorDocument(code: EarlyFailure["code"]): string {
 }
 
 export function earlyFailureResponse(request: Request, failure: EarlyFailure): Response {
-  const status = failure.code === "secrets_unavailable" ? 503 : 500;
   if (isErrorPageNavigation(request)) {
     const headers = new Headers({
       "Content-Type": "text/html; charset=utf-8",
@@ -203,31 +195,10 @@ export function earlyFailureResponse(request: Request, failure: EarlyFailure): R
       "Referrer-Policy": "no-referrer",
       "Content-Security-Policy": ERROR_PAGE_CSP,
     });
-    if (failure.code === "secrets_unavailable") {
-      headers.set("Retry-After", String(failure.retryAfterSeconds));
-    }
     return new Response(request.method === "HEAD" ? null : errorDocument(failure.code), {
-      status,
+      status: 500,
       headers,
     });
-  }
-
-  if (failure.code === "secrets_unavailable") {
-    return Response.json(
-      {
-        error: "Pages is temporarily unavailable",
-        code: "secrets_unavailable",
-        retryable: true,
-        retry_after_ms: failure.retryAfterSeconds * 1000,
-      },
-      {
-        status: 503,
-        headers: {
-          "cache-control": "no-store",
-          "retry-after": String(failure.retryAfterSeconds),
-        },
-      },
-    );
   }
 
   return Response.json(

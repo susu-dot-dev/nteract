@@ -783,17 +783,19 @@ const rawReplyWith =
     d.threads[ids.thread].messages.agentreply = { ...richMessage("reply", BOB), author };
   };
 
-test("a well-formed author.agent is admitted on a browser-synced reply and a new thread", () => {
+test("client-asserted author.agent is refused on a browser-synced reply and a new thread", () => {
   const { doc, ids } = seed();
   for (const agent of [
     { name: "release agent" },
     { model: "gpt-5" },
     { name: "Rev", model: "m" },
+    { name: "Voice Scribe", icon: "mic" },
   ]) {
     const reply = admit(doc, BOB, "commenter", (d) =>
       rawReplyWith(agentOf(BOB, agent))(d, { thread: ids.aliceThread }),
     );
-    assert.equal(reply.ok, true, JSON.stringify(reply.reason));
+    assert.equal(reply.ok, false, JSON.stringify(agent));
+    assert.equal(reply.reason.code, REJECTION.INVALID_VALUE, JSON.stringify(agent));
     const thread = admit(doc, BOB, "commenter", (d) => {
       stampAgent(d);
       d.threads.newthread = {
@@ -804,11 +806,12 @@ test("a well-formed author.agent is admitted on a browser-synced reply and a new
         messages: { m1: { ...richMessage("hello", BOB), author: agentOf(BOB, agent) } },
       };
     });
-    assert.equal(thread.ok, true, JSON.stringify(thread.reason));
+    assert.equal(thread.ok, false, JSON.stringify(agent));
+    assert.equal(thread.reason.code, REJECTION.INVALID_VALUE, JSON.stringify(agent));
   }
 });
 
-test("author.agent outside the normalizer's shape and bounds is refused", () => {
+test("malformed author.agent values are refused", () => {
   const { doc, ids } = seed();
   const bad = [
     {},
@@ -834,23 +837,17 @@ test("author.agent outside the normalizer's shape and bounds is refused", () => 
   }
 });
 
-test("a message without author.agent is unchanged, and an existing author's agent is immutable", () => {
+test("a message without author.agent is unchanged, and an existing historical author.agent is immutable", () => {
   const { doc, ids } = seed();
   const plain = admit(doc, BOB, "commenter", (d) =>
     rawReplyWith(who(BOB))(d, { thread: ids.aliceThread }),
   );
   assert.equal(plain.ok, true, JSON.stringify(plain.reason));
-  const withAgent = changesOf(doc, (d) =>
-    applyComment(d, { action: "reply", thread_id: ids.aliceThread, body: "x" }, who(BOB), null, {
-      page,
-      role: "commenter",
-      agent: { name: "Rev", model: "m" },
-    }),
-  );
-  const admitted = admitCommentChanges(doc, withAgent, BOB, { role: "commenter" });
-  assert.equal(admitted.ok, true, JSON.stringify(admitted.reason));
-  assert.deepEqual(documentAgent(admitted.next, ids.aliceThread), { name: "Rev", model: "m" });
-  const next = admitted.next;
+  // Historical comments document carrying an author.agent from an earlier build.
+  const next = A.change(A.clone(doc, { actor: actor() }), (d) => {
+    rawReplyWith(agentOf(BOB, { name: "Rev", model: "m" }))(d, { thread: ids.aliceThread });
+  });
+  assert.deepEqual(documentAgent(next, ids.aliceThread), { name: "Rev", model: "m" });
   const [threadId, messageId] = latestMessage(next, ids.aliceThread);
   const rewrite = admit(next, BOB, "commenter", (d) => {
     d.threads[threadId].messages[messageId].author.agent.name = "Someone else";
@@ -907,18 +904,18 @@ test("a passage comment saves its quote under a schema stamp", () => {
   A.free(next);
 });
 
-test("a tool write with an agent stamps comment-agent; one without does not", () => {
+test("a tool write with a verified actor stamps comment-agent; one without does not", () => {
   const { doc, ids } = seed();
-  const stamped = changesOf(doc, (d) =>
-    applyComment(d, { action: "reply", thread_id: ids.aliceThread, body: "x" }, who(BOB), null, {
-      page,
-      role: "commenter",
-      agent: { name: "Rev" },
-    }),
+  const withActor = A.change(A.clone(doc, { actor: actor() }), (d) =>
+    applyComment(
+      d,
+      { action: "reply", thread_id: ids.aliceThread, body: "x" },
+      { ...who(BOB), actor: { id: "agent:authsu:rev" } },
+      null,
+      { page, role: "commenter" },
+    ),
   );
-  const result = admitCommentChanges(doc, stamped, BOB, { role: "commenter" });
-  assert.deepEqual(result.next.schema?.features, ["comment-agent"]);
-  A.free(result.next);
+  assert.deepEqual(withActor.schema?.features, ["comment-agent"]);
   const fork = A.change(A.clone(doc, { actor: actor() }), (d) =>
     applyComment(d, { action: "reply", thread_id: ids.aliceThread, body: "x" }, who(BOB), null, {
       page,
@@ -939,7 +936,7 @@ function documentAgent(doc, threadId) {
   return agent && { ...agent };
 }
 
-test("an agent-bearing author is refused unless the comments document carries the stamp", () => {
+test("an agent-bearing author is refused even when the comments document carries the stamp", () => {
   const { doc, ids } = seed();
   const agent = { name: "Rev" };
   const reply = admit(doc, BOB, "commenter", (d) =>
@@ -957,28 +954,12 @@ test("an agent-bearing author is refused unless the comments document carries th
     };
   });
   assert.equal(thread.reason.code, REJECTION.INVALID_VALUE);
-  // A stamp already in the document is enough; the change need not carry it.
   const stamped = A.change(A.clone(doc, { actor: actor() }), stampAgent);
   const later = admit(stamped, BOB, "commenter", (d) =>
     rawReplyWith(agentOf(BOB, agent), false)(d, { thread: ids.aliceThread }),
   );
-  assert.equal(later.ok, true, JSON.stringify(later.reason));
-  // Canonical catalog icons are admitted; unknown or non-canonical icons are refused.
-  const withIcon = admit(stamped, BOB, "commenter", (d) =>
-    rawReplyWith(agentOf(BOB, { name: "Voice Scribe", icon: "mic" }), false)(d, {
-      thread: ids.aliceThread,
-    }),
-  );
-  assert.equal(withIcon.ok, true, JSON.stringify(withIcon.reason));
-  for (const badIcon of ["not-in-catalog", "microphone", " Mic ", ""]) {
-    const refused = admit(stamped, BOB, "commenter", (d) =>
-      rawReplyWith(agentOf(BOB, { name: "Voice Scribe", icon: badIcon }), false)(d, {
-        thread: ids.aliceThread,
-      }),
-    );
-    assert.equal(refused.ok, false, badIcon);
-    assert.equal(refused.reason.code, REJECTION.INVALID_VALUE, badIcon);
-  }
+  assert.equal(later.ok, false);
+  assert.equal(later.reason.code, REJECTION.INVALID_VALUE);
 });
 
 // A feature stamp only grows. A build without a feature opens the comments

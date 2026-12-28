@@ -43,20 +43,13 @@ import { validPageId } from "./registration.ts";
 import { NO_ACTOR_CHAIN, decide, heldRelation, principalOf, projectObject } from "./authz.ts";
 import { AfterQueue, serialQueue } from "./serial-queue.ts";
 import { holdUntilSettled } from "./request-hold.ts";
-import { prepareQueuedPagesSecrets, withPagesSecrets } from "./sts-secrets.ts";
 import {
-  GRANT_ORGANIZATION_MEMBER,
-  checkPick,
-  claimInvitation,
   rememberDirectMemberName,
   organizationSharing,
   proposeSharingMutation,
 } from "./sharing.ts";
 import { organizationLeases } from "./organization-memberships.ts";
-import { resolveOrganizationMember } from "./organization-members.ts";
 import { deliverProjectHint, type RecipientEnv } from "./catalog-recipients.ts";
-import { indexProjectInvitations, pruneProjectInvitations } from "./project-invitations.ts";
-import { logAuthEvent } from "./auth-events.ts";
 import {
   bindingOf,
   checkPreviewToken,
@@ -75,8 +68,6 @@ export type Capability = import("./authz.ts").Capability;
 export type LinkRole = import("./authz.ts").LinkRole;
 export type AuthenticatedPagesIdentity = import("./auth.ts").AuthenticatedPagesIdentity;
 export type SharingIdentity = import("./sharing.ts").SharingIdentity;
-export type PickedOrganizationMember = import("./sharing.ts").PickedOrganizationMember;
-export type ProjectInvitationsEnv = import("./project-invitations.ts").ProjectInvitationsEnv;
 export type NamedNamespace = { getByName: (name: string) => PagesDurableObjectStub };
 export type SyncDurableObjectStorage = PagesDurableObjectStorage & { sync: () => Promise<void> };
 export type SpaceDurableObjectState = {
@@ -127,8 +118,6 @@ export type SpaceReceiptEntry = {
 export type PreparedSpaceRequest = {
   identity?: AuthenticatedPagesIdentity;
   args?: Record<string, unknown>;
-  picked?: PickedOrganizationMember;
-  pickError?: unknown;
 };
 
 export const SPACE_LIMIT = 50;
@@ -153,20 +142,6 @@ async function pruneReceipts(storage: PagesDurableObjectStorage): Promise<void> 
   for (let i = 0; i < excess.length; i += RECEIPT_DELETE_BATCH)
     await storage.delete(excess.slice(i, i + RECEIPT_DELETE_BATCH));
 }
-/**
- * Invitations in `after` that `before` lacks, as [id, invite] pairs.
- */
-const addedInvites = (
-  before: { acl?: PageAcl | null } | null | undefined,
-  after: { acl?: PageAcl | null } | null | undefined,
-): [string, StoredInvite][] =>
-  Object.entries(after?.acl?.invites ?? {}).filter(([id]) => !before?.acl?.invites?.[id]);
-
-/**
- * Sharing actions that add or remove pending invitations.
- */
-const indexedAction = (action: unknown): boolean =>
-  action === "invite" || action === "revoke_invite";
 
 /**
  * Projects use `prj_<uuid>` IDs. IDs are not storage keys' names, so each
@@ -429,8 +404,7 @@ export class Space {
    *  of the same request settled outside the queue (`run` says what).
    */
   enqueue(request: Request, prepared?: PreparedSpaceRequest): Promise<Response> {
-    const queued = this.queue(() => this.run(request, prepared, secrets));
-    const secrets = prepareQueuedPagesSecrets(this.env);
+    const queued = this.queue(() => this.run(request, prepared));
     return queued.then((result) =>
       result instanceof AfterQueue ? (result.finish() as Promise<Response>) : result,
     );
@@ -439,9 +413,7 @@ export class Space {
   async run(
     request: Request,
     prepared?: PreparedSpaceRequest,
-    secrets?: () => Promise<PagesEnv>,
   ): Promise<Response | AfterQueue<Response>> {
-    this.env = await (secrets?.() ?? withPagesSecrets(this.env));
     try {
       const path = new URL(request.url).pathname;
       if (path === "/internal/space/content") {
@@ -561,46 +533,9 @@ export class Space {
       if (path === "/internal/space/create") return await this.create(identity, args, record);
       if (path === "/internal/space/delete") return await this.remove(identity, args, record);
       // A Project whose deletion has started answers like a missing one on
-      // every other route, and its invitations can no longer be claimed.
+      // every other route.
       if (record?.deletion) record = undefined;
       const sharingIdentity = identity as unknown as SharingIdentity;
-      const inviteEnv = this.env as ProjectInvitationsEnv;
-      // A content-selector check (`claim: false`) only asks whether the
-      // caller already reads the Project; it never claims an invitation.
-      if (path === "/internal/space/read" && record && args.claim !== false) {
-        const claimed = await claimInvitation(
-          { ...record, pageId: record.space_id },
-          sharingIdentity,
-          this.env,
-        );
-        if (claimed) {
-          const discovered = await deliverProjectHint(
-            this.env as RecipientEnv,
-            identity.principal,
-            {
-              space_id: record.space_id,
-              owner: record.owner,
-            },
-          );
-          if (!discovered) throw new HttpError(503, "Project discovery unavailable; retry");
-          const accepted = addedInvites(claimed, record);
-          const updated = { ...record, acl: claimed.acl };
-          record = updated;
-          await this.ctx.storage.put(RECORD, updated);
-          await this.ctx.storage.sync();
-          for (const [inviteId] of accepted)
-            await logAuthEvent({
-              action: "invitation.accepted",
-              principal: identity.principal,
-              projectId: updated.space_id,
-              inviteId,
-              role: updated.acl?.members?.[identity.principal]?.role,
-            });
-          // The claim is committed; a stale hint only names a Project whose
-          // invite is gone, and the scheduled sweep drops it at expiry.
-          await pruneProjectInvitations(inviteEnv, updated).catch(() => {});
-        }
-      }
       // A Space the caller cannot read looks exactly like a missing one.
       if (!record || !can("read", effectiveSpaceRecord(record, this.env), identity))
         throw spaceNotFound();
@@ -644,19 +579,13 @@ export class Space {
           requireWrite(identity);
           if (
             typeof args.action !== "string" ||
-            ![
-              "set_role",
-              "invite",
-              "revoke_invite",
-              "set_organization_access",
-              "set_agent_policy",
-              "set_agent_default_role",
-              GRANT_ORGANIZATION_MEMBER,
-            ].includes(args.action)
+            !["set_organization_access", "set_agent_policy", "set_agent_default_role"].includes(
+              args.action,
+            )
           )
             throw new HttpError(
               400,
-              "Choose invite, set_role, revoke_invite, set_organization_access, set_agent_policy, set_agent_default_role or grant_organization_member",
+              "Choose set_organization_access, set_agent_policy or set_agent_default_role",
             );
           if (
             Object.keys(args).some(
@@ -665,11 +594,7 @@ export class Space {
                   "space_id",
                   "read",
                   "action",
-                  "principal",
-                  "email",
-                  "invite_id",
                   "organization_id",
-                  "member_id",
                   "role",
                   "preset",
                   "policy",
@@ -685,11 +610,7 @@ export class Space {
             {
               space_id: args.space_id,
               action: args.action,
-              principal: args.principal,
-              email: args.email,
-              invite_id: args.invite_id,
               organization_id: args.organization_id,
-              member_id: args.member_id,
               role: args.role,
               preset: args.preset,
               policy: args.policy,
@@ -700,33 +621,6 @@ export class Space {
           const previous = (await this.ctx.storage.get(receiptKey(key))) as
             | SpaceReceiptEntry
             | undefined;
-          // A pick the Project holds no receipt for is resolved with the
-          // organization directory after the queue releases this request, so
-          // a slow directory holds no other request on this Project. The
-          // request then queues again with the answer, and this pass checks
-          // it against the record and receipts as they are by then.
-          if (prepared?.pickError) throw prepared.pickError;
-          const picked = prepared?.picked;
-          if (!previous && !picked && args.action === GRANT_ORGANIZATION_MEMBER) {
-            checkPick(args);
-            return new AfterQueue(async () => {
-              let pick: { picked?: PickedOrganizationMember; pickError?: unknown };
-              try {
-                pick = {
-                  picked: await resolveOrganizationMember(
-                    this.env,
-                    identity,
-                    args,
-                    Date.now(),
-                    this.ctx,
-                  ),
-                };
-              } catch (error) {
-                pick = { pickError: error };
-              }
-              return this.enqueue(request, { identity, args, ...pick });
-            });
-          }
           if (previous) {
             if (previous.fingerprint !== digest)
               throw new HttpError(
@@ -735,8 +629,6 @@ export class Space {
                 "nonce_conflict",
               );
             await this.ctx.storage.sync();
-            // Repeats a hint removal that failed after the ACL committed.
-            if (indexedAction(args.action)) await pruneProjectInvitations(inviteEnv, record);
             // An earlier build's receipt also held the roster.
             return json({ revision: previous.receipt.revision ?? 0 });
           }
@@ -746,103 +638,23 @@ export class Space {
             args,
             Date.now(),
             this.env,
-            { picked, isProject: true },
+            { isProject: true },
           );
           const next = { ...record, acl: proposed.metadata.acl };
           // Only the receipt: nothing about the roster can fail a committed
           // change. The caller reads the access again when it needs it.
           const receipt = { revision: proposed.receipt.revision };
-          // Discovery is only a candidate hint. Publish before the atomic ACL
-          // and receipt; a failed grant may leave a hint but never access.
-          if (args.action === "invite") await indexProjectInvitations(inviteEnv, next);
-          const granted =
-            args.action === GRANT_ORGANIZATION_MEMBER
-              ? (picked?.principal ?? null)
-              : args.action === "set_role" &&
-                  args.role !== null &&
-                  typeof args.principal === "string"
-                ? args.principal
-                : null;
-          if (granted) {
-            const discovered = await deliverProjectHint(this.env as RecipientEnv, granted, {
-              space_id: record.space_id,
-              owner: record.owner,
-            });
-            if (!discovered) throw new HttpError(503, "Project discovery unavailable; retry");
-          }
           await this.ctx.storage.put({
             [RECORD]: next,
             [receiptKey(key)]: { fingerprint: digest, receipt, at: Date.now() },
           });
           await this.ctx.storage.sync();
-          if (!proposed.replay) {
-            const audit = { principal: identity.principal, projectId: record.space_id };
-            if (args.action === "invite")
-              for (const [inviteId, invite] of addedInvites(record, next))
-                await logAuthEvent({
-                  action: "invitation.created",
-                  ...audit,
-                  inviteId,
-                  role: invite.role,
-                });
-            if (
-              args.action === "revoke_invite" &&
-              typeof args.invite_id === "string" &&
-              record.acl?.invites?.[args.invite_id]
-            )
-              await logAuthEvent({
-                action: "invitation.revoked",
-                ...audit,
-                inviteId: args.invite_id,
-              });
-          }
-          // Hints for invites the committed ACL no longer holds (revoked or
-          // replaced) go after the audit line, so a failure here leaves the
-          // retry, which replays the receipt above, to finish the removal.
-          if (indexedAction(args.action)) await pruneProjectInvitations(inviteEnv, next);
-          // The removed person's member hint goes. While the Project has an
-          // organization grant they may still read it through the
-          // organization, so the same request records an opened hint: the
-          // list re-checks it on every read, and it is bounded and evictable.
-          // The response's status is not read: the Catalog writes the opened
-          // hint before it removes the member hint, so a failure leaves at
-          // worst the member hint, which the list re-checks.
           if (args.action === "set_organization_access") {
             await this.syncOrgIndex(next);
           }
-          if (
-            [
-              "set_role",
-              "set_organization_access",
-              "set_agent_policy",
-              "set_agent_default_role",
-              GRANT_ORGANIZATION_MEMBER,
-            ].includes(args.action)
-          ) {
-            const push = notifyProjectAccessChanged(this.env, next);
-            if (typeof this.ctx.waitUntil === "function") this.ctx.waitUntil(push);
-            else void push;
-          }
-          if (
-            args.action === "set_role" &&
-            args.role === null &&
-            typeof args.principal === "string"
-          ) {
-            try {
-              await deliverProjectHint(
-                this.env as RecipientEnv,
-                args.principal,
-                next.acl?.organizationAccess
-                  ? {
-                      space_id: record.space_id,
-                      owner: record.owner,
-                      remove: true,
-                      opened: true,
-                    }
-                  : { space_id: record.space_id, remove: true },
-              );
-            } catch {}
-          }
+          const push = notifyProjectAccessChanged(this.env, next);
+          if (typeof this.ctx.waitUntil === "function") this.ctx.waitUntil(push);
+          else void push;
           try {
             await pruneReceipts(this.ctx.storage);
           } catch {
@@ -864,8 +676,7 @@ export class Space {
       if (path === "/internal/space/update") return await this.update(identity, args, record);
       throw new HttpError(404, "Not found");
     } catch (error) {
-      // Shared invitation validation uses Page wording internally. Keep this
-      // Project endpoint's actionable errors in its own product vocabulary.
+      // Keep shared access errors in the Project endpoint's vocabulary.
       if (error instanceof Error) {
         const status = (error as unknown as { status?: unknown }).status;
         if (typeof status === "number" && status >= 400 && status < 500)
@@ -1106,9 +917,6 @@ export class Space {
       if (!removed) throw new HttpError(503, "Project discovery unavailable; retry");
     }
     if (this.env.DB) {
-      await pruneProjectInvitations(this.env as ProjectInvitationsEnv, {
-        space_id: record.space_id,
-      });
       await syncOrgSpaceIndex(this.env, null, record.space_id).catch(() => {});
     }
     for (const key of (await this.ctx.storage.list()).keys())

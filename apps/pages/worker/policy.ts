@@ -26,7 +26,7 @@ export function leaseExpiryError(
   identity: Partial<PagesCompactIdentity>,
   deadline: number,
 ): Error & { status: number; code: string } {
-  const evidence = [identity.domainAccess, ...(identity.organizations ?? [])];
+  const evidence = identity.organizations ?? [];
   return typeof identity.expiresAt === "number" &&
     deadline < identity.expiresAt &&
     !evidence.some((lease) => lease?.expiresAt === deadline)
@@ -123,8 +123,22 @@ export class DocumentPolicy {
     if (write && identity?.actor?.id && this.projectUnavailable(identity))
       throw projectPolicyUnavailable();
     const access = pageAccess(this.metadata(identity), identity, { now: this.now() });
-    if (access.trashed && (!access.canRead || write))
-      throw pageTrashed(access, pageGrant(this.metadata(identity), identity?.principal));
+    if (access.trashed && (!access.canRead || write)) {
+      const metadata = this.metadata(identity);
+      const grant = pageGrant(metadata, identity?.principal);
+      const disclosed =
+        grant && ["viewer", "commenter", "editor"].includes(grant.role)
+          ? grant
+          : metadata &&
+              pageAccess(
+                { ...metadata, deleted: false, trash: undefined, purged: undefined },
+                identity,
+                { now: this.now() },
+              ).canRead
+            ? { role: "viewer" as const, revision: grant.revision, generation: grant.generation }
+            : grant;
+      throw pageTrashed(access, disclosed);
+    }
     if (!access.canRead) throw this.readDenied(identity);
     const comment = write === "comment";
     if (write && !comment && this.metadata(identity)?.recoveryBlocked)

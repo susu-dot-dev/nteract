@@ -184,7 +184,7 @@ test("2026-07-28 tools/list returns the same catalog with cache hints and server
   });
 });
 
-test("2026-07-28 tools/call hands invoke() the declared client and agent assertions", async () => {
+test("2026-07-28 tools/call hands invoke() the declared client", async () => {
   const { calls, invoke } = recording();
   const { status, body } = await exchange(
     modern("tools/call", {
@@ -203,7 +203,7 @@ test("2026-07-28 tools/call hands invoke() the declared client and agent asserti
     {
       operation: "list_pages",
       args: {},
-      options: { agent: { model: "model-1" }, client: clientInfo },
+      options: { client: clientInfo },
     },
   ]);
 });

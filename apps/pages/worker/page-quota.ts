@@ -9,22 +9,16 @@
  * The limit comes from the first match of:
  *
  * 1. a `principal` rule equal to the authenticated account ID;
- * 2. an `email` rule equal to the account's server-verified email;
- * 3. a `domain` rule equal to that email's domain, lowercased;
- * 4. an identity-provider `entitlement` (`entitledPageLimit`, when valid);
- * 5. the deploy target's default, `PAGES_DEFAULT_PAGE_QUOTA` (250 when unset).
+ * 2. an identity-provider `entitlement` (`entitledPageLimit`, when valid);
+ * 3. the deploy target's default, `PAGES_DEFAULT_PAGE_QUOTA` (250 when unset).
  *
  * A matching rule replaces the default, so it may be lower, including 0,
  * which pauses the account: it can't create or restore Pages, but it can still
  * move them to Trash, which no limit caps at 0. A quota never deletes or hides
  * a Page the account already has.
  *
- * Only server-verified email counts. An API key's or Kilo agent token's
- * identity carries the email the identity provider's account endpoint verified.
- * A browser session or OAuth grant carries only HMAC
- * bindings of the verified email and its domain (app-session.ts), so each rule
- * is checked against those bindings at the time they were verified. Nothing a
- * caller sends is read as an email.
+ * Email and domain rules left in the older schema are not consulted. Nothing a
+ * caller sends is read as an email for quota matching.
  *
  * Rules live in D1 (`pages_quota_rules`). The gateway reads the whole table,
  * at most QUOTA_RULE_LIMIT rows, once per isolate per `pageQuotaBounds.rulesMs`,
@@ -36,11 +30,6 @@
  * starts is an isolateSetup attempt, so one that hangs is abandoned after
  * `isolateSetupTimeouts.attempt` and a later refresh tries again.
  */
-import {
-  appSessionHasFreshVerifiedEmail,
-  appSessionHasFreshVerifiedEmailDomain,
-} from "@nteract/session";
-import { normalizeInviteEmail } from "@nteract/identity";
 import { HttpError, logFailure } from "./auth.ts";
 import { migrateSchema, withTimeout } from "./catalog-index.ts";
 import { readReplica, timeQuery } from "./d1-sessions.ts";
@@ -49,7 +38,6 @@ import { NO_TIMING } from "./server-timing.ts";
 import {
   MAX_PAGE_QUOTA,
   QUOTA_RULE_LIMIT,
-  emailDomain,
   normalizeRuleMatch,
   validPageLimit,
 } from "./quota-rule-match.ts";
@@ -57,38 +45,21 @@ import {
 export type PagesEnv = import("../types/pages").PagesEnv;
 export type PagesD1Database = import("../types/pages").PagesD1Database;
 export type PagesIdentity = import("../types/pages").PagesIdentity;
-export type AuthenticatedConnection = import("@nteract/identity").AuthenticatedConnection;
-export type AppSessionEnvironment = import("@nteract/session").AppSessionEnvironment;
-export type QuotaEmailProof = {
-  provider: "app-session";
-  principalNamespace?: string;
-  identityVerifiedAt: number;
-  verifiedEmailBinding: string;
-  verifiedEmailDomainBinding?: string;
-};
 export type QuotaIdentity = PagesIdentity & {
-  verifiedEmail?: string;
-  emailProof?: Partial<Omit<QuotaEmailProof, "provider">> & { provider?: string };
   entitledPageLimit?: number;
 };
 export type QuotaRuleSet = {
   principal: Map<string, number>;
-  email: Map<string, number>;
-  domain: Map<string, number>;
 };
 export type ResolvedPageQuota = {
   limit: number;
-  source: "principal" | "email" | "domain" | "entitlement" | "default";
+  source: "principal" | "entitlement" | "default";
   fallbackLimit?: number;
 };
 export type QuotaSnapshot = {
   rules: QuotaRuleSet | null;
   expiresAt: number;
-  answers: Map<string, ResolvedPageQuota>;
 };
-export type QuotaEvidence =
-  | { email: string; domain: string | null; key: string; proof?: undefined }
-  | { proof: QuotaEmailProof; key: string; email?: undefined; domain?: undefined };
 
 export { MAX_PAGE_QUOTA, QUOTA_RULE_LIMIT, normalizeRuleMatch, validPageLimit };
 
@@ -169,11 +140,10 @@ function ruleSet(
     updated_at?: unknown;
   }>,
 ): QuotaRuleSet {
-  const rules: QuotaRuleSet = { principal: new Map(), email: new Map(), domain: new Map() };
+  const rules: QuotaRuleSet = { principal: new Map() };
   const sorted = [...rows].sort((a, b) => Number(a.updated_at ?? 0) - Number(b.updated_at ?? 0));
   for (const row of sorted) {
-    if (row.match_kind !== "principal" && row.match_kind !== "email" && row.match_kind !== "domain")
-      continue;
+    if (row.match_kind !== "principal") continue;
     const value = normalizeRuleMatch(row.match_kind, row.match_value);
     if (
       !value ||
@@ -182,7 +152,7 @@ function ruleSet(
       row.page_limit < 0
     )
       continue;
-    rules[row.match_kind].set(value, Math.min(row.page_limit, MAX_PAGE_QUOTA));
+    rules.principal.set(value, Math.min(row.page_limit, MAX_PAGE_QUOTA));
   }
   return rules;
 }
@@ -243,105 +213,9 @@ async function snapshot(
   const next: QuotaSnapshot = {
     rules,
     expiresAt: now + (rules ? pageQuotaBounds.rulesMs : pageQuotaBounds.failureMs),
-    answers: new Map(),
   };
   if (generationOf(db) === gen) snapshots.set(db, next);
   return next;
-}
-
-/**
- * What an identity proves about its email, or null when it proves nothing.
- */
-export function quotaEvidence(identity: QuotaIdentity | null | undefined): QuotaEvidence | null {
-  const kind = identity?.credentialKind;
-  if (kind === "api-key" || kind === "kilo-token") {
-    if (typeof identity?.verifiedEmail !== "string") return null;
-
-    let email: string;
-    try {
-      email = normalizeInviteEmail(identity.verifiedEmail);
-    } catch {
-      return null;
-    }
-    return { email, domain: emailDomain(email), key: `email:${email}` };
-  }
-  const proof = identity?.emailProof;
-  if (
-    (kind === "oidc" || kind === "oauth") &&
-    proof?.provider === "app-session" &&
-    typeof proof.identityVerifiedAt === "number" &&
-    Number.isSafeInteger(proof.identityVerifiedAt) &&
-    proof.identityVerifiedAt > 0 &&
-    typeof proof.verifiedEmailBinding === "string"
-  ) {
-    const validProof = proof as QuotaEmailProof;
-    return {
-      proof: validProof,
-      key: `binding:${validProof.identityVerifiedAt}:${validProof.verifiedEmailBinding}:${validProof.verifiedEmailDomainBinding ?? ""}`,
-    };
-  }
-  return null;
-}
-
-async function matchRules(
-  env: PagesEnv,
-  identity: QuotaIdentity,
-  evidence: QuotaEvidence,
-  rules: QuotaRuleSet,
-): Promise<ResolvedPageQuota | null> {
-  if (evidence.email !== undefined) {
-    const emailLimit = rules.email.get(evidence.email);
-    if (emailLimit !== undefined) return { limit: emailLimit, source: "email" };
-    if (evidence.domain) {
-      const domainLimit = rules.domain.get(evidence.domain);
-      if (domainLimit !== undefined) return { limit: domainLimit, source: "domain" };
-    }
-    return null;
-  }
-  // Checked as of the proof's own verification time: it shows which email the
-  // server verified for this principal, and a quota grants no access.
-  const connection = {
-    principal: identity.principal,
-    metadata: evidence.proof,
-  } as unknown as AuthenticatedConnection;
-  const sessionEnv = env as unknown as AppSessionEnvironment;
-  const at = evidence.proof.identityVerifiedAt;
-  for (const [email, limit] of rules.email)
-    if (await appSessionHasFreshVerifiedEmail(sessionEnv, connection, email, at))
-      return { limit, source: "email" };
-  for (const [domain, limit] of rules.domain)
-    if (await appSessionHasFreshVerifiedEmailDomain(sessionEnv, connection, domain, at))
-      return { limit, source: "domain" };
-  return null;
-}
-
-/**
- * The limit supported by the owner's credential when no principal rule applies.
- */
-async function credentialQuota(
-  env: PagesEnv,
-  identity: QuotaIdentity,
-  current: QuotaSnapshot & { rules: QuotaRuleSet },
-  fallback: ResolvedPageQuota,
-  errorFallback: ResolvedPageQuota,
-): Promise<ResolvedPageQuota> {
-  const evidence = quotaEvidence(identity);
-  if (!evidence) return fallback;
-  const entitlementKey = validPageLimit(identity.entitledPageLimit)
-    ? String(identity.entitledPageLimit)
-    : "";
-  const key = `${identity.principal}\u0000${evidence.key}\u0000${entitlementKey}`;
-  const known = current.answers.get(key);
-  if (known) return known;
-  try {
-    const answer = (await matchRules(env, identity, evidence, current.rules)) ?? fallback;
-    if (current.answers.size >= 10_000) current.answers.clear();
-    current.answers.set(key, answer);
-    return answer;
-  } catch (error) {
-    logFailure(error, "page-quota");
-    return errorFallback;
-  }
 }
 
 /**
@@ -376,16 +250,11 @@ export async function resolvePageQuota(
   if (!identity?.principal || !env || !db?.prepare) return unavailableFallback;
   const current = await snapshot(db, now, timing);
   if (!current.rules) return unavailableFallback;
-  const loaded = current as QuotaSnapshot & { rules: QuotaRuleSet };
-  const limit = loaded.rules.principal.get(identity.principal);
-  if (limit === undefined)
-    return credentialQuota(env, identity, loaded, fallback, unavailableFallback);
+  const limit = current.rules.principal.get(identity.principal);
+  if (limit === undefined) return fallback;
 
   const quota: ResolvedPageQuota = { limit, source: "principal" };
-  if (includeFallback)
-    quota.fallbackLimit = (
-      await credentialQuota(env, identity, loaded, fallback, unavailableFallback)
-    ).limit;
+  if (includeFallback) quota.fallbackLimit = fallback.limit;
   return quota;
 }
 

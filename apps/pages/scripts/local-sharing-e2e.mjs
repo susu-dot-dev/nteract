@@ -9,7 +9,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import { fixtureWhoamiUrl, generateFixtureKeys } from "./fixtures/local-api-keys.mjs";
+import {
+  APP_CLIENT_SECRET,
+  generateFixtureAuthsuTokens,
+  startLocalAuthsu,
+} from "./fixtures/local-authsu.mjs";
 import { startEdgeProxy } from "./edge-proxy.mjs";
 import { startLocalOutputFrame } from "./local-output-frame.mjs";
 import { localWorkerd, pagesReady } from "./local-workerd.mjs";
@@ -87,7 +91,7 @@ async function freePort() {
 }
 await mkdir(output, { recursive: true });
 const scratch = await mkdtemp(path.join(tmpdir(), "pages-sharing-e2e-"));
-let host, log, outputFrame, proxy;
+let host, log, outputFrame, proxy, authsu;
 try {
   if (!process.argv.includes("--skip-build")) await run(process.execPath, ["scripts/build.mjs"]);
   const port = await freePort(),
@@ -100,6 +104,11 @@ try {
     proxy = await startEdgeProxy(origin, { http2: protocol === "2" });
   }
   outputFrame = await startLocalOutputFrame(proxy?.origin ?? origin);
+  authsu = await startLocalAuthsu({
+    appOrigin: origin,
+    appClientSecret: APP_CLIENT_SECRET,
+    devUsers: true,
+  });
   // The MCP image smoke serves synthetic downloads from this loopback port. The
   // fixture Worker forwards them there with this run's fixture identity.
   const imageSource = suite.imageSource
@@ -112,7 +121,10 @@ try {
     await cp(path.join(app, "dist", name), path.join(runtime, name), {
       recursive: true,
     });
-  const { keys, responses } = generateFixtureKeys();
+  const { keys, responses } = generateFixtureAuthsuTokens({
+    appOrigin: origin,
+    issuer: authsu.origin,
+  });
   const keyFile = path.join(scratch, "fixture-keys.json");
   await writeFile(keyFile, JSON.stringify(keys), { mode: 0o600 });
   // The fixture Worker advertises the same build id the viewer bundle embeds.
@@ -139,6 +151,8 @@ try {
     define: {
       ...checkerDefines(),
       PAGES_E2E_ORIGIN: JSON.stringify(origin),
+      PAGES_E2E_AUTHSU_ORIGIN: JSON.stringify(authsu.origin),
+      PAGES_E2E_AUTHSU_CLIENT_SECRET: JSON.stringify(APP_CLIENT_SECRET),
       PAGES_E2E_RESPONSES: JSON.stringify(responses),
       ...(imageSource && {
         PAGES_E2E_IMAGE_SOURCE: JSON.stringify(`http://127.0.0.1:${imageSource.port}`),
@@ -153,19 +167,14 @@ try {
   await build(workerBuild);
   const baseVars = {
     PAGES_E2E_ONLY: "true",
-    ...(suite.domainView ? { PAGES_COMPANY_VIEW_DOMAINS: "anaconda.com" } : {}),
     ...(suite.renderLinks ? { PAGES_RENDER_LINKS: "true" } : {}),
     PAGES_CATALOG_INDEX: "1",
     NOTEBOOK_CLOUD_APP_SESSION_SECRET: randomBytes(32).toString("hex"),
     NOTEBOOK_CLOUD_LOCAL_OIDC: "true",
-    NOTEBOOK_CLOUD_OIDC_FLOW: "server",
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
-    NOTEBOOK_CLOUD_OIDC_ISSUER: `${origin}/dev/oidc`,
-    NOTEBOOK_CLOUD_OIDC_CLIENT_ID: "pages-e2e",
-    NOTEBOOK_CLOUD_OIDC_AUDIENCE: "pages-e2e",
-    NOTEBOOK_CLOUD_OIDC_PRINCIPAL_NAMESPACE: "pages-e2e",
-    NOTEBOOK_CLOUD_ANACONDA_API_KEY_PRINCIPAL_NAMESPACE: "pages-e2e",
-    NOTEBOOK_CLOUD_ANACONDA_API_KEY_USERINFO_URL: fixtureWhoamiUrl,
+    PAGES_AUTHSU_URL: authsu.origin,
+    PAGES_AUTHSU_CLIENT_SECRET: APP_CLIENT_SECRET,
+    PAGES_AUTHSU_PRINCIPAL_NAMESPACE: "pages-e2e",
     PAGES_OUTPUT_FRAME_URL: outputFrame.url,
   };
   // What the next boot binds. A restart may override entries, to change the
@@ -273,6 +282,8 @@ try {
       env: {
         ...process.env,
         PAGES_ORIGIN: origin,
+        PAGES_E2E_AUTHSU_ORIGIN: authsu.origin,
+        PAGES_E2E_OUTPUT_FRAME_ORIGIN: new URL(outputFrame.url).origin,
         ...(proxy && { PAGES_PROXY_ORIGIN: proxy.origin, PAGES_PROXY_SPKI: proxy.spki ?? "" }),
         PAGES_SCREENSHOTS: output,
         PAGES_E2E_KEY_FILE: keyFile,
@@ -295,6 +306,7 @@ try {
 } finally {
   await Promise.all([...children].map(stop));
   proxy?.close();
+  await authsu?.close();
   await outputFrame?.close();
   if (log) await new Promise((resolve) => log.end(resolve));
   await rm(scratch, { recursive: true, force: true });

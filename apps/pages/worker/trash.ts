@@ -1,6 +1,5 @@
 import * as A from "@automerge/automerge";
 import { threadsOf } from "../model/comments.ts";
-import { domainViewRole } from "./authz.ts";
 
 export type PagesDurableObjectStorage = import("../types/pages.d.ts").PagesDurableObjectStorage;
 export type PageDoc = import("../types/pages.d.ts").PageDoc;
@@ -146,12 +145,6 @@ export function purgeImpact(
     ...discussionOf(doc, commentsDoc),
     collaborators: collaboratorsOf(metadata.acl),
     pending_invitations: pendingInvitations(metadata.acl),
-    domain_view: metadata.acl?.domainView
-      ? {
-          domain: metadata.acl.domainView.domain,
-          role: domainViewRole(metadata.acl.domainView),
-        }
-      : null,
     organization_access: metadata.acl?.organizationAccess
       ? {
           ...(typeof metadata.acl.organizationAccess.id === "string" &&

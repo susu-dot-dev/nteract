@@ -9,22 +9,19 @@
  * from a membership lease (organization-memberships.ts) matching `id` in the same
  * `namespace`, and ends with that lease.
  *
- * A Page has at most one link audience: a company domain (`acl.domainView`)
- * or an organization, never both. */
+ * A Page has at most one link audience: an organization. */
 import { identityProvider } from "../identity-provider.ts";
 import { MEMBER_ROLES } from "./access.ts";
-import { configuredDomainView } from "./domain-access.ts";
 import { organizationDirectory } from "./organization-memberships.ts";
 
-export type DomainAccessEnv = import("./domain-access.ts").DomainAccessEnv;
+export type DomainAccessEnv = import("../types/pages.d.ts").PagesEnv;
 export type PagesCompactIdentity = import("../types/pages.d.ts").PagesCompactIdentity;
 export type AccessMetadata = import("./access.ts").AccessMetadata;
 export type PageAccessProjection = import("./access.ts").PageAccessProjection;
 export type LinkRole = import("./authz.ts").LinkRole;
 
 /**
- * The listing index's audience key for an organization. A company domain is
- * its own key; a domain never holds a colon, so the two can't collide.
+ * The listing index's audience key for an organization.
  */
 export const organizationAudienceKey = (id: string): string => `org:${encodeURIComponent(id)}`;
 
@@ -65,16 +62,16 @@ export function pageAudience(
   env: DomainAccessEnv,
 ): { key: string; role: LinkRole } | null {
   const organization = configuredOrganizationAccess(metadata, env);
-  if (organization)
-    return { key: organizationAudienceKey(organization.id), role: organization.role };
-  const domain = configuredDomainView(metadata, env);
-  return domain ? { key: domain.domain, role: domain.role } : null;
+  return organization
+    ? { key: organizationAudienceKey(organization.id), role: organization.role }
+    : null;
 }
 
 /**
  * The audience key a reader opened the Page through, from its access
- * (`pageAccess`): its company domain, or the Page's organization grant. Null
- * for an owner, a member or a Project member.
+ * (`pageAccess`): the Page's organization grant, or its Project's
+ * organization grant when the reader holds a lease for it. Null for an owner,
+ * a direct member, or a direct Project member.
  */
 export function openedAudienceKey(
   metadata: AccessMetadata | null | undefined,
@@ -85,22 +82,23 @@ export function openedAudienceKey(
     const id = metadata?.acl?.organizationAccess?.id;
     return typeof id === "string" ? organizationAudienceKey(id) : null;
   }
-  if (access.source === "domain") return identity?.domainAccess?.domain ?? null;
+  if (access.source === "project") {
+    const id = metadata?.projectAccess?.organizationAccess?.id;
+    if (typeof id !== "string" || !id) return null;
+    if (!identity?.organizations?.some((org) => org.id === id)) return null;
+    return organizationAudienceKey(id);
+  }
   return null;
 }
 
 /**
- * Every audience key `identity` holds a current lease for: its company
- * domain and each of its organizations.
+ * Every audience key `identity` holds a current lease for (its organizations).
  */
 export function identityAudienceKeys(
   identity: Partial<PagesCompactIdentity> | null | undefined,
   now: number = Date.now(),
 ): string[] {
   const keys: string[] = [];
-  const domain = identity?.domainAccess;
-  if (domain && typeof domain.expiresAt === "number" && domain.expiresAt > now)
-    keys.push(domain.domain);
   for (const lease of identity?.organizations ?? [])
     if (typeof lease.expiresAt === "number" && lease.expiresAt > now)
       keys.push(organizationAudienceKey(lease.id));

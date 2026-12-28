@@ -96,7 +96,7 @@ function connect(plain, features, principal = "account:alice", formats) {
       displayName: principal,
       driver: "Browser",
       canWrite: true,
-      credentialKind: "api-key",
+      credentialKind: "oidc",
     },
     { features, formats, senderId: `b-${crypto.randomUUID()}` },
   );

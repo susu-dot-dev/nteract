@@ -26,6 +26,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { APP_CLIENT_SECRET, startLocalAuthsu } from "./fixtures/local-authsu.mjs";
 import {
   orderForConcurrency,
   parseJobsSpec,
@@ -180,11 +181,6 @@ const SUITES = Object.freeze([
   { name: "sharing", harness: sharing(), timeout: 4 * minute, weight: 29 },
   { name: "commenter", harness: sharing("--commenter"), timeout: 4 * minute, weight: 15 },
   { name: "admission", harness: sharing("--admission"), timeout: 4 * minute, weight: 21 },
-  {
-    name: "domain-view",
-    harness: sharing("--domain-view"),
-    timeout: 4 * minute,
-  },
   // Opt-in until a Page reopened after a host restart reliably reaches Saved;
   // under load it can stall at "The request timed out" (fix in progress on
   // fix/pages-restart-saved-stall). Its text order no longer flakes: #4547 was
@@ -225,12 +221,6 @@ const SUITES = Object.freeze([
   { name: "card-alarm", harness: sharing("--card-alarm"), timeout: 6 * minute, weight: 65 },
   { name: "card-backfill", harness: sharing("--card-backfill"), timeout: 6 * minute, weight: 26 },
   { name: "render-link", harness: sharing("--render-link"), timeout: 3 * minute, weight: 14 },
-  {
-    name: "oauth",
-    harness: ["scripts/local-oauth-e2e.mjs"],
-    timeout: 4 * minute,
-    weight: 45,
-  },
 ]);
 
 const args = process.argv.slice(2);
@@ -372,7 +362,13 @@ async function startServer(output, deadline) {
   const port = await freePort();
   const origin = `http://localhost:${port}`;
   const outputFrame = await startLocalOutputFrame(origin);
+  const authsu = await startLocalAuthsu({
+    appOrigin: origin,
+    appClientSecret: APP_CLIENT_SECRET,
+    devUsers: true,
+  });
   const cleanUp = async () => {
+    await authsu.close();
     await outputFrame.close();
     await rm(scratch, { recursive: true, force: true });
   };
@@ -385,10 +381,9 @@ async function startServer(output, deadline) {
       PAGES_CATALOG_INDEX: "1",
       NOTEBOOK_CLOUD_OIDC_FLOW: "server",
       NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
-      NOTEBOOK_CLOUD_OIDC_ISSUER: `${origin}/dev/oidc`,
-      NOTEBOOK_CLOUD_OIDC_CLIENT_ID: "pages-e2e",
-      NOTEBOOK_CLOUD_OIDC_AUDIENCE: "pages-e2e",
-      NOTEBOOK_CLOUD_OIDC_PRINCIPAL_NAMESPACE: "pages-e2e",
+      PAGES_AUTHSU_URL: authsu.origin,
+      PAGES_AUTHSU_CLIENT_SECRET: APP_CLIENT_SECRET,
+      PAGES_AUTHSU_PRINCIPAL_NAMESPACE: "pages-e2e",
       PAGES_OUTPUT_FRAME_URL: outputFrame.url,
     },
   }).catch(async (error) => {
@@ -400,6 +395,7 @@ async function startServer(output, deadline) {
   const host = launch(command, args, { cwd: scratch, env, log });
   const server = {
     origin,
+    authsuOrigin: authsu.origin,
     async close() {
       await stop(host);
       await closeLog(log);
@@ -450,7 +446,12 @@ async function runSuite(suite, attempt, mirror) {
     } else {
       server = await startServer(output, deadline);
       command = [suite.script];
-      env = { ...env, PAGES_ORIGIN: server.origin, PAGES_SCREENSHOTS: output };
+      env = {
+        ...env,
+        PAGES_ORIGIN: server.origin,
+        PAGES_E2E_AUTHSU_ORIGIN: server.authsuOrigin,
+        PAGES_SCREENSHOTS: output,
+      };
     }
     if (timedOut || interrupted) throw new Error(timedOut ? "timed out" : "interrupted");
     child = launch(process.execPath, command, { env, log });

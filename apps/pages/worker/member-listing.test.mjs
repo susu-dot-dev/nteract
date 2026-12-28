@@ -19,23 +19,10 @@ const STRANGER = "user:anaconda-fixture:stranger-user";
 
 async function setRole(w, target, principal, role) {
   const isProject = Boolean(target.project_id && !target.page_id);
-  const access = await w.call(
-    "owner",
-    isProject ? "get_project_access" : "get_page_access",
-    target,
-  );
-  assert.equal(access.status, 200, JSON.stringify(access.body));
-  const expected_revision = access.body.sharing_revision ?? access.body.revision ?? 0;
-  const res = await w.call("owner", isProject ? "manage_project_access" : "manage_page_access", {
-    ...target,
-    action: "set_role",
-    principal,
-    role,
-    expected_revision,
-    nonce: w.key("role"),
-  });
-  assert.equal(res.status, 200, JSON.stringify(res.body));
-  return res.body;
+  const revision = isProject
+    ? await w.seedProjectMember(target.project_id, principal, role ?? "none")
+    : await w.seedPageMember(target.page_id, principal, role ?? "none");
+  return { revision };
 }
 
 async function tree(t, count = 3, env = FLAG) {
@@ -427,10 +414,11 @@ test("sync socket withdraws before admission and fails closed when withdrawal fa
   const { w, project_id, children } = await tree(t, 1);
   await warm(w, { project_id });
 
+  const ownerSession = await w.credential("owner", "/api/sync", undefined, true);
   const sync = () =>
     w.env.PAGES.getByName(children[0]).fetch(
       new Request("https://pages.invalid/api/sync", {
-        headers: { authorization: `Bearer ${w.token("owner")}`, upgrade: "websocket" },
+        headers: { ...ownerSession, upgrade: "websocket" },
       }),
     );
 
@@ -551,31 +539,6 @@ test("concurrent move during cold batched listing aborts offer delivery", async 
   // the unbatched retry only offered the remaining pages (never children[1]).
   assert.equal(ownerCatalog.delegations.rows.has(children[1]), false);
   assert.equal(offersSent <= 1, true);
-});
-
-test("pending Project invitations bypass delegated rows so claim runs", async (t) => {
-  const { w, project_id } = await tree(t, 2);
-  await warm(w, { project_id });
-  const access = await w.call("owner", "get_project_access", { project_id });
-  assert.equal(
-    (
-      await w.call("owner", "manage_project_access", {
-        project_id,
-        action: "invite",
-        email: "invitee@example.com",
-        role: "viewer",
-        expected_revision: access.body.revision,
-        nonce: "inv-stranger",
-      })
-    ).status,
-    200,
-  );
-  const calls = countFetches(t, w);
-  assert.equal((await w.call("member", "list_pages", { project_id })).status, 200);
-  assert.equal(
-    calls.filter(([kind, , path]) => kind === "page" && path === "/internal/catalog").length,
-    3,
-  );
 });
 
 test("failed policy lookup cannot reuse a previous member decision", async (t) => {
@@ -724,7 +687,7 @@ test("title-projection drift withdraws stale delegation on /internal/lifecycle-s
     new Request("https://pages.invalid/api/saved", {
       method: "POST",
       headers: {
-        authorization: `Bearer ${w.token("owner")}`,
+        ...(await w.credential("owner", "/api/saved", undefined, true)),
         "content-type": "application/json",
       },
       body: JSON.stringify({ heads: A.getHeads(page1.handle.doc()) }),

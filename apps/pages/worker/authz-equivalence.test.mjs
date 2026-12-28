@@ -25,13 +25,6 @@ const lifecycles = {
   deletedBeforeTrash: { deleted: true },
   purged: { deleted: true, trash: { trashedAt: "2026-10-01T00:00:00Z" }, purged: true },
 };
-const domainViews = {
-  absent: undefined,
-  restricted: null,
-  company,
-  otherDomain: { domain: "example.com", namespace: "ns" },
-  otherNamespace: { domain: "anaconda.com", namespace: "other" },
-};
 // The principal's own row on the Page. "owner" makes them the record's owner.
 const rows = {
   owner: "owner",
@@ -52,18 +45,9 @@ const expiries = {
   notANumber: Number.NaN,
 };
 const namespaces = { ns: "ns", other: "other" };
-const evidence = {
-  none: undefined,
-  current: { ...company, expiresAt: now + 500 },
-  outlivesCredential: { ...company, expiresAt: now + 50_000 },
-  expired: { ...company, expiresAt: now - 1 },
-  unbounded: { ...company, expiresAt: Infinity },
-  otherDomain: { domain: "example.com", namespace: "ns", expiresAt: now + 500 },
-  otherNamespace: { domain: "anaconda.com", namespace: "other", expiresAt: now + 500 },
-};
 
 // Page records hold no location; the owner's Catalog records it.
-function record(lifecycle, domainView, row) {
+function record(lifecycle, row) {
   if (lifecycles[lifecycle] === null) return undefined;
   const members = {
     // Bystanders: another grant and another tombstone on the same Page.
@@ -77,7 +61,6 @@ function record(lifecycle, domainView, row) {
     acl: {
       revision: 4,
       members,
-      ...(domainViews[domainView] !== undefined && { domainView: domainViews[domainView] }),
     },
     ...lifecycles[lifecycle],
   };
@@ -85,23 +68,20 @@ function record(lifecycle, domainView, row) {
 
 function* matrix() {
   for (const lifecycle of Object.keys(lifecycles))
-    for (const domainView of Object.keys(domainViews))
-      for (const row of Object.keys(rows))
-        for (const expiry of Object.keys(expiries))
-          for (const canWrite of [true, false])
-            for (const namespace of Object.keys(namespaces))
-              for (const proof of Object.keys(evidence))
-                yield {
-                  label: { lifecycle, domainView, row, expiry, canWrite, namespace, proof },
-                  metadata: record(lifecycle, domainView, row),
-                  identity: {
-                    principal,
-                    canWrite,
-                    expiresAt: expiries[expiry],
-                    namespace: namespaces[namespace],
-                    ...(evidence[proof] && { domainAccess: evidence[proof] }),
-                  },
-                };
+    for (const row of Object.keys(rows))
+      for (const expiry of Object.keys(expiries))
+        for (const canWrite of [true, false])
+          for (const namespace of Object.keys(namespaces))
+            yield {
+              label: { lifecycle, row, expiry, canWrite, namespace },
+              metadata: record(lifecycle, row),
+              identity: {
+                principal,
+                canWrite,
+                expiresAt: expiries[expiry],
+                namespace: namespaces[namespace],
+              },
+            };
 }
 
 test("decide() reproduces pageAccess, pageGrant, the lease bound and disclosure on every combination", (t) => {
@@ -132,9 +112,8 @@ test("decide() reproduces pageAccess, pageGrant, the lease bound and disclosure 
       assert.equal(relation === "owner", metadata.owner === principal, message);
     }
   }
-  // 5 lifecycles × 5 domain settings × 9 rows × 5 expiries × 2 write scopes ×
-  // 2 namespaces × 7 proofs.
-  assert.equal(cases, 31_500);
+  // 5 lifecycles × 9 rows × 5 expiries × 2 write scopes × 2 namespaces.
+  assert.equal(cases, 900);
   t.diagnostic(`equivalence matrix: ${cases} combinations, ${readable} readable`);
 });
 
@@ -161,22 +140,21 @@ test("decide() reproduces the owner-only Space checks for authenticated callers"
     }
 });
 
-// The two places the seam is stricter than the rules it replaced. Both fail
-// closed rather than grant. No producer of an identity without a principal is
-// known: authenticate() always sets one. An expired credential does reach the
-// Space check: authenticate() returns an unexpired credential, but the Space
-// reads the request body and its record before it checks, against a fresh
-// clock (spaces.test.mjs pins that route).
-test("decide() refuses an identity without a principal, which company view used to admit", () => {
-  const metadata = record("active", "company", "stranger");
+test("decide() ignores legacy domainView/domainAccess and refuses an identity without a principal", () => {
+  const metadata = {
+    ...record("active", "stranger"),
+    acl: { revision: 4, members: {}, domainView: company },
+  };
   const identity = {
+    principal,
     canWrite: false,
     expiresAt: now + 10,
     namespace: "ns",
-    domainAccess: evidence.current,
+    domainAccess: { ...company, expiresAt: now + 500 },
   };
   assert.equal(legacyPageAccess(metadata, identity, { now }).canRead, true);
   assert.equal(pageAccess(metadata, identity, { now }).canRead, false);
+  assert.equal(pageAccess(metadata, { ...identity, principal: undefined }, { now }).canRead, false);
 });
 
 test("Space checks now also require an unexpired credential, as Page checks always have", () => {
@@ -231,14 +209,13 @@ test("a decision inspects only the caller's member row, however many tombstones 
     const metadata = {
       pageId: "4d6c2c0e-5a43-4a3e-9e43-0d2f6f8c9b11",
       owner,
-      acl: { revision: 1001, members: proxy, domainView: company },
+      acl: { revision: 1001, members: proxy },
     };
     const identity = {
       principal,
       canWrite: true,
       expiresAt: now + 10_000,
       namespace: "ns",
-      domainAccess: evidence.current,
     };
     const decision = pageDecision(metadata, identity, { now });
     const afterDecide = { ...counts };

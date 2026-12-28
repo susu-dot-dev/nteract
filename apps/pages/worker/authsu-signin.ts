@@ -29,10 +29,6 @@
  * revoked Pages agent or account) ends every session of that person at its
  * next renewal.
  *
- * For the organization directory, member search takes the five-minute token
- * for authsu's API from the same grant when it needs one (RFC 8693;
- * authsu-directory.ts), not at sign-in.
- *
  * authsu reports an address but doesn't verify it, so the identity carries
  * the address without a verification proof (authsu-config.ts). */
 import {
@@ -79,6 +75,7 @@ import {
   adoptGrant,
   storeGrant,
 } from "./authsu-grant.ts";
+import { serverMisconfiguredResponse } from "./error-page.ts";
 import { html } from "./oauth.ts";
 import { safeReturnTo } from "./http-safety.ts";
 import { AUTHSU_ORGANIZATION_CLAIM, authsuOrganizationId } from "./authsu-directory.ts";
@@ -371,9 +368,8 @@ async function grantFrom(
 }
 
 /**
- * Records the organization authsu named for an introspected access token
- * (an agent's request), with the same directory marker a sign-in writes, so an
- * agent call never clears the person's member search.
+ * Records the organization authsu named for an introspected agent token as
+ * membership evidence, using the same ordering as browser sign-in.
  */
 export async function recordAuthsuOrganization(
   env: PagesEnv,
@@ -399,15 +395,8 @@ async function recordMemberships(
 ): Promise<void> {
   const directory = organizationDirectory(env);
   if (!directory) return;
-  const { organizations, credential, capabilities } = directory.memberships({ organizationId });
-  await recordOrganizationMemberships(
-    env,
-    principal,
-    organizations,
-    sentAt,
-    credential,
-    capabilities,
-  );
+  const { organizations } = directory.memberships({ organizationId });
+  await recordOrganizationMemberships(env, principal, organizations, sentAt);
 }
 
 // A session's proof is renewed this often at most. authsu's access token
@@ -731,9 +720,8 @@ export function authsuSessionProvider(
 }
 
 /**
- * authsu sign-in's routes. Returns null for any other path, and for every
- * path when this deployment doesn't use authsu, so the caller's own routes
- * answer.
+ * authsu sign-in's routes. Returns null for paths other than login or callback.
+ * Those routes fail closed if authsu is not configured.
  */
 export async function handleAuthsuSignIn(
   request: Request,
@@ -744,7 +732,7 @@ export async function handleAuthsuSignIn(
   const { pathname } = new URL(request.url);
   if (pathname !== LOGIN_PATH && pathname !== CALLBACK_PATH) return null;
   const config = authsuSignIn(env, request);
-  if (!config) return null;
+  if (!config) return serverMisconfiguredResponse(request);
   if (request.method !== "GET") return noStore(new Response(null, { status: 405 }));
   const db = env.DB as PagesD1Database;
   await ready(db, ctx);
@@ -755,13 +743,13 @@ export async function handleAuthsuSignIn(
 
 /**
  * `GET /oauth/client.json`: the client metadata document authsu fetches to
- * learn this deployment's callback. Returns null for any other request, and
- * for every request when this deployment doesn't use authsu.
+ * learn this deployment's callback. Returns null for any other request and
+ * fails closed when authsu is not configured.
  */
 export function authsuClientDocumentResponse(request: Request, env: PagesEnv): Response | null {
   if (request.method !== "GET" || new URL(request.url).pathname !== AUTHSU_CLIENT_PATH) return null;
   const config = authsuSignIn(env, request);
-  if (!config) return null;
+  if (!config) return serverMisconfiguredResponse(request);
   return new Response(JSON.stringify(authsuClientDocument(config)), {
     headers: {
       "Content-Type": "application/json",

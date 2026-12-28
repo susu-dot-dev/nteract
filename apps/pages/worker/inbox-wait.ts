@@ -43,7 +43,8 @@ export class InboxArrivals {
   /** The inbox changed. */
   arrived() {
     this.#count++;
-    for (const wake of [...this.#waiting.keys()]) wake();
+    // Safe to iterate directly: wake() only deletes its own Map entry.
+    for (const wake of this.#waiting.keys()) wake();
   }
 
   /** `read()` until its answer is `enough` or `ms` have passed; then the last

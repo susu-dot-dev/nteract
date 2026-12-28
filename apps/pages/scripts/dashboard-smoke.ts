@@ -29,6 +29,7 @@ import {
   createStepLogger,
   launchSmokeBrowser,
   keepListView,
+  setProjectOrgRole,
   signIn as signInLocal,
   smokeEnv,
 } from "./smoke-harness.ts";
@@ -135,20 +136,11 @@ try {
   });
   await mcp("delete_page", { page_id: trashedPage.page_id, nonce: nonce() });
 
-  // Share Quartz notes directly with editor (user:alice@localhost) and create
-  // three Inbox threads: (1) open with a quoted passage, (2) resolved with a
-  // quoted passage (unread + resolved), and (3) open with the whole node quoted.
-  const editorList = await mcp("list_pages", { limit: 1 }, "editor");
-  const alicePrincipal = editorList.principal;
-  assert.ok(alicePrincipal, "expected editor principal from list_pages");
-  await share("manage_page_access", {
-    page_id: quartzBoth.page_id,
-    action: "set_role",
-    principal: alicePrincipal,
-    role: "editor",
-    expected_revision: 0,
-    nonce: nonce(),
-  });
+  // Share Quartz Field Guide with org-e2e at editor role so alice@localhost can
+  // comment on Quartz notes and create three Inbox threads: (1) open with a
+  // quoted passage, (2) resolved with a quoted passage (unread + resolved), and
+  // (3) open with the whole node quoted.
+  await setProjectOrgRole(share, quartzProject.project_id, "editor");
   const readQuartz = await mcp(
     "read_page",
     { page_id: quartzBoth.page_id, search: ["Quartz samples"], context_nodes: 0 },

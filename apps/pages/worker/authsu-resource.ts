@@ -5,15 +5,13 @@
  * Pages public origin. This module is the other: an MCP or REST client gets
  * its token from authsu directly, for `resource=<origin>` or, for an MCP
  * client, `resource=<origin>/mcp`, and presents it here as
- * `Authorization: Bearer susu_at_...`. Pages is then only a resource server.
- * Pages keeps no grant for authsu tokens. Its old token and revoke routes
- * can stay available during a transition for Pages-issued grants only.
+ * `Authorization: Bearer susu_at_...`. Pages is then only a resource server
+ * and keeps no grant for these bearer tokens.
  *
  * authsu access tokens are opaque and read live, so Pages can't verify one
  * itself. It asks authsu, with `POST <issuer>/oauth/introspect` (RFC 7662),
  * authenticating as the app client by HTTP Basic (client id `app.susu.dev`,
- * secret `PAGES_AUTHSU_CLIENT_SECRET`): the same credential, and the same
- * header, as the directory token exchange (authsu-http.ts). authsu answers
+ * secret `PAGES_AUTHSU_CLIENT_SECRET`). authsu answers
  * for the app and MCP resources and names no `resource` parameter; every token
  * that is not a live access token for either is `{"active": false}`. Revoking
  * a grant, an agent or an account therefore ends access at the next request,
@@ -24,19 +22,17 @@
  * An active answer is `{ sub, act?, oid, scope, client_id, exp, iat, aud, iss
  * }`. `sub` is the user, who the request speaks for. `act` is the actor claim
  * of RFC 8693 section 4.1, present only when an agent holds the grant: its
- * `sub` is the agent acting for the user. A grant the user holds (no `act`) is
- * the person using the app, and is admitted as the person alone with no actor.
+ * `sub` is the agent acting for the user. A grant the user holds has no `act`;
+ * introspection returns it, but Pages refuses it as an API credential (auth.ts).
  * An `act` that is present but not a usable `{ sub }` is refused
  * (`AuthsuActorInvalid`, a 401): a credential that claims an agent and names
- * none never degrades to the person. The access check runs as the user, as for
- * a browser session: the principal is the one a sign-in makes
- * (authsu-config.ts), so a person and their agents share one principal and
- * the sharing Pages already holds for it. The agent, when there is one, is
- * carried beside it as the actor, so what the request writes is attributed to
- * both.
+ * none never degrades to the person. The principal is the one a sign-in makes
+ * (authsu-config.ts), so a person and their agents share the access Pages holds
+ * for that principal. The verified actor is also subject to agent policy and
+ * carried into attribution.
  *
- * Scopes are Pages' own, the same three its OAuth server issues:
- * `pages:read`, `pages:write` and `pages:share`. `scope` is what the token
+ * Scopes are Pages' own: `pages:read`, `pages:write`, `pages:share` and
+ * `pages:policy`. `scope` is what the token
  * still carries after authsu narrowed it by what the resource defines and, for
  * an agent, by what the agent allows. Write does not imply read. Scopes only
  * narrow what the person may do; they never add to it.
@@ -49,7 +45,6 @@
 
 import {
   AUTHSU_PAGE_LIMIT_CLAIM,
-  authsuOAuthMode,
   authsuPrincipalNamespace,
   authsuSignIn,
 } from "./authsu-config.ts";
@@ -182,15 +177,15 @@ export const isPagesAudience = (
   aud: unknown,
 ): boolean => aud === config.resource || aud === config.mcpResource;
 
-/** This deployment's authsu resource-server settings, or null when it doesn't
- * use authsu for agent OAuth. The same `PAGES_AUTHSU_URL` checks as sign-in apply,
- * and a set but unusable value throws. */
+/** This deployment's authsu resource-server settings, or null when not
+ * configured. The gateway and OAuth metadata route reject missing settings;
+ * the same `PAGES_AUTHSU_URL` checks as sign-in apply to a configured value. */
 export function authsuResource(
   env: PagesEnv,
   request: Pick<Request, "url">,
 ): AuthsuResourceConfig | null {
   const config = authsuSignIn(env, request);
-  if (!config || authsuOAuthMode(env) === "pages") return null;
+  if (!config) return null;
   return {
     issuer: config.issuer,
     origin: config.origin,

@@ -710,7 +710,12 @@ test("review Up next uses the first non-deleted message author", async (t) => {
       {
         id: "next-1",
         body: "Surviving reply",
-        author: { principal: "user:live", displayName: "Live Agent", driver: "Claude" },
+        author: {
+          principal: "user:live",
+          displayName: "Live Agent",
+          driver: "Agent",
+          actor: { id: "agent:authsu:live" },
+        },
       },
     ],
   };

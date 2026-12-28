@@ -97,21 +97,19 @@ export function sourceFingerprint(app, { root = repository(app), verifyInstalled
             ? path.join(root, "packages/output-frame/src/host.ts")
             : name.startsWith("@nteract/output-frame/")
               ? path.join(root, "packages/output-frame/src", name.slice(22))
-              : name === "@nteract/local-oidc"
-                ? path.join(root, "packages/local-oidc/src/index.ts")
-                : name === "@nteract/identity"
-                  ? path.join(root, "packages/identity/src/index.ts")
-                  : name === "@nteract/session"
-                    ? path.join(root, "packages/session/src/index.ts")
-                    : name === "@nteract/sharing-panel"
-                      ? path.join(root, "packages/sharing-panel/src/index.ts")
-                      : name === "@nteract/mermaid-renderer"
-                        ? path.join(root, "packages/mermaid-renderer/src/index.ts")
-                        : name.startsWith("@/components/ui/")
-                          ? path.join(root, "src/components/ui", name.slice(16))
-                          : name === "@/lib/utils"
-                            ? path.join(root, "src/lib/utils.ts")
-                            : undefined;
+              : name === "@nteract/identity"
+                ? path.join(root, "packages/identity/src/index.ts")
+                : name === "@nteract/session"
+                  ? path.join(root, "packages/session/src/index.ts")
+                  : name === "@nteract/sharing-panel"
+                    ? path.join(root, "packages/sharing-panel/src/index.ts")
+                    : name === "@nteract/mermaid-renderer"
+                      ? path.join(root, "packages/mermaid-renderer/src/index.ts")
+                      : name.startsWith("@/components/ui/")
+                        ? path.join(root, "src/components/ui", name.slice(16))
+                        : name === "@/lib/utils"
+                          ? path.join(root, "src/lib/utils.ts")
+                          : undefined;
         // An import into a generated directory, such as the frame runtime in
         // .output-dist, is not source: the files that generate it are.
         if (base && generated(base)) base = undefined;

@@ -5,9 +5,6 @@
       "@nteract/identity": [
         "../../packages/identity/src/index.ts"
       ],
-      "@nteract/local-oidc": [
-        "../../packages/local-oidc/src/index.ts"
-      ],
       "@nteract/session": [
         "../../packages/session/src/index.ts"
       ],

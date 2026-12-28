@@ -1,4 +1,3 @@
-import { appSessionHasFreshVerifiedEmail } from "@nteract/session";
 import { identityProvider } from "../identity-provider.ts";
 import {
   agentPolicyToPreset,
@@ -12,15 +11,11 @@ import {
   resolveAgentPolicy,
   type PeopleRole,
 } from "../shared/agent-policy.ts";
-import { MEMBER_ROLES, pageAccess, proposeAccessUpdate } from "./access.ts";
+import { MEMBER_ROLES, pageAccess } from "./access.ts";
 import { HttpError } from "./auth.ts";
-import { domainViewRole } from "./authz.ts";
-import { inviteEmail } from "./invite-email.ts";
 import { fingerprint, operationKey } from "./mutations.ts";
-import { companyDomainProof, companyViewDomains, configuredDomainView } from "./domain-access.ts";
 import { organizationLeases, organizationProof } from "./organization-memberships.ts";
 import { configuredOrganizationAccess } from "./organization-access.ts";
-import { memberSearchAvailable } from "./organization-members.ts";
 
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
 export type PagesDurableObjectStorage = import("../types/pages.d.ts").PagesDurableObjectStorage;
@@ -28,53 +23,28 @@ export type AccessMetadata = import("./access.ts").AccessMetadata;
 export type PageAcl = import("./access.ts").PageAcl;
 export type StoredInvite = import("./access.ts").StoredInvite;
 export type StoredMemberGrant = import("./access.ts").StoredMemberGrant;
-export type DomainViewRecord = import("./authz.ts").DomainViewRecord;
 export type LinkRole = import("./authz.ts").LinkRole;
-export type DomainIdentity = import("./domain-access.ts").DomainIdentity;
+export type DomainIdentity = Partial<import("../types/pages.d.ts").PagesIdentity> & {
+  principal: string;
+  namespace?: string;
+  credentialKind?: string;
+};
 export type SharingIdentity = DomainIdentity & {
+  canWrite?: boolean;
   accountDisplayName?: string | null;
   canShare?: boolean;
 };
-export type PickedOrganizationMember = { principal?: string; displayName?: string };
 export type SharingMutationArgs = {
   action?: unknown;
   nonce?: unknown;
   expected_revision?: unknown;
-  domain?: unknown;
   role?: unknown;
   organization_id?: unknown;
-  member_id?: unknown;
-  principal?: unknown;
-  email?: unknown;
-  invite_id?: unknown;
   [key: string]: unknown;
 };
 
-/** Grants the account an organization search picked
- * (organization-members.ts): `{ organization_id, member_id, role }`. */
-export const GRANT_ORGANIZATION_MEMBER = "grant_organization_member";
-
-const lifetime = 7 * 24 * 60 * 60 * 1000;
-
 const roleValid = (role: unknown): role is LinkRole =>
   typeof role === "string" && MEMBER_ROLES.includes(role as LinkRole);
-
-const stronger = (a: LinkRole, b: LinkRole): LinkRole =>
-  MEMBER_ROLES.indexOf(a) >= MEMBER_ROLES.indexOf(b) ? a : b;
-/**
- * domainOptions are the host-allowed company domains the requesting owner
- * proves right now; domainProof gives each host-allowed domain's bounded proof
- * state so an owner whose proof expired can be told to sign in again. A stored
- * domainView the owner cannot currently prove stays in effect for readers and
- * is flagged with domainViewOwnerVerified: false, so the owner can see it and
- * switch to Restricted.
- *
- * Organizations follow the same rules: organizationOptions are the
- * organizations the owner proves membership in now, organizationProof gives
- * the proof state of each option and of the stored grant, and a stored
- * organizationAccess the owner cannot prove now is flagged with
- * organizationAccessOwnerVerified: false.
- */
 /**
  * The owner's organization sharing state for a Page or Project record
  * (`acl.organizationAccess` on either): the organizations `identity` proves
@@ -89,17 +59,14 @@ export async function organizationSharing(
   { isProject = false }: { isProject?: boolean } = {},
 ) {
   const provider = identityProvider(env);
-  const allOrganizationOptions = (await organizationLeases(env, identity, now)).map(
-    ({ id, name }: { id: string; name: string }) => ({ id, name }),
-  );
-  // When standalone Page sharing is disabled, Pages never offer new org
-  // grants; keep any legacy configured `organizationAccess` so it can be cleared.
-  const organizationOptions =
-    !provider.standaloneSharing && !isProject ? [] : allOrganizationOptions;
+  const allOrganizationOptions = (
+    await organizationLeases(env, identity as import("../types/pages.d.ts").PagesIdentity, now)
+  ).map(({ id, name }: { id: string; name: string }) => ({ id, name }));
+  const organizationOptions = isProject ? allOrganizationOptions : [];
   const organization = configuredOrganizationAccess(metadata, env);
   const proof = (await organizationProof(
     env,
-    identity,
+    identity as import("../types/pages.d.ts").PagesIdentity,
     [
       ...new Set([
         ...organizationOptions.map(({ id }: { id: string }) => id),
@@ -148,9 +115,9 @@ export async function organizationSharing(
       : (projectOrganizationAccess.role as PeopleRole)
     : null;
   return {
-    ...(!provider.emailInvitationsClaimable && { emailInvitationsClaimable: false }),
-    ...(!provider.individualSharing && { individualSharing: false }),
-    ...(!provider.standaloneSharing && { standaloneSharing: false }),
+    emailInvitationsClaimable: false,
+    individualSharing: false,
+    standaloneSharing: false,
     ...(!isProject && metadata.projectAccess?.id ? { projectId: metadata.projectAccess.id } : {}),
     ...(!isProject && metadata.projectAccess
       ? { projectOrganizationAccess, projectPeopleRole, canManageProject }
@@ -165,12 +132,7 @@ export async function organizationSharing(
       : {}),
     organizationOptions,
     organizationProof: proof,
-    // Whether the owner can pick a member of one of organizationOptions by
-    // name now. False when the directory sent no credential.
-    memberSearch:
-      provider.individualSharing &&
-      organizationOptions.length > 0 &&
-      (await memberSearchAvailable(env, identity, now)),
+    memberSearch: false,
     organizationAccess: organization
       ? { id: organization.id, name: organization.name, role: organization.role }
       : null,
@@ -191,11 +153,6 @@ export async function sharingProjection(
   if (!access.canManageAccess) return { access };
 
   const acl: PageAcl = metadata.acl ?? {};
-  const domainProof = await companyDomainProof(env, identity, now);
-  const domainOptions = Object.keys(domainProof).filter(
-    (domain) => domainProof[domain] === "verified",
-  );
-  const domainView = configuredDomainView(metadata, env);
   const creatorPrincipal =
     typeof metadata.creator?.principal === "string" && metadata.creator.principal.length > 0
       ? metadata.creator.principal
@@ -203,10 +160,6 @@ export async function sharingProjection(
   return {
     access,
     owner: { principal: creatorPrincipal, displayName: null },
-    domainOptions,
-    domainProof,
-    domainView,
-    ...(domainView && { domainViewOwnerVerified: domainOptions.includes(domainView.domain) }),
     ...(await organizationSharing(metadata, identity, env, now)),
     members: Object.entries(acl.members ?? {})
       .filter(([, member]) => roleValid(member.role))
@@ -285,149 +238,6 @@ export async function rememberDirectMemberName<T extends AccessMetadata>(
   }
 }
 
-function checkedEmail(value: unknown): string {
-  const email = inviteEmail(value);
-  if (!email) throw new HttpError(400, "Enter a valid email address");
-  return email;
-}
-
-export async function invitationMatches(
-  identity: SharingIdentity,
-  invite: Pick<StoredInvite, "email" | "namespace" | "expiresAt">,
-  env: PagesEnv,
-  now: number = Date.now(),
-): Promise<boolean> {
-  if (invite.expiresAt <= now || !identity.namespace || invite.namespace !== identity.namespace)
-    return false;
-  // A provider's address an invitation can't name matches no invitation; it
-  // is the caller's credential, not input to refuse.
-  if (identity.verifiedEmail) {
-    const email = inviteEmail(identity.verifiedEmail);
-    return email !== null && email === invite.email;
-  }
-  if (!identity.emailProof) return false;
-  return appSessionHasFreshVerifiedEmail(
-    env as unknown as import("@nteract/session").AppSessionEnvironment,
-    {
-      principal: identity.principal,
-      metadata: identity.emailProof,
-    } as unknown as import("@nteract/identity").AuthenticatedConnection,
-    invite.email,
-    Math.floor(now / 1000),
-  );
-}
-/**
- * Invites are proof-gated admission requests, never email ACL rows.
- */
-export async function claimInvitation<T extends AccessMetadata>(
-  metadata: T,
-  identity: SharingIdentity,
-  env: PagesEnv,
-  now: number = Date.now(),
-): Promise<T | null> {
-  if (metadata.deleted || identity.principal === metadata.owner) return null;
-  for (const invite of Object.values(metadata.acl?.invites ?? {})) {
-    if (!(await invitationMatches(identity, invite, env, now))) continue;
-    // A stale invite must not downgrade a grant made explicitly in the meantime.
-    const previous = metadata.acl?.members?.[identity.principal];
-    if (
-      typeof previous?.changedAtRevision === "number" &&
-      previous.changedAtRevision > (invite.issuedRevision ?? 0)
-    )
-      continue;
-    // An invitation never lowers a grant the member already holds.
-    const role = roleValid(previous?.role) ? stronger(previous.role, invite.role) : invite.role;
-    const result = proposeAccessUpdate(
-      metadata,
-      { principal: metadata.owner, canWrite: true, expiresAt: now + 1000 },
-      {
-        principal: identity.principal,
-        role,
-        expected_revision: metadata.acl?.revision ?? 0,
-      },
-      { now },
-    );
-    const acl = structuredClone(result.acl);
-    if (acl.invites) delete acl.invites[invite.id];
-    if (!result.changed) acl.revision++;
-    acl.members[identity.principal] = {
-      ...acl.members[identity.principal],
-      displayName: identity.displayName,
-      email: invite.email,
-    };
-    return { ...metadata, acl };
-  }
-  return null;
-}
-/**
- * A Page has one link audience at a time. Replacing one is two changes the
- * owner makes, never a side effect of the other.
- */
-const audienceSet = (current: string): HttpError =>
-  new HttpError(
-    409,
-    `This Page is shared with ${current}. Choose Restricted to turn that off first`,
-    "link_audience_set",
-  );
-
-/**
- * The company domain grant `set_domain_view` asks for, or null to withdraw
- * it. `role` is viewer when omitted. Choosing a domain, or a higher role for
- * the one already set, needs the caller's own fresh verified email at that
- * domain; lowering the stored grant's role or withdrawing needs nothing, so an
- * owner can always narrow or stop sharing.
- */
-async function domainGrant(
-  acl: PageAcl,
-  identity: SharingIdentity,
-  args: SharingMutationArgs,
-  env: PagesEnv,
-  now: number,
-): Promise<{ domain: string; namespace: string; role: LinkRole } | null> {
-  const domain = args.domain;
-  if (domain === null) return null;
-  if (typeof domain !== "string" || !companyViewDomains(env).includes(domain))
-    throw new HttpError(400, "Choose a supported company domain");
-  const role = args.role === undefined ? "viewer" : args.role;
-  if (!roleValid(role)) throw new HttpError(400, "Choose Can view, Can comment or Can edit");
-  if (acl.organizationAccess) throw audienceSet(acl.organizationAccess.name || "an organization");
-  const namespace =
-    typeof env.NOTEBOOK_CLOUD_OIDC_PRINCIPAL_NAMESPACE === "string"
-      ? env.NOTEBOOK_CLOUD_OIDC_PRINCIPAL_NAMESPACE.trim()
-      : "";
-  const proof = narrowsDomainGrant(acl.domainView, { domain, namespace, role })
-    ? "verified"
-    : (await companyDomainProof(env, identity, now))[domain];
-  if (proof !== "verified")
-    throw new HttpError(
-      403,
-      proof === "expired"
-        ? `Your ${domain} email verification expired. Sign in again with the same account to share with ${domain}`
-        : `Sign in with a verified ${domain} email to share with ${domain}`,
-      "company_email_proof_required",
-    );
-  return { domain, namespace, role };
-}
-
-/**
- * Whether `next` keeps the stored grant's domain and namespace and only
- * lowers its role. Lowering widens nothing, so it needs no proof; a new or
- * different domain, the same role again or a higher one does.
- */
-function narrowsDomainGrant(
-  stored: DomainViewRecord | null | undefined,
-  next: { domain: string; namespace: string; role: LinkRole },
-): boolean {
-  const current = stored ? domainViewRole(stored) : null;
-  return (
-    !!stored &&
-    !!current &&
-    stored.domain === next.domain &&
-    stored.namespace === next.namespace &&
-    MEMBER_ROLES.indexOf(next.role) < MEMBER_ROLES.indexOf(current)
-  );
-}
-
 /**
  * The organization grant `set_organization_access` asks for, or null to
  * withdraw it. Choosing an organization, or a new role for the one already
@@ -435,7 +245,7 @@ function narrowsDomainGrant(
  * nothing, so an owner can always stop sharing.
  */
 async function organizationGrant(
-  acl: PageAcl,
+  _acl: PageAcl,
   identity: SharingIdentity,
   args: SharingMutationArgs,
   env: PagesEnv,
@@ -445,15 +255,16 @@ async function organizationGrant(
   if (id === null) return null;
   if (typeof id !== "string" || !id) throw new HttpError(400, "Choose an organization");
   if (!roleValid(args.role)) throw new HttpError(400, "Choose Can view, Can comment or Can edit");
-  if (acl.domainView) throw audienceSet(`everyone at ${acl.domainView.domain}`);
-  const lease = (await organizationLeases(env, identity, now)).find(
-    (value: { id: string; name: string; namespace: string }) => value.id === id,
-  );
+  const lease = (
+    await organizationLeases(env, identity as import("../types/pages.d.ts").PagesIdentity, now)
+  ).find((value: { id: string; name: string; namespace: string }) => value.id === id);
   if (!lease) {
-    const proofByOrg = (await organizationProof(env, identity, [id], now)) as Record<
-      string,
-      "verified" | "expired" | "missing"
-    >;
+    const proofByOrg = (await organizationProof(
+      env,
+      identity as import("../types/pages.d.ts").PagesIdentity,
+      [id],
+      now,
+    )) as Record<string, "verified" | "expired" | "missing">;
     const proof = proofByOrg[id];
     throw new HttpError(
       403,
@@ -467,40 +278,6 @@ async function organizationGrant(
 }
 
 /**
- * The ACL after granting `picked` the role `args` asks for. It is
- * `set_role` for the principal the directory confirmed, plus the name it
- * sent on the member row; nothing else from the pick is kept, so the grant
- * doesn't end when the person leaves the organization. Removing or changing a
- * picked member afterwards is `set_role`.
- */
-function pickGrant(
-  metadata: AccessMetadata,
-  identity: SharingIdentity,
-  args: SharingMutationArgs,
-  picked: PickedOrganizationMember | undefined,
-  now: number,
-) {
-  checkPick(args);
-  // The host resolves every pick it hasn't recorded before it gets here.
-  if (typeof picked?.principal !== "string")
-    throw new HttpError(409, "Sharing changed; reload access before editing");
-  const update = proposeAccessUpdate(
-    metadata,
-    identity,
-    { principal: picked.principal, role: args.role, expected_revision: args.expected_revision },
-    { now },
-  );
-  const acl = structuredClone(update.acl);
-  if (!update.changed) acl.revision++;
-  acl.members[picked.principal] = {
-    ...acl.members[picked.principal],
-    ...(update.changed ? {} : { changedAtRevision: acl.revision }),
-    ...(picked.displayName && { displayName: picked.displayName }),
-  };
-  return acl;
-}
-
-/**
  * The receipt key `args` records under on a Page.
  */
 const pageReceiptKey = async (
@@ -510,38 +287,7 @@ const pageReceiptKey = async (
   (await operationKey(args, identity, "page-access")).replace("host/operation/", "");
 
 /**
- * Whether `args` grants an organization pick that `metadata` holds no receipt
- * for, so the host must resolve the pick with the directory before proposing
- * it. A retry of a recorded grant replays its receipt without asking again.
- * Only the owner may pick: anyone else is refused here, before the directory
- * is asked, as proposeSharingMutation would refuse them after.
- */
-export async function pickNeedsResolving(
-  metadata: AccessMetadata,
-  identity: SharingIdentity,
-  args: SharingMutationArgs | null | undefined,
-  now: number = Date.now(),
-): Promise<boolean> {
-  if (args?.action !== GRANT_ORGANIZATION_MEMBER) return false;
-  if (!pageAccess(metadata, identity, { now }).canManageAccess)
-    throw new HttpError(403, "Only the owner can manage sharing");
-  checkPick(args);
-  return !metadata.acl?.receipts?.[await pageReceiptKey(args, identity)];
-}
-
-/**
- * Refuses a pick whose role can't be granted, before the directory is asked.
- */
-export function checkPick(args: SharingMutationArgs) {
-  if (!roleValid(args.role)) throw new HttpError(400, "Choose Can view, Can comment or Can edit");
-}
-
-/**
- * One sharing change to a Page or Project record. `picked`, for
- * `grant_organization_member`, is the account the directory confirmed for
- * the pick, `{ principal, displayName }` from resolveOrganizationMember: the
- * host resolves it before reading the record it passes here, so no record is
- * held across a call to the directory.
+ * One sharing change to a Page or Project record.
  */
 export async function proposeSharingMutation<T extends AccessMetadata>(
   metadata: T,
@@ -549,7 +295,7 @@ export async function proposeSharingMutation<T extends AccessMetadata>(
   args: SharingMutationArgs,
   now: number = Date.now(),
   env: PagesEnv = {},
-  { picked, isProject = false }: { picked?: PickedOrganizationMember; isProject?: boolean } = {},
+  { isProject = false }: { isProject?: boolean } = {},
 ): Promise<{
   metadata: T;
   receipt: { revision: number; [key: string]: unknown };
@@ -565,26 +311,7 @@ export async function proposeSharingMutation<T extends AccessMetadata>(
       throw new HttpError(409, "This nonce was used for a different request", "nonce_conflict");
     return { metadata, receipt: previous.receipt, replay: true };
   }
-  const provider = identityProvider(env);
-  if (!provider.individualSharing) {
-    const blockedIndividual =
-      args.action === "invite" ||
-      args.action === GRANT_ORGANIZATION_MEMBER ||
-      (args.action === "set_domain_view" && args.domain !== null) ||
-      (args.action === "set_role" && args.role !== null);
-    if (blockedIndividual)
-      throw new HttpError(
-        403,
-        "Per-user and email sharing is disabled for this deployment",
-        "individual_sharing_disabled",
-      );
-  }
-  if (
-    !provider.standaloneSharing &&
-    !isProject &&
-    args.action === "set_organization_access" &&
-    args.organization_id !== null
-  ) {
+  if (!isProject && args.action === "set_organization_access" && args.organization_id !== null) {
     throw new HttpError(
       403,
       "Standalone Pages are private; move this Page into a Project to share it",
@@ -611,10 +338,7 @@ export async function proposeSharingMutation<T extends AccessMetadata>(
   acl.invites = Object.fromEntries(
     Object.entries(acl.invites ?? {}).filter(([, invite]) => invite.expiresAt > now),
   );
-  if (args.action === "set_domain_view") {
-    acl.domainView = await domainGrant(acl, identity, args, env, now);
-    acl.revision++;
-  } else if (args.action === "set_organization_access") {
+  if (args.action === "set_organization_access") {
     if (isProject && args.organization_id !== null && isPeopleRole(args.role)) {
       acl.organizationAccess = await organizationGrant(
         acl,
@@ -679,75 +403,6 @@ export async function proposeSharingMutation<T extends AccessMetadata>(
       throw new HttpError(400, "Choose Reader, Reviewer, Editor or Project default");
     if (args.role === null) delete acl.peopleRoleOverride;
     else acl.peopleRoleOverride = args.role;
-    acl.revision++;
-  } else if (args.action === "set_role") {
-    const update = proposeAccessUpdate(metadata, identity, args, { now });
-    acl = {
-      invites: acl.invites,
-      ...structuredClone(update.acl),
-    };
-    if (!update.changed) {
-      acl.revision++;
-      acl.members[update.principal] = {
-        ...acl.members[update.principal],
-        changedAtRevision: acl.revision,
-      };
-    }
-    // Removing a member also cancels any pending invitation for that same email.
-    if (args.role === null) {
-      const email = metadata.acl?.members?.[update.principal]?.email;
-      acl = structuredClone(acl);
-      for (const [id, invite] of Object.entries(acl.invites ?? {}))
-        if (email && invite.email === email) delete acl.invites[id];
-    }
-  } else if (args.action === GRANT_ORGANIZATION_MEMBER) {
-    acl = {
-      invites: acl.invites,
-      ...pickGrant(metadata, identity, args, picked, now),
-    };
-  } else if (args.action === "invite") {
-    const email = checkedEmail(args.email);
-    if (!roleValid(args.role)) throw new HttpError(400, "Choose Can view, Can comment or Can edit");
-    if (!identity.namespace) throw new HttpError(400, "Sign in again before inviting people");
-    const member = Object.entries(acl.members).find(
-      ([, value]) => value.email === email && value.role !== "none",
-    );
-    if (member) {
-      const update = proposeAccessUpdate(
-        metadata,
-        identity,
-        { ...args, principal: member[0] },
-        { now },
-      );
-      acl = {
-        invites: acl.invites,
-        ...structuredClone(update.acl),
-      };
-      if (!update.changed) {
-        acl.revision++;
-        acl.members[member[0]].changedAtRevision = acl.revision;
-      }
-    } else {
-      const existing = Object.values(acl.invites).find(
-        (value) => value.email === email && value.namespace === identity.namespace,
-      );
-      if (!existing && Object.keys(acl.invites).length >= 100)
-        throw new HttpError(409, "This Page has too many invitations");
-      const id = existing?.id ?? crypto.randomUUID();
-      acl.invites[id] = {
-        id,
-        email,
-        role: args.role,
-        namespace: identity.namespace,
-        expiresAt: now + lifetime,
-        issuedRevision: acl.revision + 1,
-      };
-      acl.revision++;
-    }
-  } else if (args.action === "revoke_invite") {
-    if (typeof args.invite_id !== "string" || !Object.hasOwn(acl.invites, args.invite_id))
-      throw new HttpError(404, "Invitation not found");
-    delete acl.invites[args.invite_id];
     acl.revision++;
   } else throw new HttpError(400, "Unknown sharing action");
   acl.invites = Object.fromEntries(

@@ -118,18 +118,8 @@ async function searchWorld(t, { gate = true, newcomer = false } = {}) {
     await w.settle();
     return edited.body;
   };
-  const aclRevision = new Map();
   const setRole = async (pageId, role) => {
-    const result = await w.call("owner", "manage_page_access", {
-      page_id: pageId,
-      action: "set_role",
-      principal: w.member,
-      role,
-      expected_revision: aclRevision.get(pageId) ?? 0,
-      nonce: w.key(),
-    });
-    assert.equal(result.status, 200, JSON.stringify(result.body));
-    aclRevision.set(pageId, w.pages.get(pageId).metadata.acl.revision);
+    await w.seedPageMember(pageId, w.member, role ?? "none");
     await w.settle();
   };
   const search = async (who, args) => {

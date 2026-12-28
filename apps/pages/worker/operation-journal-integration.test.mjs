@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as A from "@automerge/automerge";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { Catalog, Page } from "./index.ts";
 import { DocumentPolicy } from "./policy.ts";
 import { appendBlock, applyPageOperation, createPageData, initializePage } from "../model/page.ts";
@@ -706,7 +706,7 @@ for (const recovery of ["retry", "startup"]) {
 }
 
 async function catalogFixture(t) {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   const storage = new Storage();
   const requests = [];
@@ -749,7 +749,7 @@ async function catalogFixture(t) {
       },
     },
   );
-  const credential = auth.apiKey();
+  const credential = auth.token();
   const request = (operation, args = {}) =>
     catalog.fetch(
       new Request("https://pages.invalid/internal/catalog", {
@@ -831,7 +831,7 @@ test("a catalog journal full of completed receipts accepts a new operation", asy
 });
 
 async function pageFixture(t, { readContent = false } = {}) {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   const storage = new Storage();
   // A current Page: its comments already live in their own document.
@@ -894,7 +894,7 @@ async function pageFixture(t, { readContent = false } = {}) {
   page.policy = new DocumentPolicy({
     metadata: () => page.metadata,
   });
-  const token = auth.apiKey();
+  const token = auth.token();
   const request = (operation, args = {}) =>
     page.fetch(
       new Request("https://pages.invalid/internal/tool", {

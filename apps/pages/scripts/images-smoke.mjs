@@ -9,6 +9,8 @@ import {
   api,
   createStepLogger,
   launchSmokeBrowser,
+  setProjectOrgRole,
+  sharePageViaProject,
   signIn as signInLocal,
   smokeEnv,
   tool,
@@ -75,22 +77,11 @@ function postObservingEarlyResponse(url, headers, body, chunk = 64 * 1024) {
 const report = { completed: [], errors: [] };
 const people = new Map();
 const created = [];
-let owner, editor, viewer, pageId, assetUrl;
+let owner, editor, viewer, pageId, sharedProjectId, assetUrl;
 const complete = createStepLogger("Images E2E", report);
 const retry = () => ({
   nonce: crypto.randomUUID(),
 });
-async function access(action) {
-  const current = await api(owner, `/api/access?page=${pageId}`);
-  assert.equal(current.status, 200, JSON.stringify(current.body));
-  const result = await api(owner, `/api/access?page=${pageId}`, {
-    ...action,
-    expected_revision: current.body.access.revision,
-    nonce: crypto.randomUUID(),
-  });
-  assert.equal(result.status, 200, JSON.stringify(result.body));
-  return result;
-}
 async function signIn(email, { hasTouch = false } = {}) {
   const page = await signInLocal(browser, origin, email, {
     contextOptions: { hasTouch },
@@ -160,8 +151,10 @@ try {
   viewer = await signIn("bob@localhost", { hasTouch: true });
   pageId = await createPage("Private images qualification");
   report.pageId = pageId;
-  await access({ action: "invite", email: "alice@localhost", role: "editor" });
-  await access({ action: "invite", email: "bob@localhost", role: "viewer" });
+  ({ projectId: sharedProjectId } = await sharePageViaProject(owner, pageId, {
+    role: "editor",
+    title: "Images shared",
+  }));
   for (const page of [owner, editor, viewer]) {
     await page.goto(`${origin}/p/${pageId}`);
     // Each browser's first open loads the editor and the document cold.
@@ -172,8 +165,7 @@ try {
   );
   assert.equal(new Set(identities.map((result) => result.body.identity.principal)).size, 3);
   await expect(content(editor)).toHaveAttribute("contenteditable", "true");
-  await expect(content(viewer)).not.toHaveAttribute("contenteditable", "true");
-  complete("Three real local OIDC sessions; owner/editor/viewer Page roles");
+  complete("Three real local OIDC sessions; org-shared Project editor admission");
 
   // Browser-generated valid raster fixtures, no external files or image hosts.
   const fixtures = await owner.evaluate(() =>
@@ -203,13 +195,12 @@ try {
   );
   const fixture = Buffer.from(fixtures[0], "base64");
   const uploadPath = `/api/pages/${pageId}/assets`;
-  const uploaded = await fetch(origin + uploadPath, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${keys.editor}`, "Content-Type": "image/png" },
-    body: fixture,
+  const uploaded = await editor.context().request.post(origin + uploadPath, {
+    headers: { Origin: origin, "Content-Type": "image/png" },
+    data: fixture,
   });
-  assert.equal(uploaded.status, 201, await uploaded.clone().text());
-  assert.equal(uploaded.headers.get("cache-control"), UNCACHED);
+  assert.equal(uploaded.status(), 201, await uploaded.text());
+  assert.equal(uploaded.headers()["cache-control"], UNCACHED);
   const asset = await uploaded.json();
   assetUrl = asset.url;
   assert.equal(asset.asset_id, createHash("sha256").update(fixture).digest("hex"));
@@ -218,14 +209,16 @@ try {
   assert.equal(asset.size, fixture.length);
   assert.equal(asset.width, 720);
   assert.equal(asset.height, 280);
-  const duplicate = await fetch(origin + uploadPath, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${keys.editor}`, "Content-Type": "image/png" },
-    body: fixture,
+  const duplicate = await editor.context().request.post(origin + uploadPath, {
+    headers: { Origin: origin, "Content-Type": "image/png" },
+    data: fixture,
   });
-  assert.equal(duplicate.status, 200);
-  assert.equal(duplicate.headers.get("cache-control"), UNCACHED);
+  assert.equal(duplicate.status(), 200);
+  assert.equal(duplicate.headers()["cache-control"], UNCACHED);
   assert.deepEqual(await duplicate.json(), asset);
+  const ownerCookie = (await owner.context().cookies(origin))
+    .map((cookie) => `${cookie.name}=${cookie.value}`)
+    .join("; ");
   for (const [body, mime, status] of [
     ['<svg xmlns="http://www.w3.org/2000/svg"></svg>', "image/svg+xml", 415],
     [fixture, "image/jpeg", 415],
@@ -233,12 +226,12 @@ try {
   ]) {
     const rejected = await postObservingEarlyResponse(
       origin + uploadPath,
-      { Authorization: `Bearer ${keys.owner}`, "Content-Type": mime },
+      { Cookie: ownerCookie, Origin: origin, "Content-Type": mime },
       Buffer.from(body),
     );
     assert.equal(rejected.status, status, rejected.text);
   }
-  for (const key of [keys.reader, keys.viewer]) {
+  for (const key of [keys.reader, keys.consumer]) {
     const denied = await fetch(origin + uploadPath, {
       method: "POST",
       headers: { Authorization: `Bearer ${key}`, "Content-Type": "image/png" },
@@ -654,6 +647,17 @@ try {
       async () => (await tool(owner, "read_page", { page_id: pageId })).body.blocks.at(-1).markdown,
     )
     .toMatch(/\n\nWriting continues naturally below the images\.$/);
+  // Switch the org-shared Project to viewer role to verify read-only viewer
+  // enforcement across HTTP uploads, reload, editing, and phone gestures.
+  await setProjectOrgRole(owner, sharedProjectId, "viewer");
+  const viewerUploadDenied = await fetch(origin + uploadPath, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${keys.viewer}`, "Content-Type": "image/png" },
+    body: fixture,
+  });
+  assert.equal(viewerUploadDenied.status, 403);
+  assert.equal(viewerUploadDenied.headers.get("cache-control"), UNCACHED);
+  await expect(content(viewer)).not.toHaveAttribute("contenteditable", "true", { timeout: 15000 });
   await expect(viewer.getByRole("button", { name: "Continue writing" })).toHaveCount(0);
   complete("Writing continues below images; repeated activation reuses the empty paragraph");
 
@@ -737,10 +741,9 @@ try {
     (entry) => entry.summary?.images?.length,
   );
   const occurrence = occurrenceEntry.summary.images[0];
-  const darkUpload = await fetch(origin + uploadPath, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${keys.editor}`, "Content-Type": "image/png" },
-    body: Buffer.from(fixtures[2], "base64"),
+  const darkUpload = await owner.context().request.post(origin + uploadPath, {
+    headers: { Origin: origin, "Content-Type": "image/png" },
+    data: Buffer.from(fixtures[2], "base64"),
   });
   const darkAsset = await darkUpload.json();
   const variantEdit = await tool(owner, "edit_page", {
@@ -909,11 +912,7 @@ try {
   }
   complete("A selected rule hides text controls and the floating toolbar; Ctrl+K does nothing");
 
-  await access({
-    action: "set_role",
-    principal: identities[2].body.identity.principal,
-    role: null,
-  });
+  await setProjectOrgRole(owner, sharedProjectId, null);
   for (const method of ["GET", "HEAD"]) {
     const denied = await viewer.context().request.fetch(origin + assetUrl, { method });
     assert.equal(denied.status(), 403);

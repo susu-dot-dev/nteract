@@ -16,11 +16,12 @@ import * as A from "@automerge/automerge";
 import { BUILD_FEATURES } from "../model/schema-features.ts";
 import { plainPeer } from "./plain-peer.mjs";
 import { mobileCommentWalkthrough } from "./mobile-comment-walkthrough.mjs";
-import { expectPendingInvite } from "./sharing-rows.mjs";
 import {
   api,
   createMcpClient,
   launchSmokeBrowser,
+  setPagePeopleRoleOverride,
+  sharePageViaProject,
   signIn as signInLocal,
   smokeEnv,
   tool,
@@ -106,20 +107,22 @@ try {
   pageId = created.body.page_id;
   report.pageId = pageId;
 
-  // The owner invites alice with Can comment from the sharing panel.
+  // Share the Page through an org-shared Project, then set People to Reviewer
+  // (commenter) from the Page's sharing panel.
+  await sharePageViaProject(owner, pageId, { role: "viewer", title: "Commenter Project" });
   await owner.goto(`${origin}/p/${pageId}`);
   await expect(content(owner)).toContainText("worth discussing");
   await owner.getByRole("button", { name: "Share", exact: true }).click();
   const dialog = owner.getByRole("dialog", { name: "Share Page" });
-  await dialog.getByLabel("Add a person").fill("alice@localhost");
-  await dialog.getByLabel("Access", { exact: true }).selectOption("commenter");
-  await dialog.getByRole("button", { name: "Add", exact: true }).click();
-  await expectPendingInvite(dialog, "alice@localhost", "commenter");
-  const invited = await api(owner, `/api/access?page=${pageId}`);
-  assert.equal(invited.body.invites[0]?.role, "commenter", JSON.stringify(invited.body));
+  const peopleRole = dialog.getByLabel("People role on this Page");
+  await expect(peopleRole).toBeVisible();
+  await peopleRole.selectOption("commenter");
+  await expect
+    .poll(async () => (await api(owner, `/api/access?page=${pageId}`)).body.peopleRoleOverride)
+    .toBe("commenter");
   await owner.screenshot({ path: `${output}/share-commenter.png` });
   await owner.keyboard.press("Escape");
-  checkpoint("the owner invites a commenter from the sharing panel");
+  checkpoint("the owner sets a Page commenter override from the sharing panel");
 
   const read = (await tool(owner, "read_page", { page_id: pageId })).body;
   const blockId = read.outline.entries[0].node_id;
@@ -382,16 +385,7 @@ try {
   checkpoint("a phone commenter can target a paragraph, select words and reply");
 
   // The clean tab reconnects on the new grant without login or manual reload.
-  const current = await api(owner, `/api/access?page=${pageId}`);
-  const alice = (await api(commenter, "/api/auth/session")).body.identity.principal;
-  const promoted = await api(owner, `/api/access?page=${pageId}`, {
-    action: "set_role",
-    principal: alice,
-    role: "editor",
-    expected_revision: current.body.access.revision,
-    nonce: crypto.randomUUID(),
-  });
-  assert.equal(promoted.status, 200, JSON.stringify(promoted.body));
+  await setPagePeopleRoleOverride(owner, pageId, "editor");
   await expect(content(commenter)).toHaveAttribute("contenteditable", "true", {
     timeout: 15000,
   });

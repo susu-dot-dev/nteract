@@ -57,8 +57,12 @@ export async function browserSession(env, principal, { origin, displayName = pri
     .bind(
       id,
       context,
-      JSON.stringify(session),
-      await sealServerSecret(env, {}, `session:${id}:${context}`),
+      JSON.stringify(env.PAGES_AUTHSU_URL ? { ...session, bundleKind: "authsu" } : session),
+      await sealServerSecret(
+        env,
+        env.PAGES_AUTHSU_URL ? { kind: "authsu" } : {},
+        `session:${id}:${context}`,
+      ),
       now + 300,
       now + 300,
       now + 300,

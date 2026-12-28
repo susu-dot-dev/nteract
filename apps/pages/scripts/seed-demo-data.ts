@@ -1,7 +1,7 @@
 // What `pnpm run seed` (seed-demo.ts) makes. A scenario is a screen worth
 // looking at with real-shaped data: the people who own Pages in it, each
 // Page's Markdown and the role the viewing account gets. The people are the
-// local issuer's dev users (packages/local-oidc LOCAL_DEV_USERS). Add a
+// local authsu fixture's dev users (scripts/fixtures/local-authsu.mjs LOCAL_AUTHSU_USERS). Add a
 // scenario here; the script takes its name as an argument.
 
 export type DemoRole = "viewer" | "commenter" | "editor";

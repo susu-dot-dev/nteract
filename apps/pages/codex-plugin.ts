@@ -3,9 +3,7 @@ import {
   codexInstallCommand,
   codexInstallerScript,
 } from "./codex-installer.ts";
-import { identityProvider } from "./identity-provider.ts";
 import {
-  KILO_DIRECTORY_URLS,
   PLUGIN_LICENSE_TEXT,
   hostSlug,
   pagesSkillMarkdown,
@@ -70,12 +68,7 @@ export function codexMarketplaceJson(part: "file" | "entry" = "file"): string {
   return JSON.stringify(part === "entry" ? pagesEntry : marketplace, null, 2) + "\n";
 }
 
-function codexPluginManifest(
-  origin: string,
-  displayName: string,
-  hasBundledIcons: boolean,
-  isKiloDeployment: boolean,
-) {
+function codexPluginManifest(origin: string, displayName: string, hasBundledIcons: boolean) {
   const host = new URL(origin).host;
   const https = origin.startsWith("https://");
   return {
@@ -101,13 +94,6 @@ function codexPluginManifest(
           category: "Productivity",
           capabilities: ["Read Pages", "Edit Pages", "Comment on Pages"],
           ...(https ? { websiteURL: `${origin}/connect` } : {}),
-          ...(isKiloDeployment
-            ? {
-                supportURL: KILO_DIRECTORY_URLS.supportUrl,
-                privacyPolicyURL: KILO_DIRECTORY_URLS.privacyPolicyUrl,
-                termsOfServiceURL: KILO_DIRECTORY_URLS.termsOfServiceUrl,
-              }
-            : {}),
           defaultPrompt: [
             "List my Pages.",
             "Read a Page and summarize its key points.",
@@ -208,16 +194,11 @@ export function codexPluginFiles(env: PluginEnvironment) {
   const brand = resolveDeploymentBrand(env);
   const displayName = brand.name ?? PRODUCT_NAME;
   const hasBundledIcons = brand.markUrl === null;
-  const isKiloDeployment = identityProvider(env).id === "kilo";
   const entries = [
     {
       path: "plugin.json",
       content:
-        JSON.stringify(
-          codexPluginManifest(origin, displayName, hasBundledIcons, isKiloDeployment),
-          null,
-          2,
-        ) + "\n",
+        JSON.stringify(codexPluginManifest(origin, displayName, hasBundledIcons), null, 2) + "\n",
     },
     {
       path: "mcp.json",

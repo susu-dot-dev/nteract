@@ -25,6 +25,7 @@ import {
 } from "./render-links.ts";
 import { issueAssetDownload, openDownloadCapability } from "./asset-downloads.ts";
 import { issueAssetUpload, openUploadCapability } from "./asset-uploads.ts";
+import { signCapability } from "./operation-journal.ts";
 
 const page = "00000000-0000-4000-8000-000000000001";
 const other = "00000000-0000-4000-8000-000000000002";
@@ -33,36 +34,33 @@ const now = 1_000_000_000;
 /** The Page's owner, a principal other than the claims' minter. */
 const owner = "user:owner";
 const jti = "A".repeat(22);
+const actorId = "agent:authsu:019e2a000001";
 const claims = {
   page,
   principal: "user:ns:owner",
   namespace: "user:ns",
-  kind: "api-key",
+  kind: "oauth",
+  actor: actorId,
   iat: now,
   exp: now + RENDER_LINK_TTL_MS,
   jti,
 };
-const grantOf = (active) => async (grant) => active && grant === "grant";
 const tokenOf = (url) => new URL(url).hash.slice("#t=".length);
 const linkFor = async (storage, identity, at = now, viewId) =>
   issueRenderLink(storage, { pageId: page, viewId, identity, origin, now: at });
-const apiKey = {
+const oauth = {
   principal: "user:ns:owner",
   namespace: "user:ns",
   canWrite: true,
-  credentialKind: "api-key",
+  credentialKind: "oauth",
+  actor: { id: actorId },
   expiresAt: now + 60_000,
 };
-const oauth = { ...apiKey, credentialKind: "oauth", grantId: "grant", expiresAt: now + 60_000 };
-const kilo = { ...apiKey, credentialKind: "kilo-token", expiresAt: now + 90_000 };
 
 test("renderVerdict decides the claims a render capability carries", () => {
   assert.equal(renderVerdict(claims, { pageId: page, now }), "valid");
   assert.equal(renderVerdict(claims, { pageId: page, now: claims.exp }), "expired");
-  const grant = { ...claims, kind: "oauth", grant: "grant" };
-  assert.equal(renderVerdict(grant, { pageId: page, now }), "valid");
-  const domain = { ...claims, domain: "example.com", domain_exp: claims.exp };
-  assert.equal(renderVerdict(domain, { pageId: page, now }), "valid");
+  assert.equal(renderVerdict({ ...claims, actor: actorId }, { pageId: page, now }), "valid");
   assert.equal(renderVerdict(claims, { pageId: undefined, now }), "invalid");
   for (const [label, value, pageId = page] of [
     ["not an object", null],
@@ -71,15 +69,13 @@ test("renderVerdict decides the claims a render capability carries", () => {
     ["no principal", { ...claims, principal: "" }],
     ["long principal", { ...claims, principal: "x".repeat(1025) }],
     ["namespace type", { ...claims, namespace: 7 }],
-    ["domain without namespace", { ...domain, namespace: undefined }],
-    ["domain without expiry", { ...claims, domain: "example.com" }],
-    ["domain expiry without domain", { ...claims, domain_exp: claims.exp }],
-    ["domain past the link", { ...domain, domain_exp: claims.exp + 1 }],
-    ["unsafe domain expiry", { ...domain, domain_exp: 1.5 }],
+    ["invalid actor", { ...claims, actor: "not-an-agent" }],
+    ["missing actor", { ...claims, actor: undefined }],
+    ["noncanonical actor", { ...claims, actor: "agent:authsu:%61" }],
     ["browser kind", { ...claims, kind: "oidc" }],
+    ["api-key kind", { ...claims, kind: "api-key" }],
+    ["kilo-token kind", { ...claims, kind: "kilo-token" }],
     ["capability kind", { ...claims, kind: RENDER_CREDENTIAL }],
-    ["OAuth without grant", { ...claims, kind: "oauth" }],
-    ["grant without OAuth", { ...claims, grant: "grant" }],
     ["no jti", { ...claims, jti: undefined }],
     ["short jti", { ...claims, jti: "A".repeat(21) }],
     ["jti alphabet", { ...claims, jti: `${"A".repeat(21)}=` }],
@@ -93,13 +89,13 @@ test("renderVerdict decides the claims a render capability carries", () => {
 
 test("link and session purposes stand in for neither each other nor an asset capability", async () => {
   const storage = new Storage();
-  const link = tokenOf((await linkFor(storage, apiKey)).url);
+  const link = tokenOf((await linkFor(storage, oauth)).url);
   const linkClaims = await screenRenderLink(storage, link, { pageId: page, now });
   assert.ok(linkClaims);
   const { session } = await exchangeRenderLink(storage, linkClaims, owner, now);
   assert.match(link, /^pr1\./);
   assert.match(session, /^prs1\./);
-  const issuer = { ...apiKey, expiresAt: now + RENDER_LINK_TTL_MS };
+  const issuer = { ...oauth, expiresAt: now + RENDER_LINK_TTL_MS };
   const download = new URL(
     (await issueAssetDownload(storage, page, "a".repeat(64), issuer, origin, now)).download_url,
   ).searchParams.get("download");
@@ -129,13 +125,10 @@ test("link and session purposes stand in for neither each other nor an asset cap
   assert.deepEqual(carried, signed);
 });
 
-test("a link ends at an OAuth or Kilo lease, never at an API key verification", async () => {
+test("a link ends at the OAuth credential's lease or the render TTL", async () => {
   const storage = new Storage();
   const leased = await linkFor(storage, oauth);
   assert.equal(Date.parse(leased.expires_at), oauth.expiresAt);
-  assert.equal(Date.parse((await linkFor(storage, kilo)).expires_at), kilo.expiresAt);
-  const key = await linkFor(storage, apiKey);
-  assert.equal(Date.parse(key.expires_at), now + RENDER_LINK_TTL_MS);
   const long = { ...oauth, expiresAt: now + RENDER_LINK_TTL_MS * 3 };
   assert.equal(Date.parse((await linkFor(storage, long)).expires_at), now + RENDER_LINK_TTL_MS);
   // A lease with a fraction of a millisecond is floored, not refused.
@@ -146,21 +139,22 @@ test("a link ends at an OAuth or Kilo lease, never at an API key verification", 
     now + 60_000,
   );
   const token = tokenOf(leased.url);
-  const opened = await verifyRenderLink(storage, token, page, grantOf(true), now);
-  assert.equal(opened.grant, "grant");
+  const opened = await verifyRenderLink(storage, token, page, now);
   assert.equal(opened.kind, "oauth");
-  await assert.rejects(verifyRenderLink(storage, token, page, grantOf(false), now), {
+  await assert.rejects(verifyRenderLink(storage, token, other, now), {
     code: "render_link_invalid",
   });
-  await assert.rejects(verifyRenderLink(storage, token, other, grantOf(true), now), {
+  await assert.rejects(verifyRenderLink(storage, token, page, oauth.expiresAt), {
     code: "render_link_invalid",
   });
-  await assert.rejects(verifyRenderLink(storage, token, page, grantOf(true), oauth.expiresAt), {
-    code: "render_link_invalid",
-  });
-  await assert.rejects(linkFor(storage, { ...oauth, grantId: undefined }));
-  for (const credentialKind of ["oidc", "upload-capability", RENDER_CREDENTIAL])
-    await assert.rejects(linkFor(storage, { ...apiKey, credentialKind }), {
+  for (const credentialKind of [
+    "api-key",
+    "kilo-token",
+    "oidc",
+    "upload-capability",
+    RENDER_CREDENTIAL,
+  ])
+    await assert.rejects(linkFor(storage, { ...oauth, credentialKind }), {
       status: 403,
       code: "access_denied",
     });
@@ -168,75 +162,66 @@ test("a link ends at an OAuth or Kilo lease, never at an API key verification", 
 
 test("the link URL is on the public origin with the token only in its fragment", async () => {
   const storage = new Storage();
-  const plain = new URL((await linkFor(storage, apiKey)).url);
+  const plain = new URL((await linkFor(storage, oauth)).url);
   assert.equal(plain.origin, origin);
   assert.equal(plain.pathname, `/render/${page}`);
   assert.equal(plain.search, "");
   assert.match(plain.hash, /^#t=pr1\.[\w-]+\.[\w-]+$/);
-  const view = new URL((await linkFor(storage, apiKey, now, "chart")).url);
+  const view = new URL((await linkFor(storage, oauth, now, "chart")).url);
   assert.equal(view.search, "?view=chart");
   assert.equal(view.searchParams.has("t"), false);
 });
 
-test("the domain claim follows the minter's lease, and an API key's verified email", async () => {
+test("the actor claim preserves a verified agent actor on renderIdentity", async () => {
   const storage = new Storage();
-  const domainAccess = { domain: "example.com", namespace: "user:ns", expiresAt: now + 60_000 };
   const issued = async (identity) => {
     const { url } = await linkFor(storage, identity);
     return screenRenderLink(storage, tokenOf(url), { pageId: page, now });
   };
-  const leased = await issued({ ...oauth, expiresAt: now + RENDER_LINK_TTL_MS, domainAccess });
-  assert.equal(leased.domain, "example.com");
-  assert.equal(leased.domain_exp, domainAccess.expiresAt);
-  // An API key's domain lease is clamped to its sixty-second verification;
-  // the link takes the verified email's own deadline instead.
-  const keyed = await issued({
-    ...apiKey,
-    domainAccess,
-    verifiedEmailUntil: now + 5 * 60_000,
-  });
-  assert.equal(keyed.domain_exp, now + 5 * 60_000);
-  const capped = await issued({
-    ...apiKey,
-    domainAccess,
-    verifiedEmailUntil: now + RENDER_LINK_TTL_MS * 2,
-  });
-  assert.equal(capped.domain_exp, capped.exp);
-  // A deadline with a fraction of a millisecond is floored, not dropped.
-  const keyedFraction = await issued({
-    ...apiKey,
-    domainAccess,
-    verifiedEmailUntil: now + 60_000.5,
-  });
-  assert.equal(keyedFraction.domain_exp, now + 60_000);
-  const leasedFraction = await issued({
+  const withActor = await issued({
     ...oauth,
     expiresAt: now + RENDER_LINK_TTL_MS,
-    domainAccess: { ...domainAccess, expiresAt: now + 30_000.25 },
+    actor: { id: actorId },
   });
-  assert.equal(leasedFraction.domain_exp, now + 30_000);
-  for (const identity of [
-    { ...apiKey, domainAccess, verifiedEmailUntil: Infinity },
-    { ...apiKey, domainAccess },
-    { ...apiKey, domainAccess, verifiedEmailUntil: now },
-    { ...oauth, domainAccess: { ...domainAccess, namespace: "user:other" } },
-    { ...oauth, domainAccess: { ...domainAccess, expiresAt: undefined } },
-    { ...oauth, namespace: undefined, domainAccess },
-  ]) {
-    const opened = await issued(identity);
-    assert.equal(opened.domain, undefined);
-    assert.equal(opened.domain_exp, undefined);
+  assert.equal(withActor.actor, actorId);
+  const agentIdentity = renderIdentity(withActor);
+  assert.deepEqual(agentIdentity.actor, { id: actorId });
+  assert.equal(agentIdentity.driver, "Agent");
+  assert.equal(agentIdentity.canWrite, false);
+  assert.equal(agentIdentity.credentialKind, RENDER_CREDENTIAL);
+  assert.equal(agentIdentity.expiresAt, withActor.exp);
+  assert.equal(agentIdentity.upload, undefined);
+  assert.ok(Object.isFrozen(agentIdentity));
+  for (const actor of [undefined, null, { id: "not-an-agent" }, { id: "agent:authsu:%61" }])
+    await assert.rejects(linkFor(storage, { ...oauth, actor }), {
+      status: 403,
+      code: "access_denied",
+    });
+});
+
+test("signed render links and sessions reject a missing or malformed actor", async () => {
+  const storage = new Storage();
+  for (const actor of [undefined, null, "", "not-an-agent", "agent:authsu:%61", 7]) {
+    const payload = { ...claims, actor };
+    const link = await signCapability(storage, {
+      purpose: "pages-render-link-v1",
+      prefix: "pr1",
+      payload,
+    });
+    const session = await signCapability(storage, {
+      purpose: "pages-render-session-v1",
+      prefix: "prs1",
+      payload,
+    });
+    assert.equal(await screenRenderLink(storage, link, { pageId: page, now }), null);
+    assert.equal(await screenRenderSession(storage, [session], { pageId: page, now }), null);
+    await assert.rejects(verifyRenderLink(storage, link, page, now), {
+      code: "render_link_invalid",
+    });
+    await assert.rejects(verifyRenderSession(storage, [session], page, now), {
+      code: "render_session_invalid",
+    });
   }
-  const identity = renderIdentity(leased);
-  assert.deepEqual(identity.domainEvidence, {
-    domain: "example.com",
-    expiresAt: leased.domain_exp,
-  });
-  assert.equal(identity.canWrite, false);
-  assert.equal(identity.credentialKind, RENDER_CREDENTIAL);
-  assert.equal(identity.expiresAt, leased.exp);
-  assert.equal(identity.upload, undefined);
-  assert.ok(Object.isFrozen(identity));
 });
 
 const entry = (id, principal, exp) => [RENDER_LINK_PREFIX + id, { principal, exp }];
@@ -312,13 +297,7 @@ test("an exchange records the id durably, once, and signs a session with the lin
   });
   const recorded = order.findIndex(([, key]) => key === RENDER_LINK_PREFIX + jti);
   assert.ok(recorded >= 0 && order[recorded + 1]?.[0] === "sync", JSON.stringify(order));
-  const session = await verifyRenderSession(
-    storage,
-    ["garbage", exchanged.session],
-    page,
-    grantOf(true),
-    now,
-  );
+  const session = await verifyRenderSession(storage, ["garbage", exchanged.session], page, now);
   assert.deepEqual(session, { ...claims, purpose: "pages-render-session-v1" });
   await assert.rejects(exchangeRenderLink(storage, claims, owner, now), {
     status: 409,
@@ -330,14 +309,13 @@ test("an exchange records the id durably, once, and signs a session with the lin
     exchangeRenderLink(storage, { ...claims, principal: "busy", jti: "B".repeat(22) }, owner, now),
     { status: 429, code: "render_link_limit" },
   );
-  await assert.rejects(verifyRenderSession(storage, [], page, grantOf(true), now), {
+  await assert.rejects(verifyRenderSession(storage, [], page, now), {
     status: 401,
     code: "render_session_invalid",
   });
-  await assert.rejects(
-    verifyRenderSession(storage, [exchanged.session], other, grantOf(true), now),
-    { code: "render_session_invalid" },
-  );
+  await assert.rejects(verifyRenderSession(storage, [exchanged.session], other, now), {
+    code: "render_session_invalid",
+  });
 });
 
 test("the session cookie names its Page's render path and the time left", () => {
@@ -432,9 +410,22 @@ test("render links are on only for PAGES_RENDER_LINKS=true", () => {
   assert.equal(renderLinksEnabled({ PAGES_RENDER_LINKS: " true\n" }), true);
 });
 
-test("canIssueRenderLink admits only agent credentials", () => {
-  for (const credentialKind of ["api-key", "oauth", "kilo-token"])
-    assert.equal(canIssueRenderLink({ credentialKind }), true, credentialKind);
-  for (const credentialKind of ["oidc", "upload-capability", RENDER_CREDENTIAL, undefined])
-    assert.equal(canIssueRenderLink({ credentialKind }), false, String(credentialKind));
+test("canIssueRenderLink admits only OAuth credentials with a canonical actor", () => {
+  assert.equal(canIssueRenderLink(oauth), true, "oauth");
+  assert.equal(canIssueRenderLink({ credentialKind: "oauth" }), false);
+  assert.equal(canIssueRenderLink({ credentialKind: "oidc" }), false);
+  assert.equal(canIssueRenderLink({ ...oauth, actor: { id: "not-an-agent" } }), false);
+  for (const credentialKind of [
+    "api-key",
+    "kilo-token",
+    "oidc",
+    "upload-capability",
+    RENDER_CREDENTIAL,
+    undefined,
+  ])
+    assert.equal(
+      canIssueRenderLink({ credentialKind, actor: { id: actorId } }),
+      false,
+      String(credentialKind),
+    );
 });

@@ -203,19 +203,19 @@ async function timedWorld(t) {
   const w = await world(t);
   const assets = cardBucket();
   w.env.PAGES_ASSETS = assets;
-  const tokens = { owner: w.auth.apiKey(), member: w.auth.apiKey({ userId: "member-user" }) };
   const settle = async () => {
     while (w.jobs.length) await Promise.allSettled(w.jobs.splice(0));
   };
   const send = async (
     path,
-    { who = "owner", method = "POST", body, headers = {}, env = w.env } = {},
+    { who = "owner", method = "POST", body, headers = {}, env = w.env, person = false } = {},
   ) => {
+    const authHeaders = who ? await w.credential(who, path, undefined, person) : {};
     const response = await worker.fetch(
       new Request(`https://pages.invalid${path}`, {
         method,
         headers: {
-          ...(who && { authorization: `Bearer ${tokens[who]}` }),
+          ...authHeaders,
           ...(body !== undefined && { "content-type": "application/json" }),
           ...headers,
         },
@@ -239,7 +239,7 @@ async function timedWorld(t) {
     await w.page(pageId).ctx.storage.put(PAGE_CARD_KEY, { card_hash: card.card_hash });
     return { pageId, card };
   };
-  return { w, assets, tokens, send, tool, create, settle };
+  return { w, assets, send, tool, create, settle };
 }
 
 /** Assert `value` is a Server-Timing header in this module's grammar that
@@ -329,7 +329,7 @@ test("the library's three calls and a card image read carry their phases", async
   assert.equal(projects.status, 200, projects.text);
   assertTiming(
     projects.headers.get("server-timing"),
-    ["total", "auth", "catalog", "cat_queue", "cat_invites", "cat_discovery", "cat_candidates"],
+    ["total", "auth", "catalog", "cat_queue", "cat_discovery", "cat_candidates"],
     secrets,
   );
 
@@ -349,7 +349,7 @@ test("the library's three calls and a card image read carry their phases", async
     `/api/pages/${own.pageId}/card-image`,
     `/api/pages/${own.pageId}/card-image/${own.card.card_hash}-light.webp`,
   ]) {
-    const image = await send(path, { method: "GET" });
+    const image = await send(path, { method: "GET", person: true });
     assertTiming(
       image.headers.get("server-timing"),
       ["total", "auth", "allowed", "catalog", "cat_cards", "r2"],
@@ -369,7 +369,7 @@ test("PAGES_SERVER_TIMING=off sends no header, and the Catalog is never asked", 
     await tool("list_pages"),
     await tool("list_projects"),
     await tool("page_cards", { page_ids: [pageId] }),
-    await send(`/api/pages/${pageId}/card-image`, { method: "GET" }),
+    await send(`/api/pages/${pageId}/card-image`, { method: "GET", person: true }),
   ]) {
     assert.equal(answer.status, 200, answer.text);
     assert.equal(answer.headers.has("server-timing"), false);

@@ -22,8 +22,8 @@ import {
 } from "./session-memo.ts";
 
 const origin = "https://pages-session-memo.example";
-const person = "user:anaconda:person";
-const other = "user:anaconda:other";
+const person = "user:authsu:person";
+const other = "user:authsu:other";
 const SELECT = /^\s*SELECT \* FROM oidc_server_sessions/;
 
 /** An env over its own D1, counting session SELECTs. Each test gets a new D1
@@ -46,10 +46,7 @@ async function fixture(t, secret = "session-memo-fixture-".repeat(3)) {
   };
   const env = {
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
-    NOTEBOOK_CLOUD_OIDC_FLOW: "server",
-    NOTEBOOK_CLOUD_OIDC_ISSUER: "https://issuer.example",
-    NOTEBOOK_CLOUD_OIDC_CLIENT_ID: "oidc-client",
-    NOTEBOOK_CLOUD_OIDC_PRINCIPAL_NAMESPACE: "user:anaconda",
+    PAGES_AUTHSU_URL: "https://issuer.example",
     NOTEBOOK_CLOUD_APP_SESSION_SECRET: secret,
     DB: counted,
   };
@@ -67,7 +64,7 @@ async function signIn(env, { principal = person, now, seconds = 3600, name = "Ex
     env,
     {
       principal,
-      metadata: { provider: "oidc", principalNamespace: "user:anaconda", displayName: name },
+      metadata: { provider: "oidc", principalNamespace: "user:authsu", displayName: name },
     },
     id,
     now + seconds,
@@ -79,8 +76,8 @@ async function signIn(env, { principal = person, now, seconds = 3600, name = "Ex
     .bind(
       id,
       context,
-      JSON.stringify(app),
-      await sealServerSecret(env, {}, `session:${id}:${context}`),
+      JSON.stringify({ ...app, bundleKind: "authsu" }),
+      await sealServerSecret(env, { kind: "authsu" }, `session:${id}:${context}`),
       now + seconds,
       now + 7200,
       now + 86400,
@@ -121,7 +118,7 @@ test("a hit is the same value as a fresh read and no caller can change it", asyn
   const hit = await read(env, login.cookie, now * 1000 + 1);
   assert.deepEqual(hit, await readServerAppSession(env, request(login.cookie), now));
   assert.notEqual(hit, first);
-  hit.principal = "user:anaconda:intruder";
+  hit.principal = "user:authsu:intruder";
   first.expiresAt = now + 999_999;
   const again = await read(env, login.cookie, now * 1000 + 2);
   assert.equal(again.principal, person);
@@ -251,7 +248,7 @@ test("a session read under another key or deployment is a different entry", asyn
   await read(env, login.cookie, now * 1000);
   const rotated = { ...env, NOTEBOOK_CLOUD_APP_SESSION_SECRET: "another-session-key-".repeat(3) };
   assert.equal(await read(rotated, login.cookie, now * 1000 + 1), null);
-  const elsewhere = { ...env, NOTEBOOK_CLOUD_OIDC_CLIENT_ID: "another-client" };
+  const elsewhere = { ...env, PAGES_AUTHSU_URL: "https://another-issuer.example" };
   assert.equal(await read(elsewhere, login.cookie, now * 1000 + 2), null);
   assert.equal(db.selects, 3);
 });
@@ -389,10 +386,11 @@ test("GET /api/auth/session holds a renewal on the request's ctx", async (t) => 
     await Promise.all(held);
     return held.length;
   };
-  // Compare renewals on a warm binding. The first request also holds schema setup.
+  // Compare renewals on a warm binding. The first request also holds both
+  // schema setups (sessions and organization memberships).
   const cold = await status(3600);
   const fresh = await status(3600);
-  assert.equal(cold, fresh + 1);
+  assert.equal(cold, fresh + 2);
   assert.equal(await status(30), fresh + 1);
 });
 

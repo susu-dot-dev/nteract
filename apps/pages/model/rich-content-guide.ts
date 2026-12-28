@@ -162,7 +162,7 @@ Write \`Result.[^timing]\` with a separate one-line definition \`[^timing]: Note
 ### Code blocks and icons
 - **Code block languages** in the editor's menu: ${CODE_LANGUAGES.join(", ")}. Other languages are stored as written; known languages get syntax highlighting.
 - **Curated Lucide icons** (${ICON_COLORS.join(", ")} colors): ${ICON_NAMES.join(", ")}.
-  Use <Icon /> sparingly for semantic status markers and key callouts rather than every bullet. The same icon names work in X-Pages-Agent-Icon and _meta.agent.icon for custom agents and personas (built-in harnesses like Claude Code, Kilo, Codex, ChatGPT, and OpenCode already get their own brand mark).
+  Use <Icon /> sparingly for semantic status markers and key callouts rather than every bullet.
 
 ### Diagrams and images
 Mermaid diagrams render from the code block's source when people view the Page; the rendered SVG is never stored. Upload images to the Page and place them with \`insert_image\` (see /llms/images-and-datasets.txt). Its optional \`dark_asset_id\` names a second image uploaded to the same Page. \`summary.images\` includes bounded \`src\`, \`dark_src\`, \`asset_id\`, \`dark_asset_id\`, \`alt\`, \`title\`, optional \`align\`, and \`node_id\` facts; \`images_truncated\` or \`truncated\` signals omitted data. An image's \`node_id\` names its inline marker, not the top-level node holding it—pass it to \`edit_page\` \`set_image\` at the current revision to change a source or metadata (\`dark_asset_id: null\` removes the alternate).

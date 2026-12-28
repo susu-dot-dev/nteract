@@ -13,7 +13,6 @@ import type {
   LifecycleOperation as CatalogLifecycleOperation,
 } from "./operation-intent.ts";
 import type { AuthenticatedPagesIdentity } from "./auth.ts";
-import { prepareQueuedPagesSecrets, withPagesSecrets } from "./sts-secrets.ts";
 import type { DurableObjectState, DurableObjectStorage } from "@cloudflare/workers-types";
 import type { LocationEntry } from "../model/location.ts";
 import { forwarded } from "./gateway-forward.ts";
@@ -115,7 +114,6 @@ import {
 } from "./mcp-event-types.ts";
 import { EventsHost } from "./mcp-events.ts";
 import { mcpEventsEnabled } from "./mcp-events-gate.ts";
-import { oauthGrantActive } from "./oauth-store.ts";
 import { pagesPublicOrigin } from "../shared/public-origin.ts";
 import { sendWebhook } from "./webhook-transport.ts";
 import {
@@ -138,9 +136,6 @@ import { locationScanMemo } from "./catalog-scan-memo.ts";
 import { projectReads } from "./project-read-memo.ts";
 import { boundedMap } from "./bounded-map.ts";
 import { normalizeReadAgentId, type AgentId } from "../model/agent-id.ts";
-import { isAgentAuthor } from "../model/comment-actor.ts";
-import { agentProfileLabel, agentProfileSlug } from "../shared/agent-avatars.ts";
-import { lookupAgentAvatars } from "./agent-profiles-store.ts";
 import { requireCreateItems } from "./project-create.ts";
 import { projectPolicyUnavailable } from "./policy.ts";
 import type { ProjectRecord } from "./authz.ts";
@@ -308,9 +303,8 @@ export class Catalog {
       const endQueue = timing.start("queue");
       started = this.queue(() => {
         endQueue();
-        return this.run(request, undefined, secrets);
+        return this.run(request);
       });
-      const secrets = prepareQueuedPagesSecrets(this.env);
     }
     // A request whose `run` returns `AfterQueue` finishes after the queue has
     // released it, and holds itself open until then (request-hold.ts). Every
@@ -338,14 +332,15 @@ export class Catalog {
    * own account, like every other Catalog route.
    */
   async location(request: Request) {
-    this.env = await withPagesSecrets(this.env);
     try {
-      if (request.headers.has("authorization") || request.headers.has("cookie")) {
+      const hasCredential = request.headers.has("authorization") || request.headers.has("cookie");
+      const query = catalogFields(await readJson(request));
+      if (query?.project_content !== undefined && hasCredential) throw spaceNotFound();
+      if (hasCredential) {
         const identity = await authenticate(request, this.env);
         if (this.ctx.id.name && this.ctx.id.name !== identity.principal)
           throw new HttpError(403, "Account access denied");
       }
-      const query = catalogFields(await readJson(request));
       if (query?.confirm_scan !== undefined) {
         if (request.headers.has("authorization") || request.headers.has("cookie"))
           throw new HttpError(403, "Host only");
@@ -603,12 +598,7 @@ export class Catalog {
    * `cards` request may only name `page_cards`, a `search` one only
    * `search_pages` or a search route, and an `inbox` one is always an inbox
    * route. */
-  async run(
-    request: Request,
-    { lane = "queued" } = {},
-    secrets?: () => Promise<CatalogHostEnv>,
-  ): Promise<Response | AfterQueue<Response>> {
-    this.env = await (secrets?.() ?? withPagesSecrets(this.env));
+  async run(request: Request, { lane = "queued" } = {}): Promise<Response | AfterQueue<Response>> {
     try {
       const pathname = new URL(request.url).pathname;
       if (pathname === "/internal/space/access-changed") {
@@ -1540,7 +1530,6 @@ export class Catalog {
       // Only rows that passed Page admission may disclose their authors.
       const principals = new Set<string>();
       const actors: Array<{ principal: string; actorId: AgentId }> = [];
-      const registeredAgents: Array<{ principal: string; agent: string }> = [];
       for (const row of inbox.threads) {
         for (const author of [...row.actors, row.last.author]) {
           if (!author.principal) continue;
@@ -1548,32 +1537,16 @@ export class Catalog {
           const actorId = normalizeReadAgentId(author.actor?.id);
           if (actorId) {
             actors.push({ principal: author.principal, actorId });
-          } else if (isAgentAuthor(author)) {
-            const label = agentProfileLabel({
-              agentName: author.agent?.name,
-              driver: author.driver,
-            });
-            const slug = agentProfileSlug(label);
-            if (slug) registeredAgents.push({ principal: author.principal, agent: slug });
           }
         }
       }
-      const [baseProfiles, avatarMap] = await Promise.all([
-        resolveProfileDisplays(this.env, {
-          principals: [...principals],
-          actors,
-        }).catch((error) => {
-          logFailure(error, "catalog");
-          return { users: {}, agents: {} };
-        }),
-        registeredAgents.length > 0
-          ? lookupAgentAvatars(this.env.DB, registeredAgents)
-          : Promise.resolve(new Map<string, string>()),
-      ]);
-      const profiles =
-        avatarMap.size > 0
-          ? { ...baseProfiles, agentAvatars: Object.fromEntries(avatarMap) }
-          : baseProfiles;
+      const profiles = await resolveProfileDisplays(this.env, {
+        principals: [...principals],
+        actors,
+      }).catch((error) => {
+        logFailure(error, "catalog");
+        return { users: {}, agents: {} };
+      });
       return json({ ...inbox, principal, profiles });
     } catch (error) {
       const refused = inboxRefusal(error);
@@ -1595,7 +1568,6 @@ export class Catalog {
           storage,
           principals: parsed.principals,
           actors: parsed.actors,
-          agents: parsed.agents,
           confirm: (pageId) => this.confirmInboxPage(request, pageId),
           map: boundedMap,
           concurrency: sharedCheckBounds.concurrency,
@@ -1819,13 +1791,6 @@ export class Catalog {
   /** The Durable Object alarm. A job whose gate is off does nothing. */
   async alarm() {
     if (!searchIndexEnabled(this.env) && !this.events()) return;
-    // A cold wake has no request that loaded the deployment's secrets. Without
-    // them the grant check fails and events wait; the backfill needs none.
-    try {
-      this.env = await withPagesSecrets(this.env);
-    } catch (error) {
-      logFailure(error, "catalog-alarm");
-    }
     await this.alarmClock.ring(
       async (job) => {
         if (job === "events") await this.events()?.deliver();
@@ -1845,7 +1810,6 @@ export class Catalog {
       env: this.env,
       origin: () => pagesPublicOrigin(this.env as { NOTEBOOK_CLOUD_PUBLIC_ORIGIN: string }),
       arm: (at) => this.alarmClock.want("events", at),
-      grantActive: (grantId) => oauthGrantActive(this.env, grantId),
       send: sendWebhook,
       onError: (error) => logFailure(error, "mcp-events"),
     }));
@@ -1863,7 +1827,6 @@ export class Catalog {
     if (!events) throw new HttpError(404, "Not found");
     const caller = {
       principal: identity.principal,
-      grantId: identity.grantId ?? null,
       beta: args.dialect === "beta",
       owns: async (pageId: string, name: EventName) => {
         const entry = await this.storage.get<CatalogEntry>(`page/${pageId}`);

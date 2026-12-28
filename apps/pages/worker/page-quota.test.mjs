@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createServerAppSession } from "@nteract/session";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import worker, { Catalog } from "./index.ts";
 import { migrateSchema } from "./d1-schema.ts";
@@ -22,12 +21,7 @@ import {
 } from "./page-quota.ts";
 
 const now = 1_800_000_000_000;
-const namespace = "user:anaconda";
-const sessionEnv = {
-  NOTEBOOK_CLOUD_PUBLIC_ORIGIN: "https://pages.invalid",
-  NOTEBOOK_CLOUD_APP_SESSION_SECRET: "quota-proof-fixture-secret-".repeat(2),
-  NOTEBOOK_CLOUD_OIDC_PRINCIPAL_NAMESPACE: namespace,
-};
+const namespace = "user:authsu";
 
 class Storage {
   values = new Map();
@@ -72,51 +66,12 @@ async function rulesDb(t, rules = []) {
   return db;
 }
 
-const apiKeyIdentity = (email, principal = "user:anaconda:api") => ({
+const oauthIdentity = (principal = `${namespace}:user`) => ({
   principal,
-  credentialKind: "api-key",
+  credentialKind: "oauth",
   canWrite: true,
   expiresAt: now + 60_000,
-  ...(email !== undefined && { verifiedEmail: email }),
 });
-
-const kiloTokenIdentity = (email, principal = "user:kilo:agent") => ({
-  principal,
-  credentialKind: "kilo-token",
-  canWrite: true,
-  expiresAt: now + 60_000,
-  ...(email !== undefined && { verifiedEmail: email }),
-});
-
-/** A browser identity whose proof binds `email`, as auth.mjs builds it. */
-async function browserIdentity(
-  email,
-  { verified = true, principal = `${namespace}:browser` } = {},
-) {
-  const session = await createServerAppSession(
-    sessionEnv,
-    {
-      principal,
-      metadata: { provider: "oidc", principalNamespace: namespace, email, emailVerified: verified },
-    },
-    "quota-session",
-    now / 1000 + 60,
-    now / 1000,
-  );
-  return {
-    principal,
-    credentialKind: "oidc",
-    canWrite: true,
-    expiresAt: now + 60_000,
-    emailProof: {
-      provider: "app-session",
-      principalNamespace: namespace,
-      identityVerifiedAt: session.identityVerifiedAt,
-      verifiedEmailBinding: session.verifiedEmailBinding,
-      verifiedEmailDomainBinding: session.verifiedEmailDomainBinding,
-    },
-  };
-}
 
 test("the target default is 250 unless PAGES_DEFAULT_PAGE_QUOTA sets another", () => {
   assert.equal(DEFAULT_PAGE_QUOTA, 250);
@@ -127,14 +82,15 @@ test("the target default is 250 unless PAGES_DEFAULT_PAGE_QUOTA sets another", (
     assert.equal(defaultPageQuota({ PAGES_DEFAULT_PAGE_QUOTA: malformed }), 250, malformed);
 });
 
-test("rule values normalize as invite emails and lowercase domains", () => {
-  assert.equal(normalizeRuleMatch("email", " RGBKRK@Gmail.com "), "rgbkrk@gmail.com");
-  assert.equal(normalizeRuleMatch("domain", " Anaconda.COM "), "anaconda.com");
+test("rule values accept only exact principals", () => {
+  assert.equal(normalizeRuleMatch("principal", "user:authsu:alice"), "user:authsu:alice");
   for (const [kind, value] of [
-    ["email", "not an email"],
-    ["domain", "@anaconda.com"],
-    ["domain", "anaconda..com"],
-    ["domain", "*.anaconda.com"],
+    ["principal", ""],
+    ["principal", " user:authsu:alice "],
+    ["principal", "no-colon"],
+    ["principal", "user:has space"],
+    ["email", "rgbkrk@gmail.com"],
+    ["domain", "anaconda.com"],
     ["phone", "anaconda.com"],
   ])
     assert.equal(normalizeRuleMatch(kind, value), null, `${kind} ${value}`);
@@ -145,12 +101,12 @@ test("the table refuses unknown kinds and negative limits", async (t) => {
   const insert = (kind, limit) =>
     db.sqlite
       .prepare(
-        "INSERT INTO pages_quota_rules (match_kind, match_value, page_limit, updated_at) VALUES (?, 'x.com', ?, 1)",
+        "INSERT INTO pages_quota_rules (match_kind, match_value, page_limit, updated_at) VALUES (?, 'user:authsu:x', ?, 1)",
       )
       .run(kind, limit);
   assert.throws(() => insert("phone", 10), /CHECK/);
-  assert.throws(() => insert("domain", -1), /CHECK/);
-  insert("domain", 0);
+  assert.throws(() => insert("principal", -1), /CHECK/);
+  insert("principal", 0);
   // Migrating again changes nothing.
   await migrateQuotaRules(db);
   assert.deepEqual(db.rows("SELECT version, name FROM pages_quota_schema"), [
@@ -173,156 +129,55 @@ test("upgrading an existing quota table preserves its limits and operator notes"
   assert.deepEqual(rows(), before);
 });
 
-test("one principal rule covers every credential, even without email proof", async (t) => {
-  const principal = "user:kilo:SameUser";
+test("one principal rule covers every credential and ignores legacy email/domain rules", async (t) => {
+  const principal = "user:authsu:SameUser";
   const db = await rulesDb(t, [
     ["principal", principal, 0],
     ["email", "member@example.com", 1000],
     ["domain", "example.com", 800],
   ]);
-  for (const identity of [
-    apiKeyIdentity("member@example.com", principal),
-    ...["oidc", "oauth", "kilo-token"].map((credentialKind) => ({ credentialKind, principal })),
-  ]) {
+  for (const identity of ["oidc", "oauth"].map((credentialKind) => ({
+    credentialKind,
+    principal,
+  }))) {
     assert.deepEqual(await resolvePageQuota({ DB: db }, identity, now), {
       limit: 0,
       source: "principal",
     });
   }
-  for (const other of ["user:kilo:sameuser", "user:other:SameUser"])
+  for (const other of ["user:authsu:sameuser", "user:other:SameUser"])
     assert.equal((await resolvePageQuota({ DB: db }, { principal: other }, now)).limit, 250);
-});
-
-test("an exact verified email beats its domain, which beats the default", async (t) => {
-  const db = await rulesDb(t, [
-    ["domain", "anaconda.com", 500],
-    ["email", "rgbkrk@gmail.com", 1000],
-    ["email", "lead@anaconda.com", 2000],
-  ]);
-  const env = { DB: db };
-  const cases = [
-    ["rgbkrk@gmail.com", { limit: 1000, source: "email" }],
-    ["lead@anaconda.com", { limit: 2000, source: "email" }],
-    ["someone@anaconda.com", { limit: 500, source: "domain" }],
-    // The domain compares lowercased, however the provider spelled it.
-    [" Someone@ANACONDA.com ", { limit: 500, source: "domain" }],
-    ["RGBKRK@GMAIL.COM", { limit: 1000, source: "email" }],
-    ["someone@gmail.com", { limit: 250, source: "default" }],
-    // Only the exact domain matches: no subdomains or suffixes.
-    ["someone@eng.anaconda.com", { limit: 250, source: "default" }],
-    ["someone@notanaconda.com", { limit: 250, source: "default" }],
-  ];
-  for (const [email, expected] of cases)
-    assert.deepEqual(await resolvePageQuota(env, apiKeyIdentity(email), now), expected, email);
-});
-
-test("browser and OAuth proofs match rules through their verified-email bindings", async (t) => {
-  const db = await rulesDb(t, [
-    ["domain", "anaconda.com", 500],
-    ["email", "rgbkrk@gmail.com", 1000],
-  ]);
-  const env = { ...sessionEnv, DB: db };
-  const resolve = async (email, options) =>
-    resolvePageQuota(env, await browserIdentity(email, options), now);
-  assert.deepEqual(await resolve("rgbkrk@gmail.com"), { limit: 1000, source: "email" });
-  assert.deepEqual(await resolve("Person@Anaconda.com"), { limit: 500, source: "domain" });
-  assert.deepEqual(await resolve("person@gmail.com"), { limit: 250, source: "default" });
-  // The provider didn't verify this email, so the session binds nothing.
-  assert.deepEqual(await resolve("rgbkrk@gmail.com", { verified: false }), {
+  assert.deepEqual(await resolvePageQuota({ DB: db }, undefined, now), {
     limit: 250,
     source: "default",
   });
-  // An OAuth grant carries the same proof.
-  const oauth = { ...(await browserIdentity("person@anaconda.com")), credentialKind: "oauth" };
-  assert.deepEqual(await resolvePageQuota(env, oauth, now), { limit: 500, source: "domain" });
-  // A proof bound to one principal proves nothing for another.
-  const borrowed = {
-    ...(await browserIdentity("rgbkrk@gmail.com")),
-    principal: `${namespace}:other`,
-  };
-  assert.deepEqual(await resolvePageQuota(env, borrowed, now), { limit: 250, source: "default" });
-});
-
-test("kilo-token identities match email and domain quota rules only when verifiedEmail is present", async (t) => {
-  const db = await rulesDb(t, [
-    ["domain", "kilo.example", 500],
-    ["email", "paused@kilo.example", 0],
-    ["email", "member@gmail.com", 1000],
-  ]);
-  const env = { DB: db };
-  assert.deepEqual(await resolvePageQuota(env, kiloTokenIdentity("paused@kilo.example"), now), {
-    limit: 0,
-    source: "email",
-  });
-  assert.deepEqual(await resolvePageQuota(env, kiloTokenIdentity("MEMBER@Gmail.com"), now), {
-    limit: 1000,
-    source: "email",
-  });
-  assert.deepEqual(await resolvePageQuota(env, kiloTokenIdentity("someone@KILO.example"), now), {
-    limit: 500,
-    source: "domain",
-  });
-  // Without verifiedEmail (or with a malformed address), kilo-token falls back to default.
-  assert.deepEqual(await resolvePageQuota(env, kiloTokenIdentity(undefined), now), {
-    limit: 250,
-    source: "default",
-  });
-  assert.deepEqual(await resolvePageQuota(env, kiloTokenIdentity("not-an-email"), now), {
-    limit: 250,
-    source: "default",
-  });
-});
-
-test("email-based rules require server-verified email", async (t) => {
-  const db = await rulesDb(t, [["email", "rgbkrk@gmail.com", 1000]]);
-  const env = { ...sessionEnv, DB: db };
-  for (const identity of [
-    // whoami returned no verified email.
-    apiKeyIdentity(undefined),
-    // Only an API key's identity carries verifiedEmail; anything else
-    // claiming one is ignored.
-    { ...apiKeyIdentity("rgbkrk@gmail.com"), credentialKind: "oidc" },
-    { ...apiKeyIdentity("rgbkrk@gmail.com"), credentialKind: "oauth" },
-    // A proof without a binding, or from another provider.
-    {
-      principal: `${namespace}:x`,
-      credentialKind: "oidc",
-      emailProof: { provider: "app-session", identityVerifiedAt: now / 1000 },
-    },
-    {
-      principal: `${namespace}:x`,
-      credentialKind: "oidc",
-      emailProof: { provider: "elsewhere", identityVerifiedAt: 1, verifiedEmailBinding: "x" },
-    },
-    undefined,
-  ])
-    assert.deepEqual(await resolvePageQuota(env, identity, now), { limit: 250, source: "default" });
 });
 
 test("a rule replaces the default, so 0 turns creation off and a lower rule lowers it", async (t) => {
   const db = await rulesDb(t, [
-    ["email", "paused@example.com", 0],
-    ["domain", "small.example", 5],
+    ["principal", `${namespace}:paused`, 0],
+    ["principal", `${namespace}:small`, 5],
   ]);
   const env = { DB: db, PAGES_DEFAULT_PAGE_QUOTA: "1000" };
-  assert.deepEqual(await resolvePageQuota(env, apiKeyIdentity("paused@example.com"), now), {
+  assert.deepEqual(await resolvePageQuota(env, oauthIdentity(`${namespace}:paused`), now), {
     limit: 0,
-    source: "email",
+    source: "principal",
   });
-  assert.deepEqual(await resolvePageQuota(env, apiKeyIdentity("a@small.example"), now), {
+  assert.deepEqual(await resolvePageQuota(env, oauthIdentity(`${namespace}:small`), now), {
     limit: 5,
-    source: "domain",
+    source: "principal",
   });
-  assert.deepEqual(await resolvePageQuota(env, apiKeyIdentity("a@other.example"), now), {
+  assert.deepEqual(await resolvePageQuota(env, oauthIdentity(`${namespace}:other`), now), {
     limit: 1000,
     source: "default",
   });
 });
 
 test("rules are read once per snapshot, and a change shows after it expires", async (t) => {
-  const db = await rulesDb(t, [["domain", "anaconda.com", 500]]);
+  const principal = `${namespace}:cached`;
+  const db = await rulesDb(t, [["principal", principal, 500]]);
   const env = { DB: db };
-  const identity = apiKeyIdentity("a@anaconda.com");
+  const identity = oauthIdentity(principal);
   assert.equal((await resolvePageQuota(env, identity, now)).limit, 500);
   const reads = db.calls;
   db.sqlite.prepare("UPDATE pages_quota_rules SET page_limit = 600").run();
@@ -350,10 +205,11 @@ async function advance(t, promise, { step = 100, limit = 60_000 } = {}) {
 test("when D1 fails or hangs every account gets the default, and the failure is logged", async (t) => {
   const errors = t.mock.method(console, "error", () => {});
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now });
+  const principal = `${namespace}:outage`;
   for (const mode of ["fail", "hang"]) {
-    const db = await rulesDb(t, [["email", "rgbkrk@gmail.com", 1000]]);
+    const db = await rulesDb(t, [["principal", principal, 1000]]);
     const env = { DB: db, PAGES_DEFAULT_PAGE_QUOTA: "300" };
-    const identity = apiKeyIdentity("rgbkrk@gmail.com");
+    const identity = oauthIdentity(principal);
     // The schema is ready before the outage starts.
     assert.equal((await resolvePageQuota(env, identity, Date.now())).limit, 1000);
     resetPageQuotaCache(db);
@@ -376,7 +232,7 @@ test("when D1 fails or hangs every account gets the default, and the failure is 
   }
   assert.ok(errors.mock.callCount() >= 2, "each outage is logged");
   // A missing binding is the default too, never unlimited.
-  assert.deepEqual(await resolvePageQuota({}, apiKeyIdentity("rgbkrk@gmail.com"), now), {
+  assert.deepEqual(await resolvePageQuota({}, oauthIdentity(principal), now), {
     limit: 250,
     source: "default",
   });
@@ -389,7 +245,8 @@ test("a schema setup that hangs is abandoned, and a 0 rule applies once D1 recov
   const db = sqliteD1(t, "pages-quota-").open();
   db.mode = "hang";
   const env = { DB: db };
-  const identity = apiKeyIdentity("paused@example.com");
+  const principal = `${namespace}:paused`;
+  const identity = oauthIdentity(principal);
   assert.deepEqual(await advance(t, resolvePageQuota(env, identity, Date.now())), {
     limit: 250,
     source: "default",
@@ -399,15 +256,15 @@ test("a schema setup that hangs is abandoned, and a 0 rule applies once D1 recov
   await migrateQuotaRules(db);
   db.sqlite
     .prepare(
-      "INSERT INTO pages_quota_rules (match_kind, match_value, page_limit, updated_at) VALUES ('email', 'paused@example.com', 0, 1)",
+      "INSERT INTO pages_quota_rules (match_kind, match_value, page_limit, updated_at) VALUES ('principal', ?, 0, 1)",
     )
-    .run();
+    .run(principal);
   // The failed read is cached for its window, then the next refresh starts a
   // new setup attempt instead of waiting behind the hung one.
   t.mock.timers.tick(pageQuotaBounds.failureMs);
   assert.deepEqual(await advance(t, resolvePageQuota(env, identity, Date.now())), {
     limit: 0,
-    source: "email",
+    source: "principal",
   });
 });
 
@@ -440,7 +297,7 @@ test("refusals carry their code, limit and count, and the alpha wording", () => 
 
 /** The gateway in front of one Catalog whose Pages accept every creation. */
 async function gateway(t, { rules = [], env: extra = {} } = {}) {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   const db = await rulesDb(t, rules);
   const profiles = createProfilesFixture(t, { installWebSocket: false });
@@ -473,7 +330,7 @@ async function gateway(t, { rules = [], env: extra = {} } = {}) {
       },
     }),
   };
-  const token = auth.apiKey();
+  const token = auth.token();
   const call = async (operation, args = {}) => {
     const response = await worker.fetch(
       new Request("https://pages.invalid/api/tools", {
@@ -513,8 +370,9 @@ async function gateway(t, { rules = [], env: extra = {} } = {}) {
 }
 
 test("the gateway forwards the resolved limit beside the caller's arguments", async (t) => {
-  // The fixture's whoami verifies fixture@example.invalid.
-  const g = await gateway(t, { rules: [["domain", "example.invalid", 2]] });
+  const g = await gateway(t, {
+    rules: [["principal", "user:anaconda-fixture:fixture-user", 2]],
+  });
   // A caller-supplied limit or email is an unknown argument, refused before
   // anything is forwarded.
   for (const args of [{ page_limit: 100_000 }, { email: "rgbkrk@gmail.com" }]) {
@@ -559,7 +417,6 @@ test("list_pages reports the caller's own quota", async (t) => {
   assert.deepEqual(listed.body.account, {
     principal: listed.body.principal,
     display_name: "Directory Name",
-    email: "fixture@example.invalid",
   });
   assert.deepEqual(
     (await g.call("list_pages", { kind: "notebook" })).body.account,
@@ -594,7 +451,7 @@ test("a 0 rule refuses creates and restores but keeps existing Pages", async (t)
   const kept = (await g.create()).body.page_id;
   g.db.sqlite
     .prepare(
-      "INSERT INTO pages_quota_rules (match_kind, match_value, page_limit, updated_at) VALUES ('email', 'fixture@example.invalid', 0, 2)",
+      "INSERT INTO pages_quota_rules (match_kind, match_value, page_limit, updated_at) VALUES ('principal', 'user:anaconda-fixture:fixture-user', 0, 2)",
     )
     .run();
   const t0 = Date.now();
@@ -678,9 +535,9 @@ test("listAll reads past any page size", async () => {
   assert.equal((await listAll(raw, "page/", 1234)).size, 1234);
 });
 
-test("identity entitlement sits below D1 rules and above the deployment default", async (t) => {
+test("identity entitlement sits below D1 principal rules and above the deployment default", async (t) => {
   const db = await rulesDb(t, [
-    ["principal", "user:kilo:frozen", 0],
+    ["principal", "user:authsu:frozen", 0],
     ["email", "capped@example.com", 10],
     ["domain", "corp.example", 50],
   ]);
@@ -690,44 +547,22 @@ test("identity entitlement sits below D1 rules and above the deployment default"
   assert.deepEqual(
     await resolvePageQuota(
       env,
-      { ...kiloTokenIdentity("free@other.example", "user:kilo:frozen"), entitledPageLimit: 1000 },
+      { ...oauthIdentity("user:authsu:frozen"), entitledPageLimit: 1000 },
       now,
     ),
     { limit: 0, source: "principal" },
   );
-  // Email rule overrides entitlement.
+  // Entitlement applies when no principal rule matches, including 0.
   assert.deepEqual(
     await resolvePageQuota(
       env,
-      { ...kiloTokenIdentity("capped@example.com", "user:kilo:u1"), entitledPageLimit: 1000 },
-      now,
-    ),
-    { limit: 10, source: "email" },
-  );
-  // Domain rule overrides entitlement.
-  assert.deepEqual(
-    await resolvePageQuota(
-      env,
-      { ...kiloTokenIdentity("member@corp.example", "user:kilo:u2"), entitledPageLimit: 1000 },
-      now,
-    ),
-    { limit: 50, source: "domain" },
-  );
-  // Entitlement applies when no D1 rule matches, including 0 and accounts with no verified email.
-  assert.deepEqual(
-    await resolvePageQuota(
-      env,
-      { ...kiloTokenIdentity("pro@other.example", "user:kilo:u3"), entitledPageLimit: 1000 },
+      { ...oauthIdentity("user:authsu:u3"), entitledPageLimit: 1000 },
       now,
     ),
     { limit: 1000, source: "entitlement" },
   );
   assert.deepEqual(
-    await resolvePageQuota(
-      env,
-      { ...kiloTokenIdentity(undefined, "user:kilo:u4"), entitledPageLimit: 0 },
-      now,
-    ),
+    await resolvePageQuota(env, { ...oauthIdentity("user:authsu:u4"), entitledPageLimit: 0 }, now),
     { limit: 0, source: "entitlement" },
   );
   // Invalid entitlements are ignored and fall through to default.
@@ -735,7 +570,7 @@ test("identity entitlement sits below D1 rules and above the deployment default"
     assert.deepEqual(
       await resolvePageQuota(
         env,
-        { ...kiloTokenIdentity("x@other.example", "user:kilo:u5"), entitledPageLimit: invalid },
+        { ...oauthIdentity("user:authsu:u5"), entitledPageLimit: invalid },
         now,
       ),
       { limit: 250, source: "default" },
@@ -744,9 +579,9 @@ test("identity entitlement sits below D1 rules and above the deployment default"
 });
 
 test("entitledPageLimit changes within the same snapshot never return a stale cached answer", async (t) => {
-  const db = await rulesDb(t, [["domain", "other.example", 500]]);
+  const db = await rulesDb(t, [["principal", "user:authsu:other", 500]]);
   const env = { DB: db };
-  const base = kiloTokenIdentity("member@plan.example", "user:kilo:plan");
+  const base = oauthIdentity("user:authsu:plan");
 
   assert.deepEqual(await resolvePageQuota(env, { ...base, entitledPageLimit: 500 }, now), {
     limit: 500,
@@ -763,9 +598,9 @@ test("entitledPageLimit changes within the same snapshot never return a stale ca
 });
 
 test("invalidatePageQuotaCache drops the isolate snapshot immediately", async (t) => {
-  const db = await rulesDb(t, [["principal", "user:kilo:live", 100]]);
+  const db = await rulesDb(t, [["principal", "user:authsu:live", 100]]);
   const env = { DB: db };
-  const identity = kiloTokenIdentity(undefined, "user:kilo:live");
+  const identity = oauthIdentity("user:authsu:live");
 
   assert.deepEqual(await resolvePageQuota(env, identity, now), {
     limit: 100,
@@ -773,7 +608,7 @@ test("invalidatePageQuotaCache drops the isolate snapshot immediately", async (t
   });
   db.sqlite
     .prepare("UPDATE pages_quota_rules SET page_limit = 900 WHERE match_value = ?")
-    .run("user:kilo:live");
+    .run("user:authsu:live");
   // Still cached before invalidation.
   assert.deepEqual(await resolvePageQuota(env, identity, now + 1), {
     limit: 100,
@@ -789,18 +624,18 @@ test("invalidatePageQuotaCache drops the isolate snapshot immediately", async (t
 test("when D1 is unavailable, entitlements never elevate above defaultLimit while 0 stays 0", async (t) => {
   t.mock.method(console, "error", () => {});
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now });
-  const db = await rulesDb(t, [["principal", "user:kilo:frozen", 0]]);
+  const db = await rulesDb(t, [["principal", "user:authsu:frozen", 0]]);
   const env = { DB: db, PAGES_DEFAULT_PAGE_QUOTA: "300" };
   const elevated = {
-    ...kiloTokenIdentity("pro@other.example", "user:kilo:pro"),
+    ...oauthIdentity("user:authsu:pro"),
     entitledPageLimit: 1000,
   };
   const lower = {
-    ...kiloTokenIdentity("starter@other.example", "user:kilo:starter"),
+    ...oauthIdentity("user:authsu:starter"),
     entitledPageLimit: 50,
   };
   const frozen = {
-    ...kiloTokenIdentity(undefined, "user:kilo:provider-frozen"),
+    ...oauthIdentity("user:authsu:provider-frozen"),
     entitledPageLimit: 0,
   };
 
@@ -842,12 +677,12 @@ test("when D1 is unavailable, entitlements never elevate above defaultLimit whil
 });
 
 test("in-flight D1 read started before invalidatePageQuotaCache does not cache stale rules", async (t) => {
-  const db = await rulesDb(t, [["principal", "user:kilo:raced", 100]]);
+  const db = await rulesDb(t, [["principal", "user:authsu:raced", 100]]);
   // Warm schema setup so only the rules SELECT is intercepted.
-  assert.deepEqual(
-    await resolvePageQuota({ DB: db }, kiloTokenIdentity(undefined, "user:kilo:raced"), now),
-    { limit: 100, source: "principal" },
-  );
+  assert.deepEqual(await resolvePageQuota({ DB: db }, oauthIdentity("user:authsu:raced"), now), {
+    limit: 100,
+    source: "principal",
+  });
   invalidatePageQuotaCache(db);
 
   let releaseStaleRead;
@@ -882,14 +717,14 @@ test("in-flight D1 read started before invalidatePageQuotaCache does not cache s
   };
 
   const env = { DB: db };
-  const identity = kiloTokenIdentity(undefined, "user:kilo:raced");
+  const identity = oauthIdentity("user:authsu:raced");
   const inflight = resolvePageQuota(env, identity, now + 1);
   await started;
 
   // Admin updates the rule and invalidates the cache while the old read is still in flight.
   db.sqlite
     .prepare("UPDATE pages_quota_rules SET page_limit = 900 WHERE match_value = ?")
-    .run("user:kilo:raced");
+    .run("user:authsu:raced");
   invalidatePageQuotaCache(db);
 
   // Stale read settles after invalidation; its result must NOT populate the cache.

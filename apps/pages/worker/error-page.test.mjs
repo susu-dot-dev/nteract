@@ -9,14 +9,6 @@ const CTX = { waitUntil() {} };
 const EXPECTED_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; frame-ancestors 'none'";
 
-function stsBinding(result) {
-  return {
-    async getBundle() {
-      return result;
-    },
-  };
-}
-
 function assertSelfContainedHtml(response, body, { status, title, retryAfter = null }) {
   assert.equal(response.status, status);
   assert.equal(response.headers.get("content-type"), "text/html; charset=utf-8");
@@ -40,11 +32,15 @@ function assertSelfContainedHtml(response, body, { status, title, retryAfter = n
   assert.equal(body.includes("/assets/"), false);
 }
 
-test("browser navigations to / and /p/... get self-contained 500 HTML when STS denies secrets", async (t) => {
+test("browser navigations get self-contained 500 HTML for sessionKeysFailure without leaking secrets", async (t) => {
   t.mock.method(console, "error", () => {});
+  const leakedSecret = "short-secret-value-never-show";
   const env = {
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: ORIGIN,
-    STS: stsBinding({ status: "denied", reason: "identity_rejected" }),
+    NOTEBOOK_CLOUD_APP_SESSION_KEYS: JSON.stringify({
+      active: "k1",
+      keys: { k1: leakedSecret },
+    }),
   };
 
   for (const [path, headers] of [
@@ -59,29 +55,8 @@ test("browser navigations to / and /p/... get self-contained 500 HTML when STS d
       status: 500,
       title: "Pages is unavailable right now",
     });
-    assert.equal(body.includes("identity_rejected"), false);
-  }
-});
-
-test("browser navigations get self-contained 503 HTML with Retry-After when secrets are unavailable", async (t) => {
-  t.mock.method(console, "error", () => {});
-  const env = {
-    NOTEBOOK_CLOUD_PUBLIC_ORIGIN: ORIGIN,
-    STS: stsBinding({ status: "unavailable", reason: "internal", retryAfterSeconds: 45 }),
-  };
-
-  for (const path of ["/", "/p/some-id"]) {
-    const response = await worker.fetch(
-      new Request(`${ORIGIN}${path}`, { headers: { "sec-fetch-mode": "navigate" } }),
-      env,
-      CTX,
-    );
-    const body = await response.text();
-    assertSelfContainedHtml(response, body, {
-      status: 503,
-      title: "Pages is temporarily unavailable",
-      retryAfter: "45",
-    });
+    assert.equal(body.includes(leakedSecret), false);
+    assert.equal(body.includes("NOTEBOOK_CLOUD_APP_SESSION_KEYS"), false);
   }
 
   const head = await worker.fetch(
@@ -92,36 +67,10 @@ test("browser navigations get self-contained 503 HTML with Retry-After when secr
     env,
     CTX,
   );
-  assert.equal(head.status, 503);
+  assert.equal(head.status, 500);
   assert.equal(head.headers.get("content-type"), "text/html; charset=utf-8");
-  assert.equal(head.headers.get("retry-after"), "45");
   assert.equal(head.headers.get("vary"), "Accept, Sec-Fetch-Mode");
   assert.equal(await head.text(), "");
-});
-
-test("browser navigations get self-contained 500 HTML for sessionKeysFailure without leaking secrets", async (t) => {
-  t.mock.method(console, "error", () => {});
-  const leakedSecret = "short-secret-value-never-show";
-  const env = {
-    NOTEBOOK_CLOUD_PUBLIC_ORIGIN: ORIGIN,
-    NOTEBOOK_CLOUD_APP_SESSION_KEYS: JSON.stringify({
-      active: "k1",
-      keys: { k1: leakedSecret },
-    }),
-  };
-
-  const response = await worker.fetch(
-    new Request(`${ORIGIN}/p/some-id`, { headers: { "sec-fetch-mode": "navigate" } }),
-    env,
-    CTX,
-  );
-  const body = await response.text();
-  assertSelfContainedHtml(response, body, {
-    status: 500,
-    title: "Pages is unavailable right now",
-  });
-  assert.equal(body.includes(leakedSecret), false);
-  assert.equal(body.includes("NOTEBOOK_CLOUD_APP_SESSION_KEYS"), false);
 });
 
 test("browser navigations get self-contained 500 HTML for authsuConfigFailure", async (t) => {
@@ -151,11 +100,10 @@ test("excluded routes, non-GET/HEAD methods, Authorization, and non-HTML request
   t.mock.method(console, "error", () => {});
   const misconfiguredEnv = {
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: ORIGIN,
-    STS: stsBinding({ status: "denied", reason: "identity_rejected" }),
-  };
-  const unavailableEnv = {
-    NOTEBOOK_CLOUD_PUBLIC_ORIGIN: ORIGIN,
-    STS: stsBinding({ status: "unavailable", reason: "internal", retryAfterSeconds: 30 }),
+    NOTEBOOK_CLOUD_APP_SESSION_KEYS: JSON.stringify({
+      active: "k1",
+      keys: { k1: "too-short" },
+    }),
   };
 
   const jsonCases = [
@@ -205,18 +153,6 @@ test("excluded routes, non-GET/HEAD methods, Authorization, and non-HTML request
     assert.deepEqual(await res500.json(), {
       error: "Pages is misconfigured",
       code: "server_misconfigured",
-    });
-
-    const res503 = await worker.fetch(request.clone(), unavailableEnv, CTX);
-    assert.equal(res503.status, 503, request.url);
-    assert.match(res503.headers.get("content-type") ?? "", /^application\/json/i);
-    assert.equal(res503.headers.get("cache-control"), "no-store");
-    assert.equal(res503.headers.get("retry-after"), "30");
-    assert.deepEqual(await res503.json(), {
-      error: "Pages is temporarily unavailable",
-      code: "secrets_unavailable",
-      retryable: true,
-      retry_after_ms: 30000,
     });
   }
 });

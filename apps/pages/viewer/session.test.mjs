@@ -668,7 +668,7 @@ test("presence rejects malformed causal heads and ignores claimed display identi
       value: { block_id: "b", start: "s", end: "e", heads: [] },
     },
   });
-  assert.equal(session.peers.get("peer").displayName, "Collaborator · Mobile");
+  assert.equal(session.peers.get("peer").displayName, "Collaborator");
   // A person in the browser is shown without a client tag; snapshot names are ignored.
   session.profiles = { peer: { displayName: "Kyle Kelley", driver: "Browser" } };
   session.ephemeral({

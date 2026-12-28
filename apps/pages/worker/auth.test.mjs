@@ -1,24 +1,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createAuthFixture } from "../auth-fixtures.mjs";
-import {
-  agentLabel,
-  authenticate,
-  bearerDriver,
-  requireSameOrigin,
-  readJson,
-  errorResponse,
-  logFailure,
-} from "./auth.ts";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
+import { authenticate, requireSameOrigin, readJson, errorResponse, logFailure } from "./auth.ts";
 import worker from "./index.ts";
 import { getUserProfile, PROFILES_READ_PATH } from "./profiles-client.ts";
 import { createProfilesFixture, seedUserProfile } from "./profiles-fixture.mjs";
 
 test("whoami returns only verified self-account data and credential capability", async (t) => {
-  const fixture = await createAuthFixture();
+  const fixture = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", fixture.fetch);
   for (const canWrite of [true, false]) {
-    const token = fixture.apiKey({ scopes: [canWrite ? "cloud:write" : "cloud:read"] });
+    const token = fixture.token({
+      scopes: canWrite ? ["pages:read", "pages:write"] : ["pages:read"],
+    });
     const response = await worker.fetch(
       new Request("https://pages.invalid/whoami?email=forged", {
         headers: {
@@ -37,42 +31,52 @@ test("whoami returns only verified self-account data and credential capability",
       account: {
         principal: `user:anaconda-fixture:${fixture.subject}`,
         display_name: null,
-        email: "fixture@example.invalid",
       },
-      credential: { kind: "api-key", can_write: canWrite },
+      credential: { kind: "oauth", can_write: canWrite },
     });
   }
 });
 
-test("whoami leaves absent profile fields unknown", async (t) => {
-  const fixture = await createAuthFixture();
-  t.mock.method(globalThis, "fetch", async (...args) => {
-    const body = await (await fixture.fetch(...args)).json();
-    delete body.passport.profile;
-    return Response.json(body);
-  });
-  const response = await worker.fetch(
+test("whoami reads the user profile display_name when available and leaves absent fields unknown", async (t) => {
+  const fixture = createAuthsuFixture();
+  const profiles = createProfilesFixture(t, { installWebSocket: false });
+  const env = { ...fixture.env, PROFILES: profiles.namespace };
+  t.mock.method(globalThis, "fetch", fixture.fetch);
+  const principal = `user:anaconda-fixture:${fixture.subject}`;
+  const before = await worker.fetch(
     new Request("https://pages.invalid/whoami", {
-      headers: { authorization: `Bearer ${fixture.apiKey()}` },
+      headers: { authorization: `Bearer ${fixture.token()}` },
     }),
-    fixture.env,
+    env,
   );
-  assert.equal(response.status, 200);
-  assert.deepEqual((await response.json()).account, {
-    principal: `user:anaconda-fixture:${fixture.subject}`,
+  assert.equal(before.status, 200);
+  assert.deepEqual((await before.json()).account, {
+    principal,
     display_name: null,
+  });
+  await seedUserProfile(profiles, { principal, displayName: "Ada Lovelace" });
+  const after = await worker.fetch(
+    new Request("https://pages.invalid/whoami", {
+      headers: { authorization: `Bearer ${fixture.token()}` },
+    }),
+    env,
+  );
+  assert.equal(after.status, 200);
+  assert.deepEqual((await after.json()).account, {
+    principal,
+    display_name: "Ada Lovelace",
   });
 });
 
 test("whoami rejects missing or invalid credentials, preserves outages and rejects other methods", async (t) => {
-  const fixture = await createAuthFixture();
+  const fixture = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", fixture.fetch);
   t.mock.method(console, "error", () => {});
   for (const [token, status] of [
     [undefined, 401],
-    [fixture.apiKey({ status: 401 }), 401],
-    [fixture.apiKey({ status: 503 }), 503],
-    [fixture.apiKey({ status: 429 }), 503],
+    [fixture.token({ status: 401 }), 401],
+    [fixture.token({ status: 503 }), 503],
+    [fixture.token({ status: 429 }), 503],
   ]) {
     const response = await worker.fetch(
       new Request("https://pages.invalid/whoami", {
@@ -95,11 +99,11 @@ test("whoami rejects missing or invalid credentials, preserves outages and rejec
   }
 });
 
-test("API keys use production scope checks and ignore claimed account/operator headers", async (t) => {
-  const fixture = await createAuthFixture();
+test("authsu bearer tokens use production scope checks and ignore claimed account/operator headers", async (t) => {
+  const fixture = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", fixture.fetch);
   const request = (token) =>
-    new Request("https://pages.invalid/api/connect?page=test", {
+    new Request("https://pages.invalid/api/tools?page=test", {
       headers: {
         authorization: `Bearer ${token}`,
         "x-pages-driver": "ChatGPT",
@@ -109,24 +113,25 @@ test("API keys use production scope checks and ignore claimed account/operator h
         "x-notebook-cloud-principal": "system:admin",
       },
     });
-  const identity = await authenticate(request(fixture.apiKey()), fixture.env);
+  const identity = await authenticate(request(fixture.token()), fixture.env);
   assert.equal(identity.principal, `user:anaconda-fixture:${fixture.subject}`);
-  assert.equal(identity.displayName, "Fixture Person");
-  assert.equal(identity.driver, "ChatGPT");
+  assert.equal(identity.displayName, identity.principal);
+  assert.equal(identity.driver, "Agent");
+  assert.deepEqual(identity.actor, { id: `agent:authsu:${fixture.agentId}` });
   assert.equal(identity.canWrite, true);
   const reader = await authenticate(
-    request(fixture.apiKey({ scopes: ["cloud:read"] })),
+    request(fixture.token({ scopes: ["pages:read"] })),
     fixture.env,
   );
   assert.equal(reader.canWrite, false);
   await assert.rejects(
-    authenticate(request(fixture.apiKey({ scopes: [] })), fixture.env),
-    /scopes do not allow/,
+    authenticate(request(fixture.token({ scopes: [] })), fixture.env),
+    /Pages read permission is required/,
   );
 });
 
-test("Anaconda API keys do not create or update profiles", async (t) => {
-  const fixture = await createAuthFixture();
+test("authsu bearer tokens do not create or update profiles", async (t) => {
+  const fixture = createAuthsuFixture();
   const profiles = createProfilesFixture(t, { installWebSocket: false });
   const env = { ...fixture.env, PROFILES: profiles.namespace };
   const principal = `user:anaconda-fixture:${fixture.subject}`;
@@ -144,23 +149,19 @@ test("Anaconda API keys do not create or update profiles", async (t) => {
   });
   const auth = (token) =>
     authenticate(
-      new Request("https://pages.invalid/api/connect", {
+      new Request("https://pages.invalid/api/tools", {
         headers: { authorization: `Bearer ${token}` },
       }),
       env,
     );
-  const firstKey = fixture.apiKey();
+  const firstKey = fixture.token();
   assert.equal((await auth(firstKey)).principal, principal);
   await auth(firstKey);
-  await auth(fixture.apiKey({ profile: { first_name: "Updated", last_name: "Person" } }));
-  const viewerKey = fixture.apiKey({
-    scopes: ["cloud:read"],
-    profile: { first_name: "Viewer", last_name: "Only" },
-  });
+  const viewerKey = fixture.token({ scopes: ["pages:read"] });
   const viewer = await auth(viewerKey);
   assert.equal(viewer.canWrite, false);
   const newPrincipal = "user:anaconda-fixture:new-user";
-  assert.equal((await auth(fixture.apiKey({ userId: "new-user" }))).principal, newPrincipal);
+  assert.equal((await auth(fixture.token({ userId: "new-user" }))).principal, newPrincipal);
   assert.equal(profileWrites, 0);
   assert.deepEqual(await getUserProfile(env, principal), {
     principal,
@@ -171,84 +172,55 @@ test("Anaconda API keys do not create or update profiles", async (t) => {
   assert.equal(await getUserProfile(env, newPrincipal), null);
 });
 
-test("an API key can't present itself as a person in the browser", async (t) => {
-  const fixture = await createAuthFixture();
+test("an authsu bearer token requires a verified actor and ignores client headers", async (t) => {
+  const fixture = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", fixture.fetch);
-  const token = fixture.apiKey();
-  const as = (headers, query = "") =>
+  const token = fixture.token();
+  const agentToken = fixture.token({ agentId: "019e2a000001" });
+  const as = (headers, query = "", tok = token) =>
     authenticate(
-      new Request(`https://pages.invalid/api/connect?page=test${query}`, {
-        headers: { authorization: `Bearer ${token}`, ...headers },
+      new Request(`https://pages.invalid/api/tools?page=test${query}`, {
+        headers: { authorization: `Bearer ${tok}`, ...headers },
       }),
       fixture.env,
     );
-  for (const label of ["Browser", " browser ", "BROWSER"])
-    assert.equal((await as({ "x-pages-driver": label })).driver, "API", label);
-  assert.equal((await as({}, "&driver=Browser")).driver, "API");
-  assert.equal((await as({})).driver, "API");
-  assert.equal((await as({ "x-pages-driver": "Kilo" })).driver, "Kilo");
-  assert.equal((await as({ "x-pages-driver": "Browser extension" })).driver, "Browser extension");
-  // The agent label is a separate field and doesn't change the driver.
-  const agent = await as({ "x-pages-driver": "Browser", "x-pages-agent": "release agent" });
-  assert.equal(agent.driver, "API");
-  assert.equal(agent.agent, "release agent");
-  assert.equal(bearerDriver("Browser"), "API");
-  assert.equal(bearerDriver("Mobile"), "Mobile");
-});
-
-test("without authsu, client labels still attribute: an API key keeps its driver, agent and provenance", async (t) => {
-  const fixture = await createAuthFixture();
-  t.mock.method(globalThis, "fetch", fixture.fetch);
-  const identity = await authenticate(
-    new Request("https://pages.invalid/api/connect?page=test&agent=release", {
-      headers: {
-        authorization: `Bearer ${fixture.apiKey()}`,
-        "x-pages-driver": "Kilo",
-        "x-pages-client": "kilo-cli/1.4.2",
-        "x-pages-model": "m-1",
-        "x-pages-agent-icon": "mic",
-      },
-    }),
-    fixture.env,
-  );
-  // authsu turns every one of these off (clientProvenanceDisabled); a
-  // deployment on any other provider keeps them.
-  assert.equal(identity.driver, "Kilo");
-  assert.equal(identity.agent, "release");
-  assert.equal(identity.agentIcon, "mic");
-  assert.deepEqual(identity.clientProvenance, {
-    schema_version: 1,
-    assertions: {
-      harness: "kilo-cli/1.4.2",
-      agent: { name: "release", icon: "mic" },
-      model: "m-1",
-    },
+  for (const label of ["Browser", " browser ", "BROWSER", "Kilo", "Browser extension"])
+    assert.equal((await as({ "x-pages-driver": label })).driver, "Agent", label);
+  assert.equal((await as({}, "&driver=Browser")).driver, "Agent");
+  assert.equal((await as({})).driver, "Agent");
+  const unlabeled = await as({
+    "x-pages-driver": "Kilo",
+    "x-pages-agent": "release agent",
+    "x-pages-client": "kilo-cli/1.4.2",
+    "x-pages-model": "m-1",
+    "x-pages-agent-icon": "mic",
   });
-  assert.equal(identity.actor, undefined);
+  assert.equal(unlabeled.driver, "Agent");
+  assert.equal(unlabeled.agent, undefined);
+  assert.equal(unlabeled.agentIcon, undefined);
+  assert.equal(unlabeled.clientProvenance, undefined);
+  assert.deepEqual(unlabeled.actor, { id: `agent:authsu:${fixture.agentId}` });
+  await assert.rejects(as({}, "", fixture.token({ agentId: null })), {
+    status: 401,
+    code: "oauth_invalid_token",
+  });
+  const verifiedAgent = await as({ "x-pages-driver": "Browser" }, "", agentToken);
+  assert.equal(verifiedAgent.driver, "Agent");
+  assert.deepEqual(verifiedAgent.actor, { id: "agent:authsu:019e2a000001" });
 });
 
-test("API-key invitation identity comes from provider whoami and configured namespace, never caller claims", async (t) => {
-  const fixture = await createAuthFixture();
-  const verified = fixture.apiKey({ claimedSubject: "spoofed-subject" });
-  const noEmail = fixture.apiKey();
-  const rejected = fixture.apiKey({ status: 401 });
+test("authsu bearer identity comes from introspection and configured namespace, never caller claims", async (t) => {
+  const fixture = createAuthsuFixture();
+  const verified = fixture.token();
+  const rejected = fixture.token({ status: 401 });
   const forwarded = [];
   t.mock.method(globalThis, "fetch", async (url, options) => {
-    const headers = new Headers(options?.headers);
-    forwarded.push(headers);
-    const response = await fixture.fetch(url, options);
-    if (!response.ok) return response;
-    const body = await response.json();
-    if (headers.get("authorization") === `Bearer ${noEmail}`) delete body.passport.profile.email;
-    else body.passport.profile.email = "  provider@example.invalid  ";
-    // Namespace is deployment configuration, even if the provider response
-    // contains an extra field with that name.
-    body.passport.principalNamespace = "untrusted-response-namespace";
-    return Response.json(body);
+    forwarded.push(new Headers(options?.headers));
+    return fixture.fetch(url, options);
   });
   const request = (token) =>
     new Request(
-      "https://pages.invalid/api/auth/session?principal=spoofed:subject&namespace=spoofed&email=attacker@example.invalid",
+      "https://pages.invalid/whoami?principal=spoofed:subject&namespace=spoofed&email=attacker@example.invalid",
       {
         headers: {
           authorization: `Bearer ${token}`,
@@ -267,33 +239,20 @@ test("API-key invitation identity comes from provider whoami and configured name
   const identity = await authenticate(request(verified), fixture.env);
   assert.equal(identity.principal, `user:anaconda-fixture:${fixture.subject}`);
   assert.equal(identity.namespace, "user:anaconda-fixture");
-  assert.equal(identity.verifiedEmail, "provider@example.invalid");
+  assert.equal(identity.verifiedEmail, undefined);
   assert.equal(identity.emailProof, undefined);
-  assert.equal(identity.credentialKind, "api-key");
-  const missingEmail = await authenticate(request(noEmail), fixture.env);
-  assert.equal(missingEmail.namespace, "user:anaconda-fixture");
-  assert.equal(
-    missingEmail.verifiedEmail,
-    undefined,
-    "caller claims cannot supply a missing provider email",
-  );
-  await assert.rejects(authenticate(request(rejected), fixture.env), /validation failed/);
-  assert.equal(forwarded.length, 3, "each key is checked with the provider");
-  for (const headers of forwarded) {
-    assert.deepEqual([...headers.keys()].sort(), ["authorization", "user-agent"]);
-    assert.ok(
-      [verified, noEmail, rejected].some(
-        (token) => headers.get("authorization") === `Bearer ${token}`,
-      ),
-    );
-  }
+  assert.equal(identity.credentialKind, "oauth");
+  await assert.rejects(authenticate(request(rejected), fixture.env), {
+    status: 401,
+    code: "oauth_invalid_token",
+  });
+  assert.equal(forwarded.length, 2, "each token is checked with authsu introspection");
   const response = await worker.fetch(request(verified), fixture.env);
   assert.equal(response.status, 200);
   const projection = await response.json();
-  assert.deepEqual(projection.identity, {
+  assert.deepEqual(projection.account, {
     principal: identity.principal,
-    displayName: "Collaborator",
-    driver: identity.driver,
+    display_name: null,
   });
   for (const privateField of [
     "verifiedEmail",
@@ -302,19 +261,19 @@ test("API-key invitation identity comes from provider whoami and configured name
     "verifiedEmailBinding",
     "namespace",
   ])
-    assert.equal(Object.hasOwn(projection.identity, privateField), false);
-  assert.equal(JSON.stringify(projection).includes("provider@example.invalid"), false);
+    assert.equal(Object.hasOwn(projection.account, privateField), false);
+  assert.equal(JSON.stringify(projection).includes("attacker@example.invalid"), false);
   assert.equal(JSON.stringify(projection).includes("attacker-proof"), false);
 });
 
 test("an MCP session id becomes an account-scoped presence tag, never the raw id", async (t) => {
-  const fixture = await createAuthFixture();
+  const fixture = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", fixture.fetch);
   const request = (session, path = "/mcp") =>
     new Request(`https://pages.invalid${path}`, {
       method: "POST",
       headers: {
-        authorization: `Bearer ${fixture.apiKey()}`,
+        authorization: `Bearer ${fixture.token()}`,
         ...(session !== undefined && { "mcp-session-id": session }),
       },
     });
@@ -336,29 +295,10 @@ test("an MCP session id becomes an account-scoped presence tag, never the raw id
   );
   assert.equal(forwarded.session, a.session);
   // Other public routes ignore the header, even a malformed one.
-  for (const path of ["/api/tools", "/api/connect?page=test"]) {
+  for (const path of ["/api/tools", "/api/pages"]) {
     const ignored = await authenticate(request("not valid!", path), fixture.env);
     assert.equal(ignored.session, undefined, path);
   }
-});
-
-test("a blank agent label means no label, so an unset {env:...} template still connects", () => {
-  const request = (value) =>
-    new Request("https://pages.test/mcp", {
-      headers: value === undefined ? {} : { "x-pages-agent": value },
-    });
-  assert.equal(agentLabel(request()), undefined);
-  assert.equal(agentLabel(request("")), undefined);
-  assert.equal(agentLabel(request("   ")), undefined);
-  assert.equal(agentLabel(request(" release agent ")), "release agent");
-  assert.equal(agentLabel(request("x".repeat(80))), "x".repeat(80));
-  assert.throws(() => agentLabel(request("x".repeat(81))), {
-    status: 400,
-    code: "invalid_agent_label",
-    message:
-      "The X-Pages-Agent label is at most 80 characters, with no control characters; this one has 81",
-  });
-  assert.throws(() => agentLabel(request("a\tb")), { code: "invalid_agent_label" });
 });
 
 test("cookie writes and WebSocket upgrades require same-origin, API keys never permit foreign Origin", () => {
@@ -405,7 +345,7 @@ test("cookie writes and WebSocket upgrades require same-origin, API keys never p
 });
 
 test("a JSON tool call with no credential at all is 401 auth_required; a cookie without Origin stays 403", async (t) => {
-  const fixture = await createAuthFixture();
+  const fixture = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", fixture.fetch);
   const env = { ...fixture.env, NOTEBOOK_CLOUD_PUBLIC_ORIGIN: "https://pages.invalid" };
   const call = async (headers) => {
@@ -422,7 +362,7 @@ test("a JSON tool call with no credential at all is 401 auth_required; a cookie 
   assert.deepEqual(await call({}), {
     status: 401,
     body: {
-      error: "Send Authorization: Bearer <Anaconda API key>; see https://pages.invalid/connect",
+      error: "Connect your MCP client by OAuth; see https://pages.invalid/connect",
       code: "auth_required",
     },
   });
@@ -440,7 +380,7 @@ test("a JSON tool call with no credential at all is 401 auth_required; a cookie 
 });
 
 test("the /connect link comes from the configured origin, never the request", async (t) => {
-  const fixture = await createAuthFixture();
+  const fixture = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", fixture.fetch);
   const call = async (env, authorization) => {
     const response = await worker.fetch(
@@ -456,20 +396,17 @@ test("the /connect link comes from the configured origin, never the request", as
     );
     return (await response.json()).error;
   };
-  const rejected = `Bearer ${fixture.apiKey({ status: 401 })}`;
   const configured = { ...fixture.env, NOTEBOOK_CLOUD_PUBLIC_ORIGIN: "https://pages.invalid" };
   assert.match(await call(configured), /see https:\/\/pages\.invalid\/connect$/);
-  assert.match(await call(configured, rejected), /at https:\/\/pages\.invalid\/connect$/);
   const unconfigured = { ...fixture.env };
   delete unconfigured.NOTEBOOK_CLOUD_PUBLIC_ORIGIN;
-  for (const message of [await call(unconfigured), await call(unconfigured, rejected)]) {
-    assert.match(message, / \/connect$/);
-    assert.doesNotMatch(message, /attacker/);
-  }
+  const message = await call(unconfigured);
+  assert.match(message, / \/connect$/);
+  assert.doesNotMatch(message, /attacker/);
 });
 
-test("an Anaconda rate limit or outage is a server failure, not invalid_api_key", async (t) => {
-  const fixture = await createAuthFixture();
+test("an authsu rate limit or outage is a server failure, not oauth_invalid_token", async (t) => {
+  const fixture = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", fixture.fetch);
   t.mock.method(console, "error", () => {});
   const env = { ...fixture.env, NOTEBOOK_CLOUD_PUBLIC_ORIGIN: "https://pages.invalid" };
@@ -479,7 +416,7 @@ test("an Anaconda rate limit or outage is a server failure, not invalid_api_key"
         method: "POST",
         headers: {
           "content-type": "application/json",
-          authorization: `Bearer ${fixture.apiKey({ status })}`,
+          authorization: `Bearer ${fixture.token({ status })}`,
         },
         body: JSON.stringify({ operation: "list_pages", arguments: {} }),
       }),
@@ -487,16 +424,16 @@ test("an Anaconda rate limit or outage is a server failure, not invalid_api_key"
     );
     assert.equal(response.status, 503, String(status));
     const body = await response.json();
-    assert.notEqual(body.code, "invalid_api_key", String(status));
-    assert.doesNotMatch(body.error, /create a new one/, String(status));
+    assert.equal(body.code, "sign_in_unavailable", String(status));
+    assert.notEqual(body.code, "oauth_invalid_token", String(status));
   }
 });
 
-test("JSON tool refusals carry a code: rejected key, unknown operation, bad arguments, bad page_id", async (t) => {
-  const fixture = await createAuthFixture();
+test("JSON tool refusals carry a code: rejected token, unknown operation, bad arguments, bad page_id", async (t) => {
+  const fixture = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", fixture.fetch);
   const env = { ...fixture.env, NOTEBOOK_CLOUD_PUBLIC_ORIGIN: "https://pages.invalid" };
-  const call = async (body, token = fixture.apiKey()) => {
+  const call = async (body, token = fixture.token()) => {
     const response = await worker.fetch(
       new Request("https://pages.invalid/api/tools", {
         method: "POST",
@@ -509,12 +446,11 @@ test("JSON tool refusals carry a code: rejected key, unknown operation, bad argu
   };
   const rejected = await call(
     { operation: "list_pages", arguments: {} },
-    fixture.apiKey({ status: 401 }),
+    fixture.token({ status: 401 }),
   );
   assert.equal(rejected.status, 401);
-  assert.equal(rejected.body.code, "invalid_api_key");
-  assert.match(rejected.body.error, /^Anaconda API key validation failed\. /);
-  assert.match(rejected.body.error, /https:\/\/pages\.invalid\/connect$/);
+  assert.equal(rejected.body.code, "oauth_invalid_token");
+  assert.equal(rejected.body.error, "Reconnect your Pages client");
 
   const unknown = await call({ operation: "list_everything", arguments: {} });
   assert.equal(unknown.status, 400);
@@ -549,7 +485,7 @@ test("JSON tool refusals carry a code: rejected key, unknown operation, bad argu
   const malformed = await worker.fetch(
     new Request("https://pages.invalid/api/tools", {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${fixture.apiKey()}` },
+      headers: { "content-type": "application/json", authorization: `Bearer ${fixture.token()}` },
       body: "{",
     }),
     env,
@@ -749,8 +685,8 @@ test("passage-conflict transport exposes only bounded recovery addresses", async
   assert.equal(body.private, undefined);
 });
 
-test("a Kilo deployment refuses every non-OAuth bearer before any outbound request", async (t) => {
-  const fixture = await createAuthFixture();
+test("non-authsu bearer tokens are refused before any outbound request", async (t) => {
+  const fixture = createAuthsuFixture();
   const outbound = [];
   t.mock.method(globalThis, "fetch", async (...args) => {
     outbound.push(String(args[0]?.url ?? args[0]));
@@ -759,7 +695,6 @@ test("a Kilo deployment refuses every non-OAuth bearer before any outbound reque
   const env = {
     ...fixture.env,
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: "https://pages.invalid",
-    PAGES_KILO_APP_URL: "https://kilo.invalid",
   };
   const call = async (headers) => {
     const response = await worker.fetch(
@@ -772,16 +707,13 @@ test("a Kilo deployment refuses every non-OAuth bearer before any outbound reque
     );
     return { status: response.status, body: await response.json() };
   };
-  // A key the keyed provider would accept, and a token no provider knows.
-  for (const token of [fixture.apiKey(), "kilo-cli-token", "a.b.c"]) {
+  for (const token of ["legacy-api-key", "kilo-cli-token", "a.b.c", "pages_not-a-grant"]) {
     const refused = await call({ authorization: `Bearer ${token}` });
     assert.equal(refused.status, 401, token);
-    assert.equal(refused.body.code, "api_keys_unsupported", token);
-    assert.match(refused.body.error, /does not accept API keys/);
-    assert.match(refused.body.error, /OAuth; see https:\/\/pages\.invalid\/connect$/);
+    assert.equal(refused.body.code, "oauth_invalid_token", token);
     assert.doesNotMatch(refused.body.error, new RegExp(token.replace(/\./g, "\\.")));
   }
-  // Refusals ahead of the key check keep their own codes.
+  // Capability prefixes keep their own codes.
   const upload = await call({ authorization: "Bearer pu1.token" });
   assert.equal(upload.body.code, "upload_capability_invalid");
   for (const token of ["pr1.token", "prs1.token"]) {
@@ -790,33 +722,9 @@ test("a Kilo deployment refuses every non-OAuth bearer before any outbound reque
     assert.equal(render.body.code, "render_link_invalid", token);
     assert.match(render.body.error, /opens in a browser/);
   }
-  // A Pages OAuth token is handled by its own branch, never the key check.
-  const oauth = await call({ authorization: "Bearer pages_not-a-grant" });
-  assert.equal(oauth.status, 403);
-  assert.notEqual(oauth.body.code, "api_keys_unsupported");
   const missing = await call({});
   assert.equal(missing.status, 401);
   assert.equal(missing.body.code, "auth_required");
-  assert.match(missing.body.error, /no API keys/);
-  assert.doesNotMatch(missing.body.error, /Bearer/);
+  assert.match(missing.body.error, /Connect your MCP client by OAuth/);
   assert.deepEqual(outbound, [], "no request left the deployment");
-});
-
-test("a bearer on a Kilo deployment is refused with the key-verifier fixture left untouched", async (t) => {
-  const fixture = await createAuthFixture();
-  const verifier = t.mock.method(globalThis, "fetch", () => {
-    throw Error("A Kilo deployment must not contact an account service");
-  });
-  const env = { ...fixture.env, PAGES_KILO_APP_URL: "https://kilo.invalid" };
-  await assert.rejects(
-    authenticate(
-      new Request("https://pages.invalid/mcp", {
-        method: "POST",
-        headers: { authorization: `Bearer ${fixture.apiKey()}` },
-      }),
-      env,
-    ),
-    { status: 401, code: "api_keys_unsupported" },
-  );
-  assert.equal(verifier.mock.callCount(), 0);
 });

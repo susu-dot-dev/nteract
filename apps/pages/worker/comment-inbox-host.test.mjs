@@ -1,15 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createAuthFixture } from "../auth-fixtures.mjs";
+import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import { sqliteObject } from "../test/sqlite-object.mjs";
+import { proposeAccessUpdate } from "./access.ts";
 import { COMMENT_INBOX_PUSH_KEY } from "./comment-inbox-push.ts";
 import { commentsDocumentId } from "./comments-store.ts";
 import { Page } from "./index.ts";
 import { pumpAfterSyncFrame } from "./page-hibernation.ts";
 import { treeOf } from "./plain-sync.ts";
 import { Storage } from "./trash-fixture.mjs";
-import { browserSession, SESSION_SECRET } from "./browser-session-fixture.mjs";
+import { SESSION_SECRET } from "./browser-session-fixture.mjs";
 import {
   applyInboxPush,
   applyInboxRemoval,
@@ -42,7 +43,7 @@ const contextFor = (storage, held) => ({
  * sets it to `false`. Search is off, so only inbox calls reach the
  * Catalogs. */
 async function host(t, { gate }) {
-  const auth = await createAuthFixture();
+  const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   const storage = new Storage();
   const calls = [];
@@ -97,7 +98,7 @@ async function host(t, { gate }) {
   pages.push(page);
   await page.ready;
   await page.documentReady();
-  const tokens = { owner: auth.apiKey(), commenter: auth.apiKey({ userId: "commenter" }) };
+  const tokens = { owner: auth.token(), commenter: auth.token({ userId: "commenter" }) };
   const call = async (path, body, token = tokens.owner) => {
     const response = await page.fetch(requestFor(token, path, body));
     return { status: response.status, body: await response.json() };
@@ -140,22 +141,18 @@ async function host(t, { gate }) {
   };
   const firstBlock = async () =>
     (await tool("read_page", { comments: "none" })).body.outline.entries[0].node_id;
-  const setRole = async (role, nonce) => {
-    // The owner shares from the browser; their API key can't.
-    const session = await browserSession(env, `user:anaconda-fixture:${auth.subject}`, {
-      origin: "https://pages.invalid",
-    });
-    const shared = requestFor("", "/internal/access", {
-      action: "set_role",
+  const setRole = async (role) => {
+    const ownerIdentity = {
+      principal: `user:anaconda-fixture:${auth.subject}`,
+      canWrite: true,
+      expiresAt: Date.now() + 60_000,
+    };
+    const { acl } = proposeAccessUpdate(page.metadata, ownerIdentity, {
       principal: COMMENTER,
       role,
       expected_revision: page.metadata.acl?.revision ?? 0,
-      nonce,
     });
-    shared.headers.delete("authorization");
-    for (const [name, value] of Object.entries(session)) shared.headers.set(name, value);
-    const response = await page.fetch(shared);
-    assert.equal(response.status, 200, await response.clone().text());
+    await page.installAccess({ ...page.metadata, acl });
     await settle();
   };
   return {
@@ -201,7 +198,7 @@ async function admitted(page, principals) {
 test("a deleted comment author remains in the Page's private references after restart", async (t) => {
   const h = await host(t, { gate: false });
   await h.create();
-  await h.setRole("commenter", "reference-comment-share");
+  await h.setRole("commenter");
   assert.deepEqual(await h.page.pageReferences().intersect({ people: [COMMENTER] }), {
     people: [],
     agents: [],
@@ -241,7 +238,7 @@ test("a deleted comment author remains in the Page's private references after re
 test("presence-only progress is admitted while live but never persists a reference", async (t) => {
   const h = await host(t, { gate: false });
   await h.create();
-  await h.setRole("editor", "reference-presence-share");
+  await h.setRole("editor");
   const before = await h.storage.list({ prefix: "plain/page-references/" });
   assert.deepEqual(await h.page.pageReferences().intersect({ people: [COMMENTER] }), {
     people: [],
@@ -264,7 +261,7 @@ test("presence-only progress is admitted while live but never persists a referen
     h.tokens.commenter,
   );
   assert.equal(cleared.status, 200, JSON.stringify(cleared.body));
-  await h.setRole(null, "reference-presence-revoke");
+  await h.setRole(null);
   assert.deepEqual(await admitted(h.page, [COMMENTER]), { principals: [], actors: [] });
   assert.deepEqual(await h.page.pageReferences().intersect({ people: [COMMENTER] }), {
     people: [],
@@ -316,7 +313,7 @@ test("with the gate on, comments, replies, resolves, Trash and restore reach the
   // The tool call names the ChatGPT driver: the owner's agent wrote it.
   assert.equal(row.unread, true, "a comment from the owner's own agent");
 
-  await h.setRole("commenter", "comment-inbox-host-share");
+  await h.setRole("commenter");
   const reply = await h.comment("commenter", {
     action: "reply",
     thread_id: added.thread_id,
@@ -475,7 +472,7 @@ test("a purge repeats until every inbox that holds the Page has removed it", asy
   const h = await host(t, { gate: true });
   await h.create();
   const owner = h.page.metadata.owner;
-  await h.setRole("commenter", "comment-inbox-host-purge-share");
+  await h.setRole("commenter");
   const added = await h.comment("commenter", {
     action: "add",
     node_id: await h.firstBlock(),

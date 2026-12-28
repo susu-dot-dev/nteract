@@ -7,7 +7,6 @@ import { errorResponse } from "./auth.ts";
 import { plainStub } from "./plain-stub.mjs";
 import { Page } from "./index.ts";
 import { DocumentPolicy } from "./policy.ts";
-import { proposeSharingMutation } from "./sharing.ts";
 import { trashRecord } from "./trash.ts";
 import { commentsUuid, fixture, pageId } from "./trash-fixture.mjs";
 
@@ -180,8 +179,8 @@ test("a check from the host record answers as a booted host does, for every rela
 
 test("read-only and expired credentials get the same answer from the record as from a booted host", async (t) => {
   const h = await hosts(t);
-  h.f.tokens.readOnly = h.f.auth.apiKey({ userId: "member-user", scopes: ["cloud:read"] });
-  h.f.tokens.expired = h.f.auth.apiKey({ userId: "member-user", status: 401 });
+  h.f.tokens.readOnly = h.f.auth.token({ userId: "member-user", scopes: ["pages:read"] });
+  h.f.tokens.expired = h.f.auth.token({ userId: "member-user", status: 401 });
   const readOnly = await sameAnswer(h, "readOnly");
   assert.equal(readOnly.status, 200);
   // A read-only credential still reports the role its holder has.
@@ -192,11 +191,14 @@ test("read-only and expired credentials get the same answer from the record as f
   assert.equal(expired.body.title, undefined);
 });
 
-test("a company reader's check from the record names the domain, as a booted host's does", async (t) => {
+test("an organization reader's check from the record names the audience key, as a booted host's does", async (t) => {
   const h = await hosts(t);
   await h.record({
     ...h.f.initial,
-    acl: { ...h.f.initial.acl, domainView: { domain: "example.com", namespace } },
+    acl: {
+      ...h.f.initial.acl,
+      organizationAccess: { id: "org-1", name: "Acme", namespace, role: "viewer" },
+    },
   });
   const identity = {
     principal: reader,
@@ -205,16 +207,19 @@ test("a company reader's check from the record names the domain, as a booted hos
     driver: "Browser",
     canWrite: false,
     expiresAt: Date.now() + 60_000,
-    domainAccess: { domain: "example.com", namespace, expiresAt: Date.now() + 30_000 },
+    organizations: [{ id: "org-1", name: "Acme", namespace, expiresAt: Date.now() + 30_000 }],
   };
   const answer = await sameAnswer(h, "reader", { identity });
   assert.equal(answer.status, 200);
   assert.equal(answer.body.source, "domain_opened");
-  assert.equal(answer.body.domain, "example.com");
+  assert.equal(answer.body.domain, "org:org-1");
   assert.equal(answer.body.role, "viewer");
   // An expired lease reads nothing, from either.
   const expired = await sameAnswer(h, "reader", {
-    identity: { ...identity, domainAccess: { ...identity.domainAccess, expiresAt: 1 } },
+    identity: {
+      ...identity,
+      organizations: [{ id: "org-1", name: "Acme", namespace, expiresAt: 1 }],
+    },
   });
   assert.equal(expired.status, 403);
 });
@@ -278,56 +283,6 @@ test("Trash and deletion refuse from the record; a grant holder's check of a tra
     const deleted = await sameAnswer(h, who);
     assert.equal(deleted.status, 404, who);
   }
-});
-
-test("an invitation the caller can't claim answers from the record; a claimable one boots and claims", async (t) => {
-  const h = await hosts(t);
-  const ownerIdentity = {
-    principal: h.f.owner,
-    namespace,
-    canWrite: true,
-    expiresAt: Date.now() + 60_000,
-  };
-  const { metadata } = await proposeSharingMutation(
-    h.f.initial,
-    ownerIdentity,
-    {
-      action: "invite",
-      email: "invitee@example.com",
-      role: "viewer",
-      expected_revision: 1,
-      nonce: "startup-invite",
-    },
-    Date.now(),
-  );
-  await h.record(metadata);
-  const invitee = {
-    principal: `${namespace}:invitee`,
-    namespace,
-    displayName: "Invitee",
-    driver: "Browser",
-    canWrite: true,
-    expiresAt: Date.now() + 60_000,
-  };
-  // Another address: nothing to claim, and no grant.
-  const other = await sameAnswer(h, "invitee", {
-    identity: { ...invitee, verifiedEmail: "someone@example.com" },
-  });
-  assert.equal(other.status, 403);
-  // The invited address claims it: the check boots, installs the grant and
-  // answers from the loaded host, as a booted host does.
-  const claimant = { ...invitee, verifiedEmail: "invitee@example.com" };
-  const boots = h.boots();
-  const lazy = h.cold();
-  await lazy.ready;
-  const claimed = await h.check(lazy, "invitee", claimant);
-  assert.equal(claimed.status, 200);
-  assert.equal(claimed.body.role, "viewer");
-  assert.equal(h.boots(), boots + 1);
-  assert.equal(
-    (await h.f.storage.get("host/document")).acl.members[claimant.principal].role,
-    "viewer",
-  );
 });
 
 test("a check boots when the record can't answer it", async (t) => {
@@ -885,22 +840,16 @@ test("an abandoned object can't put back a member the new object revoked", async
   await until(held.reached, "the old boot holds its record, with the member, in memory");
   giveUp();
   await assert.rejects(old.ready);
-  // The new object boots and revokes the member.
+  // The new object boots and installs a legacy ACL tombstone.
   const next = h.cold();
   await next.ready;
-  const revoke = await next.fetch(
-    await h.f.asPerson(
-      "owner",
-      h.f.request(h.f.tokens.owner, "/internal/access", {
-        action: "set_role",
-        principal: h.f.member,
-        role: null,
-        expected_revision: 1,
-        nonce: "abandoned-revoke",
-      }),
-    ),
-  );
-  assert.equal(revoke.status, 200, JSON.stringify(await revoke.clone().json()));
+  await next.documentReady();
+  const acl = proposeAccessUpdate(
+    next.metadata,
+    { principal: h.f.owner, canWrite: true, expiresAt: Date.now() + 60_000 },
+    { principal: h.f.member, role: null, expected_revision: 1 },
+  ).acl;
+  await next.installAccess({ ...next.metadata, acl });
   const revoked = await h.f.storage.get("host/document");
   assert.equal(revoked.acl.members[h.f.member]?.role ?? "none", "none");
   // The old boot resumes and reaches its host/document write.

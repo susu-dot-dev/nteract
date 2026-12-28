@@ -1615,10 +1615,7 @@ function App() {
     isLibraryScreen &&
     !dashboardQuery.trim() &&
     isPlainHomeLibrary(index?.kind ?? currentLibraryRoute.kind, currentLibraryView);
-  const showConnectAgent =
-    dashboardScreen &&
-    authentication.current?.accountControls === true &&
-    authentication.current?.hasConnectedAgent === false;
+  const showConnectAgent = false;
   useEffect(() => {
     const principal = account?.principal;
     if (!isLibraryScreen || !principal || !localListing) return;
@@ -2735,13 +2732,10 @@ function App() {
           )}
           <AccountMenu
             account={liveMenuAccount}
-            signedIn={!!account}
-            controls={authentication.current?.accountControls === true}
             onOpen={() => void auth.current?.refresh().catch(() => {})}
             usage={usage}
             onShowPages={() => openIndex(readPageRoute(PAGES_PATH))}
             onSignOut={signout}
-            onSignedOut={() => void leaveSignedOut().catch(showError)}
           />
         </div>
       </header>

@@ -2,7 +2,6 @@ import { unsupportedMarkdown, unsupportedMarkdownError } from "../model/markdown
 import { validPosition, type LocationPosition } from "../model/location.ts";
 import { isMap } from "../model/view-record.ts";
 import { MAX_PAGE_TITLE } from "../shared/page-title.ts";
-import { normalizeAgentAssertions } from "../shared/client-provenance.ts";
 import { HttpError } from "./auth.ts";
 import { requireNonce } from "./mutations.ts";
 import { requirePageIdArgument, requireSpaceIdArgument, validSpaceId } from "./spaces.ts";
@@ -93,13 +92,4 @@ export function validateMoveInput(args: Record<string, unknown>) {
   const position = requestedPosition(args);
   requireNonce(args);
   return { pageId, parentId, spaceId, position };
-}
-
-/** The `_meta.agent` assertions of an /api/tools body, in the bounds an MCP
- * request's are. Other `_meta` keys are ignored. */
-export function bodyAgent(body: unknown) {
-  const meta = isMap(body) ? body._meta : undefined;
-  if (meta === undefined) return undefined;
-  if (!isMap(meta)) throw new HttpError(400, "Invalid _meta", "invalid_arguments");
-  return normalizeAgentAssertions(meta.agent);
 }

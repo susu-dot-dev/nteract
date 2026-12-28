@@ -11,7 +11,6 @@ import type { AccessMetadata } from "./access.ts";
 import type { LifecycleMetadata, LifecycleOperation, ReceiptSummary } from "./page-lifecycle.ts";
 import type { TrashRecord } from "./trash.ts";
 import type { ViewState } from "./view-lifecycle.ts";
-import type { resolveOrganizationMember } from "./organization-members.ts";
 import type { hibernatingSocketTransport } from "../sync/wire.ts";
 import type { UsageSession } from "./usage-session.ts";
 import type { ProjectAccessSnapshot } from "./project-access.ts";
@@ -32,14 +31,10 @@ export type PreparedAccess =
       snapshotImage?: never;
       args: Record<string, unknown>;
       identity: PageIdentity;
-      picked?: Awaited<ReturnType<typeof resolveOrganizationMember>>;
-      pickError?: unknown;
     }
   | {
       // After bucket I/O, repeat identification and the caller's Project lookup.
       identity?: never;
-      picked?: never;
-      pickError?: never;
       args: Record<string, unknown>;
       snapshotImage: import("./image-assets.ts").StoredImageMetadata;
     };

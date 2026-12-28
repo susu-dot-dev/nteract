@@ -19,7 +19,6 @@ import {
 import {
   NO_ACTOR_CHAIN,
   decide,
-  domainViewRole,
   effectiveAgentCap,
   heldRelation,
   holdsOrganizationGrant,
@@ -40,7 +39,6 @@ export type HeldRelation = import("./authz.ts").HeldRelation;
 export type MemberRole = import("./authz.ts").MemberRole;
 export type LinkRole = import("./authz.ts").LinkRole;
 export type Capability = import("./authz.ts").Capability;
-export type DomainViewRecord = import("./authz.ts").DomainViewRecord;
 export type OrganizationAccessRecord = import("./authz.ts").OrganizationAccessRecord;
 export type PagesCompactIdentity = import("../types/pages.d.ts").PagesCompactIdentity;
 export type PagesIdentity = import("../types/pages.d.ts").PagesIdentity;
@@ -68,7 +66,6 @@ export type PageAcl = {
   revision?: number;
   members?: Record<string, StoredMemberGrant>;
   invites?: Record<string, StoredInvite>;
-  domainView?: DomainViewRecord | null;
   organizationAccess?: (OrganizationAccessRecord & { name?: string }) | null;
   agentPolicy?: import("../shared/agent-policy.ts").AgentPolicy | null;
   agentDefaultRole?: LinkRole | null;
@@ -260,7 +257,7 @@ export function audienceEditUntil(
   { now = Date.now() }: { now?: number } = {},
 ): number | null {
   if (!pageAccess(metadata, identity, { now }).canWrite) return null;
-  const bare = { ...identity, domainAccess: undefined, organizations: undefined };
+  const bare = { ...identity, organizations: undefined };
   if (pageAccess(metadata, bare, { now }).canWrite) return Infinity;
   const project = metadata?.projectAccess;
   const resolved = project
@@ -270,6 +267,21 @@ export function audienceEditUntil(
       }
     : metadata;
   return pageDecision(resolved, identity, { now }).valid_until;
+}
+
+/**
+ * Whether `identity`'s effective agent policy allows lifecycle actions
+ * (trash, restore, purge), independent of the Page's current lifecycle state.
+ * Callers check this separately from `pageAccess` so replays and barrier
+ * retries on deleted Pages and state-machine refusals on active Pages still run.
+ */
+export function agentAllowsLifecycle(
+  metadata: PageMetadataRecord | null | undefined,
+  identity: Partial<PagesCompactIdentity> | null | undefined,
+): boolean {
+  const principal = principalOf(identity);
+  const cap = effectiveAgentCap(principal, pageObject(metadata, principal.id));
+  return cap === null || cap.role === "editor";
 }
 
 /**
@@ -473,12 +485,6 @@ export function restrictAccessDuringCommit<T extends AccessMetadata>(
     acl: {
       ...acl,
       members,
-      ...(acl.domainView && {
-        domainView: audienceDuringCommit(acl.domainView, proposed.acl?.domainView, {
-          same: (a, b) => a.domain === b.domain && a.namespace === b.namespace,
-          role: domainViewRole,
-        }),
-      }),
       ...(acl.organizationAccess && {
         organizationAccess: audienceDuringCommit(
           acl.organizationAccess,

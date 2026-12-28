@@ -79,22 +79,20 @@ test("canonical and legacy verified actors use the current agent profile", () =>
   }
 });
 
-test("model badges and person initials remain available without a registered agent appearance", () => {
+test("agent avatars show the person's initial badge and ignore asserted model marks or snapshots", () => {
   const agent = {
     ...author,
     driver: "Kilo",
+    actor: { id: "abc" },
     agent: { name: "Snapshot", model: "claude-opus-5.5" },
   };
   const html = render(createElement(Avatar, { author: agent }));
   assert.match(html, /comment-avatar-agent/);
-  assert.match(html, /comment-avatar-badge-mark/);
-  assert.match(html, /agent-mark-claude/);
-  assert.match(html, /Model reported by the client: claude-opus-5.5/);
-  assert.doesNotMatch(html, /Snapshot|example.test\/person/);
-  const noKnownModel = render(
-    createElement(Avatar, { author: { ...agent, agent: { model: "unknown" } } }),
+  assert.match(html, /<span class="comment-avatar-badge">C<\/span>/);
+  assert.doesNotMatch(
+    html,
+    /comment-avatar-badge-mark|agent-mark-claude|Model reported by the client|Snapshot|example\.test\/person/,
   );
-  assert.match(noKnownModel, /<span class="comment-avatar-badge">C<\/span>/);
   assert.doesNotMatch(render(createElement(Avatar, { author })), /comment-avatar-badge/);
 });
 
@@ -110,39 +108,13 @@ test("bylines keep agent delegation and profile pictures suppress the referrer",
 });
 
 test("missing or malformed profiles never borrow the viewer's image or asserted agent icon", () => {
-  const agent = { ...author, driver: "Kilo", agent: { icon: "mic", name: "Old persona" } };
+  const agent = {
+    ...author,
+    driver: "Kilo",
+    actor: { id: "abc" },
+    agent: { icon: "mic", name: "Old persona" },
+  };
   const html = render(createElement(Avatar, { author: agent }), { users: {}, agents: {} });
   assert.doesNotMatch(html, /<img|agent-icon-mic|Old persona/);
   assert.match(html, /Agent on behalf of Collaborator/);
-});
-
-test("unverified agents render registered agentAvatars and reject non-avatar URLs", () => {
-  const validPath = `/api/agent-avatars/av_${"A".repeat(22)}`;
-  const unverified = { ...author, driver: "Kilo", agent: { name: "Voice Scribe" } };
-  const html = render(createElement(Avatar, { author: unverified }), {
-    ...profiles,
-    agentAvatars: { "user:a\0voice-scribe": validPath },
-  });
-  assert.match(html, /comment-avatar-agent-image/);
-  assert.match(html, new RegExp(validPath));
-
-  // External / non-canonical URLs are ignored.
-  const unsafe = render(createElement(Avatar, { author: unverified }), {
-    ...profiles,
-    agentAvatars: { "user:a\0voice-scribe": "https://evil.example/a.png" },
-  });
-  assert.doesNotMatch(unsafe, /<img|evil\.example/);
-
-  // Verified agents never borrow an unverified registered avatar.
-  const verified = {
-    ...author,
-    driver: "Agent",
-    actor: { id: "missing" },
-    agent: { name: "Voice Scribe" },
-  };
-  const verifiedHtml = render(createElement(Avatar, { author: verified }), {
-    ...profiles,
-    agentAvatars: { "user:a\0voice-scribe": validPath },
-  });
-  assert.doesNotMatch(verifiedHtml, new RegExp(validPath));
 });

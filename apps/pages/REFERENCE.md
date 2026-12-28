@@ -116,8 +116,7 @@ ID or a search. A path ending in
 found no built file answers a plain-text 404 naming `/llms.txt`, never the
 shell with a 200. A built file at such a path keeps its own answer.
 
-The shell's `<noscript>` names `/connect` and `/llms.txt` and no sign-in
-method, since one build serves deployments with and without API keys. The
+The shell's `<noscript>` names `/connect` and `/llms.txt`. The
 signed-out view the script draws carries the same two links in prose, because
 a reader that runs the script never sees the `<noscript>`.
 
@@ -666,7 +665,7 @@ opened with, and the host access revision it last held (the refusal's own,
 when the host sent one). Every checkpoint records `grant_revision`, the highest
 readable access revision its writers held. The stored entry belongs to a newer
 grant when its replica key names a later member generation or its
-`grant_revision` is greater; owner and company access stay at generation 0, so
+`grant_revision` is greater; owner and organization access stay at generation 0, so
 the revision is what tells those grants apart. A legacy entry without
 `grant_revision` is judged by generation alone. For a newer grant's entry (another tab
 opened the Page after access came back), the same transaction archives only the
@@ -728,8 +727,8 @@ Browser Repo + Wordgard                 Authorized HTTP / MCP operations
                       or Cloudflare SQLite Durable Objects
 ```
 
-Catalog objects index owned/shared Pages; D1 stores server sessions and MCP OAuth
-state, and (with `PAGES_CATALOG_INDEX`) a catalog projection for paginated, searchable
+Catalog objects index owned/shared Pages; D1 stores server sessions, authsu
+user grants, organization memberships, quotas, Page tags, and (with `PAGES_CATALOG_INDEX`) a catalog projection for paginated, searchable
 listings. See [Catalog index](#catalog-index). Ownership, ACLs, actor claims, credential leases, and deletion are
 host state outside the document. Unknown document fields are preserved; projecting
 known content is not authority to rewrite the whole schema.
@@ -750,9 +749,8 @@ accounts and hosts are never merged. celld 0.6.3 supports
 No host-side provisioning is required.
 
 A second cron, `35 * * * *`, runs the auth sweep in
-[auth-maintenance.ts](worker/auth-maintenance.ts) (deleting expired sign-in
-transactions, sessions, OAuth rows and invitation index rows, and grants revoked
-more than an hour ago with their tokens and codes), plus two hourly-only
+[auth-maintenance.ts](worker/auth-maintenance.ts) (deleting expired browser
+sessions and expired authsu login transactions), plus two hourly-only
 backfills: `runAuthsuBackfill` ([authsu-backfill.ts](worker/authsu-backfill.ts),
 scanning authsu subjects into the `Profiles` Durable Object when
 `PAGES_AUTHSU_URL` is configured, checkpointed in `pages_authsu_backfill`) and
@@ -856,7 +854,7 @@ sqlite3 -readonly /path/to/pages-usage.sqlite \
 ## Catalog index
 
 Each account's `Catalog` Durable Object remains its discovery list: `page/<id>`
-for owned Pages, `shared/<id>` for shared or company-opened Pages. Setting
+for owned Pages, `shared/<id>` for shared Pages. Setting
 `PAGES_CATALOG_INDEX` to an epoch label (for example `1`) also projects those
 entries into D1 tables (`pages_catalog_pages`, `pages_catalog_access`) so
 `list_pages` can paginate by cursor and search titles without opening every
@@ -899,7 +897,7 @@ D1 picks candidates; it never grants access. Every non-owner row returned by a
 listing is verified by its Page host with the caller's credentials, and owner rows
 must match the account's own Catalog entry. Each access row keeps its own title
 snapshot, updated only while that principal is authorized: members on title
-changes, domain readers when they open the Page, and any principal when account
+changes, organization readers when they open the Page, and any principal when account
 reconciliation verifies it with the Page host. Search and ordering use that
 snapshot, so a row left behind after revocation still carries the last title its
 principal was allowed to see. Rejected rows are pruned when a listing meets them,
@@ -1093,12 +1091,12 @@ document handle (`worker/content-activity.ts`):
   (setting `content_updated_at` on the `page/` entry without touching
   `updated_at`; non-OK responses retry). Members' Catalogs receive the timestamp
   on the next title projection.
-- **Domain readers:** flushes skip domain-reader rows because a domain-wide Page
-  can have unbounded readers. The host re-reports a reader's row when they open
-  the Page and content time has advanced past the last reported time for that
-  reader (tracked in memory, so the first open after a restart also reports),
-  and the reader's own reconcile pass copies it at least every 6 hours. Until
-  then, the row sorts by its older time.
+- **Organization readers:** flushes skip link-audience rows because an
+  organization-shared Page can have unbounded readers. The host re-reports a
+  reader's row when they open the Page and content time has advanced past the
+  last reported time for that reader (tracked in memory, so the first open after
+  a restart also reports), and the reader's own reconcile pass copies it at
+  least every 6 hours. Until then, the row sorts by its older time.
 - **Clock & format invariants:** timestamps use `Date#toISOString` format (so
   string order matches time order). Writers always take the later of stored and
   reported times (delayed reports never move activity backward) and drop
@@ -1417,8 +1415,7 @@ The check boots instead when the record can't answer it the same way:
 - an active Page whose stored title may not have reached every Catalog
   (`host/title-projection/pending`), so the loaded host's first check sends
   it again;
-- a grant holder's check of a trashed Page, which loads the document;
-- an invitation the caller can claim, which the loaded host installs.
+- a grant holder's check of a trashed Page, which loads the document.
 
 A pending lifecycle commit lives only in a
 booted host's memory, which answers checks from its document. A journaled
@@ -1449,7 +1446,7 @@ projection or report. Two marks make a check boot until that repair has run:
   had that title.
 - The index report mark is written after a report fails, and synced. Index
   repair is independent: a failed D1 report does not resend a title that the
-  Catalogs already received. Domain-reader discovery likewise cannot invalidate
+  Catalogs already received. Organization-reader discovery likewise cannot invalidate
   delivery to the owner and explicit members.
 
 `worker/title-projection.ts` owns the title observation's storage and delivery
@@ -1474,133 +1471,47 @@ body because it decides no access.
 ## Authentication and sharing
 
 The Pages host owns the browser session and resolves it to the account that
-signed in with the deployment's identity provider. Deployments can use
-Anaconda OIDC, authsu passkeys, Kilo, or Tailscale. Anaconda deployments also
-accept verified API keys within the key's capability bounds. Configure the
-OIDC and API-key principal namespaces to match when they identify the same
-accounts. See [identity provider configuration](DEPLOYMENT.md#identity-provider).
+signed in with authsu (`PAGES_AUTHSU_URL`, `PAGES_AUTHSU_CLIENT_SECRET`,
+`PAGES_AUTHSU_PRINCIPAL_NAMESPACE`, `PAGES_AUTHSU_RESOURCE`), the sole identity
+provider. Browser sign-in uses OAuth 2.1 / OpenID Connect authorization code
+with PKCE, identifying Pages as a public client via its client metadata document
+(`GET /oauth/client.json`). See [identity provider configuration](DEPLOYMENT.md#identity-provider).
 
 HTTP authentication admits a sync socket for the account. The host checks
 its access on every frame, including after a role changes.
 
-Pages also serves OAuth for `/mcp`. Every client is public and requires PKCE
-S256, resource validation, sign-in, and consent
-([worker/oauth-clients.ts](worker/oauth-clients.ts)):
+Pages is an OAuth 2.1 Resource Server of authsu, not an Authorization Server
+([worker/authsu-resource.ts](worker/authsu-resource.ts),
+[worker/oauth.ts](worker/oauth.ts)):
 
-- **Named clients:** `pages-chatgpt` and `pages-kilo` each have one exact
-  callback.
-- **Client ID metadata documents:** any other client uses an `https` URL on a
-  public DNS name (default port, non-empty path, no query or fragment) as its
-  `client_id`. No client table entry is needed; known names only label the
-  client. Cloudflare deployments enable metadata fetching alongside
-  `global_fetch_strictly_public`; other runtimes must enforce equivalent
-  public-only HTTPS egress before setting
-  `PAGES_OAUTH_METADATA_EGRESS=public-https` (without it, new metadata sign-ins
-  return `503` without fetching; see
-  [DEPLOYMENT.md](DEPLOYMENT.md#outbound-requests)).
-- **Metadata fetching & callback validation:** after sign-in, Pages fetches the
-  `client_id` URL with no redirects (max 5 KB JSON, 5 s timeout) and caches
-  valid documents up to their `max-age` (max 5 minutes, 64-entry cache). One
-  request fetches a given `client_id` at a time; concurrent callers wait on
-  their own timer and read the cache
-  ([worker/isolate-setup.ts](worker/isolate-setup.ts)). The document's
-  `client_id` must match the URL, and the requested callback must appear in it
-  (`https`, or `http` on `localhost`/`127.0.0.1` with any port). Callbacks on
-  the Pages hostname are refused on every port so browsers never send the Pages
-  session cookie there (local servers use the alternate loopback name via
-  `PAGES_HOST`; see [Run locally](README.md#run-locally)). Paths containing `;`,
-  `,`, or quotes are refused. After approval or cancellation, Pages shows a
-  return link to the validated callback. The consent form posts only to Pages.
-  The consent screen identifies the client by its `client_id` host, shows the
-  return host, and quotes the document's name as a claim. Token and revocation endpoints never fetch; dynamic registration is
-  disabled.
-- **Sharing is the person's choice:** no OAuth metadata advertises
-  `pages:share`. The consent screen offers it to any client that may write, as a
-  separate box that starts unchecked even if the client asked for sharing. The granted scope is what
-  the client requested, with `pages:share` only if the box was checked, so it
-  can be wider or narrower than the request; the token response's `scope` says
-  which. A client that requested only `pages:read` gets no box; one that
-  requested `pages:read pages:share` can be allowed to see access, not change
-  it. Grants that already hold `pages:share` keep it until they expire or the
-  person disconnects them in Connected agents. On an authsu deployment the
-  choice is on authsu's own consent screen.
-- **Tokens, replay & scope limits:** authorization codes are single-use; access
-  tokens last 10 minutes; rotating refresh tokens are bounded by an absolute
-  30-day grant. Replaying a correctly bound code revokes its family. Refresh
-  replay also revokes the grant, except within 30 seconds of a refresh token's
-  first use (each use in that window receives its own tokens so multi-process
-  clients sharing storage can refresh concurrently; a stolen refresh token used
-  inside that 30 s window is not detected). Provider tokens stay on the server.
-  Refresh does not refresh verified email evidence, and MCP tokens cannot
-  authorize raw HTTP assets, sharing, or sync. Local image uploads go through
-  `create_page_asset_upload`, whose Page-scoped capability binds to the grant
-  and stops working on revocation (see
-  [Upload capabilities](#upload-capabilities)).
+- **Protected-resource metadata only:** Pages serves RFC 9728 metadata at
+  `/.well-known/oauth-protected-resource` (`resource: <origin>`) and
+  `/.well-known/oauth-protected-resource/mcp` (`resource: <origin>/mcp`),
+  pointing `authorization_servers` at authsu with advertised scopes `pages:read`
+  and `pages:write`. Pages also accepts `pages:share` and `pages:policy` when
+  present on a token, without advertising them. Authorization-server routes
+  (`/.well-known/oauth-authorization-server`, `/oauth/authorize`, `/oauth/token`,
+  `/oauth/revoke`) return `404`.
+- **Live token introspection:** `Authorization: Bearer susu_at_...` tokens on
+  `/mcp`, `/api/tools`, `/api/pages`, page tag routes, and `GET /whoami` are
+  introspected live against `<issuer>/oauth/introspect` using HTTP Basic
+  (`app.susu.dev` + `PAGES_AUTHSU_CLIENT_SECRET`). Non-authsu bearer tokens
+  (including API keys) are refused with `401 oauth_invalid_token`. Without a
+  usable client secret, bearer tokens return a retryable `503`.
+- **Verified agents (`act.sub`):** authsu bearer tokens must carry an RFC 8693
+  `act.sub` claim. Pages records it as a verified `actor: { id }`
+  (`agent:authsu:...`) on edits, comments, sources, and presence; actorless
+  bearer tokens are refused. Bearer tokens cannot authorize raw
+  HTTP assets, sharing UI routes, or sync sockets; local file uploads and
+  downloads go through stateless Page-scoped capabilities
+  ([Upload capabilities](#upload-capabilities)).
 
-Kilo deployments also accept a Kilo agent token as a bearer credential for
-headless Kilo harnesses without a browser
-([worker/kilo-token.ts](worker/kilo-token.ts); contract in
-[DEPLOYMENT.md](DEPLOYMENT.md#kilo-agent-tokens)):
-
-- **Detection & exchange:** matched when a bearer JWT has unverified `aud` equal
-  to `PAGES_KILO_AUDIENCE` and `tokenPurpose: "delegated-workload"` (Pages's own
-  `pages_` and `pu1.` prefixes are checked first; Kilo deployments have no API
-  keys, and non-Kilo deployments never read JWT claims). Pages exchanges the
-  token at Kilo's `POST /api/pages-auth/exchange` with `{token, audience}` and
-  the deployment's exchange credential: its shared secret, or an STS service
-  token for `web:pages-auth.exchange` when it has no secret or
-  `PAGES_KILO_SCOPED_EXCHANGE=true` (the same endpoint browser sign-in uses,
-  yielding the same principal).
-- **Routes & behavior:** admitted on `/mcp`, `/api/tools`, and `GET /whoami`
-  (plus their forwarded internal hops) with `credentialKind: "kilo-token"` and
-  API-key driver rules; all other routes return `403` before contacting Kilo.
-  Matches API-key argument validation, disallows `delete_page`'s browser-only
-  `base_heads`, and shares the principal's receipt namespace with the person's
-  browser. If Kilo returns a valid `verified_email`, the identity presents it
-  like an API key to claim email invitations for the lease (browser sessions
-  hold signed email proof for 6 hours); invalid invitation addresses are treated
-  as absent ([worker/kilo-exchange.ts](worker/kilo-exchange.ts)). Kilo errors
-  map to `401 invalid_kilo_token`, `403 account_unavailable`, or `503
-  sign_in_unavailable` (`retryable: true`) without exposing Kilo's response
-  body.
-- **Leasing & bounds (`worker/kilo-token-lease.ts`):** each isolate leases an
-  accepted token by SHA-256 until the earliest of `exp - 30 s`, its full
-  lifetime after the exchange was sent, or 15 minutes (concurrent requests for
-  one leased token share a single exchange). Tokens accepted without a lease
-  authorize only their own request for 30 s and exchange per request. Only
-  explicit Kilo refusals (`400 invalid_token`, `403 account_unavailable`) cache
-  negative answers (5 minutes or 30 seconds); other errors return `503` uncached.
-  Each isolate caps concurrent exchanges at 8 (counted until response, up to
-  15 s, even if the caller gave up) and caches at most 1,000 tokens without
-  evicting live leases; exceeding either returns `503` without an exchange.
-  Blocked accounts keep working until their lease expires, and a lease can
-  outlast the token by clock skew (never beyond the token's full lifetime).
-  Upload capabilities end at the earlier of identity validity (lease end, or
-  30 s if unleased) and the upload's own lifetime.
-
-The account menu's Connected agents dialog lists the account's live OAuth
-connections (`GET /api/auth/grants`: client name, scope, issue and expiry
-times, and an opaque per-grant handle) and disconnects one
-(`POST /api/auth/grants/<handle>/revoke`). Sign out everywhere
-(`POST /api/auth/logout-all`) revokes every grant the account holds, deletes its
-pending consents and unexchanged codes, then deletes its browser sessions here,
-this one included. An approval writes its code only while the approving
-session row still exists, in the same statement, so an approval racing the
-sign-out gets `access_denied` and no code. Anaconda API keys aren't OAuth
-grants: they aren't listed and keep working; people revoke them in Anaconda.
-Only a browser session cookie reaches these routes; a bearer
-credential is refused, and writes need this origin. Grants record their
-principal in an indexed column, backfilled from the identity snapshot of older
-rows; sessions are found through an expression index on the session's principal
-([oidc-session-store.ts](../../packages/session/src/oidc-session-store.ts)).
-Grants issued before the column existed show no connection date. Last use is
-not recorded. `GET /api/auth/session` answers `accountControls: true` for a browser session
-(and `hasConnectedAgent` when D1 can report whether that principal has a live
-OAuth grant), and the viewer offers the dialog only then. The grant lookup runs
-beside the session's own reads, finding the account through the cookie's session
-row, and is dropped if it isn't back 150 ms after them. If the list
-answers 404 anyway, as an ingress without these routes does, the dialog says
-they aren't available here, shows no error, and the menu stops offering them.
+Browser sign-out (`POST /api/auth/logout`) deletes the current browser session.
+Sign out everywhere (`POST /api/auth/logout-all`, [worker/account-auth.ts](worker/account-auth.ts))
+revokes every browser session the account holds on this deployment and deletes
+its `authsu_user_grants` row. Only a browser session cookie reaches these
+routes; a bearer credential is refused, and writes need this origin. Agent
+tokens are managed and revoked in authsu.
 
 Each isolate remembers a browser session it read from D1 for up to 10 seconds,
 and never past the session's own expiry
@@ -1611,8 +1522,8 @@ answered from it. Signing out, signing out everywhere and a
 `GET /api/auth/session` renewal forget the session in the isolate that handles
 them. Another isolate may accept it for up to 10 seconds after sign-out or
 sign out everywhere, and an open sync socket, which re-authenticates every
-15 seconds, may stay open up to 25 seconds after. OAuth access tokens, API
-keys and Kilo tokens are not remembered this way.
+15 seconds, may stay open up to 25 seconds after. Authsu OAuth access tokens
+are introspected live and are not remembered this way.
 
 A browser request that must ask D1 for its session reads the account's
 organization evidence at the same time, for whoever the session row names. The
@@ -1622,10 +1533,8 @@ session's account
 
 An hourly cron (`35 * * * *` UTC, [shared/schedule.ts](shared/schedule.ts))
 sweeps the auth database ([worker/auth-maintenance.ts](worker/auth-maintenance.ts)). It deletes expired
-sign-in transactions and server sessions, expired OAuth consents, codes, tokens
-and grants (keeping a consumed code while its grant lives), grants revoked more
-than an hour ago with their tokens and codes, and expired Project invitation
-index rows. Each run deletes at most 5,000 rows in batches of 500 within 15
+browser sessions (`oidc_server_sessions`) and expired authsu login transactions
+(`authsu_login_transactions`). Each run deletes at most 5,000 rows in batches of 500 within 15
 seconds; phases take turns and a persisted cursor resumes the next run where
 this one stopped. It logs counts and phase names only. Request paths keep their
 opportunistic cleanup. Deleted rows remain in celld's storage history and
@@ -1637,17 +1546,10 @@ one bounded pass of up to 100 subjects into the `Profiles` Durable Object when
 backfilling `pages_catalog_page_blocks` census rows for up to 24 Pages per run).
 
 `/connect` and the public `/llms.txt` are the maintained client setup guides.
-They lead with API keys, the method for coding agents, scripts, and anything
-long-running or headless (Kilo, Claude Code, Codex). OAuth is for interactive
-cloud clients such as ChatGPT: the client refreshes on next use, so nothing runs
-in the background, and the person authorizes again after thirty days. A client
-that keeps one stored token set for several processes can refresh from more
-than one of them at once: uses of one refresh token within 30 seconds each get
-their own tokens. Each process has to read the stored tokens before it
-refreshes, because a refresh token presented more than 30 seconds after another
-process spent it is replay and revokes the grant. Agents can prepare non-secret configuration while a person
-creates a key or authorizes the connection; a successful `list_pages` call
-verifies access.
+Agents connect to `/mcp` using OAuth via authsu (discovered from
+`/.well-known/oauth-protected-resource/mcp`). Agents can prepare non-secret
+configuration while a person authorizes the connection; a successful
+`list_pages` call verifies access.
 
 Pages people write are served from the same origin as these guides, so an
 agent can't tell official steps from a Page's text by the domain. `/llms.txt`
@@ -1662,63 +1564,16 @@ steps to the same sources. The wording states limits only and never tells an
 agent to send a credential anywhere. None of these four carries user text. A Page's shell can: a slug's
 words or the owner's published preview reach its title and preview tags.
 
-Agent attribution headers and `_meta.agent` (all self-declared labels under the
-authenticated account, never verified identity or a permission grant).
-**Where authsu is the identity provider and agent OAuth is not left with Pages
-(`PAGES_AUTHSU_URL` set and `PAGES_AUTHSU_OAUTH_MODE` not `pages`), none of
-this is read:** the gateway drops `X-Pages-Driver`, `-Agent`, `-Agent-Icon`,
-`-Client` and `-Model` and the `?driver=` and `?agent=` parameters before
-anything else sees the request, and `_meta.agent` is not parsed, so a malformed
-one is not an error. An agent is named only by the `actor: { id }` authsu
-verified (`act.sub`), the driver is the host's own label (`Browser`, `Agent` or
-`API`), no `author.agent` is stored and no registered profile or icon applies.
-The rest of this list is what every other deployment, and
-`PAGES_AUTHSU_OAUTH_MODE=pages`, keeps:
+Client-asserted agent attribution headers and `_meta.agent` are not read: the
+gateway strips `X-Pages-Driver`, `X-Pages-Agent`, `X-Pages-Agent-Icon`,
+`X-Pages-Client`, `X-Pages-Model`, `X-Pages-Actor`, and the `?driver=` and
+`?agent=` query parameters (`withoutClientLabels` in
+[worker/authsu-config.ts](worker/authsu-config.ts)) before downstream handlers
+see the request, and `_meta.agent` is ignored. An agent is identified solely by
+authsu's verified `act.sub` (`actor: { id }` formatted as `agent:authsu:...`),
+and the driver is the host's own label (`Browser` for cookie sessions, `Agent`
+for accepted bearer tokens). No client can choose its driver or assert a persona icon.
 
-- **Headers:** API-key recipes send `X-Pages-Driver` (the harness, e.g., Kilo),
-  an optional `X-Pages-Agent` session label (max 80 characters; blank means
-  none), and—for custom agents and personas—an optional `X-Pages-Agent-Icon`
-  curated Lucide icon name (e.g., `mic`, `audio-lines`, `graduation-cap`,
-  `feather`; built-in harnesses like Claude Code, Kilo, Codex, ChatGPT, and
-  OpenCode already render their own brand mark, and unknown names silently fall
-  back). Kilo's recipe sets `"X-Pages-Agent": "{env:PAGES_AGENT}"`, with each
-  worktree setting `PAGES_AGENT` in `.envrc`.
-- **Structured assertions (`_meta.agent`):** tool clients can assert `{name,
-  model, id, icon}` (max 80, 120, and 128 characters for `name`/`model`/`id`;
-  canonical catalog name for `icon`; no control or bidi characters) in MCP
-  `params._meta` on `tools/call` or alongside `operation`/`arguments` on
-  `POST /api/tools`. When absent, `X-Pages-Agent` supplies `name`,
-  `X-Pages-Model` supplies `model`, and `X-Pages-Agent-Icon` supplies `icon`;
-  headers conflicting with `_meta.agent` on `name` or `model` return
-  `invalid_arguments`, while `_meta.agent.icon` overrides `X-Pages-Agent-Icon`
-  and unknown icons silently fall back. `id` is accepted and neither stored nor
-  returned.
-- **Storage & fingerprinting:** `manage_page_comment` and `reply_page_comment`
-  store `{name?, model?, icon?}` once on `author.agent` (schema feature
-  `comment-agent` on the comments document; message edits never change it),
-  include it in the request fingerprint (changing labels under the same `nonce`
-  returns `nonce_conflict`), project it into the comment inbox, and expose it
-  in `list_page_comments`, `read_page`, and `read_page_changes`. Threads render
-  `"<agent name> via <driver> for <person>"` with the persona icon on the
-  colored agent squircle and a known model or driver mark in the corner badge.
-  Live presence broadcasts (`page-activity`) can carry a declared `icon` and a
-  same-origin `avatar` path when present on agent presence, progress, and
-  comment-activity records for `oauth`, `api-key`, and `kilo-token` credentials;
-  they suppress both for browser `oidc` sessions and host-verified `authsu`
-  actors (`actor: { id }`). `edit_page`, `set_source`, and `set_view` keep
-  `{name?, model?}` without `icon`.
-- **Registered agent profiles & avatars (`worker/agent-profiles.ts`):**
-  accounts can register up to 20 agent profiles in normative D1 table
-  `pages_agent_profiles` via `GET /api/agents`, `PUT /api/agents/:slug`
-  (`{display_name?, icon?}`), `PUT/DELETE /api/agents/:slug/avatar` (static
-  PNG/WebP, `<= 64 KiB`, `<= 256×256 px`, metadata stripped before R2 write
-  under `agent-avatars/av_…` with CAS on `avatar_id`), and
-  `DELETE /api/agents/:slug`. Avatars serve unauthenticated at
-  `GET /api/agent-avatars/:id` with `Cross-Origin-Resource-Policy: same-origin`,
-  `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`,
-  and `Cache-Control: public, max-age=86400`. Persisted comments store no avatar
-  URL in Automerge; subject profiles sync through the `Profiles` Durable Object
-  described below.
 - **Subject profiles & versioned-SQLite profile sync (`worker/profiles-host.ts`, `worker/profile-routes.ts`, `model/profile-subject.ts`, `viewer/profile-sync-client.ts`):**
   the `Profiles` Durable Object (`PROFILES` binding, `v4` SQLite migration
   `new_sqlite_classes: ["Profiles"]`) is the single normative home for user,
@@ -1729,15 +1584,15 @@ The rest of this list is what every other deployment, and
   alongside `profile_subscriptions` for active WebSockets. Two OIDC-authenticated
   gateway routes serve browsers:
   - `POST /api/pages/:id/profile-grants`: checks Page-host admission
-    (`/internal/subject-profiles`) for the requested principals, verified
+    (`/internal/subject-profiles`) for the requested principals and verified
     `(principal, actorId)` pairs (verifying `ownerPrincipal` against `Profiles`
-    DO), and unverified registered agent avatars (`agentAvatars`), returns their
-    opaque subject keys, and mints a short-lived HMAC-SHA256 read grant
-    (`ppg1.<kid>.<payload>.<sig>`, 15-minute TTL, signed with `@nteract/session`'s
-    `sessionKeyring`). Page and Project members with no activity on the Page
-    are admitted only for a caller who can manage access, and only when the
-    member list would show their name. The response's `expiresInMs` lets the
-    client time renewal without trusting the browser's clock.
+    DO), returns their opaque subject keys, and mints a short-lived HMAC-SHA256
+    read grant (`ppg1.<kid>.<payload>.<sig>`, 15-minute TTL, signed with
+    `@nteract/session`'s `sessionKeyring`). Page and Project members with no
+    activity on the Page are admitted only for a caller who can manage access,
+    and only when the member list would show their name. The response's
+    `expiresInMs` lets the client time renewal without trusting the browser's
+    clock.
   - `GET /api/profiles/sync`: same-origin Hibernatable WebSocket upgrade to the
     `Profiles` DO (`shard`). Clients send in-band JSON `subscribe` frames
     carrying `{ auto, grants, epoch, known }` (`auto: true` implicitly subscribes
@@ -1761,51 +1616,18 @@ The rest of this list is what every other deployment, and
   readwrite transaction, force-replacing on epoch transitions or rollbacks, and
   cleared via reader-scoped epoch-fenced `viewer/profile-local-clear.ts`).
 
-`Browser` is the one driver a bearer credential can't claim: viewers show a
-browser session by the person's name alone, so on a request with an API key or
-OAuth token the server reads `X-Pages-Driver: Browser` (any case) as `API`. On
-an authsu deployment (above) no request can choose its driver at all.
-
-A Page starts private. Its immutable owner manages access, Trash, and permanent
-deletion, editors write/comment, commenters read and comment, and viewers read.
-Each operation intersects the Page role with credential scopes. Email invitations expire after seven days, become stable
-principal grants only after verified provider email admission, and do not send
-email. Pending invitations cannot authorize sockets or override a newer role.
-There is no public/anonymous access, guest commenting, or ownership transfer.
-
-When the deployment's sign-in has an organization directory (Kilo's today,
-[worker/organization-directory.ts](worker/organization-directory.ts)), the
-owner can also add a colleague by name, without an email. The share dialog for a Page or a Project searches one of the owner's
-organizations through `POST /api/organization-members`
-(`{ organization_id, query }`, 2 to 100 characters) and shows up to ten names
-and avatars, never an address
-([worker/organization-members.ts](worker/organization-members.ts)). Avatars
-load with `referrerpolicy="no-referrer"`. Picking one sends
-`grant_organization_member` (`organization_id`, `member_id`, `role`) to the
-same sharing route. The host asks the directory again whether that id is a
-member of that organization now, and grants the account it confirms as a
-plain member row named as the directory names it: the same grant `set_role` makes, which
-stays when the person leaves the organization. Nothing the browser sends about
-the person is granted or stored. Both calls need the owner's organization lease,
-and their newest exchange must have advertised `member_search` and carried a
-directory credential
-([Kilo organizations](DEPLOYMENT.md#kilo-organizations)). Without both the
-picker is hidden and email invitations work as before; when the directory
-can't answer, that search fails and the next one tries again. A pick the directory no longer confirms is refused with 404
-`member_not_found`; a search it can't run answers
-`member_search_unavailable`. The MCP sharing
-tools don't offer the picker.
-
-Company-domain sharing is optional. Deployment configuration and the owner's Page
-setting must both allow it; only `anaconda.com` is currently recognized
-([Company domains](DEPLOYMENT.md#company-domains)). The owner picks the
-audience's role: Can view, Can comment or Can edit. A grant stored without a
-role is a viewer grant. New Pages start Restricted. Existing company audiences
-remain active. Enabling a company audience or raising its role requires fresh
-owner proof; lowering its role or choosing Restricted does not. Browser and OAuth proof expires after six hours. API-key access uses
-bounded leases backed by provider verification. A higher direct grant wins and
-explicit revocation overrides domain access; removing the audience revokes it
-without creating permanent members.
+A standalone Page starts private; move a Page into a Project to share it. Its
+immutable owner manages access, Trash, and permanent deletion, editors
+write/comment, commenters read and comment, and viewers read. Sharing is
+organization-based on Projects: the Project owner grants their organization a
+role via `set_organization_access` (and may configure a 4-bucket `agentPolicy`
+via `set_agent_policy`, plus per-Page `agentRoleOverride` and
+`peopleRoleOverride` via `set_agent_role_override` and
+`set_people_role_override`). Each operation intersects the effective role with
+credential scopes (`pages:read`, `pages:write`, `pages:share`, `pages:policy`).
+Per-user email invitations, company email-domain sharing, and the organization
+member directory picker are disabled. There is no public/anonymous access,
+guest commenting, or ownership transfer.
 
 ACL updates use a revision and idempotency key. Increases wait for durable
 confirmation; reductions apply immediately. A downgrade or removal ends the
@@ -1824,7 +1646,7 @@ sockets whose attachment fits within 1,900 bytes use Durable Object WebSocket
 hibernation (`ctx.acceptWebSocket` and `alarm()`) when supported by the host
 runtime, keeping only non-secret policy fields and HMAC-derived `{ kid, id }`
 lookup entries in each socket attachment ([hibernation.ts](worker/hibernation.ts));
-non-OIDC credentials (API keys, OAuth, Kilo tokens) and attachments that don't fit
+render-capability sockets and attachments that don't fit
 when the socket is accepted stay on the resident path. A socket joins up to 13
 documents: the Page, its comments, its sources and up to `MAX_VIEWS` (10) views.
 The ids it asked for that the host doesn't have are kept with them. With a large
@@ -1848,10 +1670,8 @@ timeout, so a large Project can miss some Pages. The 60-second fail-closed Proje
 ([project-lease.ts](worker/project-lease.ts)) bounds every miss, and
 closes with `4503 project_lease_expired` if the Project stays unavailable. A
 Page alarm that fails arms its next try itself, from 2 s doubling to 60 s,
-while sockets stay open. API-key sockets renew
-bounded leases through provider verification; caching means provider revocation is
-not instantaneous. A pending or late check cannot revive an expired, disconnected,
-or changed grant. Page ACL enforcement is independent of sign-in renewal.
+while sockets stay open. A pending or late check cannot revive an expired,
+disconnected, or changed grant. Page ACL enforcement is independent of sign-in renewal.
 
 Every refusal on `/api/connect`, `/api/sync` and `/api/saved` logs one `admission.denied` JSON line with a reason from the closed set in
 [admission-reasons.ts](worker/admission-reasons.ts). celld exports it as the
@@ -2212,9 +2032,8 @@ a base; a document merged from two such candidates holds two states for one
 revision and reads as `invalid_source`, never as a state neither wrote.
 
 Each state repeats its writer, so a source stores bounded labels: a display
-name cut to 200 UTF-16 code units, as the Kilo exchange keeps one; a driver
-up to 80 and an agent name up to 80 and model up to 120, the bounds those
-already have where a request brings them, over which the write is refused.
+name cut to 200 UTF-16 code units, a driver up to 80, and optional agent fields
+bounded at 80 (name) and 120 (model) when present, over which the write is refused.
 At those bounds a full history reads in about 122 KB, inside `read_page`'s
 128 KiB default.
 
@@ -3002,11 +2821,11 @@ capabilities. Execute is out of scope for Pages.
 decide() runs three steps, in this order:
 
 1. **Relations.** A viewer, commenter or editor member row grants, and a removal
-   tombstone becomes `removed`. A company domain grant is an
-   `organization#member` userset in the relation its role names. Built-in mode
-   has no tenants, so the verified email-domain lease stands in for
-   organization membership. A tombstone subtracts from the item's own viewer,
-   commenter and editor paths, so it beats a company grant at any role. A Page placed in a
+   tombstone becomes `removed`. An organization grant is an
+   `organization#member` userset in the relation its role names, backed by the
+   caller's live authsu organization membership lease (`pages_organization_memberships`).
+   A tombstone subtracts from the item's own viewer,
+   commenter and editor paths, so it beats an organization grant at any role. A Page placed in a
    Project has the `project` relation instead of `owner`. A sub-page also carries
    the `parent` relation to its active ancestors (`parent->inherited_edit`,
    `inherited_comment`, `inherited_read`), so grants on an ancestor flow downward
@@ -3023,10 +2842,9 @@ decide() runs three steps, in this order:
 `revision` is nteract's own ACL revision, which only increases and which every
 `expected_revision` write compares. `valid_until` is the credential's expiry,
 or the first earlier lease whose loss would change the capabilities. The
-email-domain proof is such a lease. Sync sockets use it as their lease
+organization membership lease is such a lease. Sync sockets use it as their lease
 bound. `basis` names the strongest relation that survived the lifecycle
-overlay and the path that supplied it. It feeds the `role` label and
-`source: "domain"`. `authority_token` is always null in this build.
+overlay and the path that supplied it. `authority_token` is always null in this build.
 
 Built-in project ownership is synthesized from the Page owner. External leases
 and token round-tripping are not wired. Every Page in a Project is owned by the
@@ -3035,10 +2853,11 @@ the Page record's owner. A Project editor holds `read` and `create_items` on the
 Project itself. `decide()` already drops inherited paths when a project copy
 carries a `valid_until` in the past, but no built-in copy carries one.
 
-Built-in callers always pass `NO_ACTOR_CHAIN`. This build has no verified
-delegation, and driver labels (`x-operator`, `x-pages-driver`) are attribution
-only. An agent's API key or OAuth token authenticates as the person, and its
-scope is the credential ceiling.
+Built-in callers always pass `NO_ACTOR_CHAIN`. An authsu OAuth token
+authenticates as the person, its verified `act.sub` (`agent_id`) is evaluated
+against Project `agentPolicy` and Page `agentRoleOverride`, and its scopes
+(`pages:read`, `pages:write`, `pages:share`, `pages:policy`) provide the
+credential ceiling.
 
 Project read checks require an unexpired credential against a fresh clock after
 reading the request body and record, matching Page checks. A credential that
@@ -3276,13 +3095,11 @@ Parquet, WAV, or binary) with upstream provenance via `set_source` `source_from`
 
 For agents, importing bytes and inserting content are separate operations:
 
-1. Get the bytes into the Page's asset store, by one of three paths:
-   - Any client with a shell or HTTP client, on an API key or OAuth, calls
+1. Get the bytes into the Page's asset store, by one of two paths:
+   - Any client with a shell or HTTP client, on an authsu OAuth bearer token, calls
      `create_page_asset_upload({page_id})` and POSTs the file to the returned
      `upload_url` with the returned `Authorization: Pages-Upload <token>`
      header (see [Upload capabilities](#upload-capabilities)).
-   - API-key clients may also POST raw bytes to the asset endpoint with their
-     own bearer header.
    - A client that attaches a file to the tool call itself passes that file
      descriptor as `create_page_asset_upload({page_id, file})`. ChatGPT does,
      through `openai/fileParams`. The Worker handles that call at its edge
@@ -3320,7 +3137,7 @@ For agents, importing bytes and inserting content are separate operations:
 3. Read back the node. Upload success alone is not insertion or proof of rendering.
 
 The MCP schema declares `_meta["openai/fileParams"]` for the client handoff. No
-base64 argument or extra API key is needed for that route. Client catalog refresh
+base64 argument is needed for that route. Client catalog refresh
 may be necessary; a generated ChatGPT image must actually be exposed as a
 transferable file. The importer does not provide image-reading capability or
 imply pixel access from a Markdown reference.
@@ -3338,8 +3155,8 @@ the append-in-order batch for a new Page, and verification through
 `create_page_asset_upload` ([asset-uploads.ts](worker/asset-uploads.ts)) lets
 any agent that can run curl add a local file without handling its own bearer
 token. It is a Page content tool on MCP and `/api/tools`, takes `page_id` or
-`project_id`, and needs write scope plus current edit access. API-key and
-OAuth clients can issue one; a browser
+`project_id`, and needs write scope plus current edit access. Authsu OAuth
+clients (`credentialKind: "oauth"`) can issue one; a browser
 session is refused, since the browser uploads to the same route with its
 cookie. The Page host answers with `upload_url` (the ordinary
 `POST /api/pages/:pageId/assets` route), `method`, `headers`, `expires_at`,
@@ -3353,25 +3170,30 @@ to the asset route is told to call `create_page_asset_upload`. JavaScript,
 CSS, JSON and CSV up to 256 KiB need no capability: `set_source` takes them as
 inline `text` and stores them as this route would (Sources document, above).
 
-The capability is `pu1.<payload>.<mac>`, an HMAC-SHA-256 signed with the Page
+The capability is `pu1.<payload>.<mac>`, a stateless HMAC-SHA-256 signed with the Page
 host's existing retry-token key ([operation-journal.ts](worker/operation-journal.ts)
 `signCapability`/`openCapability`). The MAC covers a purpose string,
 `pages-asset-upload-v1`, ahead of the payload, and the payload repeats it, so a
 retry token never verifies as a capability or the reverse. The payload names
-the Page, principal, credential kind, OAuth grant ID (for OAuth), issue and
-expiry times, the issuer's company domain lease when it holds one, and the
-optional binding. The expiry is 10 minutes after issue, or the end of the
-company domain or organization lease the caller edits through when that comes
-first; a caller who edits without one (owner, member, Project member) gets the
-full 10 minutes. `expires_at` in the answer is that same expiry. No server
-state is created.
+the Page, principal, namespace, verified `actor` (when present), credential kind
+(`oauth`), issue and expiry times, and the optional binding. The expiry is
+`min(10 minutes, token exp)`, clamped to the organization lease the caller edits
+through when that comes first. `expires_at` in the answer is that same expiry.
+No server state is created.
 
-The upload sends it as `Authorization: Pages-Upload <token>`, a header rather
+Similarly, `read_asset` with `representation: "download"` issues a stateless
+download capability `pd1.<payload>.<mac>` (purpose `pages-asset-download-v1`,
+[asset-downloads.ts](worker/asset-downloads.ts)), signed with the same Page host
+key, carrying the verified `actor` and target asset ID, and capped at
+`min(5 minutes, token exp)`. It is redeemed via `?download=<token>` on
+`GET|HEAD /api/pages/:pageId/assets/:assetId`, where the Page host re-checks the
+signature, expiry, and live DO ACLs.
+
+The upload sends its capability as `Authorization: Pages-Upload <token>`, a header rather
 than a query parameter so access logs and `Referer` don't carry it. The gateway
 recognizes that scheme only on `POST /api/pages/:pageId/assets`; it skips
-`authenticate()` (the capability never reaches the API-key verifier or the
-OAuth token store) and keeps the Origin check. Every other route refuses it,
-and `authenticate()` refuses a `pu1.` token sent as a bearer credential. The
+`authenticate()` and keeps the Origin check. Every other route refuses it,
+and `authenticate()` refuses `pu1.` and `pd1.` tokens sent as bearer credentials. The
 byte route's own code does the rest: the gateway forwards only the capability
 to the Page host's `/internal/assets/authorize` for both the pre-transfer and
 post-transfer checks. Every other gateway path runs `authenticate()` before it
@@ -3380,16 +3202,15 @@ join its queue (`uploadScreen`): it reads only the host record and its own key,
 checks the MAC, payload and expiry, and refuses a forged, foreign or expired
 token without queuing it or loading the document. A missing Page has no key, so
 it refuses with the same body as a forged token. In the queue, the host checks
-all of that again, checks that an OAuth grant is still live
-(`oauthGrantActive`), and decides access for the named principal from its
-current record. A grant removed or downgraded after issue, a revoked OAuth
-connection, a recovery-blocked Page or a trashed Page is refused. Limits,
+all of that again and decides access for the named principal and actor from its
+current record. A grant removed or downgraded after issue, a recovery-blocked
+Page or a trashed Page is refused at once. Limits,
 validation, storage and the response are the byte route's.
 
-Revoking an API key doesn't end the upload URLs it already issued: the host
-never holds the key, so they stop at `expires_at`, at most 10 minutes later.
-Removing the principal's Page (or Project) access, or revoking an OAuth
-connection, ends them at once.
+Revoking an authsu token doesn't invalidate already-issued capabilities before
+`expires_at` (at most `min(TTL, token exp)`), since capabilities are stateless
+and do not re-introspect at authsu. Removing the principal's Page (or Project)
+access or trashing the Page ends them at once.
 
 Base64 bytes in a tool argument and a server-side fetch of an arbitrary URL
 were rejected: the first makes the model emit megabytes of tokens, and the
@@ -3523,9 +3344,7 @@ the abandoned one changes nothing. That retry runs fresh work because
 setup callbacks hold no pending promise of their own: the shared session store
 (`oidcDatabase`) caches only settled schema readiness. A lookup key stays held
 until its lookup settles, or for 65 seconds, past the cache's 60-second
-lifetime for an entry. The OIDC libraries' discovery,
-signing-key and UserInfo caches, the ChatGPT client metadata check and the
-loopback issuer's key still share pending promises across requests (#4567). Remove it when celld keeps request context across shared
+lifetime for an entry. The OIDC libraries' discovery and signing-key caches still share pending promises across requests (#4567). Remove it when celld keeps request context across shared
 promises; [celld-context-probe.mjs](scripts/celld-context-probe.mjs) then exits 0.
 
 The current resource envelope is 16 MiB of aggregate history and 900 KiB per
@@ -3802,18 +3621,15 @@ it from the first match of:
 
 | Rule | Matches |
 | --- | --- |
-| `principal` | the exact, case-sensitive authenticated account ID across all its credentials |
-| `email` | the account's server-verified email, normalized as invites normalize it |
-| `domain` | that email's domain, lowercased; subdomains don't match |
+| `principal` | the exact, case-sensitive authenticated account ID (`user:authsu:...`) across all its credentials |
+| `entitlement` | optional numeric `pages_page_limit` claim from authsu (`entitledPageLimit`) |
 | default | `PAGES_DEFAULT_PAGE_QUOTA` for the deploy target, 250 when unset |
 
 A matching rule replaces the default, so it can lower it. `0` pauses the
-account: it can't create or restore Pages, but it can still move them to Trash. A quota never deletes or hides existing Pages. Only server-verified email
-counts: an API key's whoami email, or the HMAC bindings a browser session or
-OAuth grant carries. Without email evidence, the account gets its principal rule or the default. Rules live in D1's `pages_quota_rules` table, which the gateway reads whole
+account: it can't create or restore Pages, but it can still move them to Trash. A quota never deletes or hides existing Pages. Only `principal` rules in D1's `pages_quota_rules` table are matched (legacy `email` and `domain` rows are ignored). The gateway reads the table whole
 (at most 1,000 rows) once per isolate every five minutes, from a D1 replica when
 one is nearer. A changed rule applies within five minutes plus the replica's lag. A failed or slow read
-gives every account the default for 30 seconds and logs the failure; it never
+falls back to the deployment default (preserving any lower authsu entitlement such as a `0` freeze) for 30 seconds and logs the failure; it never
 lifts a limit.
 
 The gateway forwards the resolved limit as `page_limit`, beside the caller's
@@ -3847,7 +3663,7 @@ avatar from 90% of the limit. At the limit, or when the limit is 0, Home and
 A Page a Project editor adds counts against the Project owner's limit, never the
 editor's. The owner's Catalog checks the current principal rule when it admits
 a new Page from an editor. If there is no principal rule, the Catalog uses
-the email, domain or default limit from the owner's last `list_pages`, or the
+the entitlement or default limit from the owner's last `list_pages`, or the
 target default before the first listing. A full owner limit refuses the editor with
 `409 project_owner_quota_exceeded`, carrying `limit` but not the owner's count.
 
@@ -4149,10 +3965,8 @@ past 500 waiting, or older than a replay covers, the next refresh says
   confirms that the account can still open a Page it does not own. Such an event
   has IDs and a link, without title, quote, author name or text. Poll confirms
   the Page with the caller's credentials and has them all.
-- **Leases.** 24 hours under an OAuth grant, which is checked before each send,
-  so disconnecting an agent ends its subscriptions. One hour under any other
-  credential, which cannot be checked later. The shortest is five minutes. A
-  request for no expiry gets the longest.
+- **Leases.** Up to one hour (`eventBounds.leaseMs`); the shortest is five
+  minutes. A request for no expiry gets the longest.
 - **Bounds.** 50 subscriptions per account. The signing secret is the client's;
   it is stored in the Catalog until the subscription ends, and a replaced one
   signs beside the new one for ten minutes.
@@ -4169,9 +3983,10 @@ messages are held, not sent, until it is back or their leases end.
 `POST /api/tools` accepts `{operation, arguments}`; `POST /mcp` exposes the same
 Page operations through Streamable HTTP MCP. Two REST routes run operations the
 gateway already has, as thin wrappers (`worker/rest-api.ts`): `GET /api/pages`
-and `PUT|DELETE /api/pages/<page_id>/tags/<tag>` ([Page tags](#page-tags)). MCP accepts a Pages OAuth access
-token or Anaconda API key in `Authorization: Bearer ...`; `X-Pages-Driver` is an
-optional client label and `X-Pages-Agent` an optional session label. OAuth
+and `PUT|DELETE /api/pages/<page_id>/tags/<tag>` ([Page tags](#page-tags)). MCP accepts an authsu OAuth access
+token (`susu_at_...`) in `Authorization: Bearer ...`, introspected live against
+authsu. Self-declared client label headers (`X-Pages-Driver`, `X-Pages-Agent`,
+etc.) are stripped. OAuth
 scopes and current Page permissions apply on every call. The public `/llms.txt`
 is a compact (~2K-token) index and quick start. Its directory links to focused
 guides under `/llms/` so connected agents load only what their task needs:
@@ -4213,15 +4028,12 @@ against the current admission validators and follow the documentation links.
 - Every other request is legacy: `initialize` negotiates a revision from
   2024-10-07 to 2025-11-25, and responses are single JSON bodies.
 
-`tools/list` includes `get_access` and `manage_access` only for an OAuth token
-that holds `pages:share` or a browser session. Every other credential, and a request without one,
+`tools/list` includes `get_access` and `manage_access` only for an authsu OAuth token
+that holds `pages:share` or `pages:policy`, or a browser session. Every other credential, and a request without one,
 gets the list without them. Omitting them is not authorization: the host checks
-each call. An OAuth token without the scope gets `oauth_insufficient_scope` with
-a `pages:share` challenge, and the message names the browser's Share button. An
-API key or a Kilo token has nowhere to record a person's choice to allow sharing,
-so its sharing calls get `sharing_not_allowed`. (A Kilo token can't reach
-`/api/access` at all.) Only a browser session, or an OAuth grant with `pages:share`,
-can share (`maySharePages` in `worker/auth.ts`).
+each call. An OAuth token without the required scope gets `oauth_insufficient_scope` with
+a `pages:share` (or `pages:policy` for agent policy mutations) challenge, and the message names the browser's Share button. Only a browser session, or an authsu OAuth token with `pages:share` (or `pages:policy` for agent policy changes),
+can manage access (`maySharePages` / `mayManagePolicy` in `worker/auth.ts`).
 
 A single `tools/list` or `ping` message needs no credential: tool definitions are
 static and carry no account data. `initialize`, `server/discover`, `tools/call`
@@ -4233,13 +4045,14 @@ Other endpoints include `/api/access` for sharing from a browser session,
 `/api/connect` for native admission details, `/api/sync` for binary WebSockets, `/api/saved` for durable
 receipts, and the browser routes `/p/<page_id>/meta.json` and `card.json`
 and `/project/<project_id>/meta.json` and `card.json`
-([Link previews](#link-previews)). OAuth metadata is public at
-`/.well-known/oauth-protected-resource/mcp` and
-`/.well-known/oauth-authorization-server`; authorization, token exchange/refresh,
-and revocation use `/oauth/authorize`, `/oauth/token`, and `/oauth/revoke`
-when Pages issues the grants. The [authsu resource server](DEPLOYMENT.md#authsu-oauth-resource-server)
-advertises authsu for new connections. A deployment in transition can keep
-refresh and revocation available for already-issued Pages grants.
+([Link previews](#link-previews)). Pages is an OAuth Resource Server only:
+public RFC 9728 protected-resource metadata is served at
+`/.well-known/oauth-protected-resource` and
+`/.well-known/oauth-protected-resource/mcp` (advertising authsu as the
+authorization server), and Pages serves its own browser client metadata at
+`GET /oauth/client.json`. Authorization-server routes
+(`/.well-known/oauth-authorization-server`, `/oauth/authorize`, `/oauth/token`,
+and `/oauth/revoke`) return `404` ([authsu resource server](DEPLOYMENT.md#authsu-oauth-resource-server)).
 
 Every address an agent reads or sends is a `node_id`: the Automerge op id,
 `<counter>@<actor hex>`, of a top-level node's opening marker, a table row's
@@ -4628,7 +4441,7 @@ this origin's viewer; they're not tools and aren't in `/llms.txt`.
   exist ([Card images](#card-images)), or `null` when the reader can open the
   Page but it has no card yet. The image route still decides as `page_cards`
   does, so a reader without a Catalog entry for the Page (a Project member, a
-  company reader) gets the JSON card: the image's 404 leaves it showing.
+  organization reader) gets the JSON card: the image's 404 leaves it showing.
 - `GET /project/<project_id>/meta.json`: `{ v: 1, kind: "project",
   project_id, title, description, role }`. No owner, revision, members,
   times or content document ID. The record's update time is left out: it
@@ -4644,9 +4457,8 @@ this origin's viewer; they're not tools and aren't in `/llms.txt`.
 
 Only these four paths, with a lowercase version 4 UUID for a Page and a
 `prj_` ID for a Project, and only GET and HEAD (other methods
-get 405). The caller authenticates as on other gateway routes: the
-session cookie, or an Anaconda API key as a bearer; an MCP OAuth token and an
-upload capability are refused. No credential is the same 401 for every ID. A
+get 405). The caller authenticates with a browser session cookie; authsu OAuth
+bearer tokens and upload/download capabilities are refused. No credential is the same 401 for every ID. A
 request whose `Sec-Fetch-Site` is present and neither `same-origin` nor
 `none` gets 403 before authentication: a sibling deployment on the same site
 sends this origin's cookie with its requests, and CORS alone would still let
@@ -4656,9 +4468,8 @@ or the reverse, is refused before any host is asked.
 For a Page, the target's Page host decides, from its stored record, through
 the host-internal `/internal/link-preview` (the gateway never forwards a
 client path there; `/internal/*` stays 404). The owner, direct grants,
-Project members and company-domain readers all count, unlike `page_cards`,
-which starts from the reader's own Catalog. The check claims no invitation
-(a pending invitee is refused until they open the Page), records no usage or
+Project members and organization readers all count, unlike `page_cards`,
+which starts from the reader's own Catalog. The check records no usage or
 presence, and writes no Catalog entry, title projection or index report. It
 decides every refusal from the record without starting a boot itself, and
 starts or waits for one only for a reader it admitted whose title the record
@@ -4671,21 +4482,18 @@ For a Project, the Project's host (the `Space` object, `spaces.ts`) decides
 from its record, through its read-only `/internal/space/read` with
 `claim: false`, the check read_page breadcrumbs already use. It authenticates
 the caller with their own credentials, reads the record, and answers only a
-caller who may read the Project: its owner and its viewer, commenter and
-editor members. With `claim: false` it claims no invitation (a pending
-invitee is refused until they open the Project), writes no storage,
-publishes no Catalog discovery hint and logs no usage line or invitation
-event (authenticating an API key may still log its periodic acceptance line); asking
+caller who may read the Project: its owner, its members, and admitted
+organization readers. With `claim: false` it writes no storage,
+publishes no Catalog discovery hint and logs no usage line; asking
 about a missing Project instantiates its object and stores nothing. No
 Catalog is asked at all.
 
 Every refusal of a kind answers one body:
 `404 {"error":"Page unavailable","code":"page_unavailable"}` for a missing
-Page, a malformed ID, a refusal, a deleted or purged Page, Trash (for anyone
-who can't restore it) and a pending invitation, and
+Page, a malformed ID, a refusal, a deleted or purged Page, or Trash (for anyone
+who can't restore it), and
 `404 {"error":"Project unavailable","code":"project_unavailable"}` for a
-missing or malformed Project, a non-member, a revoked member and a pending
-invitee. A host error or busy answer, an answer for another target, and a
+missing or malformed Project, a non-member, or a revoked member. A host error or busy answer, an answer for another target, and a
 timeout (the shared-Page check's bound) answer the same, so that answer
 can't say why.
 
@@ -4745,16 +4553,15 @@ runs only when `PAGES_RENDER_LINKS` is `true`
 
   The token is only in the fragment. `render` is opt-in: a `read_page`
   without it mints nothing, and ordinary reads carry no link.
-- **Who mints.** An API key, an OAuth token or a Kilo agent token that can
+- **Who mints.** An authsu OAuth bearer token (`credentialKind: "oauth"`) that can
   read the Page (`canIssueRenderLink`); `set_view` also needs write access.
   For `set_view`, an ineligible credential (such as a browser session) still
   saves the view and receives no `preview`. For `read_page` with `render`,
   the agent asked for the link, so an ineligible credential is refused with
-  403 `access_denied`. The Page host signs the
+  403 `access_denied`. The Page host signs the stateless HMAC
   claims (purpose `pages-render-link-v1`, prefix `pr1`): Page, principal,
-  namespace, credential kind, OAuth grant, domain grant and its expiry, `iat`,
-  `exp` and a random `jti`. `exp` is ten minutes after minting, or the end of
-  an OAuth or Kilo token's lease when that comes first.
+  namespace, verified `actor` (when present), credential kind (`oauth`), `iat`,
+  `exp` and a random `jti`. `exp` is `min(now + 10 minutes, token exp)`.
 - **Exchange.** `POST /render/<page_id>/session` with the body
   `{"token": "<token>"}` spends the link. The Page host records the `jti` at
   `host/render-link/<jti>` and syncs storage before it answers. The answer is
@@ -4809,13 +4616,11 @@ runs only when `PAGES_RENDER_LINKS` is `true`
     peer or answered with a `refused` frame, whatever actor id it claims.
   - It renews every 15 seconds against the session it was admitted with,
     and no other: another valid render cookie on the same request never
-    extends or replaces it. The host verifies that session again, checks
-    the OAuth grant, and rebuilds
-    the identity with its domain and organization leases. It never calls
-    `authenticate()`. The socket ends at the capability's `exp` at the
-    latest, at the end of a domain grant its read rests on, at the next
-    renewal after the OAuth grant is revoked, and when an access change
-    removes the minter's read.
+    extends or replaces it. The host verifies that session capability again and
+    rebuilds the identity with its current organization leases and live DO ACLs.
+    It never calls `authenticate()`. The socket ends at the capability's `exp`
+    at the latest, at the end of an organization lease its read rests on, and
+    when an access change removes the minter's read.
   - It never hibernates; it stays a resident socket. It counts against the
     Page's and the minter's connection limits like any other, and its
     `sync.open` and `sync.close` usage name credential `render-capability`.
@@ -5027,11 +4832,11 @@ fills each hit. Whole-page and outline reads show nothing.
   browser-side enforcement. The host prunes lazily on roster reads/publishes and
   sets no timers (under celld, timers keep their originating request counted
   against the per-cell request limit; see [Request limits](#request-limits)).
-- **Eligibility & identity:** only API credentials (API key or MCP OAuth)
+- **Eligibility & identity:** only authsu OAuth bearer credentials
   publish agent presence; browser sign-ins show the user's own editor caret.
-  Carets format as `"Kyle's Kilo · release agent"` (account, `x-pages-driver`,
-  and optional `x-pages-agent`, trusted under the authenticated account) and key
-  by account, harness, and session label so concurrent sessions keep separate
+  Carets are attributed to the account and verified authsu `actor`
+  (`agent:authsu:...`, resolved through the `Profiles` Durable Object) and key
+  by account, actor, and session tag so concurrent sessions keep separate
   carets. Colors come from nteract's cursor palette, keyed by principal and
   driver.
 - **Stateless session tagging:** MCP `initialize` returns an `Mcp-Session-Id`
@@ -5228,10 +5033,11 @@ top-level nodes ([model/move-nodes.ts](model/move-nodes.ts)):
 `delete_page` moves a Page to Trash; it does not delete the document. The Page
 record keeps its Automerge document, comments, ACL, and signing-key bindings.
 Trashing applies immediately, like an access reduction: member sessions close,
-current viewers and editors get `403 page_trashed` (admission close 4410, retry
+current viewers, editors, and organization members with live access through the Page
+or its Project get `403 page_trashed` (admission close 4410, retry
 "recheck"), and their catalog references are pruned on their next listing.
-Everyone else, including company viewers and removed members, gets exactly the
-missing-Page response, `403 page_access_denied`. The D1 index retires trashed rows to the owner
+Everyone else, including removed members and organization members without a live
+grant, gets exactly the missing-Page response, `403 page_access_denied`. The D1 index retires trashed rows to the owner
 and lists them only with `in_trash`. Index writes are fenced by the Page's
 lifecycle revision, and every lifecycle transition advances the Catalog entry's
 `updated_at`, so delayed retirements, reports and prunes cannot undo a restore. The owner keeps a
@@ -5301,8 +5107,8 @@ the Page, makes the absence permanent; the Page then answers like a missing
 Page. A tombstone answers only after its deleted record is durable. If that
 write or sync fails, the next tombstone repeats it.
 
-A credential that can't share (an OAuth grant without `pages:share`, an API key
-or a Kilo token) can't restore a Page into a shared Project or under a shared
+A credential that can't share (an authsu OAuth token without `pages:share`)
+can't restore a Page into a shared Project or under a shared
 parent, and `move_page` refuses the same destinations. The Catalog checks before it reserves or
 forwards anything, so a refusal leaves the Page in Trash. The destination can
 have been shared while the Page was there, and grants carry no time, so any
@@ -5589,8 +5395,8 @@ Library navigation, grouping, drafts, and view modes:
 | `list_projects` | `project_id?`, `cursor?`, `limit?` | Without `project_id`: Projects (`page_count` on owned ones) + `next_cursor`; with `project_id` (host `get_project`): `project_id`, `title`, `description`, `revision`, `role`, `owner`, `url`, `document_id` |
 | `manage_project` | `action` (`create` or `update`), `project_id` & `expected_revision` (update), `title?`, `description?`, `nonce` | `create` (host `create_project`): new Project + `document_id`; `update` (host `update_project`): updated Project or `superseded` |
 | `delete_project` | `project_id`, `action` (`preview` or `confirm`), `preview_token` (confirm), `nonce` (confirm) | preview: `title`, `collaborators`, `pending_invitations`, `comment_count`, `preview_token`; confirm: `{ project_id, deleted: true }` |
-| `get_access` | `page_id` or `project_id` (never both; `pages:share`) | effective access, `revision`, `members`, `invites`, domain/org options (host `get_page_access` / `get_project_access`) |
-| `manage_access` | `page_id` or `project_id` (never both), `action`, `expected_revision`, `nonce`, action fields (`pages:share`) | `revision`, the next change's `expected_revision`; read `get_access` for the roster (host `manage_page_access` / `manage_project_access`) |
+| `get_access` | `page_id` or `project_id` (never both; `pages:share` or `pages:policy`) | effective access, `revision`, `members`, `invites`, policy, org options (host `get_page_access` / `get_project_access`) |
+| `manage_access` | `page_id` or `project_id` (never both), `action`, `expected_revision`, `nonce`, action fields (`pages:share` or `pages:policy`) | `revision`, the next change's `expected_revision`; read `get_access` for the roster (host `manage_page_access` / `manage_project_access`) |
 | `create_page` | adds `project_id?`, `parent_id?` | adds `project_id`, `parent_id` (`null` at the top level) |
 | `list_pages` | adds `project_id?`, `parent_id?` (`null` = top level), `kind?` | owned rows add `project_id`, `parent_id`, `position`; never the content document |
 | `read_page` and every other tool taking `page_id` | `project_id` in place of `page_id` addresses the Project's content (exactly one; both is `invalid_arguments`) | adds `kind` (`page` or `project`), `project_id`, `parent_id`, `breadcrumbs`; content reads carry its `page_id` (= `document_id`) |
@@ -5675,9 +5481,8 @@ Project/parent listings, `list_projects` caching, and breadcrumbs:
   queue (writing index sync marks when the account index is on). Accounts with
   member or opened hints read each candidate Project host with the caller's
   credentials, caching successful answers in memory for 30 s keyed by Project
-  and credential access basis (write scope, org, email-domain proof; reuse
-  counts as `cat_space_memo`). Refusals and errors are never cached; invited
-  Projects always read live to claim invitations. Discovery updates and
+  and credential access basis (write scope, org lease; reuse
+  counts as `cat_space_memo`). Refusals and errors are never cached. Discovery updates and
   `create_project`, `update_project`, `delete_project`, `get_project`, or
   `manage_project_access` invalidate that Project's cached entry (external
   removals or renames can lag up to 30 s in lists, while opening still checks
@@ -5862,9 +5667,8 @@ once done, replays `{ project_id, deleted: true }`:
 4. The Catalog writes the content's deletion tombstone, removes its `page/`
    and `space/` entries and marks its D1 rows; the next `list_projects`
    rewrites `pages_catalog_spaces`.
-5. The Space removes members' discovery hints and its
-   `pages_project_invitations` rows, then every key it stores. The receipt is
-   recorded after that.
+5. The Space removes members' discovery hints, then every key it stores. The
+   receipt is recorded after that.
 
 A Project whose content record is in a format this build doesn't write
 (including `pages.page` 2, and a record with no `documentFormats` stamp) is
@@ -6400,12 +6204,10 @@ The route is a thin wrapper, like `GET /api/pages` below: [the gateway](worker/g
 runs the same `invoke` as
 `/mcp` and `/api/tools`, with `transport: "http-rest"`, and the internal
 operations `put_page_tag` and `delete_page_tag`, which only these routes may
-name (`REST_OPERATIONS`). Any other method is 405. Pages OAuth grants are
-limited to `/mcp` and are refused here; API keys, browser sessions and Kilo agent
-tokens reach the routes (`KILO_ROUTES` in [auth.ts](worker/auth.ts) names
-exactly `/api/pages` and one tag of one Page for a Kilo token). A browser
-session is held to the same-origin rule on all three, the listing included: a
-listing of a shared Project accepts the caller's pending invitation, so the
+name (`REST_OPERATIONS`). Any other method is 405. Browser sessions and authsu
+OAuth bearer tokens (`susu_at_...`, with `pages:read` / `pages:write`) reach
+these routes. A browser
+session is held to the same-origin rule on all three, the listing included: the
 `GET` is admitted from this origin's own page (`Sec-Fetch-Site: same-origin`)
 or with this origin's `Origin` header, and refused otherwise. Usage events for
 these calls carry surface `http-rest` and the operation name, never the tag.
@@ -6487,7 +6289,7 @@ How a listing applies the filter depends on its source:
   is added to the walk of the caller's own access rows, combined by the
   expression's AND, OR and NOT (`tagPredicate`). The caller's access rows are the
   candidates, so owned Pages, Project Pages, Pages shared with the caller and
-  company-viewable Pages all list, and non-owner rows are still verified by their
+  organization-shared Pages all list, and non-owner rows are still verified by their
   Page host. Tags are bound parameters, never interpolated. The scan bound, order
   and keyset paging are unchanged.
 - **Catalog entries** (a Project or parent filter, or a cooling index): the
@@ -6881,7 +6683,7 @@ concern ([comment-inbox-writer.ts](worker/comment-inbox-writer.ts)):
   in its inbox. At most 64 accounts per Page. A Page that is not active (in
   Trash, or deleted) has no recipients.
 - **Access that lapses.** An account with no member row was admitted
-  through a Project, an organization or a domain grant when it wrote. The
+  through a Project or an organization grant when it wrote. The
   host cannot see that grant lapse, so the account's Catalog keeps taking
   the quote, opening and newest-message preview of the threads it wrote in,
   replies written after the lapse included. So whatever lists an inbox

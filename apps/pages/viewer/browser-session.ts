@@ -34,8 +34,6 @@ export type BrowserSessionValue = {
     expiresAt?: number;
   }>;
   canWrite?: boolean;
-  accountControls?: boolean;
-  hasConnectedAgent?: boolean;
   [key: string]: unknown;
 };
 export type SessionAnswer = { value: BrowserSessionValue } | { error: unknown };

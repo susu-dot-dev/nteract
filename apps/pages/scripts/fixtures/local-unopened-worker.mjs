@@ -7,7 +7,7 @@
 // Pages would be. The harness then restarts the host, so the Page host starts
 // cold over the record and opens neither document.
 import worker, { Page as PageHost } from "../../worker/index.ts";
-import { fixtureFetch } from "./local-api-keys.mjs";
+import { fixtureAuthsuFetch } from "./local-authsu-fetch.mjs";
 export { Catalog, PageRecords, Space, Profiles } from "../../worker/index.ts";
 
 const UNOPEN_PATH = "/__e2e/unopen";
@@ -29,7 +29,14 @@ export class Page extends PageHost {
 }
 
 const origin = PAGES_E2E_ORIGIN;
-globalThis.fetch = fixtureFetch(origin, PAGES_E2E_RESPONSES, globalThis.fetch.bind(globalThis));
+globalThis.fetch = fixtureAuthsuFetch(
+  origin,
+  PAGES_E2E_AUTHSU_ORIGIN,
+  PAGES_E2E_AUTHSU_CLIENT_SECRET,
+  PAGES_E2E_RESPONSES,
+  globalThis.fetch.bind(globalThis),
+  { forwardUnknown: true },
+);
 export default {
   fetch(request, env, ctx) {
     const url = new URL(request.url);
