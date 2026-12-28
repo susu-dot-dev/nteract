@@ -446,14 +446,22 @@ try {
   await expect(crumbs).toContainText(title);
   await expect(crumbs).toContainText("Roadmap");
   await owner.screenshot({ path: `${output}/projects-breadcrumbs.png` });
-  // A Page in a Project manages its direct grants; the Project note sits
-  // inside the panel's gutter.
+  // A Page in a Project hides empty Manage access until a direct grant or
+  // invite exists; with one present, the Project note sits inside the panel's
+  // gutter.
   await owner.getByRole("button", { name: "Share", exact: true }).click();
   const pageSharing = owner.getByRole("dialog", { name: "Share Page", exact: true });
+  await expect(
+    pageSharing.getByRole("combobox", { name: "Agents role on this Page", exact: true }),
+  ).toBeVisible();
+  await expect(pageSharing.getByRole("button", { name: /^Manage access/ })).toHaveCount(0);
+  await pageSharing.getByLabel("Add a person").fill("pending-page@localhost");
+  await pageSharing.getByLabel("Access", { exact: true }).selectOption("viewer");
+  await pageSharing.getByRole("button", { name: "Add", exact: true }).click();
   await pageSharing.getByRole("button", { name: /^Manage access/ }).click();
   const projectNote = pageSharing
     .locator(".page-sharing-note")
-    .filter({ hasText: "Manage their roles in the Project" });
+    .filter({ hasText: "Manage Project visibility in the Project" });
   await expect(projectNote).toBeVisible();
   const padding = await projectNote.evaluate((node) => {
     const style = getComputedStyle(node);
@@ -466,6 +474,12 @@ try {
   await owner.emulateMedia({ colorScheme: "dark" });
   await owner.screenshot({ path: `${output}/page-sharing-in-project-dark.png` });
   await owner.emulateMedia({ colorScheme: "light" });
+  await pageSharing
+    .getByRole("button", { name: "Remove pending-page@localhost", exact: true })
+    .click();
+  await expect(
+    pageSharing.locator("[data-sharing-row]").filter({ hasText: "Pending" }),
+  ).toHaveCount(0);
   await owner.keyboard.press("Escape");
   await expect(pageSharing).toHaveCount(0);
   await crumbs.getByRole("link", { name: title }).click();
@@ -2013,13 +2027,12 @@ try {
     await ok("owner", "read_page", { page_id: plan.page_id, include_content: false })
   ).revision;
   const moveKey = () => crypto.randomUUID();
-  // Roadmap is shared, so the move shares the Page: an API key is refused and
-  // the person does it.
+  // Sub-pages don't inherit permissions, so nesting under a shared parent Page
+  // inside the same Project does not share it; an API key may do the move.
   const nest = { page_id: plan.page_id, parent_id: roadmap.page_id, position: "first" };
   const keyed = await mcp("owner", "move_page", { ...nest, nonce: moveKey() });
-  assert.equal(keyed.isError, true);
-  assert.equal(keyed.body.code, "sharing_not_allowed");
-  const moved = await share("move_page", { ...nest, nonce: moveKey() });
+  assert.equal(keyed.isError, false, JSON.stringify(keyed.body));
+  const moved = keyed.body;
   assert.equal(moved.parent_id, roadmap.page_id);
   assert.equal(moved.project_id, project.project_id);
   assert.ok(Number.isSafeInteger(moved.location_revision) && moved.location_revision >= 1);
@@ -2054,7 +2067,7 @@ try {
     nonce: moveKey(),
   });
   assert.equal(cycle.body.code, "placement_cycle");
-  complete("move_page nested a Page under a shared one for its owner, not for an API key");
+  complete("move_page nested a Page under a shared parent Page in the same Project for an API key");
 
   // A person creates a Project from /projects, then moves a loose Page into
   // it from the Page's menu on a phone. The Page keeps its heads, its sub-page
