@@ -2210,9 +2210,16 @@ function App() {
     }
     await refresh({ fresh: true });
   }
-  async function signout() {
+  async function signout(everywhere: boolean) {
+    if (
+      everywhere &&
+      !confirm(
+        "Sign out of Pages in every browser, including this one? This does not disconnect agents in authsu.",
+      )
+    )
+      return;
     try {
-      await request("/api/auth/logout", { method: "POST" });
+      await request(everywhere ? "/api/auth/logout-all" : "/api/auth/logout", { method: "POST" });
       await leaveSignedOut();
     } catch (error) {
       showError(error);
@@ -2735,7 +2742,8 @@ function App() {
             onOpen={() => void auth.current?.refresh().catch(() => {})}
             usage={usage}
             onShowPages={() => openIndex(readPageRoute(PAGES_PATH))}
-            onSignOut={signout}
+            onSignOut={() => void signout(false)}
+            onSignOutEverywhere={() => void signout(true)}
           />
         </div>
       </header>

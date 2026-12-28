@@ -144,6 +144,7 @@ try {
   });
   const secretProject = await tool(alice.page, "create_project", {
     title: "Alice's private Project",
+    visibility: "private",
     nonce: key(),
   });
   const source = await tool(owner.page, "create_page", {

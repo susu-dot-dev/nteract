@@ -175,16 +175,22 @@ try {
   let body = 0;
   // `edit` gives the Page a card. A Page without one shows the muted icon.
   const captured = new Map<string, string>();
+  let uploader: Page | undefined;
   const create = async (title: string, projectId: string | null, who = "owner", edit = true) => {
     const made = await createPage(title, projectId, who, edit);
     if (CAPTURED.includes(title)) captured.set(title, made.page_id);
     if (!PICTURE_FIRST.includes(title)) return made;
-    const uploaded = await fetch(`${origin}/api/pages/${made.page_id}/assets`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${keys.owner}`, "Content-Type": "image/png" },
-      body: new Uint8Array(picture()),
+    uploader ??= await signIn(browser, origin, "dev@localhost", {
+      onPage: (p) => openPages.push(p),
+      onError: (error) => report.errors.push(`uploader: ${error.message}`),
     });
-    assert.ok([200, 201].includes(uploaded.status), await uploaded.clone().text());
+    const uploaded = await uploader
+      .context()
+      .request.post(`${origin}/api/pages/${made.page_id}/assets`, {
+        headers: { Origin: origin, "Content-Type": "image/png" },
+        data: picture(),
+      });
+    assert.ok([200, 201].includes(uploaded.status()), await uploaded.text());
     const read = await mcp("read_page", { page_id: made.page_id, comments: "none" }, who);
     await mcp(
       "edit_page",

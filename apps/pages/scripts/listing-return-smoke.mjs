@@ -66,7 +66,14 @@ try {
   await expect(newProject).toHaveCount(0);
   await resume();
   await expect(newProject).toBeVisible();
+  const initialList = reader.waitForResponse(
+    (response) =>
+      response.url() === origin + "/api/tools" &&
+      response.request().method() === "POST" &&
+      response.request().postDataJSON()?.operation === "list_pages",
+  );
   await reader.goto(origin + "/?show=owned&project=" + project.project_id);
+  await initialList;
   const createPage = (title) =>
     mutate("create_page", { title, project_id: project.project_id, markdown: title });
   await expect(reader.locator(".library-progress[data-active=true]")).toHaveCount(0);

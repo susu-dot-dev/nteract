@@ -115,7 +115,7 @@ export const CORE_GUIDES = Object.freeze([
     path: "/llms/sharing.txt",
     title: "Sharing and access",
     description:
-      "get_access, manage_access, direct grants vs Project membership, invitations, domain and organization sharing.",
+      "get_access, manage_access, Project organization sharing, and Page and agent policy overrides.",
   },
   {
     path: "/llms/rich-content.txt",
@@ -207,7 +207,7 @@ function buildGuideContext(env: OnboardingEnvironment): GuideContext {
   };
   const part = authsuParts({ ...options, provider });
   const emailInviteNote =
-    "\n\nEmail invitations cannot be claimed here because this sign-in service does not verify email addresses. If your organization appears under Link access, choose a role for it and send the link.";
+    "\n\nIndividual and email sharing are unavailable. To share Pages, share their Project with your organization.";
   return { env, origin, provider, authsuOAuth: true, part, emailInviteNote };
 }
 
@@ -219,10 +219,11 @@ const searchGuideLine = (env: OnboardingEnvironment, origin: string) =>
 const DOCUMENTS_AND_PERMISSIONS = `## Documents and permissions
 
 Pages start private. Editors can write and comment, commenters can read and
-comment, viewers can read, and only the owner can manage access, move a Page
-to Trash, restore it, or purge it. Credential scope further limits the account's
-Page permissions. See Sharing and access above for direct grants, Project
-membership, company-domain view links, and organization sharing.`;
+comment, and viewers can read. The owner can move a Page to Trash, restore it,
+or purge it. A Project owner manages Project access; a Page creator with active
+own-Page control can manage that Page's overrides. Credential scope further limits
+the account's permissions. See Sharing and access above for Project organization
+sharing and Page and agent policy overrides.`;
 
 export function agentGuide(env: OnboardingEnvironment) {
   const { origin, part } = buildGuideContext(env);
@@ -336,11 +337,9 @@ ${DOCUMENTS_AND_PERMISSIONS}
 }
 
 /** Who decides sharing, for the sharing guide of every sign-in provider. */
-const SHARING_IS_A_PERSONS_CHOICE = `Sharing is the person's decision. tools/list includes both tools only when the
-person granted this connection pages:share. An API key or a Kilo token can't
-share: its calls get sharing_not_allowed. If the tools are missing, give the
-person the Page or Project url and ask them to use its Share button. Ask for a
-sharing grant only when the person wants you to manage sharing for them.`;
+const SHARING_IS_A_PERSONS_CHOICE = `Sharing and agent policy are the person's decision. tools/list includes both access
+tools when the connection has pages:share or pages:policy. If the needed permission
+is missing, ask the person to use the Share button or grant the appropriate scope.`;
 
 function errorsGuide({ origin, part, authsuOAuth }: GuideContext) {
   return `# ${PRODUCT_NAME}: Error codes
@@ -410,8 +409,8 @@ const verifiedAgentSection = `### Say who wrote a comment
 Nothing you send names the agent. Pages names it from your credential: the agent
 that holds the OAuth grant (RFC 8693 \`act.sub\`) is recorded beside the person it
 acts for, on comments, sources, views and edits, and readers see it as that
-agent on behalf of the person. A grant a person holds themselves names the
-person alone. The X-Pages-Driver, X-Pages-Agent, X-Pages-Agent-Icon,
+agent on behalf of the person. Pages requires an agent-held grant for bearer
+requests. The X-Pages-Driver, X-Pages-Agent, X-Pages-Agent-Icon,
 X-Pages-Client and X-Pages-Model headers, the \`driver\` and \`agent\` query
 parameters and \`_meta.agent\` are ignored here, not stored and never an error.`;
 
@@ -754,57 +753,43 @@ ${part.otherApiKeyClientsSection}${relatedGuides(origin, ["/llms/connect.txt", "
 function sharingGuide({ origin, part, emailInviteNote }: GuideContext) {
   return `# ${PRODUCT_NAME}: Sharing and access
 
-Share a whole Project or an individual Page through manage_access (passing
-project_id or page_id, never both). Project membership covers the Project's content and
-its Pages at every depth. Sharing a Page grants read, comment or edit access to that
-Page alone: sub-pages are a layout tree only and do not inherit permissions from their
-parent Page. Grants stay independent per resource: removing Project membership does not
-remove a direct Page grant; removing a direct grant does not remove Project-inherited
-access. Existing live sync access from Project inheritance can remain valid for up to
-60 seconds if a push is missed, though revocations and moves push immediately.
+Use manage_access with project_id to share a Project with an organization, or
+set its agent policy. Project access covers its content and Pages at every depth.
+Standalone Pages are private; individual and email sharing are unavailable.
+Page-level people and agent overrides adjust access inherited from a Project.
+Sub-pages do not inherit access from their parent Page. Existing live sync access
+can remain valid for up to 60 seconds if a push is missed, though revocations
+and moves push immediately.
 
 ${part.sharingScopeParagraph}${emailInviteNote}
 
-- get_access with project_id returns revision, members and
-  invitation records in invites for the owner. Members are keyed by principal,
-  with role and optional displayName/email; removed members and internal signing
-  generations are omitted. Invites contain id, email, role and expiresAt (epoch
-  milliseconds); check expiry before treating an invitation as pending. A sharing
-  change returns only its receipt, revision: the next change's
-  expected_revision. Read get_access for the current members and invitations.
-  Use action: revoke_invite with invite_id from the returned invites to cancel
-  a pending invitation. Use action: set_role with an accepted member's returned
-  principal and role (or none to remove) to manage that membership. Project
-  company-domain sharing is not supported.
-  Where the deployment's sign-in reports organizations, get_access with project_id also
-  returns organizationOptions, organizationProof and organizationAccess, and
-  manage_access takes action: set_organization_access with
-  organization_id and role, or organization_id null, for both Projects and Pages.
-  Members of that organization reach the Project and every Page in it at that
-  role while their own membership is current; nobody is added to members. A
-  member's list_projects shows the Project only after they open its url once,
-  so send them the link yourself. Moving an owned Page between owned Projects
-  or Your items updates its inherited Project access while leaving direct Page
-  grants unchanged.
-- get_access with page_id returns effective access; owners also get
-  members, pending invitations, domainOptions, domainView, organizationOptions
-  and organizationAccess.
-  manage_access with page_id takes action, expected_revision from access.revision,
-  a nonce, and the action's fields described below.
+- get_access with project_id returns the sharing revision, organization options,
+  organization access and agent policy. Use set_organization_access with an
+  organization_id from organizationOptions and role viewer, commenter,
+  contractor or editor; use organization_id null to stop sharing. Use
+  set_agent_policy with a preset or policy object for the Project's agents.
+- get_access with page_id returns effective access and available overrides.
+  Use set_people_role_override or set_agent_role_override to adjust inherited
+  access; role 'none' clears an override. A Page cannot be shared directly with
+  an organization. Pass the current revision as expected_revision and a nonce
+  to every manage_access call. The receipt returns the new revision.
+
+Project owners manage Project access. A Page creator with active own-Page
+control can manage that Page's overrides. People overrides accept viewer,
+commenter or editor. Agent overrides accept those roles or the presets read,
+comment, own_pages, user_pages and edit. Project agent policy accepts a preset
+or an object with boolean create and viewer/commenter/editor roles for self,
+own_user, other_agent and other_user.
 
 Access revisions are separate from a Page's revision and the Project's catalog
 revision. On conflict, read access again. After an uncertain write, reconcile
 the current access before retrying; preserve the original nonce and payload
 rather than guessing success.
 
-list_pages includes owned Pages, accepted shared Pages, and company-shared Pages
-the account has opened by link while access is still allowed. No anonymous link access
-exists. A Page grant applies to that Page and its active descendants; list_pages with
-parent_id lists accessible sub-pages under a shared parent.
-For Project membership, list_projects discovers accessible Projects and claims
-matching pending invitations; list_pages with project_id lists their accessible
-Pages at every depth. Without project_id or parent_id, list_pages is not a complete
-inventory of inherited access: unopened Project or descendant Pages may be absent.
+list_projects discovers accessible Projects, and list_pages with project_id lists
+their accessible Pages at every depth. Without project_id or parent_id, list_pages
+is not a complete inventory of inherited access: unopened Project Pages may be
+absent. There is no anonymous link access.
 
 ${part.accessEndpointParagraph}
 ${relatedGuides(origin, ["/llms/projects.txt", "/llms/errors.txt"])}`;
@@ -1089,9 +1074,8 @@ Its owner and editors can add Pages with create_page, at the top level
 (project_id) or under any Page in it (parent_id). A Page an editor adds is
 owned by the Project owner, counts against the owner's Page limit, and records
 the editor as its creator; the editor edits it like any other Page in the
-Project. Only the owner can move, trash or share Pages in its hierarchy.
-Sharing an individual Page grants read, comment or edit access to its active
-descendants, and never grants access to its Project or sibling Pages.
+Project. The owner can move or trash its Pages. Page access overrides are
+managed on each Page; sub-pages do not inherit access from their parent Page.
 
 - move_page: page_id, a destination, at most one of position ("first" or
   "last"), before (a sibling page_id) or after, and a nonce. The destination is parent_id (a Page you own, in any
@@ -1706,21 +1690,18 @@ export function agentGuideResponse(request: Request, env: OnboardingEnvironment)
   });
 }
 
-/** Organization sharing in the access tools, the same for every provider:
- * whether the deployment reports organizations shows in organizationOptions. */
+/** Organization sharing in the access tools. */
 const organizationSharing = `organizationOptions lists the organizations
-({ id, name }) you belong to now, empty where the deployment's sign-in reports
-none. set_organization_access takes organization_id from organizationOptions and
-role (viewer, commenter or editor), or organization_id null for Restricted; an
+({ id, name }) you belong to now. On a Project, set_organization_access takes
+organization_id from organizationOptions and role (viewer, commenter, contractor
+or editor), or organization_id null for Restricted; an
 organization you can't prove now returns 403 with code
 organization_proof_required, and organizationProof says whether signing in again
 renews it (expired) or not (missing). organizationAccess is { id, name, role }
 or null; organizationAccessOwnerVerified: false means it still applies but you
-can't prove membership now, and you can set Restricted. A Page has one link
-audience: set a domain or organization while the other is set and you get 409
-link_audience_set. Members reach the Page only while their own membership is
-current; an
-agent connected by OAuth holds its person's organizations on the same terms.`;
+can't prove membership now, and you can set Restricted. Members reach the Project
+and its Pages only while their own membership is current. Pages inherit their
+Project's access and can have people and agent overrides.`;
 
 /** The OAuth clients a deployment admits besides the ones Pages names. */
 const acceptedOAuthClients =
@@ -1794,7 +1775,7 @@ deployments may still read it.`,
     authenticationSection: `Browser: ${origin}/ — choose Sign in, or open ${origin}/api/auth/login.
 Agents connect over MCP by OAuth, with the same ${account} account as browser sign-in.
 This deployment has no API keys. The OAuth scopes are pages:read, pages:write
-and, approved separately, pages:share. A browser sign-in cookie and an OAuth
+and, approved separately, pages:share and pages:policy. A browser sign-in cookie and an OAuth
 access token are separate credentials.
 
 ### Configure the client
@@ -1911,17 +1892,12 @@ inspect binaries to set up this recipe.`,
 
 function oauthOnlyParts({ origin, provider, acceptedClients, uploadCommand }: GuideParts) {
   const account = provider.accountLabel ?? provider.label;
-  const pageAccessActions = [
-    "set_role (principal, role: viewer, commenter, editor or none to remove)",
-    "revoke_invite (invite_id)",
-  ];
-  const pageAccessActionsList = pageAccessActions.join(" and ");
   const accessEndpointParagraph = [
-    `get_access with page_id returns your effective access; owners also receive members
-and pending invitations.`,
-    `Owners call manage_access with page_id (or project_id), an action,
-expected_revision from access.revision, and a new nonce. Actions are
-${pageAccessActionsList}.`,
+    `get_access returns effective access and, when permitted, sharing and policy settings.`,
+    `Call manage_access with page_id or project_id, an action, expected_revision
+from get_access, and a new nonce. Projects accept set_organization_access and
+set_agent_policy; Pages accept set_people_role_override and set_agent_role_override.
+Individual grants and email invitations cannot be created.`,
     organizationSharing,
     `A 409 requires reading access again. An uncertain request can be
 retried with its identical nonce and body.`,
@@ -1990,11 +1966,10 @@ actual chat. kilo mcp list is a diagnostic, not proof of authenticated tool use.
 If authorization reports a callback mismatch, report the URL without tokens; do
 not substitute a guessed client ID or silently fall back to another credential.
 If the grant was revoked or expired, run kilo mcp auth pages again.`,
-    sharingScopeParagraph: `Both access tools (get_access, manage_access) require separately approved pages:share for OAuth;
-mutations also require pages:write, and all require pages:read. Only the owner
-can manage access. Editing consent alone never authorizes sharing. An OAuth
-scope refusal requires fresh consent, not a different account or a guessed
-credential.
+    sharingScopeParagraph: `Both access tools require pages:read and either pages:share or pages:policy.
+Mutations also require pages:write. Organization access and people overrides
+require pages:share; agent policy changes require pages:policy. Editing consent
+alone never authorizes sharing. A scope refusal requires fresh consent.
 ${SHARING_IS_A_PERSONS_CHOICE}`,
     accessEndpointParagraph,
     fileImportParagraph: `A file import requires pages:read and pages:write plus current Page edit

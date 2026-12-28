@@ -126,7 +126,7 @@ test("one caller's failed Project read leaves inherited access in place for othe
     identities.set(identity.principal, identity);
     return identity;
   });
-  assert.equal((await read(w, "member", pageId)).status, 200);
+  assert.equal((await w.asPerson("member", "read_page", { page_id: pageId })).status, 200);
   const member = identities.get(w.member);
   const snapshot = host.projectAccess;
   assert.ok(snapshot, "the member's read installed the Project snapshot");

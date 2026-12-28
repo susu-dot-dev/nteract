@@ -113,7 +113,7 @@ export type RenderClaims = {
   page: string;
   principal: string;
   namespace?: string;
-  actor?: string;
+  actor: string;
   kind: IssuingCredentialKind;
   iat: number;
   exp: number;
@@ -134,8 +134,12 @@ export function renderLinksEnabled(
 
 /** Whether `identity` can mint a render link: an OAuth credential, not a
  * browser session or capability. */
-export const canIssueRenderLink = (identity: Pick<PagesIdentity, "credentialKind">): boolean =>
-  typeof identity.credentialKind === "string" && ISSUING_KINDS.has(identity.credentialKind);
+export const canIssueRenderLink = (
+  identity: Pick<PagesIdentity, "credentialKind" | "actor">,
+): boolean =>
+  typeof identity.credentialKind === "string" &&
+  ISSUING_KINDS.has(identity.credentialKind) &&
+  isAgentId(identity.actor?.id);
 
 /** The refusal for a credential `canIssueRenderLink` turns away. */
 export const renderLinkIneligible = () =>
@@ -202,7 +206,7 @@ export function renderVerdict(
     !principal ||
     principal.length > 1024 ||
     (namespace !== undefined && (typeof namespace !== "string" || namespace.length > 512)) ||
-    (actor !== undefined && !isAgentId(actor)) ||
+    !isAgentId(actor) ||
     typeof kind !== "string" ||
     !ISSUING_KINDS.has(kind) ||
     typeof jti !== "string" ||
@@ -274,7 +278,7 @@ export async function verifyRenderSession(
 
 /**
  * The identity a verified render capability stands for: its minter's
- * principal (and namespace and verified agent actor, when present), read-only,
+ * principal, namespace when present, and verified agent actor, read-only,
  * until the capability expires. It decides nothing itself; the Page's record
  * decides access.
  */
@@ -282,10 +286,10 @@ export function renderIdentity(claims: RenderClaims) {
   return Object.freeze({
     principal: claims.principal,
     ...(claims.namespace !== undefined && { namespace: claims.namespace }),
-    ...(claims.actor !== undefined && { actor: Object.freeze({ id: claims.actor }) }),
+    actor: Object.freeze({ id: claims.actor }),
     displayName: claims.principal,
     accountDisplayName: null,
-    driver: claims.actor ? "Agent" : "API",
+    driver: "Agent",
     canWrite: false,
     credentialKind: RENDER_CREDENTIAL,
     expiresAt: claims.exp,
@@ -317,21 +321,22 @@ export async function issueRenderLink(
   },
 ) {
   if (!canIssueRenderLink(identity)) throw renderLinkIneligible();
+  const actor = identity.actor?.id;
+  if (!isAgentId(actor)) throw renderLinkIneligible();
   const kind = identity.credentialKind as IssuingCredentialKind;
   const lease = identity.expiresAt;
   if (typeof lease !== "number") throw new Error("A leased credential has no expiry");
   const exp = Math.floor(Math.min(now + RENDER_LINK_TTL_MS, lease));
   if (!Number.isSafeInteger(exp) || exp <= now) throw renderLinkRefusal();
-  const actor = isAgentId(identity.actor?.id) ? identity.actor.id : undefined;
   const claims: RenderClaims = {
     page: pageId,
     principal: identity.principal,
     kind,
+    actor,
     iat: now,
     exp,
     jti: base64url(crypto.getRandomValues(new Uint8Array(16))),
     ...(identity.namespace !== undefined && { namespace: identity.namespace }),
-    ...(actor !== undefined && { actor }),
   };
   const token = await signCapability(storage, { ...LINK, payload: claims });
   return {

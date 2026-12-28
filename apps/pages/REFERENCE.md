@@ -1498,9 +1498,10 @@ Pages is an OAuth 2.1 Resource Server of authsu, not an Authorization Server
   (`app.susu.dev` + `PAGES_AUTHSU_CLIENT_SECRET`). Non-authsu bearer tokens
   (including API keys) are refused with `401 oauth_invalid_token`. Without a
   usable client secret, bearer tokens return a retryable `503`.
-- **Verified agents (`act.sub`):** when authsu includes an RFC 8693 `act.sub`
-  claim, Pages records it as a verified `actor: { id }` (`agent:authsu:...`) on
-  edits, comments, sources, and presence. Bearer tokens cannot authorize raw
+- **Verified agents (`act.sub`):** authsu bearer tokens must carry an RFC 8693
+  `act.sub` claim. Pages records it as a verified `actor: { id }`
+  (`agent:authsu:...`) on edits, comments, sources, and presence; actorless
+  bearer tokens are refused. Bearer tokens cannot authorize raw
   HTTP assets, sharing UI routes, or sync sockets; local file uploads and
   downloads go through stateless Page-scoped capabilities
   ([Upload capabilities](#upload-capabilities)).
@@ -1570,8 +1571,8 @@ gateway strips `X-Pages-Driver`, `X-Pages-Agent`, `X-Pages-Agent-Icon`,
 [worker/authsu-config.ts](worker/authsu-config.ts)) before downstream handlers
 see the request, and `_meta.agent` is ignored. An agent is identified solely by
 authsu's verified `act.sub` (`actor: { id }` formatted as `agent:authsu:...`),
-and the driver is the host's own label (`Browser` for cookie sessions, `API` for
-bearer tokens). No client can choose its driver or assert a persona icon.
+and the driver is the host's own label (`Browser` for cookie sessions, `Agent`
+for accepted bearer tokens). No client can choose its driver or assert a persona icon.
 
 - **Subject profiles & versioned-SQLite profile sync (`worker/profiles-host.ts`, `worker/profile-routes.ts`, `model/profile-subject.ts`, `viewer/profile-sync-client.ts`):**
   the `Profiles` Durable Object (`PROFILES` binding, `v4` SQLite migration

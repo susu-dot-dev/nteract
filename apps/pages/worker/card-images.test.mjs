@@ -61,11 +61,15 @@ async function imagesWorld(t) {
     return pageId;
   };
   const send = async (who, method, path, { body, type } = {}) => {
+    const authHeaders =
+      who === "reader"
+        ? { authorization: `Bearer ${tokens[who]}` }
+        : await w.credential(who, path, undefined, true);
     const response = await worker.fetch(
       new Request(`https://pages.invalid${path}`, {
         method,
         headers: {
-          authorization: `Bearer ${tokens[who]}`,
+          ...authHeaders,
           ...(type && { "content-type": type }),
         },
         ...(body !== undefined && { body }),
@@ -312,7 +316,11 @@ test("images are served only to readers, with private immutable caching", async 
   assert.equal((await send("member", "GET", path)).status, 404);
   await discover(w, w.member, pageId);
   assert.equal((await send("member", "GET", path)).status, 200);
-  assert.equal((await send("reader", "GET", path)).status, 200, "a read-only key reads");
+  assert.equal(
+    (await send("reader", "GET", path)).status,
+    403,
+    "an authsu bearer token is limited to agent tools",
+  );
   await setRole(w, pageId, w.member, null);
   const revoked = await send("member", "GET", path);
   assert.ok([403, 404].includes(revoked.status), String(revoked.status));
@@ -788,18 +796,18 @@ test("a purge that lands between the host's check and the write deletes what the
 });
 
 test("card image reads authorize through page_cards outside the Catalog queue: allowed, denied, unavailable", async (t) => {
-  const { w, tokens, hashOf, create, upload } = await imagesWorld(t);
+  const { w, hashOf, create, upload } = await imagesWorld(t);
   const pageId = await create();
   const hash = await hashOf(pageId);
   await upload("owner", pageId, { theme: "light", kind: "webp" });
   await upload("owner", pageId, { theme: "dark", kind: "webp" });
   await setRole(w, pageId, w.member, "viewer");
   // Not `send`: it settles held jobs, and the held queues below never settle.
-  const send = (who, method, path) =>
+  const send = async (who, method, path) =>
     worker.fetch(
       new Request(`https://pages.invalid${path}`, {
         method,
-        headers: { authorization: `Bearer ${tokens[who]}` },
+        headers: await w.credential(who, path, undefined, true),
       }),
       w.env,
     );

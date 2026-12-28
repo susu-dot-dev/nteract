@@ -4,6 +4,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
+import { sqliteD1 } from "../test/sqlite-d1.mjs";
+import { browserSession, SESSION_SECRET } from "./browser-session-fixture.mjs";
 import { Storage, pageId } from "./trash-fixture.mjs";
 import { Page } from "./index.ts";
 import { StateRateLimiter } from "./state-rate-limiter.ts";
@@ -17,6 +19,9 @@ async function stateHost(t) {
   const assets = new Map();
   const env = {
     ...auth.env,
+    DB: sqliteD1(t).open(),
+    NOTEBOOK_CLOUD_APP_SESSION_SECRET: SESSION_SECRET,
+    NOTEBOOK_CLOUD_PUBLIC_ORIGIN: "https://pages.invalid",
     CATALOGS: { getByName: () => ({ fetch: async () => Response.json({ ok: true }) }) },
     PAGES_ASSETS: {
       put: async (key, bytes, opts) => assets.set(key, { bytes: new Uint8Array(bytes), opts }),
@@ -51,6 +56,9 @@ async function stateHost(t) {
   };
   const ownerToken = auth.token();
   const viewerToken = auth.token({ scopes: ["pages:read"] });
+  const ownerSession = await browserSession(env, `user:anaconda-fixture:${auth.subject}`, {
+    origin: "https://pages.invalid",
+  });
   const hosts = [];
   t.after(async () => {
     for (const host of hosts) await host.plain?.close();
@@ -63,12 +71,12 @@ async function stateHost(t) {
     hosts.push(host);
     return host;
   };
-  const call = async (host, path, body, credential = ownerToken) => {
+  const send = async (host, path, body, authHeaders) => {
     const response = await host.fetch(
       new Request(`https://pages.invalid${path}`, {
         method: body === undefined ? "GET" : "POST",
         headers: {
-          authorization: `Bearer ${credential}`,
+          ...authHeaders,
           "content-type": "application/json",
           "x-pages-driver": "ChatGPT",
         },
@@ -80,6 +88,9 @@ async function stateHost(t) {
       body: response.status === 204 ? null : await response.json(),
     };
   };
+  const call = (host, path, body, credential = ownerToken) =>
+    send(host, path, body, { authorization: `Bearer ${credential}` });
+  const browser = (host, path, body, session = ownerSession) => send(host, path, body, session);
   const tool = (host, operation, args = {}, credential = ownerToken) =>
     call(
       host,
@@ -106,7 +117,7 @@ async function stateHost(t) {
     httpMetadata: { contentType: "text/javascript" },
     customMetadata: { page_id: pageId, hash: modHash },
   });
-  return { host, storage, page, call, tool, edit, ownerToken, viewerToken, modHash };
+  return { host, storage, page, call, browser, tool, edit, ownerToken, viewerToken, modHash };
 }
 
 test("set_view with persistence creates pages.state; /internal/view-state and set_view_state sync across views and restarts", async (t) => {
@@ -163,7 +174,7 @@ test("set_view with persistence creates pages.state; /internal/view-state and se
   assert.equal(v2.status, 200, JSON.stringify(v2.body));
 
   // Connect advertises the state document for read-only browser sync.
-  const conn = await h.call(h.host, "/api/connect");
+  const conn = await h.browser(h.host, "/api/connect");
   assert.equal(conn.status, 200);
   assert.equal(conn.body.documents.state.type, "pages.state");
   assert.equal(conn.body.documents.state.format, 1);
@@ -178,7 +189,7 @@ test("set_view with persistence creates pages.state; /internal/view-state and se
   assert.equal(viewerAttempt.status, 403);
 
   // Editor updates shared key + linked channel via /internal/view-state.
-  const b1 = await h.call(h.host, "/internal/view-state", {
+  const b1 = await h.browser(h.host, "/internal/view-state", {
     view_id: "scatter",
     patch: { threshold: 0.75, selectedRun: "run-14" },
   });
@@ -198,7 +209,7 @@ test("set_view with persistence creates pages.state; /internal/view-state and se
   });
 
   // Read-only channel link refuses writes with 403 state_read_only.
-  const ro = await h.call(h.host, "/internal/view-state", {
+  const ro = await h.browser(h.host, "/internal/view-state", {
     view_id: "summary",
     patch: { selectedRun: "run-99" },
   });
@@ -301,7 +312,8 @@ const THRESHOLD = {
 test("each applied write answers with the state document's next seq", async (t) => {
   const h = await stateHost(t);
   assert.equal((await saveView(h, "scatter", THRESHOLD)).status, 200);
-  const write = (body) => h.call(h.host, "/internal/view-state", { view_id: "scatter", ...body });
+  const write = (body) =>
+    h.browser(h.host, "/internal/view-state", { view_id: "scatter", ...body });
   const seq = async (body) => (await write(body)).body.state_seq;
   assert.equal(await seq({ patch: { threshold: 0.8 } }), 1);
   assert.equal(await seq({ patch: { threshold: 0.8 } }), 1, "a no-op keeps the seq");
@@ -316,7 +328,8 @@ test("each applied write answers with the state document's next seq", async (t) 
 test("a write from a mount of an earlier view revision is refused before it changes anything", async (t) => {
   const h = await stateHost(t);
   assert.equal((await saveView(h, "scatter", THRESHOLD)).status, 200);
-  const write = (body) => h.call(h.host, "/internal/view-state", { view_id: "scatter", ...body });
+  const write = (body) =>
+    h.browser(h.host, "/internal/view-state", { view_id: "scatter", ...body });
   assert.equal((await write({ view_revision: "1", patch: { threshold: 0.8 } })).status, 200);
   const moved = await saveView(h, "scatter", {
     ...THRESHOLD,
@@ -345,7 +358,7 @@ test("direct channel writes are checked against the views that link the channel"
   });
   assert.equal(saved.status, 200, JSON.stringify(saved.body));
   const browser = (value) =>
-    h.call(h.host, "/internal/view-state", { channel: "selection.run", patch: { value } });
+    h.browser(h.host, "/internal/view-state", { channel: "selection.run", patch: { value } });
   const agent = (value) =>
     h.edit(h.host, [{ op: "set_view_state", channel: "selection.run", patch: { value } }]);
   for (const write of [browser, agent]) {
@@ -424,12 +437,12 @@ test("channel alias overlap and view-scoped cross-view channel types are rejecte
     ).status,
     200,
   );
-  const badType = await h.call(h.host, "/internal/view-state", {
+  const badType = await h.browser(h.host, "/internal/view-state", {
     view_id: "writer",
     patch: { a: "93%" },
   });
   assert.equal(badType.status, 400);
-  const aliasOverlap = await h.call(h.host, "/internal/view-state", {
+  const aliasOverlap = await h.browser(h.host, "/internal/view-state", {
     view_id: "writer",
     patch: { a: 0.9 },
     reset: ["b"],

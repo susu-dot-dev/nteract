@@ -64,18 +64,20 @@ export async function issueAssetDownload(
   const kind = identity.credentialKind;
   if (kind !== "oauth")
     throw new HttpError(403, "This credential cannot issue download URLs", "access_denied");
+  const actor = identity.actor?.id;
+  if (!isAgentId(actor))
+    throw new HttpError(403, "This credential cannot issue download URLs", "access_denied");
   const exp = Math.min(now + DOWNLOAD_TTL_MS, identity.expiresAt ?? Infinity);
   if (!Number.isSafeInteger(exp) || exp <= now) throw downloadRefusal();
-  const actor = isAgentId(identity.actor?.id) ? identity.actor.id : undefined;
   const claims: DownloadClaims = {
     page: pageId,
     asset: assetId,
     principal: identity.principal,
     kind,
+    actor,
     iat: now,
     exp,
     ...(identity.namespace !== undefined && { namespace: identity.namespace }),
-    ...(actor !== undefined && { actor }),
   };
   const token = await signCapability(storage, {
     purpose: PURPOSE,

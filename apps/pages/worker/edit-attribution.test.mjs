@@ -20,6 +20,7 @@ import { ActiveNodes } from "./active-nodes.ts";
 import { documentMutation, fingerprint, operationKey } from "./mutations.ts";
 import { readRevision } from "./operation-journal.ts";
 import { HOST_SENDER_ID, treeOf } from "./plain-sync.ts";
+import { browserSession, SESSION_SECRET } from "./browser-session-fixture.mjs";
 
 // Who wrote each change read_page_changes reports, on a Page host with real
 // plain sync: agent edits through their writer records, browser edits
@@ -61,6 +62,7 @@ async function fixture(t) {
   const storage = new Storage();
   const env = {
     ...auth.env,
+    NOTEBOOK_CLOUD_APP_SESSION_SECRET: SESSION_SECRET,
     // The storage snapshots hold the edit path's own writes, without search.
     PAGES_SEARCH_INDEX: "false",
     CATALOGS: { getByName: () => ({ fetch: async () => Response.json({ ok: true }) }) },
@@ -84,10 +86,11 @@ async function fixture(t) {
   t.after(() => A.free(doc));
   const documentId = interpretAsDocumentId(generateAutomergeUrl());
   const host = page();
+  const session = await browserSession(env, owner, { origin: "https://pages.invalid" });
   const registered = await host.fetch(
     new Request("https://pages.invalid/internal/register", {
       method: "POST",
-      headers: { authorization: `Bearer ${tokens.owner}`, "x-pages-driver": "Browser" },
+      headers: session,
       body: JSON.stringify({
         page_id: pageId,
         expected_principal: owner,
@@ -292,7 +295,7 @@ test("a Page host records recent node edits unless PAGES_ACTIVE_NODES turns them
   }
 });
 
-test("an agent edit reads back with its verified actor or API writer", async (t) => {
+test("agent edits read back with their verified actors", async (t) => {
   const f = await fixture(t);
   const r0 = await revision(f);
   const edit = async (agentId, operations, nonce) => {
@@ -311,8 +314,8 @@ test("an agent edit reads back with its verified actor or API writer", async (t)
   const writer = (agentId) => ({
     principal: owner,
     displayName: read.writers[0].displayName,
-    driver: agentId ? "Agent" : "API",
-    ...(agentId && { actor: { id: `agent:authsu:${agentId}` } }),
+    driver: "Agent",
+    actor: { id: `agent:authsu:${agentId}` },
     via: "tool",
   });
   assert.equal(typeof read.writers[0].displayName, "string");
@@ -337,8 +340,7 @@ test("an agent edit reads back with its verified actor or API writer", async (t)
 
   await edit(undefined, [replace(f.host, "First", "Third")], "edit-3");
   read = await changesSince(f, r2);
-  assert.deepEqual(read.writers, [writer()]);
-  assert.ok(!("actor" in read.writers[0]));
+  assert.deepEqual(read.writers, [writer(f.auth.agentId)]);
   for (const change of read.changes) assert.deepEqual(change.written_by, [0]);
 
   // Over the three edits a block names both of its writers, the title its own.
@@ -346,7 +348,10 @@ test("an agent edit reads back with its verified actor or API writer", async (t)
   t.diagnostic(JSON.stringify(read));
   assert.equal(read.writers.length, 3);
   for (const change of read.changes)
-    assert.deepEqual(writersOf(read, change.written_by), [writer("agent-1"), writer()]);
+    assert.deepEqual(writersOf(read, change.written_by), [
+      writer("agent-1"),
+      writer(f.auth.agentId),
+    ]);
   assert.deepEqual(writersOf(read, read.title_written_by), [writer("agent-2")]);
   // One record per distinct writer, under plain/ so a purge removes them.
   assert.equal((await f.storage.list({ prefix: WRITER_PREFIX })).size, 3);
@@ -405,7 +410,7 @@ test("on authsu an edit is attributed to the verified actor only, whatever the c
   const send = async (token, nonce, operations, request = {}) => {
     const incoming = new Request(`https://pages.invalid/internal/tool${request.query ?? ""}`, {
       method: "POST",
-      headers: { authorization: `Bearer ${token}`, ...CLAIMS },
+      headers: { ...(request.headers ?? { authorization: `Bearer ${token}` }), ...CLAIMS },
       body: JSON.stringify({
         operation: "edit_page",
         arguments: { page_id: pageId, revision: request.revision, nonce, operations },
@@ -422,23 +427,27 @@ test("on authsu an edit is attributed to the verified actor only, whatever the c
   );
   assert.equal(agentEdit.status, 200, JSON.stringify(agentEdit.body));
   const r1 = agentEdit.body.revision;
+  const actorless = await send(a.token(), "authsu-actorless", [], { revision: r1 });
+  assert.equal(actorless.status, 401);
+  assert.equal(actorless.body.code, "oauth_invalid_token");
+  const personSession = await browserSession(f.env, owner, { origin: "https://pages.invalid" });
   const personEdit = await send(
-    a.token(),
+    null,
     "authsu-person",
     [replace(f.host, "By an agent", "By the person")],
-    { revision: r1, query: "?agent=release&driver=Kilo" },
+    { revision: r1, query: "?agent=release&driver=Kilo", headers: personSession },
   );
   assert.equal(personEdit.status, 200, JSON.stringify(personEdit.body));
-  // Read back through the person's own authsu token. The Page names each writer once.
-  const read = await changesSince(f, r0, { token: a.token() });
+  // Read back through the agent token. The Page names each writer once.
+  const read = await changesSince(f, r0, { token: a.token("agent-7") });
   assert.equal(read.writers.length, 2);
   const [byAgent, byPerson] = read.writers;
   assert.equal(byAgent.principal, owner);
   assert.deepEqual(byAgent.actor, { id: "agent:authsu:agent-7" });
   assert.equal(byAgent.driver, "Agent");
   assert.equal(byPerson.principal, owner);
-  assert.equal(byPerson.driver, "API");
-  assert.equal("actor" in byPerson, false, "a grant the person holds is the person alone");
+  assert.equal(byPerson.driver, "Browser");
+  assert.equal("actor" in byPerson, false, "the browser session names the person alone");
   for (const writer of read.writers) {
     // The writer record holds the person, the host's label and the verified
     // actor, and none of what the client claimed.

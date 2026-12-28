@@ -236,7 +236,7 @@ test("presence quotes a passage only where the same read returns its block whole
     ...person,
     driver: "Agent",
     namespace: "user",
-    credentialKind: "api-key",
+    credentialKind: "oauth",
     canWrite: true,
     expiresAt: 120_000,
   };

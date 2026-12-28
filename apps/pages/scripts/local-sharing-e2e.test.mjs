@@ -104,6 +104,7 @@ test("local authsu provider denies unknown tokens and external network access", 
   const identity = await (await introspect(keys.editor)).json();
   assert.equal(identity.active, true);
   assert.equal(identity.sub, "alice-editor");
+  assert.deepEqual(identity.act, { sub: "agent-alice-editor" });
   assert.equal(identity.scope, "pages:read pages:write");
   assert.equal(responses[keys.reader].body.scope, "pages:read");
   await assert.rejects(

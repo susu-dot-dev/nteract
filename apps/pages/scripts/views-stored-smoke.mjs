@@ -20,7 +20,7 @@ import {
   tool,
 } from "./smoke-harness.ts";
 
-const { origin, output, keys } = await smokeEnv({ requireOrigin: true, requireKeys: true });
+const { origin, output } = await smokeEnv({ requireOrigin: true });
 
 const PARQUET = "application/vnd.apache.parquet";
 const VEGA_LITE = "application/vnd.vegalite.v6+json";
@@ -74,12 +74,11 @@ async function editOk(pageId, operations) {
   return result.body;
 }
 async function upload(pageId, bytes) {
-  const uploaded = await fetch(`${origin}/api/pages/${pageId}/assets`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${keys.owner}`, "Content-Type": PARQUET },
-    body: bytes,
+  const uploaded = await owner.context().request.post(`${origin}/api/pages/${pageId}/assets`, {
+    headers: { Origin: origin, "Content-Type": PARQUET },
+    data: bytes,
   });
-  assert.ok([200, 201].includes(uploaded.status), await uploaded.clone().text());
+  assert.ok([200, 201].includes(uploaded.status()), await uploaded.text());
   return (await uploaded.json()).asset_id;
 }
 

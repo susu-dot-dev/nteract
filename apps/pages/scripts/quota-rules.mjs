@@ -29,9 +29,9 @@ export const SCAN_LIMIT = 10_000;
 export const USAGE = `Usage:
   node scripts/quota-rules.mjs check
   node scripts/quota-rules.mjs list
-  node scripts/quota-rules.mjs get    principal|email|domain VALUE
-  node scripts/quota-rules.mjs set    principal|email|domain VALUE LIMIT [--note TEXT]
-  node scripts/quota-rules.mjs delete principal|email|domain VALUE [--rows FILE]
+  node scripts/quota-rules.mjs get    principal VALUE
+  node scripts/quota-rules.mjs set    principal VALUE LIMIT [--note TEXT]
+  node scripts/quota-rules.mjs delete principal VALUE [--rows FILE]
 
 Prints SQL for the deployment's auth D1 (the Worker's DB binding). Nothing
 runs: execute it with the deployment's own D1 tooling.
@@ -76,9 +76,7 @@ const VALUED = new Set(["--note", "--rows"]);
  */
 export function parseRule(kind, value) {
   if (typeof kind !== "string" || !RULE_KINDS.includes(kind))
-    throw new UsageError(
-      `Use a principal, email or domain rule. Unknown kind: ${JSON.stringify(kind)}`,
-    );
+    throw new UsageError(`Use a principal rule. Unknown kind: ${JSON.stringify(kind)}`);
   if (typeof value !== "string" || !value.isWellFormed())
     throw new UsageError(`The ${kind} is not well-formed text`);
   const normalized = normalizeRuleMatch(kind, value);
@@ -148,7 +146,7 @@ export function parseArgs(argv) {
   if (rest.length !== COMMANDS[command])
     throw new UsageError(
       COMMANDS[command]
-        ? `${command} takes principal|email|domain VALUE${command === "set" ? " LIMIT" : ""}`
+        ? `${command} takes principal VALUE${command === "set" ? " LIMIT" : ""}`
         : `${command} takes no arguments`,
     );
   if (command !== "set" && note !== undefined) throw new UsageError("--note applies only to set");

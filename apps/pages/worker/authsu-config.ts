@@ -71,7 +71,7 @@ export const AUTHSU_CALLBACK_PATH = "/oidc";
  * refresh token so a session can be renewed. These are OpenID Connect scopes,
  * which every authsu resource accepts. Pages asks for none of the app's own
  * scopes (`pages:read` and the rest): the session cookie is Pages' own
- * authorization, and authsu's per-resource defaults cover the token it holds.
+ * authorization.
  * authsu's own scopes (`directory:read` and the rest) are invalid at the app
  * resource, so sign-in never asks for them. */
 export const AUTHSU_SCOPE = "openid email profile offline_access";

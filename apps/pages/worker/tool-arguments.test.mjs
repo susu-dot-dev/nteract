@@ -223,7 +223,6 @@ test("every /api/tools operation declares the arguments it takes", () => {
     (name) => !tools.some((tool) => tool.name === name),
   );
   assert.deepEqual(schemaless.sort(), [
-    "manage_project_access",
     "mark_comment_inbox_read",
     "page_cards",
     "read_page_presence",

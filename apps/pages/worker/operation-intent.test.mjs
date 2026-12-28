@@ -20,7 +20,11 @@ const TABLE = new URL("../test/fixtures/machines/operation-intent.json", import.
 const auth = createAuthsuFixture();
 const owner = `user:anaconda-fixture:${auth.subject}`;
 const token = auth.token();
-const identity = { principal: owner, driver: "ChatGPT" };
+const identity = {
+  principal: owner,
+  driver: "Agent",
+  actor: { id: `agent:authsu:${auth.agentId}` },
+};
 const pageId = "33333333-3333-4333-8333-333333333333";
 const childId = "44444444-4444-4444-8444-444444444444";
 const idempotencyKey = "intent-key-0001";

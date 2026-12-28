@@ -267,14 +267,14 @@ test("MCP clientInfo from initialize is carried onto tool-call usage events", as
   const initialized = usage.find((line) => line.action === "mcp.initialize");
   assert.equal(initialized.client, "claude-code/2.1.0");
   assert.equal(initialized.protocol_version, "2025-06-18");
-  assert.equal(initialized.model, "claude-opus-5.5");
+  assert.equal(initialized.model, undefined);
   const tool = usage.find((line) => line.action === "tool.call");
   assert.equal(tool.surface, "mcp");
   assert.equal(tool.operation, "read_page");
   assert.equal(tool.client, "claude-code/2.1.0");
   assert.equal(tool.mcp_client, "claude-code/2.1.0");
-  assert.equal(tool.model, "claude-opus-5.5");
-  assert.equal(tool.driver, "Claude Code");
+  assert.equal(tool.model, undefined);
+  assert.equal(tool.driver, "Agent");
   assert.equal(tool.page_id, pageId);
   assert.equal(tool.outcome, "ok");
   assert.ok(tool.principal);

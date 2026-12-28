@@ -409,6 +409,17 @@ async function authenticateAuthsuToken(
       "credential_invalid",
     );
   }
+  if (!answer.actorId) {
+    void logAuthEvent({
+      action: "oauth.token_refused",
+      credential: "oauth",
+      reason: "actor_invalid",
+    });
+    throw withAdmissionReason(
+      new HttpError(401, "Reconnect your Pages client", "oauth_invalid_token"),
+      "credential_invalid",
+    );
+  }
   const { canRead, canWrite, canShare, canManagePolicy } = scopesFor(answer.scopes);
   if (SHARING_ROUTES.includes(new URL(request.url).pathname) && !canShare && !canManagePolicy)
     throw insufficientScope(SHARING_PERMISSION_REQUIRED);
@@ -429,21 +440,19 @@ async function authenticateAuthsuToken(
       "credential_unverified",
     );
   }
-  let actor: { id: string } | undefined;
-  if (answer.actorId) {
-    try {
-      actor = { id: formatAgentId(IDENTITY_PROVIDER.AUTHSU, answer.actorId) };
-    } catch {
-      void logAuthEvent({
-        action: "oauth.token_refused",
-        credential: "oauth",
-        reason: "actor_invalid",
-      });
-      throw withAdmissionReason(
-        new HttpError(401, "Reconnect your Pages client", "oauth_invalid_token"),
-        "credential_invalid",
-      );
-    }
+  let actor: { id: string };
+  try {
+    actor = { id: formatAgentId(IDENTITY_PROVIDER.AUTHSU, answer.actorId) };
+  } catch {
+    void logAuthEvent({
+      action: "oauth.token_refused",
+      credential: "oauth",
+      reason: "actor_invalid",
+    });
+    throw withAdmissionReason(
+      new HttpError(401, "Reconnect your Pages client", "oauth_invalid_token"),
+      "credential_invalid",
+    );
   }
   return accountAccess(
     request,
@@ -452,11 +461,9 @@ async function authenticateAuthsuToken(
       // authsu's introspection names no person, so the principal stands in.
       displayName: identity.principal,
       accountDisplayName: null,
-      // Host-assigned label: an agent holds this grant when authsu names an
-      // actor, and the person themselves otherwise. Client-supplied headers do
-      // not override verified authsu actor attribution.
-      driver: actor ? "Agent" : "API",
-      ...(actor && { actor }),
+      // Client-supplied headers do not override verified authsu attribution.
+      driver: "Agent",
+      actor,
       ...(await mcpSession(request, identity.principal)),
       canWrite,
       canShare,
@@ -528,9 +535,8 @@ async function authenticateRequest(
 ): Promise<AuthenticatedPagesIdentity> {
   const timing = timingFor(request);
   requireSameOrigin(request, env);
-  const driver = request.headers.has("authorization") ? "API" : "Browser";
   const authorization = request.headers.get("authorization");
-  if (authorization) {
+  if (authorization !== null) {
     if (!/^Bearer \S+$/i.test(authorization)) throw new HttpError(401, "Use a bearer credential");
     const token = authorization.slice(7);
     if (token.startsWith("pd1."))
@@ -579,7 +585,7 @@ async function authenticateRequest(
         displayName: session.displayName || session.principal,
         accountDisplayName: session.displayName || null,
         ...(session.avatarUrl && { avatarUrl: session.avatarUrl }),
-        driver,
+        driver: "Browser",
         canWrite: true,
         credentialKind: "oidc",
         namespace: session.principalNamespace,

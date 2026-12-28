@@ -168,7 +168,7 @@ test("a committed edit_page publishes the agent's caret over its new text", asyn
   assert.equal(receipt.result.edits[0].matched, 1);
   assert.deepEqual(Object.keys(receipt.result.edits[0]).sort(), ["matched", "node_id", "op"]);
   const [agent] = f.agents();
-  assert.equal(agent.driver, "Kilo");
+  assert.equal(agent.driver, "Agent");
   assert.equal(agent.state, "active");
   const [target] = agent.targets;
   assert.equal(target.kind, "text");
@@ -235,12 +235,12 @@ test("block operations target the block; targeted reads show reading markers", a
   assert.equal(presence.agents[0].targets[0].quote, "fade");
 });
 
-test("a session label travels from the header to the caret", async (t) => {
+test("client driver and agent label headers are stripped before reaching the caret", async (t) => {
   const f = await fixture(t, "Kilo", "release agent");
   await f.call("read_page", { search: ["fade"] });
   const [agent] = f.agents();
-  assert.equal(agent.driver, "Kilo");
-  assert.equal(agent.agent, "release agent");
+  assert.equal(agent.driver, "Agent");
+  assert.equal(agent.agent, null);
 });
 
 test("reading markers name what the agent read, even if text lands during the read", async (t) => {

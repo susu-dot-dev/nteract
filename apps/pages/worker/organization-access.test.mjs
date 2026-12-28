@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
+import { presetToAgentPolicy } from "../shared/agent-policy.ts";
 import { pageAccess, restrictAccessDuringCommit } from "./access.ts";
 import {
   ASSET_UPLOAD_TTL_MS,
@@ -527,7 +528,11 @@ test("an organization editor's upload capability carries its namespace, so the u
   const pageId = "org-upload-page";
   const issued = await issueAssetUpload(storage, {
     pageId,
-    identity: { ...member(), credentialKind: "oauth" },
+    identity: {
+      ...member(),
+      credentialKind: "oauth",
+      actor: { id: "agent:authsu:org-agent" },
+    },
     args: { page_id: pageId },
     origin: "https://pages.invalid",
     now,
@@ -568,7 +573,11 @@ test("an organization editor's upload URL expires when its membership evidence d
   const storage = new Storage();
   const pageId = "org-upload-deadline";
   const metadata = { ...page(grant("editor")), pageId };
-  const credential = { ...reader, credentialKind: "oauth" };
+  const credential = {
+    ...reader,
+    credentialKind: "oauth",
+    actor: { id: "agent:authsu:org-agent" },
+  };
   const oauthMember = {
     ...credential,
     expiresAt: now + 3_600_000,
@@ -611,7 +620,13 @@ test("a Project organization editor's upload URL on a Page in the Project ends w
   const projectRecord = {
     space_id: "prj_00000000-0000-4000-8000-000000000003",
     owner: owner.principal,
-    acl: { revision: 1, members: {}, invites: {}, organizationAccess: grant("editor") },
+    acl: {
+      revision: 1,
+      members: {},
+      invites: {},
+      organizationAccess: grant("editor"),
+      agentPolicy: presetToAgentPolicy("edit"),
+    },
   };
   const inProject = {
     pageId,
@@ -625,7 +640,11 @@ test("a Project organization editor's upload URL on a Page in the Project ends w
       valid_until: now + PROJECT_ACCESS_LEASE_MS,
     },
   };
-  const credential = { ...reader, credentialKind: "oauth" };
+  const credential = {
+    ...reader,
+    credentialKind: "oauth",
+    actor: { id: "agent:authsu:org-agent" },
+  };
   const issue = async () => {
     const identity = {
       ...credential,

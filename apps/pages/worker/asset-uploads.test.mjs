@@ -298,6 +298,7 @@ test("uploadVerdict accepts a well-formed payload for this Page until its expiry
     purpose: "pages-asset-upload-v1",
     page: pageId,
     principal: "user:anaconda:person",
+    actor: actorId,
     kind: "oauth",
     iat: now,
     exp: now + ASSET_UPLOAD_TTL_MS,
@@ -307,7 +308,8 @@ test("uploadVerdict accepts a well-formed payload for this Page until its expiry
     [valid, now + ASSET_UPLOAD_TTL_MS - 1, "valid"],
     [valid, now + ASSET_UPLOAD_TTL_MS, "expired"],
     [valid, now + ASSET_UPLOAD_TTL_MS * 10, "expired"],
-    [{ ...valid, actor: actorId }, now, "valid"],
+    [{ ...valid, actor: undefined }, now, "invalid"],
+    [{ ...valid, actor: null }, now, "invalid"],
     [{ ...valid, actor: "not-an-agent" }, now, "invalid"],
     // Only OAuth credentials issue capabilities.
     [{ ...valid, kind: "oidc" }, now, "invalid"],
@@ -374,7 +376,11 @@ test("a capability verifies only for its own purpose and its own Page's key", as
   const storage = new Storage();
   const pageId = crypto.randomUUID();
   const principal = "user:anaconda:person";
-  const identity = { principal, credentialKind: "oauth" };
+  const identity = {
+    principal,
+    credentialKind: "oauth",
+    actor: { id: "agent:authsu:019e2a000001" },
+  };
   const grant = await issueAssetUpload(storage, {
     pageId,
     identity,
@@ -385,6 +391,19 @@ test("a capability verifies only for its own purpose and its own Page's key", as
   const [, capabilityPayload, capabilitySignature] = capability.split(".");
   const verify = (token) => verifyAssetUpload(storage, token, { pageId });
   assert.equal((await verify(capability)).principal, principal);
+  const now = Date.now();
+  const actorless = await signCapability(storage, {
+    purpose: "pages-asset-upload-v1",
+    prefix: "pu1",
+    payload: {
+      page: pageId,
+      principal,
+      kind: "oauth",
+      iat: now,
+      exp: now + ASSET_UPLOAD_TTL_MS,
+    },
+  });
+  await assert.rejects(verify(actorless), { code: "upload_capability_invalid" });
   // Another purpose with the same key is another capability.
   const other = await signCapability(storage, {
     purpose: "pages-something-else",
@@ -441,25 +460,17 @@ test("an OAuth capability carries its verified actor; a browser session is told 
     }),
     { status: 403, code: "access_denied", message: /^Browser sessions upload directly/ },
   );
-  const oauth = await issueAssetUpload(storage, {
-    pageId,
-    identity: { principal: "p", credentialKind: "oauth" },
-    args: { page_id: pageId },
-    origin,
-    now,
-  });
-  assert.equal(oauth.expires_at, new Date(now + ASSET_UPLOAD_TTL_MS).toISOString());
-  const claims = await verifyAssetUpload(storage, tokenOf(oauth), { pageId, now });
-  assert.deepEqual(uploadIdentity(claims), {
-    principal: "p",
-    displayName: "p",
-    accountDisplayName: null,
-    driver: "API",
-    canWrite: true,
-    credentialKind: UPLOAD_CREDENTIAL,
-    expiresAt: now + ASSET_UPLOAD_TTL_MS,
-    upload: {},
-  });
+  for (const actor of [undefined, { id: "invalid" }])
+    await assert.rejects(
+      issueAssetUpload(storage, {
+        pageId,
+        identity: { principal: "p", credentialKind: "oauth", actor },
+        args: { page_id: pageId },
+        origin,
+        now,
+      }),
+      { status: 403, code: "access_denied" },
+    );
   const agentGrant = await issueAssetUpload(storage, {
     pageId,
     identity: { principal: "p", credentialKind: "oauth", actor: { id: actorId } },
@@ -467,6 +478,7 @@ test("an OAuth capability carries its verified actor; a browser session is told 
     origin,
     now,
   });
+  assert.equal(agentGrant.expires_at, new Date(now + ASSET_UPLOAD_TTL_MS).toISOString());
   const agentClaims = await verifyAssetUpload(storage, tokenOf(agentGrant), { pageId, now });
   assert.deepEqual(uploadIdentity(agentClaims), {
     principal: "p",
@@ -491,7 +503,12 @@ test("an OAuth token's capability ends no later than the token's lease", async (
   ]) {
     const issued = await issueAssetUpload(storage, {
       pageId,
-      identity: { principal: "p", credentialKind: "oauth", expiresAt: now + leaseMs },
+      identity: {
+        principal: "p",
+        credentialKind: "oauth",
+        actor: { id: "agent:authsu:019e2a000001" },
+        expiresAt: now + leaseMs,
+      },
       args: { page_id: pageId },
       origin,
       now,
@@ -569,10 +586,17 @@ test("an API-key agent gets an upload URL and uploads with curl, never sending i
     assert.equal(request.headers.get("cookie"), null);
     assert.equal(request.headers.get("x-pages-driver"), null);
   }
-  // The asset serves to the owner's own credential.
-  const served = await worker.fetch(
+  // The raw authsu bearer token is limited to agent tools; the browser session reads the asset.
+  const bearerRefused = await worker.fetch(
     new Request(`${origin}${first.body.asset_url}`, {
       headers: { authorization: `Bearer ${w.auth.token()}` },
+    }),
+    w.env,
+  );
+  assert.equal(bearerRefused.status, 403);
+  const served = await worker.fetch(
+    new Request(`${origin}${first.body.asset_url}`, {
+      headers: await w.credential("owner", first.body.asset_url, undefined, true),
     }),
     w.env,
   );
@@ -793,11 +817,14 @@ test("a Page in Trash refuses the upload, as the byte route does", async (t) => 
   assert.equal(refused.status, 409, JSON.stringify(refused.body));
   assert.equal(refused.body.code, "page_trashed");
   assert.equal((await issue(w, "owner", { page_id: pageId })).body.code, "page_trashed");
-  // The bearer byte route answers the same.
+  // The browser byte route answers the same.
   const direct = await worker.fetch(
     new Request(grant.upload_url, {
       method: "POST",
-      headers: { authorization: `Bearer ${w.auth.token()}`, "content-type": "image/png" },
+      headers: {
+        ...(await w.credential("owner", new URL(grant.upload_url).pathname, undefined, true)),
+        "content-type": "image/png",
+      },
       body: png,
     }),
     w.env,
@@ -828,8 +855,8 @@ test("an upload capability authorizes nothing but its upload", async (t) => {
   const grant = await issued(w, { page_id: pageId });
   const stored = await upload(w, grant);
   assert.equal(stored.status, 201);
-  const fetches = globalThis.fetch.mock.callCount();
   const project = await w.createProject();
+  const fetches = globalThis.fetch.mock.callCount();
   for (const [label, request] of [
     [
       "GET an asset",
@@ -1276,11 +1303,30 @@ test("an editor through Project organization access issues and uploads with a ca
   const { w, bucket } = await setup(t);
   resetMembershipCache();
   const org = { id: "org-mockups", name: "Mockups Org" };
-  await recordOrganizationMemberships(w.env, w.owner, [org], Date.now());
-  await recordOrganizationMemberships(w.env, w.member, [org], Date.now());
   const project = await w.createProject("Mockups");
   const child = (await w.createPage({ title: "Screens", project_id: project.project_id })).body;
-  assert.equal((await issue(w, "member", { page_id: child.page_id })).status, 403);
+  // Create the Project and child before recording org membership, and give the
+  // member an authsu token carrying the org claim so agent calls keep the lease.
+  await recordOrganizationMemberships(w.env, w.owner, [org], Date.now());
+  const memberOrgToken = w.auth.token({ userId: "member-user", orgId: org.id });
+  const memberTool = async (operation, args) => {
+    const response = await worker.fetch(
+      new Request(`${origin}/api/tools`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${memberOrgToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ operation, arguments: args }),
+      }),
+      w.env,
+    );
+    return { status: response.status, body: await response.json() };
+  };
+  assert.equal(
+    (await memberTool("create_page_asset_upload", { page_id: child.page_id })).status,
+    403,
+  );
   const granted = await w.call("owner", "manage_project_access", {
     project_id: project.project_id,
     action: "set_organization_access",
@@ -1290,16 +1336,18 @@ test("an editor through Project organization access issues and uploads with a ca
     nonce: w.key(),
   });
   assert.equal(granted.status, 200, JSON.stringify(granted.body));
-  const grant = await issued(w, { page_id: child.page_id }, "member");
+  const issuedMember = await memberTool("create_page_asset_upload", { page_id: child.page_id });
+  assert.equal(issuedMember.status, 200, JSON.stringify(issuedMember.body));
+  const grant = issuedMember.body;
   const stored = await upload(w, grant);
   assert.equal(stored.status, 201, JSON.stringify(stored.body));
   assert.ok(bucket.objects.has(imageAssetKey(child.page_id, stored.body.asset_id)));
-  const download = await w.mcp("member", "read_asset", {
+  const download = await memberTool("read_asset", {
     page_id: child.page_id,
     asset_id: stored.body.asset_id,
     representation: "download",
   });
-  assert.equal(download.isError, false, JSON.stringify(download));
+  assert.equal(download.status, 200, JSON.stringify(download));
   assert.equal((await worker.fetch(new Request(download.body.download_url), w.env)).status, 200);
   // Removing the Project's organization access ends the capability.
   const revoked = await w.call("owner", "manage_project_access", {
@@ -1402,9 +1450,11 @@ for (const [mediaType, source] of [
       w.env,
     );
     assert.equal(denied.status, 401);
+    const assetPath = `/api/pages/${pageId}/assets/${assetId}`;
+    const ownerHeaders = await w.credential("owner", assetPath, undefined, true);
     const allowed = await worker.fetch(
-      new Request(`${origin}/api/pages/${pageId}/assets/${assetId}`, {
-        headers: { authorization: `Bearer ${w.auth.token()}` },
+      new Request(`${origin}${assetPath}`, {
+        headers: ownerHeaders,
       }),
       w.env,
     );
@@ -1418,9 +1468,9 @@ for (const [mediaType, source] of [
       assert.match(allowed.headers.get("content-disposition"), /\.csv"$/);
     assert.equal(allowed.headers.get("x-pages-media-type"), mediaType);
     const head = await worker.fetch(
-      new Request(`${origin}/api/pages/${pageId}/assets/${assetId}`, {
+      new Request(`${origin}${assetPath}`, {
         method: "HEAD",
-        headers: { authorization: `Bearer ${w.auth.token()}` },
+        headers: ownerHeaders,
       }),
       w.env,
     );
@@ -1691,9 +1741,10 @@ test("inline text stores exactly what an upload of the same bytes stores", async
   assert.equal(read.status, 200, JSON.stringify(read.body));
   assert.equal(read.body.source.asset_id, assetId);
   assert.equal(read.body.source.media_type, "text/javascript");
+  const assetPath = `/api/pages/${pageId}/assets/${assetId}`;
   const served = await worker.fetch(
-    new Request(`${origin}/api/pages/${pageId}/assets/${assetId}`, {
-      headers: { authorization: `Bearer ${w.token("owner")}` },
+    new Request(`${origin}${assetPath}`, {
+      headers: await w.credential("owner", assetPath, undefined, true),
     }),
     w.env,
   );

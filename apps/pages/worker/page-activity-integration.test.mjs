@@ -11,6 +11,7 @@ import { authenticate } from "./auth.ts";
 import { DocumentPolicy } from "./policy.ts";
 import { plainStub } from "./plain-stub.mjs";
 import { createProfilesFixture, seedUserProfile } from "./profiles-fixture.mjs";
+import { browserSession, SESSION_SECRET } from "./browser-session-fixture.mjs";
 
 const pageId = "33333333-3333-4333-8333-333333333333";
 function request(token, path, body) {
@@ -22,6 +23,7 @@ function request(token, path, body) {
 }
 async function fixture(t, role = "owner") {
   const auth = createAuthsuFixture();
+  auth.env.NOTEBOOK_CLOUD_APP_SESSION_SECRET = SESSION_SECRET;
   t.mock.method(globalThis, "fetch", auth.fetch);
   const token = auth.token();
   const identity = await authenticate(request(token, "/api/tools", {}), auth.env);
@@ -85,7 +87,8 @@ async function fixture(t, role = "owner") {
   };
   return {
     ...auth,
-    token,
+    browserSession: () =>
+      browserSession(auth.env, identity.principal, { origin: "https://pages.invalid" }),
     identity,
     doc,
     page,
@@ -111,7 +114,7 @@ test("gateway progress and presence requests are authenticated, ephemeral and re
   const receipt = await started.json();
   assert.ok(receipt.lease_token);
   assert.equal(f.broadcasts.at(-1).kind, "page-activity");
-  assert.equal(f.broadcasts.at(-1).progress[0].driver, "ChatGPT");
+  assert.equal(f.broadcasts.at(-1).progress[0].driver, "Agent");
   const readToken = f.token({ scopes: ["pages:read"] });
   const read = await f.call("read_page_presence", {}, readToken);
   assert.equal(read.status, 200);
@@ -215,7 +218,9 @@ test("selection listener uses authenticated profile identity and session handsha
   f.page.observeActivity();
   assert.equal(f.page.handle.listenerCount("ephemeral-message"), count);
   f.page.cacheTitle = () => {};
-  const discovered = await f.page.run(request(f.token, "/api/connect"));
+  const discovered = await f.page.run(
+    new Request("https://pages.invalid/api/connect", { headers: await f.browserSession() }),
+  );
   assert.equal(discovered.status, 200);
   assert.equal((await discovered.json()).activity.epoch, f.page.activity.epoch);
   connected = false;
@@ -296,9 +301,13 @@ test("/api/connect resolves live displayName from Profiles DO with graceful fall
   f.page.cacheTitle = () => {};
   const profiles = createProfilesFixture(t, { installWebSocket: false });
   f.page.env.PROFILES = profiles.namespace;
+  const connect = async () =>
+    f.page.run(
+      new Request("https://pages.invalid/api/connect", { headers: await f.browserSession() }),
+    );
 
   // No row in Profiles DO yet: falls back gracefully to the credential's displayName.
-  const noRow = await f.page.run(request(f.token, "/api/connect"));
+  const noRow = await connect();
   assert.equal(noRow.status, 200);
   assert.equal((await noRow.json()).identity.displayName, f.identity.displayName);
 
@@ -307,7 +316,7 @@ test("/api/connect resolves live displayName from Profiles DO with graceful fall
     principal: f.identity.principal,
     displayName: "Renamed Ada",
   });
-  const live = await f.page.run(request(f.token, "/api/connect"));
+  const live = await connect();
   assert.equal(live.status, 200);
   assert.equal((await live.json()).identity.displayName, "Renamed Ada");
 
@@ -316,7 +325,7 @@ test("/api/connect resolves live displayName from Profiles DO with graceful fall
     principal: f.identity.principal,
     displayName: null,
   });
-  const cleared = await f.page.run(request(f.token, "/api/connect"));
+  const cleared = await connect();
   assert.equal(cleared.status, 200);
   assert.equal((await cleared.json()).identity.displayName, "Collaborator");
 
@@ -326,7 +335,7 @@ test("/api/connect resolves live displayName from Profiles DO with graceful fall
       fetch: async () => new Response(JSON.stringify({ error: "outage" }), { status: 500 }),
     }),
   };
-  const degraded = await f.page.run(request(f.token, "/api/connect"));
+  const degraded = await connect();
   assert.equal(degraded.status, 200);
   assert.equal((await degraded.json()).identity.displayName, f.identity.displayName);
 });

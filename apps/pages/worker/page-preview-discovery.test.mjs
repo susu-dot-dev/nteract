@@ -1,20 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import {
-  createServerAppSession,
-  oidcDatabase,
-  randomSecret,
-  sealServerSecret,
-  SERVER_SESSION_COOKIE,
-  serverSessionContext,
-  serverSessionId,
-} from "@nteract/session";
+import { browserSession, SESSION_SECRET } from "./browser-session-fixture.mjs";
 import worker from "./index.ts";
 import { fixture, pageId, trashArgs } from "./trash-fixture.mjs";
 import { world } from "./projects-fixture.mjs";
 
-const discover = (f, who, query = "&preview=1") =>
-  f.pageCall(who, `/api/connect?page=${pageId}${query}`);
+const discover = async (f, who, query = "&preview=1") => {
+  const path = `/api/connect?page=${pageId}${query}`;
+  const response = await f.page.fetch(await f.asPerson(who, f.request(f.tokens[who], path)));
+  return { status: response.status, body: await response.json() };
+};
 const expected = (f) => ({
   title: "Launch plan",
   blocks: [{ id: f.blockId, content: [["p", {}, "We ship on Friday."]] }],
@@ -99,8 +94,19 @@ test("gateway /api/connect?project=<prj_id> returns preview for authorized reade
   });
   assert.equal(edited.status, 200, JSON.stringify(edited.body));
 
+  const browserRest = async (who, method, path) => {
+    const response = await worker.fetch(
+      new Request(`https://pages.invalid${path}`, {
+        method,
+        headers: await w.credential(who, path, undefined, true),
+      }),
+      w.env,
+    );
+    return { status: response.status, body: await response.json() };
+  };
+
   // Authorized owner gets discovery with preview for the Project's content document.
-  const ownerConnect = await w.rest(
+  const ownerConnect = await browserRest(
     "owner",
     "GET",
     `/api/connect?project=${project.project_id}&sync=automerge&preview=1`,
@@ -115,7 +121,7 @@ test("gateway /api/connect?project=<prj_id> returns preview for authorized reade
   );
 
   // Unauthorized reader is refused with 404 and sees no preview.
-  const strangerConnect = await w.rest(
+  const strangerConnect = await browserRest(
     "stranger",
     "GET",
     `/api/connect?project=${project.project_id}&sync=automerge&preview=1`,
@@ -125,7 +131,7 @@ test("gateway /api/connect?project=<prj_id> returns preview for authorized reade
   assert.equal(JSON.stringify(strangerConnect.body).includes("Project overview text."), false);
 
   // Missing project returns 404.
-  const missingConnect = await w.rest(
+  const missingConnect = await browserRest(
     "owner",
     "GET",
     "/api/connect?project=prj_00000000-0000-4000-8000-000000000099&sync=automerge&preview=1",
@@ -133,7 +139,7 @@ test("gateway /api/connect?project=<prj_id> returns preview for authorized reade
   assert.equal(missingConnect.status, 404, JSON.stringify(missingConnect.body));
 
   // Invalid project ID returns 400.
-  const invalidConnect = await w.rest(
+  const invalidConnect = await browserRest(
     "owner",
     "GET",
     "/api/connect?project=not-a-project&sync=automerge&preview=1",
@@ -141,7 +147,7 @@ test("gateway /api/connect?project=<prj_id> returns preview for authorized reade
   assert.equal(invalidConnect.status, 400, JSON.stringify(invalidConnect.body));
 
   // Both page and project present returns 400.
-  const bothConnect = await w.rest(
+  const bothConnect = await browserRest(
     "owner",
     "GET",
     `/api/connect?page=${project.document_id}&project=${project.project_id}&sync=automerge&preview=1`,
@@ -149,55 +155,25 @@ test("gateway /api/connect?project=<prj_id> returns preview for authorized reade
   assert.equal(bothConnect.status, 400, JSON.stringify(bothConnect.body));
 
   // /api/sync and /api/saved still strictly require page=<uuid>.
-  const syncProject = await w.rest("owner", "GET", `/api/sync?project=${project.project_id}`);
+  const syncProject = await browserRest("owner", "GET", `/api/sync?project=${project.project_id}`);
   assert.equal(syncProject.status, 400, JSON.stringify(syncProject.body));
-  const savedProject = await w.rest("owner", "POST", `/api/saved?project=${project.project_id}`);
+  const savedProject = await browserRest(
+    "owner",
+    "POST",
+    `/api/saved?project=${project.project_id}`,
+  );
   assert.equal(savedProject.status, 400, JSON.stringify(savedProject.body));
 
   // Browser cookie path: same-origin GET with no Origin header succeeds via withOwnOrigin;
   // cross-site / same-site fetch metadata is refused with 404.
   const origin = "https://pages.invalid";
-  Object.assign(w.env, {
+  const browserEnv = {
+    ...w.env,
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
     NOTEBOOK_CLOUD_OIDC_FLOW: "server",
-    NOTEBOOK_CLOUD_APP_SESSION_SECRET: "project-preview-session-fixture-".repeat(2),
-  });
-  await oidcDatabase(w.env);
-  const browserEnv = w.env;
-  const token = randomSecret();
-  const id = await serverSessionId(browserEnv, token);
-  const context = serverSessionContext(browserEnv, origin);
-  const now = Math.floor(Date.now() / 1000);
-  const session = await createServerAppSession(
-    browserEnv,
-    {
-      principal: w.owner,
-      metadata: {
-        provider: "oidc",
-        principalNamespace: "user:anaconda-fixture",
-        displayName: "Owner",
-        email: "owner@example.invalid",
-        emailVerified: true,
-      },
-    },
-    id,
-    now + 3600,
-    now,
-  );
-  await browserEnv.DB.prepare(
-    "INSERT INTO oidc_server_sessions (id,context,session_json,sealed,access_expires_at,idle_expires_at,absolute_expires_at) VALUES (?,?,?,?,?,?,?)",
-  )
-    .bind(
-      id,
-      context,
-      JSON.stringify(session),
-      await sealServerSecret(browserEnv, {}, `session:${id}:${context}`),
-      now + 3600,
-      now + 7200,
-      now + 86400,
-    )
-    .run();
-  const cookie = `${SERVER_SESSION_COOKIE}=${token}`;
+    NOTEBOOK_CLOUD_APP_SESSION_SECRET: SESSION_SECRET,
+  };
+  const { cookie } = await browserSession(browserEnv, w.owner, { origin, displayName: "Owner" });
   const browserSameOrigin = await worker.fetch(
     new Request(`${origin}/api/connect?project=${project.project_id}&sync=automerge&preview=1`, {
       method: "GET",
@@ -220,14 +196,14 @@ test("gateway /api/connect?project=<prj_id> returns preview for authorized reade
   assert.equal(browserSameSite.status, 404);
 
   // A non-member is refused with 404; once granted Project membership, they receive 200 + preview.
-  const beforeMember = await w.rest(
+  const beforeMember = await browserRest(
     "member",
     "GET",
     `/api/connect?project=${project.project_id}&sync=automerge&preview=1`,
   );
   assert.equal(beforeMember.status, 404, JSON.stringify(beforeMember.body));
   await w.seedProjectMember(project.project_id, w.member, "viewer");
-  const memberConnect = await w.rest(
+  const memberConnect = await browserRest(
     "member",
     "GET",
     `/api/connect?project=${project.project_id}&sync=automerge&preview=1`,

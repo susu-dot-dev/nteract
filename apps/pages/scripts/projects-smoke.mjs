@@ -405,7 +405,7 @@ try {
   await expect(sharing).toContainText("This project is private.");
   await expect(sharing.getByLabel("Invite by email", { exact: true })).toHaveCount(0);
   await sharing.getByRole("button", { name: "Change?", exact: true }).click();
-  await sharing.getByRole("radio", { name: /^Shared with / }).check();
+  await sharing.getByRole("radio", { name: /^Shared with / }).click();
   const peopleSelect = sharing.locator("select.page-organization-role");
   await expect(peopleSelect).toBeVisible();
   await peopleSelect.selectOption("editor");

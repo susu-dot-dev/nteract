@@ -11,7 +11,7 @@ import {
 } from "./smoke-harness.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import { expect } from "@playwright/test";
 import { Client, StreamableHTTPClientTransport, auth } from "@modelcontextprotocol/client";
 import { startImageSource } from "./fixtures/local-mcp-image-source.mjs";
@@ -21,7 +21,6 @@ import { pageUrl } from "../shared/routes.ts";
 
 const origin = localSmokeOrigin(process.env.PAGES_ORIGIN);
 const output = await smokeOutput();
-const keys = JSON.parse(await readFile(process.env.PAGES_E2E_KEY_FILE, "utf8"));
 const endpoint = origin + "/mcp";
 const callback = origin + "/oauth/test/callback";
 const fullScope = "pages:read pages:write";
@@ -118,7 +117,11 @@ async function signIn(email) {
           responseHeaders: [{ name: "Content-Type", value: "text/html" }],
           body: Buffer.from("<h1>Local OAuth callback</h1>").toString("base64"),
         });
-      } else if (url.origin === origin) {
+      } else if (
+        url.origin === origin ||
+        (process.env.PAGES_E2E_AUTHSU_ORIGIN &&
+          url.origin === new URL(process.env.PAGES_E2E_AUTHSU_ORIGIN).origin)
+      ) {
         // A page that navigates or closes drops its paused requests, such as
         // the viewer's /health check on a visibility change. Releasing one
         // then fails with "Invalid InterceptionId"; it never left the browser.
@@ -287,17 +290,16 @@ try {
   assert.deepEqual(await importImage(ownerGrant.client, first), asset);
   assert.equal(source.downloads(first.token), 2, "each import downloads its file once");
 
-  const uploaded = await localFetch(origin + `/api/pages/${pageId}/assets`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${keys.owner}`, "Content-Type": "image/png" },
-    body: imagePng(),
+  const uploaded = await owner.context().request.post(origin + `/api/pages/${pageId}/assets`, {
+    headers: { Origin: origin, "Content-Type": "image/png" },
+    data: imagePng(),
   });
-  assert.equal(uploaded.status, 200);
+  assert.equal(uploaded.status(), 200);
   const byteAsset = await uploaded.json();
   for (const field of ["asset_id", "asset_url", "mime_type", "size", "width", "height"])
     assert.deepEqual(byteAsset[field], asset[field], field);
   assert.equal(byteAsset.url, asset.asset_url);
-  complete("Synthetic file handoff and API-key byte upload resolve to the same private asset");
+  complete("Synthetic file handoff and byte upload resolve to the same private asset");
 
   const read = await call(ownerGrant.client, "read_page", { page_id: pageId });
   const insertion = {

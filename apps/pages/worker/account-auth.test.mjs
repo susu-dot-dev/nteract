@@ -20,6 +20,11 @@ class SqliteD1 {
     });
     return build();
   }
+  async batch(statements) {
+    const out = [];
+    for (const stmt of statements) out.push(await stmt.run());
+    return out;
+  }
 }
 
 test("handleAccountAuth returns null for removed legacy grant routes", async () => {

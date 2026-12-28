@@ -311,22 +311,22 @@ try {
     "Gemini CLI",
   );
 
-  // Verify clickable presence avatars in header (browser peer + Claude + Kilo + Gemini).
+  // Verify clickable presence avatars in header (browser peer + agent activity).
+  // Without verified actor ids, client-asserted driver labels are stripped, so
+  // same-account tool calls collapse to one agent avatar.
   const peerAvatar = owner.page
     .locator('.page-activity button.presence-avatar[data-presence-key^="peer:"]')
     .first();
   await expect(peerAvatar).toBeVisible({ timeout: 15000 });
   await expect(owner.page.locator(".page-activity button.presence-avatar.is-agent")).toHaveCount(
-    3,
+    1,
     {
       timeout: 15000,
     },
   );
   // Verify presence pips (including agent marks) appear inside the TOC outline.
   await expect(outline.locator(".page-outline-pip").first()).toBeVisible({ timeout: 15000 });
-  checkpoint(
-    "clickable header avatars and TOC presence pips appear for peer and Claude/Kilo/Gemini agents",
-  );
+  checkpoint("clickable header avatars and TOC presence pips appear for peer and agent activity");
 
   // Go to beside the outline does not repeat it. Where the outline has no
   // room, Go to shows it: the reader's section and who is under each heading.

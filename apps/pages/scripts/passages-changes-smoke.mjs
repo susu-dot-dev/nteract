@@ -258,7 +258,11 @@ try {
     new Set(firstDelta.writers.map((writer) => writer.via)),
     new Set(["sync", "tool"]),
   );
-  assert.ok(firstDelta.writers.some((writer) => writer.driver === driver));
+  // Without a verified actor id, authsu strips self-declared X-Pages-Driver
+  // labels so the tool edit is recorded under the session's "Browser" driver.
+  assert.ok(
+    firstDelta.writers.some((writer) => writer.via === "tool" && writer.driver === "Browser"),
+  );
   assert.ok(!JSON.stringify(firstDelta).includes("Preserve this exact sentinel."));
   assert.equal(firstDelta.comments.length, 0);
   complete(stage);

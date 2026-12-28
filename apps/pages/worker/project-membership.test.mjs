@@ -292,7 +292,7 @@ test("cross-Project move between two shared Projects owned by the same principal
   );
   const readBefore = await w.call("member", "read_page", { page_id: child.page_id });
   assert.equal(readBefore.status, 200);
-  const editBefore = await w.call("member", "edit_page", {
+  const editBefore = await w.asPerson("member", "edit_page", {
     page_id: child.page_id,
     revision: readBefore.body.revision,
     nonce: w.key(),
@@ -311,7 +311,7 @@ test("cross-Project move between two shared Projects owned by the same principal
   assert.equal(readChildAfter.status, 200);
   assert.equal(
     (
-      await w.call("member", "edit_page", {
+      await w.asPerson("member", "edit_page", {
         page_id: child.page_id,
         revision: readChildAfter.body.revision,
         nonce: w.key(),

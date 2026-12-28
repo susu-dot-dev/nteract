@@ -165,7 +165,7 @@ for (const direct of [false, true])
       assert.equal(read.status, 200, JSON.stringify(read.body));
       assert.equal(read.body.kind, direct ? "page" : "project");
       assert.equal(read.body.project_id, direct ? undefined : project.project_id);
-      const edited = await w.call("member", "edit_page", {
+      const edited = await w.asPerson("member", "edit_page", {
         ...address,
         revision: read.body.revision,
         nonce: w.key(),
@@ -173,7 +173,7 @@ for (const direct of [false, true])
       });
       assert.equal(edited.status, role === "editor" ? 200 : 403, JSON.stringify(edited.body));
       const doc = w.page(project.document_id).handle.doc();
-      const comment = await w.call("member", "manage_page_comment", {
+      const comment = await w.asPerson("member", "manage_page_comment", {
         ...address,
         action: "add",
         node_id: nodeAddresses(doc, Object.keys(doc.blocks)[0])[0],
@@ -464,7 +464,7 @@ test("revocation during alias resolution is enforced by final Page admission", a
     }
     return response;
   });
-  const result = await w.call("member", "edit_page", {
+  const result = await w.asPerson("member", "edit_page", {
     project_id: project.project_id,
     revision: await w.revision(project.document_id),
     nonce: w.key(),
@@ -501,7 +501,7 @@ test("Project file imports preserve Page asset identity and recheck edit access"
     if (String(url).startsWith("https://files.oaiusercontent.com/")) {
       downloads++;
       assert.equal(options.headers.authorization, undefined);
-      if (revokeOnDownload) assert.equal((await grant(w, project, null, false, 2)).status, 200);
+      if (revokeOnDownload) assert.equal((await grant(w, project, null, false, 3)).status, 200);
       return new Response(png, { headers: { "content-type": "image/png" } });
     }
     return w.auth.fetch(url, options);
@@ -527,6 +527,16 @@ test("Project file imports preserve Page asset identity and recheck edit access"
   const { kind: _kind, project_id: _project, ...asset } = first.body;
   assert.deepEqual(replay.body, asset);
   assert.equal(objects.size, 1);
+  // File imports use an agent credential, so grant it edit policy before
+  // testing the member's changing Project role and the download-time fence.
+  const policy = await w.call("owner", "manage_project_access", {
+    project_id: project.project_id,
+    action: "set_agent_policy",
+    preset: "edit",
+    expected_revision: 0,
+    nonce: w.key(),
+  });
+  assert.equal(policy.status, 200, JSON.stringify(policy.body));
   assert.equal((await grant(w, project, "commenter")).status, 200);
   assert.equal(
     (await w.call("member", "create_page_asset_upload", { project_id: project.project_id, file }))
@@ -623,7 +633,7 @@ test("renaming Project content updates list_projects, get_project, D1 space inde
   ]);
 
   // A Project editor's rename projects through the owner's Catalog to the Project host.
-  const editorEdit = await w.call("member", "edit_page", {
+  const editorEdit = await w.asPerson("member", "edit_page", {
     project_id: project.project_id,
     revision: reread.body.revision,
     nonce: w.key(),

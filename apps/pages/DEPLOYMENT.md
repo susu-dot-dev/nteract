@@ -1141,14 +1141,14 @@ Authorization Server:
   `PAGES_AUTHSU_CLIENT_SECRET`). Without a usable secret, bearer tokens are
   never accepted and return a retryable `503`. Any non-authsu bearer token
   (including API keys) is refused with `401 oauth_invalid_token`.
-- When authsu includes an RFC 8693 `act.sub` claim, Pages records it as a
-  verified `actor: { id }` (`agent:authsu:...`, synced into the `Profiles` DO)
-  on edits, comments, sources, and presence.
+- Authsu bearer tokens must include an RFC 8693 `act.sub` claim. Pages records
+  the verified `actor: { id }` (`agent:authsu:...`, synced into the `Profiles`
+  DO) on edits, comments, sources, and presence; actorless tokens are refused.
 - Client-asserted attribution is disabled: `X-Pages-Driver`, `X-Pages-Agent`,
   `X-Pages-Agent-Icon`, `X-Pages-Client`, `X-Pages-Model`, `X-Pages-Actor`, the
   `driver` and `agent` query parameters, and MCP `_meta.agent` are stripped or
   ignored at the gateway (`withoutClientLabels` in `worker/authsu-config.ts`),
-  so a browser session or a token without `act.sub` stays the person alone.
+  so a browser session stays the person alone.
 
 #### authsu organization sharing
 

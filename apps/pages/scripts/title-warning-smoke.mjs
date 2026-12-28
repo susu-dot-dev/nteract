@@ -6,6 +6,9 @@ import { purgeTrashedFixture } from "./purge-fixture.mjs";
 import { pageUrl } from "../shared/routes.ts";
 
 const origin = localSmokeOrigin(process.env.PAGES_ORIGIN ?? "http://localhost:9896");
+const authsuOrigin = process.env.PAGES_E2E_AUTHSU_ORIGIN
+  ? new URL(process.env.PAGES_E2E_AUTHSU_ORIGIN).origin
+  : null;
 const secrets = new Set();
 const report = { origin, completed: [], cleanedUp: false };
 const started = performance.now();
@@ -50,15 +53,25 @@ async function login() {
   const cookies = new Map();
   let next = new URL("/api/auth/login", origin);
   for (let attempt = 0; attempt < 12; attempt++) {
-    assert.equal(next.origin, origin, "Local OIDC must stay on this origin");
-    const response = await request(next.pathname + next.search, {
-      headers: { Cookie: [...cookies].map(([key, value]) => `${key}=${value}`).join("; ") },
-    });
-    for (const cookie of response.headers.getSetCookie()) {
-      const pair = cookie.split(";")[0],
-        at = pair.indexOf("=");
-      cookies.set(pair.slice(0, at), pair.slice(at + 1));
-      secrets.add(pair.slice(at + 1));
+    const allowed =
+      next.origin === origin || (authsuOrigin !== null && next.origin === authsuOrigin);
+    assert.ok(allowed, `Local OIDC must stay on app or authsu origin, got ${next.origin}`);
+    const response =
+      next.origin === origin
+        ? await request(next.pathname + next.search, {
+            headers: { Cookie: [...cookies].map(([key, value]) => `${key}=${value}`).join("; ") },
+          })
+        : await fetch(next.href, {
+            redirect: "manual",
+            signal: AbortSignal.timeout(15000),
+          });
+    if (next.origin === origin) {
+      for (const cookie of response.headers.getSetCookie()) {
+        const pair = cookie.split(";")[0],
+          at = pair.indexOf("=");
+        cookies.set(pair.slice(0, at), pair.slice(at + 1));
+        secrets.add(pair.slice(at + 1));
+      }
     }
     const location = response.headers.get("location");
     if (!location) {

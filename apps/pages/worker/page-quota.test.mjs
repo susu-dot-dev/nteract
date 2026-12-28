@@ -83,9 +83,10 @@ test("the target default is 250 unless PAGES_DEFAULT_PAGE_QUOTA sets another", (
 });
 
 test("rule values accept only exact principals", () => {
-  assert.equal(normalizeRuleMatch("principal", " user:authsu:alice "), "user:authsu:alice");
+  assert.equal(normalizeRuleMatch("principal", "user:authsu:alice"), "user:authsu:alice");
   for (const [kind, value] of [
     ["principal", ""],
+    ["principal", " user:authsu:alice "],
     ["principal", "no-colon"],
     ["principal", "user:has space"],
     ["email", "rgbkrk@gmail.com"],

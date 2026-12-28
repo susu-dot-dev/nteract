@@ -79,8 +79,8 @@ async function send(peer, bytes, r = 1) {
   return peer.frames.find((frame) => frame.r === r);
 }
 
-async function writer(storage, identity, labels) {
-  const record = await recordWriter(storage, hostWriter(identity, labels));
+async function writer(storage, identity) {
+  const record = await recordWriter(storage, hostWriter(identity));
   await storage.put(record.writes);
   return record.id;
 }
@@ -101,7 +101,7 @@ test("browser captures prospective actor owner, not its change author", async (t
   t.after(() => peer.link.client.close());
   const forged = await writer(f.storage, {
     principal: "user:authsu:other",
-    actor: { id: "agent-1" },
+    actor: { id: agentId },
   });
   const bytes = changes(f.base, "ee".repeat(16), "Browser", forged);
   assert.equal((await send(peer, bytes)).t, "sync");
@@ -140,15 +140,11 @@ test("presence and no-op sync do not touch references", async (t) => {
 
 test("trusted writes use only verified stored writer actors and ignore asserted agent labels", async (t) => {
   const f = await fixture(t);
-  const verified = await writer(
-    f.storage,
-    { principal, actor: { id: "agent-1" } },
-    { name: "spoof" },
-  );
+  const verified = await writer(f.storage, { principal, actor: { id: agentId } });
   const actor = f.plain.hostActorPrefix + "11".repeat(8);
   await f.plain.host.applyChanges(treeOf(id), changes(f.base, actor, "Verified", verified));
   const nextBase = f.plain.host.doc(treeOf(id));
-  const asserted = await writer(f.storage, { principal: "user:authsu:bob" }, { name: "agent-1" });
+  const asserted = await writer(f.storage, { principal: "user:authsu:bob" });
   await f.plain.host.applyChanges(
     treeOf(id),
     changes(nextBase, f.plain.hostActorPrefix + "22".repeat(8), "Asserted", asserted),
@@ -167,7 +163,7 @@ test("trusted writes use only verified stored writer actors and ignore asserted 
 
 test("a missing named host writer prevents source append until the record is restored", async (t) => {
   const f = await fixture(t);
-  const record = await recordWriter(f.storage, hostWriter({ principal, actor: { id: "agent-1" } }));
+  const record = await recordWriter(f.storage, hostWriter({ principal, actor: { id: agentId } }));
   const bytes = changes(f.base, f.plain.hostActorPrefix + "88".repeat(8), "Named", record.id);
   const heads = await f.plain.host.durableHeads(treeOf(id));
   await assert.rejects(f.plain.host.applyChanges(treeOf(id), bytes), (error) => {
@@ -262,7 +258,7 @@ test("reference failure prevents source append and retry keeps original writer",
       return refs.ensure(input);
     },
   }));
-  const author = await writer(f.storage, { principal, actor: { id: "agent-1" } });
+  const author = await writer(f.storage, { principal, actor: { id: agentId } });
   const bytes = changes(f.base, f.plain.hostActorPrefix + "33".repeat(8), "Retry", author);
   await assert.rejects(f.plain.host.applyChanges(treeOf(id), bytes), /Pre-persistence hook failed/);
   assert.equal(f.plain.host.doc(treeOf(id)).title, "Before");
@@ -282,7 +278,7 @@ test("ambiguous reference completion is confirmed before retrying the source", a
       if (loseResponse) throw Error("lost reference response");
     },
   }));
-  const author = await writer(f.storage, { principal, actor: { id: "agent-1" } });
+  const author = await writer(f.storage, { principal, actor: { id: agentId } });
   const bytes = changes(f.base, f.plain.hostActorPrefix + "77".repeat(8), "Confirmed", author);
   await assert.rejects(f.plain.host.applyChanges(treeOf(id), bytes), /Pre-persistence hook failed/);
   assert.equal(f.plain.host.doc(treeOf(id)).title, "Before");
@@ -302,7 +298,7 @@ test("already-admitted trusted retry recaptures the same writer before source ap
       return refs.ensure(input);
     },
   }));
-  const author = await writer(f.storage, { principal, actor: { id: "agent-1" } });
+  const author = await writer(f.storage, { principal, actor: { id: agentId } });
   const bytes = changes(f.base, f.plain.hostActorPrefix + "44".repeat(8), "Pending", author);
   const append = f.plain.host.store.append.bind(f.plain.host.store);
   f.plain.host.store.append = async () => {
@@ -340,7 +336,7 @@ test("revocation while references persist prevents the browser source write", as
 
 test("unattributed import and unproved host changes do not invent references", async (t) => {
   const f = await fixture(t);
-  const author = await writer(f.storage, { principal, actor: { id: "agent-1" } });
+  const author = await writer(f.storage, { principal, actor: { id: agentId } });
   const actor = f.plain.hostActorPrefix + "55".repeat(8);
   const imported = A.applyChanges(A.clone(f.base), changes(f.base, actor, "Imported", author))[0];
   const append = f.plain.host.store.append.bind(f.plain.host.store);

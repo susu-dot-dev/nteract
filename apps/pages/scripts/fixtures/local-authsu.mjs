@@ -596,6 +596,7 @@ export async function startLocalAuthsu({
  * tests that mock `globalThis.fetch` with `auth.fetch`. Follows authsu's
  * RFC 7662 introspection contract (`POST <issuer>/oauth/introspect`, HTTP Basic
  * as `app.susu.dev`, opaque `susu_at_...` tokens, `pages:*` scopes).
+ * Tokens identify an agent by default; pass `agentId: null` to omit the actor.
  */
 export function createAuthsuFixture({
   appOrigin = "https://pages.invalid",
@@ -611,8 +612,10 @@ export function createAuthsuFixture({
   const introspectUrl = `${issuer}/oauth/introspect`;
   const tokens = new Map();
   const baseNow = Math.floor(now() / 1000);
+  const agentId = "fixture-agent";
   return {
     subject,
+    agentId,
     namespace,
     origin: issuer,
     appOrigin,
@@ -628,7 +631,7 @@ export function createAuthsuFixture({
       scopes = ["pages:read", "pages:write"],
       userId = subject,
       status = 200,
-      agentId,
+      agentId: tokenAgentId = agentId,
       orgId,
       seconds,
       resource = appOrigin,
@@ -651,7 +654,7 @@ export function createAuthsuFixture({
                 iat: issuedAt,
                 exp: issuedAt + (seconds ?? accessSeconds),
                 sub: userId,
-                ...(agentId ? { act: { sub: agentId } } : {}),
+                ...(tokenAgentId ? { act: { sub: tokenAgentId } } : {}),
                 aud: resource,
                 iss: issuer,
                 ...(orgId ? { oid: orgId } : {}),
@@ -714,6 +717,7 @@ export function generateFixtureAuthsuTokens({ appOrigin, issuer }) {
         iat: issuedAt,
         exp,
         sub,
+        act: { sub: `agent-${sub}` },
         aud: appOrigin,
         iss: issuer,
         ...(orgId ? { oid: orgId } : {}),

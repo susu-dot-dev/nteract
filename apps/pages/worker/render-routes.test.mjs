@@ -16,6 +16,7 @@ import { newCommentsDoc } from "../model/comments-test-support.mjs";
 
 const origin = "https://pages.invalid";
 const namespace = "user:anaconda-fixture";
+const actor = { id: "agent:authsu:fixture-agent" };
 const png = new Uint8Array(
   Buffer.from(
     "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAFElEQVR4nGP07NrPAAZMEIqBgQEAHAoBlkMvCokAAAAASUVORK5CYII=",
@@ -121,6 +122,7 @@ async function mint(w, pageId, who = "owner", { at = Date.now(), viewId } = {}) 
       namespace,
       canWrite: true,
       credentialKind: "oauth",
+      actor,
       expiresAt: at + RENDER_LINK_TTL_MS,
     },
     origin,
@@ -462,9 +464,10 @@ test("connect answers the minter's read-only view without comments, presence or 
   assert.equal(Object.hasOwn(answer.documents, "comments"), false);
   assert.equal(Object.hasOwn(answer.documents, "state"), false);
   // The viewer's own connect, for the same owner, names its comments.
+  const ownerSession = await browserSession(w.env, w.owner, { origin });
   const viewer = await w.page(pageId).fetch(
     new Request(`${origin}/api/connect?page=${pageId}`, {
-      headers: { authorization: `Bearer ${w.token("owner")}` },
+      headers: ownerSession,
     }),
   );
   const full = await viewer.json();
@@ -537,9 +540,10 @@ test("connect advertises documents.state once pages.state exists and keeps comme
   assert.equal(answer.documents.state?.format, 1);
   assert.ok(typeof answer.documents.state?.id === "string" && answer.documents.state.id.length > 0);
   // Matches the viewer's own connect descriptor for pages.state.
+  const ownerSession = await browserSession(w.env, w.owner, { origin });
   const viewer = await w.page(pageId).fetch(
     new Request(`${origin}/api/connect?page=${pageId}`, {
-      headers: { authorization: `Bearer ${w.token("owner")}` },
+      headers: ownerSession,
     }),
   );
   const full = await viewer.json();
@@ -556,9 +560,10 @@ test("a render cookie reads as its minter, whatever other credential the request
   assert.equal(both.status, 200, await both.clone().text());
   assert.deepEqual(w.page(pageId).metadata.acl.members[w.member], before, "no name recorded");
   // The member's own viewer connect records one.
+  const memberSession = await browserSession(w.env, w.member, { origin });
   const own = await w.page(pageId).fetch(
     new Request(`${origin}/api/connect?page=${pageId}`, {
-      headers: { authorization: `Bearer ${w.token("member")}` },
+      headers: memberSession,
     }),
   );
   assert.equal(own.status, 200);
@@ -998,6 +1003,7 @@ test("the Page host checks the flag and the credential itself, before the view",
     namespace,
     canWrite: true,
     credentialKind: "oauth",
+    actor,
     expiresAt: Date.now() + 60_000,
   };
   const refusal = async (identity, args) => {

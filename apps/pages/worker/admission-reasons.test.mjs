@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
+import { sqliteD1 } from "../test/sqlite-d1.mjs";
+import { browserSession, SESSION_SECRET } from "./browser-session-fixture.mjs";
 import { ADMISSION_OUTCOMES, admissionCloseOutcome } from "../shared/admission.ts";
 import {
   ADMISSION_CODES,
@@ -136,12 +138,19 @@ test("Project lease expiry has one safe wire reason without exposing arbitrary d
   assert.equal(admissionCloseOutcome({ code: 4503, reason: "private_policy_details" }), undefined);
 });
 
-async function disclosureFixture(auth, metadata) {
+async function disclosureFixture(t, auth, metadata) {
   const owner = `user:anaconda-fixture:${auth.subject}`;
+  const origin = "https://pages.invalid";
+  const env = {
+    ...auth.env,
+    DB: sqliteD1(t).open(),
+    NOTEBOOK_CLOUD_APP_SESSION_SECRET: SESSION_SECRET,
+    NOTEBOOK_CLOUD_PUBLIC_ORIGIN: origin,
+  };
   const page = Object.assign(Object.create(Page.prototype), {
     plain: plainStub(),
     ready: Promise.resolve(),
-    env: auth.env,
+    env,
     ctx: { storage: { get: async () => undefined } },
     tail: Promise.resolve(),
     metadata: metadata && { pageId, documentId: "test", owner, tree: "a".repeat(32), ...metadata },
@@ -149,18 +158,20 @@ async function disclosureFixture(auth, metadata) {
   page.policy = new DocumentPolicy({
     metadata: () => page.metadata,
   });
-  const tokens = Object.fromEntries(
-    ["owner", "viewer", "never-granted", "removed", "stranger"].map((who) => [
-      who,
-      who === "owner" ? auth.token() : auth.token({ userId: who }),
-    ]),
+  const sessions = Object.fromEntries(
+    await Promise.all(
+      ["owner", "viewer", "never-granted", "removed", "stranger"].map(async (who) => [
+        who,
+        await browserSession(env, who === "owner" ? owner : member(who), { origin }),
+      ]),
+    ),
   );
   const call = async (who, path = "/api/connect") => {
     const response = await page.run(
-      new Request(`https://pages.invalid${path}?page=${pageId}`, {
+      new Request(`${origin}${path}?page=${pageId}`, {
         method: path === "/api/saved" ? "POST" : "GET",
         headers: {
-          authorization: `Bearer ${tokens[who]}`,
+          ...sessions[who],
           ...(path === "/api/sync" && { upgrade: "websocket" }),
         },
         ...(path === "/api/saved" ? { body: JSON.stringify({ heads: ["a".repeat(64)] }) } : {}),
@@ -189,9 +200,9 @@ test("admission routes answer missing, unreadable and hidden-deleted Pages ident
   const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   t.mock.method(console, "warn", () => {});
-  const missing = await disclosureFixture(auth, undefined);
-  const existing = await disclosureFixture(auth, { deleted: false });
-  const deleted = await disclosureFixture(auth, {
+  const missing = await disclosureFixture(t, auth, undefined);
+  const existing = await disclosureFixture(t, auth, { deleted: false });
+  const deleted = await disclosureFixture(t, auth, {
     deleted: true,
     acl: {
       revision: 4,
@@ -227,7 +238,7 @@ test("a never-created draft answers its owner with the unified 403", async (t) =
   t.mock.method(console, "warn", () => {});
   // viewer/session.ts reconcileExpiredRegistration renews the registration
   // on page_access_denied; every client gets this answer, header or not.
-  const missing = await disclosureFixture(auth, undefined);
+  const missing = await disclosureFixture(t, auth, undefined);
   for (const path of ["/api/connect", "/api/sync", "/api/saved"])
     assert.deepEqual(await missing.call("owner", path), deniedResponse, path);
 });
@@ -237,10 +248,18 @@ test("gateway admission denials carry a client code and log a bounded reason", a
   t.mock.method(globalThis, "fetch", auth.fetch);
   const lines = [];
   t.mock.method(console, "warn", (line) => lines.push(JSON.parse(line)));
-  const env = { ...auth.env, NOTEBOOK_CLOUD_PUBLIC_ORIGIN: "https://pages.invalid" };
-  const send = async (headers, query = `?page=${pageId}`) => {
+  const env = {
+    ...auth.env,
+    DB: sqliteD1(t).open(),
+    NOTEBOOK_CLOUD_APP_SESSION_SECRET: SESSION_SECRET,
+    NOTEBOOK_CLOUD_PUBLIC_ORIGIN: "https://pages.invalid",
+  };
+  const ownerSession = await browserSession(env, `user:anaconda-fixture:${auth.subject}`, {
+    origin: "https://pages.invalid",
+  });
+  const send = async (headers, query = `?page=${pageId}`, path = "/api/connect") => {
     const response = await gateway.fetch(
-      new Request(`https://pages.invalid/api/connect${query}`, { headers }),
+      new Request(`https://pages.invalid${path}${query}`, { headers }),
       env,
     );
     return { status: response.status, body: await response.json() };
@@ -257,16 +276,29 @@ test("gateway admission denials carry a client code and log a bounded reason", a
   assert.equal(lines.at(-1).reason, "origin_rejected");
   assert.equal((await send({ authorization: "Basic abc" })).body.code, "sign_in_required");
   assert.equal(lines.at(-1).reason, "credential_invalid");
-  assert.equal(
-    (await send({ authorization: `Bearer ${auth.token()}` }, "?page=bad")).body.code,
-    "request_rejected",
-  );
+  assert.equal((await send(ownerSession, "?page=bad")).body.code, "request_rejected");
   assert.equal(lines.at(-1).reason, "invalid_request");
-  assert.equal(lines.at(-1).credential, "oauth");
+  assert.equal(lines.at(-1).credential, "oidc");
+  // An authsu bearer token hitting a non-agent route logs credential_scope.
+  assert.equal((await send({ authorization: `Bearer ${auth.token()}` })).status, 403);
+  assert.equal(lines.at(-1).reason, "credential_scope");
   // A provider that cannot be reached is not a credential verdict.
-  const unavailable = await send({ authorization: `Bearer ${auth.token({ status: 503 })}` });
-  assert.equal(unavailable.body.code, "temporarily_unavailable");
-  assert.equal(lines.at(-1).reason, "credential_unverified");
+  const unavailable = await send(
+    { authorization: `Bearer ${auth.token({ status: 503 })}` },
+    "",
+    "/api/pages",
+  );
+  assert.equal(unavailable.status, 503);
+  assert.equal(unavailable.body.code, "sign_in_unavailable");
+  await assert.rejects(
+    authenticate(
+      new Request("https://pages.invalid/api/pages", {
+        headers: { authorization: `Bearer ${auth.token({ status: 503 })}` },
+      }),
+      env,
+    ),
+    (error) => admissionReason(error) === "credential_unverified",
+  );
   await assert.rejects(
     authenticate(
       new Request("https://pages.invalid/api/sync", {

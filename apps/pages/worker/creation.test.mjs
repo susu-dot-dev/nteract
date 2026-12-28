@@ -112,6 +112,7 @@ for (const fault of ["metadata", "flush", "final-sync"]) {
     if (recordedCreation)
       assert.deepEqual(recordedCreation.creatorReference, {
         principal: `user:anaconda-fixture:${auth.subject}`,
+        agentId: `agent:authsu:${auth.agentId}`,
       });
     assert.deepEqual(
       recordedCreation?.metadata.createdReceipt ??

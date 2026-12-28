@@ -855,9 +855,11 @@ test("a renewal whose ID token names another person ends the session and the gra
   assert.equal((await provider.refresh(bundle)).identity.principal, principal);
 });
 
-test("authsu sign-in is off unless the deployment names authsu", async (t) => {
+test("authsu sign-in fails with 500 server_misconfigured unless the deployment names authsu", async (t) => {
   const f = await fixture(t, { PAGES_AUTHSU_URL: undefined });
-  assert.equal(await handleAuthsuSignIn(f.request("/api/auth/login"), f.env), null);
+  const response = await handleAuthsuSignIn(f.request("/api/auth/login"), f.env);
+  assert.equal(response?.status, 500);
+  assert.equal((await response.json()).code, "server_misconfigured");
   assert.equal(authsuSessionProvider(f.env, f.request("/")), undefined);
   assert.equal(identityProvider(f.env).id, "authsu");
 });
@@ -1714,6 +1716,43 @@ test("authsu comments use verified authors and Page-scoped profiles", async (t) 
   const authorsStoredThreads = () => Object.keys(commentThreads(comments)).slice(-1);
   const authorsStoredMessages = () =>
     Object.keys(Object.values(commentThreads(comments)).at(-1).messages).slice(-1);
+  // The bearer-only agent requirement does not apply to the browser's cookie
+  // on the same /api/tools route.
+  const { token: actorless } = f.authsu.appToken(withOrg, {
+    resource: f.origin,
+    scope: "pages:read pages:write",
+  });
+  const refused = await worker.fetch(
+    new Request(new URL("/api/tools", f.origin), {
+      method: "POST",
+      headers: { authorization: `Bearer ${actorless}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        operation: "manage_page_comment",
+        arguments: { page_id: page, nonce: w.key(), ...add },
+      }),
+    }),
+    w.env,
+  );
+  assert.equal(refused.status, 401);
+  assert.equal(authorsStored().length, 0);
+  const emptyAuthorization = await worker.fetch(
+    new Request(new URL("/api/tools", f.origin), {
+      method: "POST",
+      headers: {
+        authorization: "",
+        cookie: f.cookie,
+        origin: f.origin,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        operation: "manage_page_comment",
+        arguments: { page_id: page, nonce: w.key(), ...add },
+      }),
+    }),
+    w.env,
+  );
+  assert.equal(emptyAuthorization.status, 401);
+  assert.equal(authorsStored().length, 0);
   // A browser session that sends them is the person alone: not an agent (its
   // picture still resolves) and carrying no client label.
   const spoofed = await comment(add, claims);

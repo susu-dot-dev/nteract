@@ -36,9 +36,17 @@ export type AccountMenuProps = {
   usage: QuotaUsage | null;
   onShowPages: () => void;
   onSignOut: () => void;
+  onSignOutEverywhere: () => void;
 };
 
-export function AccountMenu({ account, onOpen, usage, onShowPages, onSignOut }: AccountMenuProps) {
+export function AccountMenu({
+  account,
+  onOpen,
+  usage,
+  onShowPages,
+  onSignOut,
+  onSignOutEverywhere,
+}: AccountMenuProps) {
   const accountDisclosure = useDismissibleDisclosure();
   function closeMenu() {
     if (accountDisclosure.current) accountDisclosure.current.open = false;
@@ -128,6 +136,9 @@ export function AccountMenu({ account, onOpen, usage, onShowPages, onSignOut }: 
             </a>
             <button onClick={onSignOut}>
               <LogOut size={16} aria-hidden="true" /> Sign out
+            </button>
+            <button onClick={onSignOutEverywhere}>
+              <LogOut size={16} aria-hidden="true" /> Sign out everywhere
             </button>
           </div>
         </details>

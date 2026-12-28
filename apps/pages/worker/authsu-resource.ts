@@ -24,19 +24,17 @@
  * An active answer is `{ sub, act?, oid, scope, client_id, exp, iat, aud, iss
  * }`. `sub` is the user, who the request speaks for. `act` is the actor claim
  * of RFC 8693 section 4.1, present only when an agent holds the grant: its
- * `sub` is the agent acting for the user. A grant the user holds (no `act`) is
- * the person using the app, and is admitted as the person alone with no actor.
+ * `sub` is the agent acting for the user. A grant the user holds has no `act`;
+ * introspection returns it, but Pages refuses it as an API credential (auth.ts).
  * An `act` that is present but not a usable `{ sub }` is refused
  * (`AuthsuActorInvalid`, a 401): a credential that claims an agent and names
- * none never degrades to the person. The access check runs as the user, as for
- * a browser session: the principal is the one a sign-in makes
- * (authsu-config.ts), so a person and their agents share one principal and
- * the sharing Pages already holds for it. The agent, when there is one, is
- * carried beside it as the actor, so what the request writes is attributed to
- * both.
+ * none never degrades to the person. The principal is the one a sign-in makes
+ * (authsu-config.ts), so a person and their agents share the access Pages holds
+ * for that principal. The verified actor is also subject to agent policy and
+ * carried into attribution.
  *
- * Scopes are Pages' own, the same three its OAuth server issues:
- * `pages:read`, `pages:write` and `pages:share`. `scope` is what the token
+ * Scopes are Pages' own: `pages:read`, `pages:write`, `pages:share` and
+ * `pages:policy`. `scope` is what the token
  * still carries after authsu narrowed it by what the resource defines and, for
  * an agent, by what the agent allows. Write does not imply read. Scopes only
  * narrow what the person may do; they never add to it.

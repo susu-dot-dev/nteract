@@ -9,6 +9,8 @@ import test from "node:test";
 import * as A from "@automerge/automerge";
 import { projectObject } from "./authz.ts";
 import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
+import { sqliteD1 } from "../test/sqlite-d1.mjs";
+import { browserSession, SESSION_SECRET } from "./browser-session-fixture.mjs";
 import { MEMBER_FORMATS, readableFormats } from "../model/document-types.ts";
 import { documentFeatures } from "../model/schema-features.ts";
 import { readView } from "../model/view-record.ts";
@@ -89,10 +91,24 @@ async function viewsHost(t, { documentId, sources = true, registerOnly = false }
   const storage = new PlainStorage();
   const env = {
     ...auth.env,
+    DB: sqliteD1(t).open(),
+    NOTEBOOK_CLOUD_APP_SESSION_SECRET: SESSION_SECRET,
+    NOTEBOOK_CLOUD_PUBLIC_ORIGIN: "https://pages.invalid",
     CATALOGS: { getByName: () => ({ fetch: async () => Response.json({ ok: true }) }) },
     PAGES_ASSETS: { head: async (key) => parquetHead(key.slice(-64)) },
   };
   const token = auth.token();
+  const sessions = new Map();
+  const session = (userId = auth.subject) => {
+    if (!sessions.has(userId))
+      sessions.set(
+        userId,
+        browserSession(env, `user:anaconda-fixture:${userId}`, {
+          origin: "https://pages.invalid",
+        }),
+      );
+    return sessions.get(userId);
+  };
   const hosts = [];
   t.after(async () => {
     for (const host of hosts) await host.plain?.close();
@@ -105,11 +121,11 @@ async function viewsHost(t, { documentId, sources = true, registerOnly = false }
     hosts.push(host);
     return host;
   };
-  const call = async (host, path, body, credential = token) => {
+  const send = async (host, path, body, authHeaders) => {
     const response = await host.fetch(
       new Request(`https://pages.invalid${path}`, {
         method: body === undefined ? "GET" : "POST",
-        headers: { authorization: `Bearer ${credential}`, "x-pages-driver": "ChatGPT" },
+        headers: { ...authHeaders, "x-pages-driver": "ChatGPT" },
         ...(body !== undefined && { body: JSON.stringify(body) }),
       }),
     );
@@ -118,6 +134,10 @@ async function viewsHost(t, { documentId, sources = true, registerOnly = false }
       body: response.status === 204 ? null : await response.json(),
     };
   };
+  const call = (host, path, body, credential = token) =>
+    send(host, path, body, { authorization: `Bearer ${credential}` });
+  const browser = async (host, path, body, userId = auth.subject) =>
+    send(host, path, body, await session(userId));
   const tool = (host, operation, args = {}) =>
     call(host, "/internal/tool", { operation, arguments: { page_id: pageId, ...args } });
   let nonces = 0;
@@ -133,7 +153,7 @@ async function viewsHost(t, { documentId, sources = true, registerOnly = false }
     const draft = A.change(A.from(createPageData({ pageId, title: "Usage" })), (doc) =>
       initializePage(doc, "Some text"),
     );
-    created = await call(host, "/internal/register", {
+    created = await browser(host, "/internal/register", {
       page_id: pageId,
       expected_principal: `user:anaconda-fixture:${auth.subject}`,
       document_id: documentId,
@@ -181,6 +201,7 @@ async function viewsHost(t, { documentId, sources = true, registerOnly = false }
     host,
     page,
     call,
+    browser,
     tool,
     edit,
     setView,
@@ -216,7 +237,7 @@ test("set_view creates a view, rewrites it, refuses a stale revision, and reads 
   assert.deepEqual(empty.body.views, []);
   assert.equal(empty.body.blocks, undefined, "a views read skips the Page's content");
   assert.equal(
-    (await h.call(h.host, `/api/connect?page=${pageId}`)).body.documents.views,
+    (await h.browser(h.host, `/api/connect?page=${pageId}`)).body.documents.views,
     undefined,
   );
   const before = await h.snapshot();
@@ -233,7 +254,7 @@ test("set_view creates a view, rewrites it, refuses a stale revision, and reads 
   assert.deepEqual((await h.record()).documentFormats, { ...MEMBER_FORMATS, "pages.sources": 1 });
   assert.deepEqual(await h.keys("host/view/"), ["host/view/daily"]);
   assert.equal((await h.keys("plain/writer/")).length, before.writers.length, "same writer");
-  const connected = await h.call(h.host, `/api/connect?page=${pageId}`);
+  const connected = await h.browser(h.host, `/api/connect?page=${pageId}`);
   assert.deepEqual(connected.body.documents.views, {
     daily: await viewDocumentId(pageId, "daily"),
   });
@@ -252,7 +273,7 @@ test("set_view creates a view, rewrites it, refuses a stale revision, and reads 
   assert.equal(one.status, 200);
   assert.deepEqual(one.body.view.spec, SPEC);
   assert.equal(one.body.view.producer.kind, "edit_page");
-  assert.equal(one.body.view.producer.by.driver, "ChatGPT");
+  assert.equal(one.body.view.producer.by.driver, "Agent");
   const doc = h.host.viewDoc("daily");
   assert.equal(typeof doc.spec, "string", "the spec is stored as text");
   assert.deepEqual(JSON.parse(doc.spec), SPEC);
@@ -428,7 +449,7 @@ test("a Page holds ten views, each served; an eleventh is refused naming them", 
     assert.equal((await h.setView(h.host, { view_id })).status, 200, view_id);
   const documentIds = await Promise.all(ids.map((id) => viewDocumentId(pageId, id)));
   for (const id of documentIds) assert.ok(h.host.documentIds().includes(id));
-  const connected = await h.call(h.host, `/api/connect?page=${pageId}`);
+  const connected = await h.browser(h.host, `/api/connect?page=${pageId}`);
   assert.deepEqual(
     connected.body.documents.views,
     Object.fromEntries(ids.map((id, i) => [id, documentIds[i]])),
@@ -725,7 +746,7 @@ test("a slot whose write failed stays served and unlisted, and its next write re
   const h = await viewsHost(t);
   await emptySlot(h);
   assert.equal(
-    (await h.call(h.host, `/api/connect?page=${pageId}`)).body.documents.views,
+    (await h.browser(h.host, `/api/connect?page=${pageId}`)).body.documents.views,
     undefined,
     "a view with no revision isn't advertised",
   );
@@ -797,7 +818,7 @@ for (const step of ["the document delete", "the key delete"])
       const listed = (await h.tool(host, "read_page", { views: true })).body.views;
       assert.ok(!listed.some((view) => view.view_id === "daily"));
       assert.equal(
-        (await h.call(host, `/api/connect?page=${pageId}`)).body.documents.views?.daily,
+        (await h.browser(host, `/api/connect?page=${pageId}`)).body.documents.views?.daily,
         undefined,
       );
       const answer = await browser(host.plain).ask(await viewDocumentId(pageId, "daily"));
@@ -827,7 +848,7 @@ for (const step of ["the document delete", "the key delete"])
       "host/view/other-0",
       "host/view/other-1",
     ]);
-    assert.deepEqual((await h.call(host, `/api/connect?page=${pageId}`)).body.documents.views, {
+    assert.deepEqual((await h.browser(host, `/api/connect?page=${pageId}`)).body.documents.views, {
       daily: await viewDocumentId(pageId, "daily"),
       "other-0": await viewDocumentId(pageId, "other-0"),
       "other-1": await viewDocumentId(pageId, "other-1"),
@@ -952,7 +973,7 @@ test("a view stored in a format this build doesn't write is never opened, counts
   );
   assert.equal(host.views?.has("future") ?? false, false, "not served or replayed");
   assert.equal(
-    (await h.call(host, `/api/connect?page=${pageId}`)).body.documents.views.future,
+    (await h.browser(host, `/api/connect?page=${pageId}`)).body.documents.views.future,
     undefined,
   );
   assert.deepEqual(await h.keys("host/view/future"), ["host/view/future"], "not released");
@@ -1168,7 +1189,7 @@ test("saved previews are writer-only Page images, current on connect and explici
     data: { usage: { source_id: "usage", revision: "1" } },
   });
   const connect = async (host = h.host) =>
-    (await h.call(host, `/api/connect?page=${pageId}&preview=1`)).body;
+    (await h.browser(host, `/api/connect?page=${pageId}&preview=1`)).body;
   const { identity, view_snapshots } = await connect();
   assert.deepEqual(view_snapshots, {});
   const picture = "c".repeat(64);
@@ -1184,7 +1205,7 @@ test("saved previews are writer-only Page images, current on connect and explici
     })),
   });
   const daily = await args("daily");
-  const save = (props = {}) => h.call(h.host, "/internal/view-snapshot", { ...daily, ...props });
+  const save = (props = {}) => h.browser(h.host, "/internal/view-snapshot", { ...daily, ...props });
   assert.equal((await h.call(h.host, "/internal/view-snapshot", daily, h.reader())).status, 403);
   assert.equal((await save({ principal: "someone-else" })).status, 403);
   assert.equal((await save({ theme: "unknown" })).status, 400);
@@ -1222,14 +1243,14 @@ test("saved previews are writer-only Page images, current on connect and explici
     ).status,
     200,
   );
-  const passive = await h.call(h.host, "/internal/open-preview", {});
+  const passive = await h.browser(h.host, "/internal/open-preview", {});
   assert.deepEqual(passive.body.view_snapshots, { daily: { light: saved.body } });
   const get = h.storage.get.bind(h.storage);
   const unavailable = t.mock.method(h.storage, "get", async (key) => {
     if (key === "host/view-snapshot/daily") throw new Error("Snapshot store unavailable");
     return get(key);
   });
-  const textOnly = await h.call(h.host, "/internal/open-preview", {});
+  const textOnly = await h.browser(h.host, "/internal/open-preview", {});
   unavailable.mock.restore();
   assert.equal(textOnly.status, 200);
   assert.deepEqual(textOnly.body.preview, passive.body.preview);
@@ -1306,11 +1327,11 @@ test("snapshot reentry rejects a Project editor demoted during image lookup", as
     revision: "2",
     media_type: PARQUET,
   }));
-  const result = await h.call(
+  const result = await h.browser(
     h.host,
     "/internal/view-snapshot",
     { principal, asset_id, view_id: "daily", fingerprint, theme: "light" },
-    h.member("member"),
+    "member",
   );
   assert.equal(snapshot.revision, 2, JSON.stringify(result.body));
   assert.equal(result.status, 403, JSON.stringify(result.body));
@@ -1321,13 +1342,13 @@ test("dashboard preparation is an owner-only read without a visit or connection 
   const h = await viewsHost(t);
   const visit = t.mock.method(h.host, "observeMemberName");
   const cache = t.mock.method(h.host, "cacheTitle");
-  const result = await h.call(h.host, "/internal/open-preview", {});
+  const result = await h.browser(h.host, "/internal/open-preview", {});
   assert.equal(result.status, 200, JSON.stringify(result.body));
   assert.equal(result.body.page_id, pageId);
   assert.ok(result.body.identity.principal);
   assert.ok(result.body.preview.blocks.length);
   assert.equal(result.body.documentId, undefined);
-  const other = await h.call(h.host, "/internal/open-preview", {}, h.member("stranger"));
+  const other = await h.browser(h.host, "/internal/open-preview", {}, "stranger");
   assert.equal(other.status, 204);
   assert.equal(other.body, null);
   assert.equal(visit.mock.callCount(), 0);

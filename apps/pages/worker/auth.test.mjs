@@ -1,15 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createAuthsuFixture } from "../scripts/fixtures/local-authsu.mjs";
-import {
-  agentLabel,
-  authenticate,
-  bearerDriver,
-  requireSameOrigin,
-  readJson,
-  errorResponse,
-  logFailure,
-} from "./auth.ts";
+import { authenticate, requireSameOrigin, readJson, errorResponse, logFailure } from "./auth.ts";
 import worker from "./index.ts";
 import { getUserProfile, PROFILES_READ_PATH } from "./profiles-client.ts";
 import { createProfilesFixture, seedUserProfile } from "./profiles-fixture.mjs";
@@ -18,7 +10,9 @@ test("whoami returns only verified self-account data and credential capability",
   const fixture = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", fixture.fetch);
   for (const canWrite of [true, false]) {
-    const token = fixture.token({ scopes: [canWrite ? "pages:write" : "pages:read"] });
+    const token = fixture.token({
+      scopes: canWrite ? ["pages:read", "pages:write"] : ["pages:read"],
+    });
     const response = await worker.fetch(
       new Request("https://pages.invalid/whoami?email=forged", {
         headers: {
@@ -109,7 +103,7 @@ test("authsu bearer tokens use production scope checks and ignore claimed accoun
   const fixture = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", fixture.fetch);
   const request = (token) =>
-    new Request("https://pages.invalid/api/connect?page=test", {
+    new Request("https://pages.invalid/api/tools?page=test", {
       headers: {
         authorization: `Bearer ${token}`,
         "x-pages-driver": "ChatGPT",
@@ -122,7 +116,8 @@ test("authsu bearer tokens use production scope checks and ignore claimed accoun
   const identity = await authenticate(request(fixture.token()), fixture.env);
   assert.equal(identity.principal, `user:anaconda-fixture:${fixture.subject}`);
   assert.equal(identity.displayName, identity.principal);
-  assert.equal(identity.driver, "API");
+  assert.equal(identity.driver, "Agent");
+  assert.deepEqual(identity.actor, { id: `agent:authsu:${fixture.agentId}` });
   assert.equal(identity.canWrite, true);
   const reader = await authenticate(
     request(fixture.token({ scopes: ["pages:read"] })),
@@ -154,7 +149,7 @@ test("authsu bearer tokens do not create or update profiles", async (t) => {
   });
   const auth = (token) =>
     authenticate(
-      new Request("https://pages.invalid/api/connect", {
+      new Request("https://pages.invalid/api/tools", {
         headers: { authorization: `Bearer ${token}` },
       }),
       env,
@@ -177,22 +172,22 @@ test("authsu bearer tokens do not create or update profiles", async (t) => {
   assert.equal(await getUserProfile(env, newPrincipal), null);
 });
 
-test("an authsu bearer token assigns API/Agent driver from verified actor and ignores client headers", async (t) => {
+test("an authsu bearer token requires a verified actor and ignores client headers", async (t) => {
   const fixture = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", fixture.fetch);
   const token = fixture.token();
   const agentToken = fixture.token({ agentId: "019e2a000001" });
   const as = (headers, query = "", tok = token) =>
     authenticate(
-      new Request(`https://pages.invalid/api/connect?page=test${query}`, {
+      new Request(`https://pages.invalid/api/tools?page=test${query}`, {
         headers: { authorization: `Bearer ${tok}`, ...headers },
       }),
       fixture.env,
     );
   for (const label of ["Browser", " browser ", "BROWSER", "Kilo", "Browser extension"])
-    assert.equal((await as({ "x-pages-driver": label })).driver, "API", label);
-  assert.equal((await as({}, "&driver=Browser")).driver, "API");
-  assert.equal((await as({})).driver, "API");
+    assert.equal((await as({ "x-pages-driver": label })).driver, "Agent", label);
+  assert.equal((await as({}, "&driver=Browser")).driver, "Agent");
+  assert.equal((await as({})).driver, "Agent");
   const unlabeled = await as({
     "x-pages-driver": "Kilo",
     "x-pages-agent": "release agent",
@@ -200,16 +195,18 @@ test("an authsu bearer token assigns API/Agent driver from verified actor and ig
     "x-pages-model": "m-1",
     "x-pages-agent-icon": "mic",
   });
-  assert.equal(unlabeled.driver, "API");
+  assert.equal(unlabeled.driver, "Agent");
   assert.equal(unlabeled.agent, undefined);
   assert.equal(unlabeled.agentIcon, undefined);
   assert.equal(unlabeled.clientProvenance, undefined);
-  assert.equal(unlabeled.actor, undefined);
+  assert.deepEqual(unlabeled.actor, { id: `agent:authsu:${fixture.agentId}` });
+  await assert.rejects(as({}, "", fixture.token({ agentId: null })), {
+    status: 401,
+    code: "oauth_invalid_token",
+  });
   const verifiedAgent = await as({ "x-pages-driver": "Browser" }, "", agentToken);
   assert.equal(verifiedAgent.driver, "Agent");
   assert.deepEqual(verifiedAgent.actor, { id: "agent:authsu:019e2a000001" });
-  assert.equal(bearerDriver("Browser"), "API");
-  assert.equal(bearerDriver("Mobile"), "Mobile");
 });
 
 test("authsu bearer identity comes from introspection and configured namespace, never caller claims", async (t) => {
@@ -223,7 +220,7 @@ test("authsu bearer identity comes from introspection and configured namespace, 
   });
   const request = (token) =>
     new Request(
-      "https://pages.invalid/api/auth/session?principal=spoofed:subject&namespace=spoofed&email=attacker@example.invalid",
+      "https://pages.invalid/whoami?principal=spoofed:subject&namespace=spoofed&email=attacker@example.invalid",
       {
         headers: {
           authorization: `Bearer ${token}`,
@@ -253,10 +250,9 @@ test("authsu bearer identity comes from introspection and configured namespace, 
   const response = await worker.fetch(request(verified), fixture.env);
   assert.equal(response.status, 200);
   const projection = await response.json();
-  assert.deepEqual(projection.identity, {
+  assert.deepEqual(projection.account, {
     principal: identity.principal,
-    displayName: "Collaborator",
-    driver: identity.driver,
+    display_name: null,
   });
   for (const privateField of [
     "verifiedEmail",
@@ -265,7 +261,7 @@ test("authsu bearer identity comes from introspection and configured namespace, 
     "verifiedEmailBinding",
     "namespace",
   ])
-    assert.equal(Object.hasOwn(projection.identity, privateField), false);
+    assert.equal(Object.hasOwn(projection.account, privateField), false);
   assert.equal(JSON.stringify(projection).includes("attacker@example.invalid"), false);
   assert.equal(JSON.stringify(projection).includes("attacker-proof"), false);
 });
@@ -299,29 +295,10 @@ test("an MCP session id becomes an account-scoped presence tag, never the raw id
   );
   assert.equal(forwarded.session, a.session);
   // Other public routes ignore the header, even a malformed one.
-  for (const path of ["/api/tools", "/api/connect?page=test"]) {
+  for (const path of ["/api/tools", "/api/pages"]) {
     const ignored = await authenticate(request("not valid!", path), fixture.env);
     assert.equal(ignored.session, undefined, path);
   }
-});
-
-test("a blank agent label means no label, so an unset {env:...} template still connects", () => {
-  const request = (value) =>
-    new Request("https://pages.test/mcp", {
-      headers: value === undefined ? {} : { "x-pages-agent": value },
-    });
-  assert.equal(agentLabel(request()), undefined);
-  assert.equal(agentLabel(request("")), undefined);
-  assert.equal(agentLabel(request("   ")), undefined);
-  assert.equal(agentLabel(request(" release agent ")), "release agent");
-  assert.equal(agentLabel(request("x".repeat(80))), "x".repeat(80));
-  assert.throws(() => agentLabel(request("x".repeat(81))), {
-    status: 400,
-    code: "invalid_agent_label",
-    message:
-      "The X-Pages-Agent label is at most 80 characters, with no control characters; this one has 81",
-  });
-  assert.throws(() => agentLabel(request("a\tb")), { code: "invalid_agent_label" });
 });
 
 test("cookie writes and WebSocket upgrades require same-origin, API keys never permit foreign Origin", () => {

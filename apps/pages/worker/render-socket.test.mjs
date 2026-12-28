@@ -28,6 +28,7 @@ import { storedUsage } from "./usage-store.ts";
 
 const origin = "https://pages.invalid";
 const namespace = "user:anaconda-fixture";
+const actor = { id: "agent:authsu:fixture-agent" };
 const pageId = "44444444-4444-4444-8444-444444444444";
 
 // A Cloudflare WebSocketPair double that delivers binary frames and close
@@ -218,7 +219,10 @@ async function setup(t, { renderLinks = true } = {}) {
     };
   };
   let nonces = 0;
-  const call = async (who, path, body, credential = { authorization: `Bearer ${tokens[who]}` }) => {
+  const call = async (who, path, body, credential) => {
+    credential ??= path.startsWith("/api/connect")
+      ? await browserSession(env, { owner, member }[who], { origin })
+      : { authorization: `Bearer ${tokens[who]}` };
     const response = await page.fetch(
       new Request(`${origin}${path}`, {
         method: body === undefined ? "GET" : "POST",
@@ -239,7 +243,7 @@ async function setup(t, { renderLinks = true } = {}) {
     markdown: "Some text",
   });
   assert.equal(created.status, 201, JSON.stringify(created.body));
-  // Seed the member's edit grant; removals go through `/internal/access`.
+  // Seed the member's edit grant and its agent's edit policy; removals go through `/internal/access`.
   const access = async (args) =>
     call(
       "owner",
@@ -253,6 +257,7 @@ async function setup(t, { renderLinks = true } = {}) {
       revision: 1,
       members: { [member]: { role: "editor", generation: 1, changedAtRevision: 1 } },
       invites: {},
+      agentRoleOverride: "edit",
     },
   });
   return { env, page, storage, owner, member, tokens, hops, sent, call, tool, access, renewals };
@@ -268,6 +273,7 @@ const mint = (h, who = "member", identity = {}) =>
       namespace,
       canWrite: true,
       credentialKind: "oauth",
+      actor,
       expiresAt: Date.now() + RENDER_LINK_TTL_MS,
       ...identity,
     },
@@ -307,11 +313,11 @@ const renderUpgrade = (h, headers, { page = pageId, sender = freshSender() } = {
     h.env,
   );
 
-/** A signed-in member's socket, with its bearer token. */
-const viewerUpgrade = (h, who = "member", sender = freshSender()) =>
+/** A signed-in member's socket, with its browser session. */
+const viewerUpgrade = async (h, who = "member", sender = freshSender()) =>
   worker.fetch(
     new Request(`${origin}/api/sync?${query(sender)}&page=${pageId}`, {
-      headers: { upgrade: "websocket", authorization: `Bearer ${h.tokens[who]}` },
+      headers: { upgrade: "websocket", ...(await browserSession(h.env, h[who], { origin })) },
     }),
     h.env,
   );
@@ -413,8 +419,7 @@ test("a render socket never takes a member's sender, and a member never takes it
   const h = await setup(t);
   const memberSender = freshSender();
   const member = await opened(await viewerUpgrade(h, "member", memberSender));
-  // Both the member's socket and the render link authenticate with the
-  // member's API key, so they share principal and driver.
+  // The browser and its agent's render link share the principal, not the driver.
   const cookie = await renderCookie(h, "member");
   const viaGateway = await opened(await renderUpgrade(h, { cookie }, { sender: memberSender }));
   const direct = await opened(await hostUpgrade(h, cookie, memberSender));
@@ -425,7 +430,7 @@ test("a render socket never takes a member's sender, and a member never takes it
   assert.equal(renders.length, 2);
   for (const conn of renders) {
     assert.equal(conn.principal, memberConn.principal);
-    assert.equal(conn.driver, memberConn.driver);
+    assert.equal(conn.driver, "Agent");
     assert.notEqual(conn.senderId, memberSender);
   }
   // A member socket asking for a render connection's id gets a fresh one and
@@ -491,6 +496,7 @@ test("the render socket refuses another origin, no cookie, the wrong capability 
       namespace,
       canWrite: true,
       credentialKind: "oauth",
+      actor,
       expiresAt: Date.now() + RENDER_LINK_TTL_MS,
     },
     origin,
@@ -965,6 +971,7 @@ async function organizationCookie(h) {
       namespace,
       canWrite: true,
       credentialKind: "oauth",
+      actor,
       expiresAt: Date.now() + RENDER_LINK_TTL_MS,
     },
     origin,
@@ -1030,7 +1037,7 @@ test("a render socket needs only the Page format; a member's socket needs every 
   assert.deepEqual(A.getHeads(doc), hostHeads(h));
   const member = await worker.fetch(
     new Request(`${origin}/api/sync?${pageOnlyQuery()}&page=${pageId}`, {
-      headers: { upgrade: "websocket", authorization: `Bearer ${h.tokens.member}` },
+      headers: { upgrade: "websocket", ...(await browserSession(h.env, h.member, { origin })) },
     }),
     h.env,
   );

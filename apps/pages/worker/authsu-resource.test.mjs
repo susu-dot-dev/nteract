@@ -568,21 +568,27 @@ const answerWith = (f, body) =>
     res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body)),
   );
 
-test("a grant the user holds (no act) is the person alone: admitted, with no actor", async (t) => {
+test("a user-held grant is introspected but refused on bearer routes without an actor", async (t) => {
   const f = await fixture(t);
-  const { token } = f.authsu.appToken(ada, { scope: "pages:read pages:write" });
-  const answer = await introspectAccessToken(f.config, token, { env: f.env });
-  assert.equal(answer.active, true);
-  assert.equal(answer.actorId, null);
-  const identity = await authenticate(mcp(token), f.env);
-  assert.equal("actor" in identity, false);
-  assert.equal(identity.canWrite, true);
-  // The host's label for it: a bearer credential, not an agent.
-  assert.equal(identity.driver, "API");
-  assert.equal(
-    identity.principal,
-    authsuIdentity({ namespace: "user:authsu" }, { sub: ada.id }).principal,
-  );
+  for (const resource of [origin, `${origin}/mcp`]) {
+    const { token } = f.authsu.appToken(ada, { resource, scope: "pages:read pages:write" });
+    const answer = await introspectAccessToken(f.config, token, { env: f.env });
+    assert.equal(answer.active, true);
+    assert.equal(answer.actorId, null);
+    for (const path of ["/mcp", "/api/tools", "/api/pages", "/internal/tool"]) {
+      await assert.rejects(authenticate(call(token, { path }), f.env), {
+        status: 401,
+        code: "oauth_invalid_token",
+        reason: "credential_invalid",
+      });
+    }
+    for (const path of ["/mcp", "/api/tools"]) {
+      const body = path === "/api/tools" ? { operation: "list_pages", arguments: {} } : undefined;
+      const response = await worker.fetch(call(token, { path, body }), f.env);
+      assert.equal(response.status, 401, path);
+      assert.match(response.headers.get("www-authenticate"), /^Bearer resource_metadata="/);
+    }
+  }
 });
 
 test("an agent-held grant has an actor, and an act that names no agent is refused", async (t) => {
@@ -662,11 +668,6 @@ test("the agent authsu names is the identity's actor, and the person stays the p
   const second = await authenticate(mcp(other.token), f.env);
   assert.deepEqual(second.actor, { id: "agent:authsu:agent-8" });
   assert.equal(second.principal, identity.principal);
-  // The same person holding the grant themselves is the principal, no actor.
-  const own = f.authsu.appToken(ada, { scope: "pages:read pages:write" });
-  const person = await authenticate(mcp(own.token), f.env);
-  assert.equal(person.actor, undefined);
-  assert.equal(person.principal, identity.principal);
 });
 
 test("what the client says about itself never sets or changes the actor", async (t) => {
@@ -686,11 +687,12 @@ test("what the client says about itself never sets or changes the actor", async 
   assert.equal(spoofed.agentIcon, undefined);
   assert.equal(spoofed.driver, "Agent");
   assert.equal(spoofed.clientProvenance, undefined);
-  // Nor can it make a user-held grant an agent.
+  // Nor can it turn a user-held grant into an accepted agent credential.
   const own = f.authsu.appToken(ada, { scope: "pages:read pages:write" });
-  const person = await authenticate(mcp(own.token, { headers }), f.env);
-  assert.equal(person.actor, undefined);
-  assert.equal(person.driver, "API");
+  await assert.rejects(authenticate(mcp(own.token, { headers }), f.env), {
+    status: 401,
+    code: "oauth_invalid_token",
+  });
 });
 
 // Everything a client can say about itself, in every place Pages reads it.
@@ -765,11 +767,11 @@ test("on authsu, X-Pages-Client and X-Pages-Model never reach the usage log, eve
 });
 
 test("publicIdentity carries the verified actor, so an author built from it names the agent", () => {
-  const person = { principal: "user:authsu:a", displayName: "Ada", driver: "API" };
-  const agent = { ...person, driver: "Agent", actor: { id: "agent-7" } };
+  const person = { principal: "user:authsu:a", displayName: "Ada", driver: "Browser" };
+  const agent = { ...person, driver: "Agent", actor: { id: "agent:authsu:agent-7" } };
   assert.deepEqual(publicIdentity(person), person);
   assert.deepEqual(publicIdentity(agent), agent);
-  assert.deepEqual(authorOf(publicIdentity(agent), { name: "client says" }), {
+  assert.deepEqual(authorOf(publicIdentity(agent)), {
     ...agent,
     displayName: "",
     actor: { id: "agent:authsu:agent-7" },

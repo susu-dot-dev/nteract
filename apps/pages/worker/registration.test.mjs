@@ -20,6 +20,7 @@ import { cardBucket } from "./card-bucket-fixture.mjs";
 import { plainStub } from "./plain-stub.mjs";
 import { applyLifecycle, register } from "./page-lifecycle-host.ts";
 import { PageReferenceStore } from "./page-reference-store.ts";
+import { browserSession, SESSION_SECRET } from "./browser-session-fixture.mjs";
 
 class Storage {
   values = new Map();
@@ -68,6 +69,7 @@ async function fixture(t) {
     pages = new Map();
   const env = {
     ...auth.env,
+    NOTEBOOK_CLOUD_APP_SESSION_SECRET: SESSION_SECRET,
     // Registration and purge without search: these Catalogs have no SQLite.
     PAGES_SEARCH_INDEX: "false",
     PAGES: {
@@ -137,17 +139,33 @@ async function fixture(t) {
     },
   };
   const token = auth.token();
-  const send = (args, { key = token, path = "/api/pages/register", headers = {} } = {}) =>
+  const sessions = new Map();
+  const session = (user = auth.subject) => {
+    if (!sessions.has(user))
+      sessions.set(
+        user,
+        browserSession(env, `user:anaconda-fixture:${user}`, { origin: "https://pages.invalid" }),
+      );
+    return sessions.get(user);
+  };
+  const send = async (args, { key, user, path = "/api/pages/register", headers = {} } = {}) =>
     worker.fetch(
       new Request(`https://pages.invalid${path}`, {
         method: "POST",
-        headers: { authorization: `Bearer ${key}`, "x-pages-driver": "Browser", ...headers },
+        headers: {
+          ...(key || path !== "/api/pages/register"
+            ? { authorization: `Bearer ${key ?? token}` }
+            : await session(user)),
+          "x-pages-driver": "Browser",
+          ...headers,
+        },
         body: JSON.stringify(args),
       }),
       env,
     );
   return {
     auth,
+    session,
     send,
     pages,
     env,
@@ -277,7 +295,7 @@ test("foreign account registration cannot claim a Page or consume its own catalo
   const before = f.page().page.metadata;
   const response = await f.send(
     { ...args, expected_principal: "user:anaconda-fixture:another-user" },
-    { key: f.auth.token({ userId: "another-user" }) },
+    { user: "another-user" },
   );
   assert.equal(response.status, 403);
   assert.deepEqual(f.page().page.metadata, before);
@@ -417,7 +435,7 @@ test("a draft two tabs merged into unmarked text or a container with no marker r
   }
 });
 
-test("registration obeys account quota, same-origin and credential write gates", async (t) => {
+test("registration obeys account quota, same-origin and browser credential gates", async (t) => {
   const f = await fixture(t),
     { args } = registration();
   assert.equal((await f.send(args, { key: f.auth.token({ scopes: ["pages:read"] }) })).status, 403);
@@ -464,7 +482,10 @@ test("a restart replays registration without replacing later persisted history",
   t.mock.method(globalThis, "fetch", auth.fetch);
   const storage = new Storage(),
     { args, doc } = registration();
-  const token = auth.token();
+  auth.env.NOTEBOOK_CLOUD_APP_SESSION_SECRET = SESSION_SECRET;
+  const session = await browserSession(auth.env, `user:anaconda-fixture:${auth.subject}`, {
+    origin: "https://pages.invalid",
+  });
   const ctx = () => ({
     id: { name: pageId },
     storage,
@@ -475,7 +496,7 @@ test("a restart replays registration without replacing later persisted history",
     page.fetch(
       new Request("https://pages.invalid/internal/register", {
         method: "POST",
-        headers: { authorization: `Bearer ${token}`, "x-pages-driver": "Browser" },
+        headers: session,
         body: JSON.stringify(args),
       }),
     );
@@ -587,7 +608,7 @@ test("an account changed after local creation cannot register the draft under th
     { args } = registration();
   // The local draft retains A's assertion while the browser now sends B's
   // verified credential, as when another tab signs into a different account.
-  const changed = await f.send(args, { key: f.auth.token({ userId: "another-user" }) });
+  const changed = await f.send(args, { user: "another-user" });
   assert.equal(changed.status, 403);
   assert.equal((await f.catalog("another-user").storage.list({ prefix: "page/" })).size, 0);
   assert.equal(
@@ -606,7 +627,7 @@ test("Page independently rejects a mismatched account assertion before its creat
   const response = await p.page.fetch(
     new Request("https://pages.invalid/internal/register", {
       method: "POST",
-      headers: { authorization: `Bearer ${f.auth.token({ userId: "another-user" })}` },
+      headers: await f.session("another-user"),
       body: JSON.stringify(args),
     }),
   );
@@ -752,9 +773,8 @@ test("browser registration records page.create once; a replayed receipt records 
   assert.equal(creates[0].operation, "register_page");
   assert.equal(creates[0].page_id, pageId);
   assert.equal(creates[0].principal, `user:anaconda-fixture:${f.auth.subject}`);
-  // The fixture registers with an API key, so bearerDriver() reports "API".
-  assert.equal(creates[0].driver, "API");
-  assert.equal(creates[0].credential, "api-key");
+  assert.equal(creates[0].driver, "Browser");
+  assert.equal(creates[0].credential, "oidc");
   assert.doesNotMatch(JSON.stringify(lines), /Local Page|Original text/);
 });
 
@@ -786,7 +806,7 @@ test("a replayed create_page on http-tools records the call but not a second pag
   assert.equal(creates.length, 1);
   assert.equal(creates[0].surface, "http-tools");
   assert.equal(creates[0].page_id, created.page_id);
-  assert.equal(creates[0].driver, "Codex");
+  assert.equal(creates[0].driver, "Agent");
   assert.doesNotMatch(JSON.stringify(lines), /Agent Page|Body text/);
 });
 
@@ -845,7 +865,11 @@ test("a draft from before the comments stamp replays once registered, and is ref
     fingerprint(
       value.operation,
       { ...value.args, initial_snapshot_base64: old.initial_snapshot_base64 },
-      { principal: value.principal, driver: value.driver },
+      {
+        principal: value.principal,
+        driver: value.driver,
+        ...(value.actor && { actor: { id: value.actor } }),
+      },
     );
   const [catalogDigest, pageDigest] = await Promise.all(seen.slice(0, 2).map(rewrite));
   const key = await f.receiptKey("register-fixture");

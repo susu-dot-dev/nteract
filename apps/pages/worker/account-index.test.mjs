@@ -461,13 +461,58 @@ test("creating a Page or a Project marks the Page, answers, then writes the owne
   assert.deepEqual(listed.body.pages.map((page) => page.page_id).sort(), [...created].sort());
 });
 
+/** Fail only catalog index SQL (`pages_catalog_*`), leaving auth tables working. */
+function failCatalogIndex(db) {
+  const prepare = db.prepare.bind(db);
+  const batch = db.batch.bind(db);
+  const failing = new WeakSet();
+  let down = true;
+  db.prepare = (sql) => {
+    const isCatalog = /\bpages_catalog_/.test(sql);
+    const wrap = (st) => {
+      if (!isCatalog) return st;
+      const wrapped = {
+        bind: (...values) => wrap(st.bind(...values)),
+        first: async () => {
+          if (down) throw new Error("injected D1 outage");
+          return st.first();
+        },
+        all: async () => {
+          if (down) throw new Error("injected D1 outage");
+          return st.all();
+        },
+        run: async () => {
+          if (down) throw new Error("injected D1 outage");
+          return st.run();
+        },
+        execute: () => {
+          if (down) throw new Error("injected D1 outage");
+          return st.execute();
+        },
+      };
+      failing.add(wrapped);
+      return wrapped;
+    };
+    return wrap(prepare(sql));
+  };
+  db.batch = async (statements) => {
+    if (down && statements.some((st) => failing.has(st))) throw new Error("injected D1 outage");
+    return batch(statements);
+  };
+  return () => {
+    down = false;
+    db.prepare = prepare;
+    db.batch = batch;
+  };
+}
+
 test("a creation lists in the very next listing, whether or not its D1 write has landed", async (t) => {
   const w = await world(t);
   await list(w, { limit: 1 });
   // The write hasn't run when the next listing arrives.
-  w.db.mode = "fail";
+  const restore = failCatalogIndex(w.db);
   const page = await w.createPage({ title: "Unindexed" });
-  w.db.mode = "ok";
+  restore();
   assert.equal(page.status, 200, JSON.stringify(page.body));
   await w.settle();
   assert.equal(ownerRow(w, page.body.page_id), undefined, "the background write failed");
@@ -487,7 +532,7 @@ test("a creation lists in the very next listing, whether or not its D1 write has
 test("a mark a listing can't settle keeps listings on the Catalog, which lists the Page", async (t) => {
   const w = await world(t);
   await list(w, { limit: 1 });
-  w.db.mode = "fail";
+  const restore = failCatalogIndex(w.db);
   const page = await w.createPage({ title: "Unindexed" });
   await w.settle();
   // D1 is still down at the next listing: the Catalog serves it.
@@ -497,7 +542,7 @@ test("a mark a listing can't settle keeps listings on the Catalog, which lists t
     listed.body.pages.map((entry) => entry.page_id),
     [page.body.page_id],
   );
-  w.db.mode = "ok";
+  restore();
   assert.equal((await list(w, { limit: 100 })).source, "index");
 });
 

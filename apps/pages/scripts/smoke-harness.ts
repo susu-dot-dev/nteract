@@ -226,7 +226,7 @@ export type SharerOperation =
   | "manage_page_access"
   | "get_project_access"
   | "manage_project_access"
-  | "manage_project"
+  | "create_project"
   | "list_projects"
   | "move_page";
 
@@ -329,16 +329,12 @@ export async function sharePageViaProject(
   let targetProjectId = projectId;
   let granted: { projectId: string; orgId: string | null; revision: number } | null = null;
   if (!targetProjectId) {
-    const created = await runShareOp(actor, "manage_project", {
-      action: "create",
+    const created = await runShareOp(actor, "create_project", {
       title,
       nonce: crypto.randomUUID(),
     });
     targetProjectId = created.project_id as string;
-    assert.ok(
-      targetProjectId,
-      `manage_project create returned no project_id: ${JSON.stringify(created)}`,
-    );
+    assert.ok(targetProjectId, `create_project returned no project_id: ${JSON.stringify(created)}`);
     granted = await setProjectOrgRole(actor, targetProjectId, role ?? "editor", { orgId });
   } else if (role !== undefined) {
     granted = await setProjectOrgRole(actor, targetProjectId, role, { orgId });

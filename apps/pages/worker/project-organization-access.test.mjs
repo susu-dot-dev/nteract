@@ -276,7 +276,7 @@ test("an organization member reaches the Project and its Pages at the grant's ro
   const edit = async (title) => {
     const read = await w.call("member", "read_page", { page_id: child.page_id });
     assert.equal(read.status, 200, JSON.stringify(read.body));
-    return w.call("member", "edit_page", {
+    return w.asPerson("member", "edit_page", {
       page_id: child.page_id,
       operations: [{ op: "set_title", title }],
       revision: read.body.revision,

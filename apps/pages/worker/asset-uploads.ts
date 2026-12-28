@@ -18,9 +18,8 @@ import {
  * The Page host issues the capability after the same checks as an upload
  * (write scope and current edit access) and signs it with its retry key
  * under a distinct purpose (operation-journal.ts signCapability). It names
- * the Page, the principal, the credential kind (and an OAuth grant), its
- * issue and expiry times, the issuer's company domain lease when it held one,
- * and optionally its content type, size and create-only source declaration.
+ * the Page, the principal, the verified agent, its issue and expiry times, and
+ * optionally its content type, size and create-only source declaration.
  * The upload request carries it as `Authorization: Pages-Upload
  * <token>`. The gateway never passes that header to authenticate(), so it is
  * not sent to the API-key verifier or read as an OAuth token anywhere.
@@ -30,17 +29,15 @@ import {
  * may join the host's queue, `uploadScreen`
  * checks the signature, payload and expiry, so a forged, foreign or expired
  * token never waits behind real work or boots the document. In the queue,
- * `verifyAssetUpload` repeats that and checks an OAuth grant is still live,
- * and the host decides access for the named principal from its current
- * record, so a grant removed after issue refuses the upload. Everything else
+ * `verifyAssetUpload` repeats that and the host decides access for the named
+ * principal and agent from its current record. Everything else
  * about the upload (limits, validation, storage, response) is the byte
  * route's own code in image-assets.ts.
  *
  * Browser sessions don't issue capabilities: the browser uploads to the same
- * route with its own cookie. An API key's revocation isn't seen here (the
- * host never holds the key), so its capabilities end at their expiry, at most
- * ten minutes; removing the principal's Page access or revoking an OAuth
- * connection ends them at once. A caller that edits only through a link
+ * route with its own cookie. OAuth revocation is not checked at use, so an
+ * issued capability can last until its expiry, at most ten minutes; removing
+ * the principal's Page access ends it sooner. A caller that edits through a link
  * audience lease gets a capability that expires with that lease.
  *
  * A capability holds no server state, so it has no lifecycle beyond its
@@ -75,7 +72,7 @@ export type UploadCapabilityClaims = {
   page: string;
   principal: string;
   namespace?: string;
-  actor?: string;
+  actor: string;
   kind: IssuingCredentialKind;
   iat: number;
   exp: number;
@@ -246,7 +243,7 @@ export function uploadVerdict(
     !principal ||
     principal.length > 1024 ||
     (namespace !== undefined && (typeof namespace !== "string" || namespace.length > 512)) ||
-    (actor !== undefined && !isAgentId(actor)) ||
+    !isAgentId(actor) ||
     typeof kind !== "string" ||
     !ISSUING_KINDS.has(kind) ||
     typeof iat !== "number" ||
@@ -325,7 +322,7 @@ export const openUploadCapability = (
  * the token with this Page's key first. It needs no document, so a forged,
  * foreign or expired token never waits behind real work or boots one. A
  * missing Page has no key and no page ID, so it refuses exactly as a forged
- * token does. The OAuth grant and Page access are decided in the queue.
+ * token does. Page access is decided in the queue.
  */
 export function uploadScreen(
   claims: unknown,
@@ -337,8 +334,7 @@ export function uploadScreen(
 
 /**
  * Sign an upload capability for `identity` on `pageId`. The caller has
- * checked write scope and current edit access. An OAuth capability names its
- * grant, checked again at upload. Returns the tool result.
+ * checked write scope and current edit access. Returns the tool result.
  *
  * `accessUntil(claims)` answers when the edit access the capability's own
  * identity would hold ends without renewal: the end of the link audience
@@ -374,10 +370,16 @@ export async function issueAssetUpload(
     );
   if (!identity || typeof kind !== "string" || !ISSUING_KINDS.has(kind))
     throw new HttpError(403, "This credential can't issue upload URLs", "access_denied");
+  const actor = identity.actor?.id;
+  if (!isAgentId(actor))
+    throw new HttpError(
+      403,
+      "An agent credential is required to issue upload URLs",
+      "access_denied",
+    );
   const issuingKind = kind as IssuingCredentialKind;
   const lifetime = Math.min(now + ASSET_UPLOAD_TTL_MS, identity.expiresAt ?? Infinity);
   const namespace = typeof identity.namespace === "string" ? identity.namespace : undefined;
-  const actor = isAgentId(identity.actor?.id) ? identity.actor.id : undefined;
   const uploadId = binding.source && crypto.randomUUID();
 
   const claimsUntil = (exp: number): UploadCapabilityClaims => ({
@@ -386,7 +388,7 @@ export async function issueAssetUpload(
     // The principal's namespace, so the upload's identity can hold the
     // organization leases its evidence supports, as the issuer's did.
     ...(namespace !== undefined && { namespace }),
-    ...(actor !== undefined && { actor }),
+    actor,
     kind: issuingKind,
     iat: now,
     exp,
@@ -443,7 +445,7 @@ export async function verifyAssetUpload(
 
 /**
  * The identity a verified capability stands for: its principal (and its
- * namespace and verified agent actor, when the capability names them) with
+ * namespace and verified agent actor) with
  * write scope until the capability expires, and the binding the upload must
  * match. It decides nothing itself; the Page's record decides access.
  */
@@ -451,10 +453,10 @@ export function uploadIdentity(claims: UploadCapabilityClaims) {
   return Object.freeze({
     principal: claims.principal,
     ...(claims.namespace !== undefined && { namespace: claims.namespace }),
-    ...(claims.actor !== undefined && { actor: Object.freeze({ id: claims.actor }) }),
+    actor: Object.freeze({ id: claims.actor }),
     displayName: claims.principal,
     accountDisplayName: null,
-    driver: claims.actor ? "Agent" : "API",
+    driver: "Agent",
     canWrite: true,
     credentialKind: UPLOAD_CREDENTIAL,
     expiresAt: claims.exp,

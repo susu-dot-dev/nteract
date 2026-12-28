@@ -169,17 +169,19 @@ try {
   assert.equal((await api(viewer, `/api/connect?page=${pageId}`)).status, 403);
   assert.equal((await api(outsider, `/api/connect?page=${pageId}`)).status, 403);
   if (keys) {
-    for (const [name, index] of [
+    for (const [name] of [
       ["owner", 0],
       ["editor", 1],
       ["reader", 1],
       ["viewer", 2],
       ["consumer", 3],
     ]) {
+      // Authsu bearer tokens are restricted to agent routes and rejected on /api/auth/session.
       const session = await keyRequest(keys[name], "/api/auth/session");
-      assert.equal(session.status, 200);
-      assert.equal(session.body.identity.principal, identities[index].body.identity.principal);
-      assert.equal(session.body.canWrite, name !== "reader");
+      assert.equal(session.status, 403);
+      assert.equal(session.body.code, "access_denied");
+      const listed = await mcp(name, "list_pages", {}, true);
+      assert.ok(Array.isArray(listed.pages), `${name} list_pages`);
     }
     assert.equal(
       (

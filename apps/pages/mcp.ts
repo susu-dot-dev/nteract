@@ -73,7 +73,10 @@ export type McpToolDescriptor = {
     required: string[];
   };
   annotations: ToolAnnotations;
-  securitySchemes: [{ type: "oauth2"; scopes: string[] }];
+  securitySchemes: [
+    { type: "oauth2"; scopes: string[] },
+    ...{ type: "oauth2"; scopes: string[] }[],
+  ];
   _meta?: Record<string, unknown>;
 };
 export type McpInvokeOptions = {
@@ -340,7 +343,6 @@ const WRITE: ToolAnnotations = {
 
 const DESTRUCTIVE: ToolAnnotations = { ...WRITE, destructiveHint: true };
 const accessRevision = { ...integer, description: "From get_access." };
-const accessPrincipal = { ...string, description: "From access read; never guess." };
 const accessRole = clearable(["viewer", "commenter", "contractor", "editor"]);
 
 const tool = (
@@ -373,6 +375,17 @@ const tool = (
           ...(share ? ["pages:share"] : []),
         ],
       },
+      ...(share
+        ? [
+            {
+              type: "oauth2" as const,
+              scopes: [
+                ...(annotations.readOnlyHint ? ["pages:read"] : ["pages:read", "pages:write"]),
+                "pages:policy",
+              ],
+            },
+          ]
+        : []),
     ],
   };
 };
@@ -380,7 +393,7 @@ const tool = (
 export const tools: McpToolDescriptor[] = [
   tool(
     "get_access",
-    "Read Page/Project access, sharing revision, members, invites, policy, org options (pages:share|pages:policy). Pass page_id or project_id.",
+    "Read Page/Project access, sharing revision, policy and organization options (pages:share or pages:policy). Pass page_id or project_id.",
     {
       page_id: page,
       project_id: project,
@@ -391,26 +404,31 @@ export const tools: McpToolDescriptor[] = [
   ),
   tool(
     "manage_access",
-    "Share or set agent policy on Page/Project as owner (pages:share|pages:policy). role:'none' removes; no invite email sent.",
+    "Set Project organization access or agent policy, or Page policy overrides. Requires pages:share for people access or pages:policy for agent policy. role:'none' clears an override.",
     {
       page_id: page,
       project_id: project,
       action: choice(
-        "invite",
-        "set_role",
-        "revoke_invite",
         "set_organization_access",
         "set_agent_policy",
         "set_agent_role_override",
         "set_people_role_override",
       ),
-      email: string,
-      principal: accessPrincipal,
-      role: accessRole,
-      invite_id: string,
+      role: {
+        ...accessRole,
+        description:
+          "Project organization role: viewer, commenter, contractor or editor. Page override: viewer, commenter, editor or 'none' to reset.",
+      },
       organization_id: nullableString,
-      preset: choice("read", "comment", "own_pages", "user_pages", "edit"),
-      policy: { type: "object" },
+      preset: {
+        ...choice("read", "comment", "own_pages", "user_pages", "edit"),
+        description: "Project agent policy or Page agent override preset.",
+      },
+      policy: {
+        type: "object",
+        description:
+          "Project agent policy: boolean create and viewer/commenter/editor roles for self, own_user, other_agent and other_user.",
+      },
       expected_revision: accessRevision,
       nonce,
     },
@@ -599,7 +617,7 @@ export const tools: McpToolDescriptor[] = [
   ),
   tool(
     "list_projects",
-    "List your Projects or read one Project's metadata + document_id with project_id (claims pending invites; share /project/ url). Content: read_page with project_id.",
+    "List your Projects or read one Project's metadata + document_id with project_id (share its /project/ url). Content: read_page with project_id.",
     {
       project_id: project,
       cursor: string,

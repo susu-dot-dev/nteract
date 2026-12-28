@@ -195,13 +195,12 @@ try {
   );
   const fixture = Buffer.from(fixtures[0], "base64");
   const uploadPath = `/api/pages/${pageId}/assets`;
-  const uploaded = await fetch(origin + uploadPath, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${keys.editor}`, "Content-Type": "image/png" },
-    body: fixture,
+  const uploaded = await editor.context().request.post(origin + uploadPath, {
+    headers: { Origin: origin, "Content-Type": "image/png" },
+    data: fixture,
   });
-  assert.equal(uploaded.status, 201, await uploaded.clone().text());
-  assert.equal(uploaded.headers.get("cache-control"), UNCACHED);
+  assert.equal(uploaded.status(), 201, await uploaded.text());
+  assert.equal(uploaded.headers()["cache-control"], UNCACHED);
   const asset = await uploaded.json();
   assetUrl = asset.url;
   assert.equal(asset.asset_id, createHash("sha256").update(fixture).digest("hex"));
@@ -210,14 +209,16 @@ try {
   assert.equal(asset.size, fixture.length);
   assert.equal(asset.width, 720);
   assert.equal(asset.height, 280);
-  const duplicate = await fetch(origin + uploadPath, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${keys.editor}`, "Content-Type": "image/png" },
-    body: fixture,
+  const duplicate = await editor.context().request.post(origin + uploadPath, {
+    headers: { Origin: origin, "Content-Type": "image/png" },
+    data: fixture,
   });
-  assert.equal(duplicate.status, 200);
-  assert.equal(duplicate.headers.get("cache-control"), UNCACHED);
+  assert.equal(duplicate.status(), 200);
+  assert.equal(duplicate.headers()["cache-control"], UNCACHED);
   assert.deepEqual(await duplicate.json(), asset);
+  const ownerCookie = (await owner.context().cookies(origin))
+    .map((cookie) => `${cookie.name}=${cookie.value}`)
+    .join("; ");
   for (const [body, mime, status] of [
     ['<svg xmlns="http://www.w3.org/2000/svg"></svg>', "image/svg+xml", 415],
     [fixture, "image/jpeg", 415],
@@ -225,7 +226,7 @@ try {
   ]) {
     const rejected = await postObservingEarlyResponse(
       origin + uploadPath,
-      { Authorization: `Bearer ${keys.owner}`, "Content-Type": mime },
+      { Cookie: ownerCookie, Origin: origin, "Content-Type": mime },
       Buffer.from(body),
     );
     assert.equal(rejected.status, status, rejected.text);
@@ -740,10 +741,9 @@ try {
     (entry) => entry.summary?.images?.length,
   );
   const occurrence = occurrenceEntry.summary.images[0];
-  const darkUpload = await fetch(origin + uploadPath, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${keys.owner}`, "Content-Type": "image/png" },
-    body: Buffer.from(fixtures[2], "base64"),
+  const darkUpload = await owner.context().request.post(origin + uploadPath, {
+    headers: { Origin: origin, "Content-Type": "image/png" },
+    data: Buffer.from(fixtures[2], "base64"),
   });
   const darkAsset = await darkUpload.json();
   const variantEdit = await tool(owner, "edit_page", {

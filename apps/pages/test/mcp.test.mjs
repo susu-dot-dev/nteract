@@ -518,8 +518,8 @@ test("sharing tools preserve access guards and require separate OAuth consent", 
     const internalName = `manage_${target}_access`;
     const args = {
       [`${target}_id`]: target === "page" ? pageId : "prj_fixture",
-      action: "set_role",
-      principal: "anaconda:recipient",
+      action: target === "page" ? "set_people_role_override" : "set_organization_access",
+      ...(target === "project" ? { organization_id: "org_fixture" } : {}),
       role: "commenter",
       expected_revision: 3,
       nonce: "share-test-0001",
@@ -548,9 +548,6 @@ test("sharing tools preserve access guards and require separate OAuth consent", 
   assert.deepEqual(descriptor.inputSchema.properties.action, {
     type: "string",
     enum: [
-      "invite",
-      "set_role",
-      "revoke_invite",
       "set_organization_access",
       "set_agent_policy",
       "set_agent_role_override",
@@ -591,10 +588,11 @@ test("sharing tools preserve access guards and require separate OAuth consent", 
   );
 });
 
-test("Project discovery descriptions distinguish claim reads from Page listings", () => {
+test("Project discovery descriptions distinguish Project and Page listings", () => {
   const descriptor = (name) => tools.find((tool) => tool.name === name);
-  assert.match(descriptor("list_projects").description, /claims pending invites/);
+  assert.match(descriptor("list_projects").description, /Projects/);
   assert.match(descriptor("list_projects").description, /\/project\/ url/);
+  assert.doesNotMatch(descriptor("list_projects").description, /invites/);
   assert.match(descriptor("list_pages").description, /unopened Project Pages may be omitted/);
   assert.match(
     descriptor("list_pages").inputSchema.properties.project_id.description,
@@ -603,37 +601,13 @@ test("Project discovery descriptions distinguish claim reads from Page listings"
   assert.match(descriptor("get_access").description, /sharing revision/);
 });
 
-test("Project email invitations forward exact email without requiring principal lookup", async () => {
+test("access tools advertise authsu sharing and policy actions", () => {
   const descriptor = tools.find((tool) => tool.name === "manage_access");
-  assert.ok(!descriptor.inputSchema.required.includes("principal"));
   assert.ok(!descriptor.inputSchema.required.includes("role"));
-  assert.match(descriptor.description, /no invite email sent/);
-  for (const fields of [
-    { action: "invite", email: "known.person@example.com", role: "commenter" },
-    { action: "revoke_invite", invite_id: "invite-fixture" },
-  ]) {
-    const args = {
-      project_id: "prj_fixture",
-      expected_revision: 7,
-      nonce: `project-${fields.action}-fixture`,
-      ...fields,
-    };
-    const receipt = { project_id: args.project_id, revision: 8, members: {}, invites: [] };
-    const response = await handleMcp(
-      request("tools/call", { name: "manage_access", arguments: args }),
-      async (operation, received) => {
-        assert.equal(operation, "manage_project_access");
-        assert.deepEqual(received, args);
-        assert.equal(received.principal, undefined);
-        return Response.json(receipt);
-      },
-      { canShare: true },
-    );
-    const result = (await response.json()).result;
-    assert.equal(result.isError, undefined);
-    assert.deepEqual(result.structuredContent.invites, []);
-    assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
-  }
+  assert.ok(!descriptor.inputSchema.properties.email);
+  assert.ok(!descriptor.inputSchema.properties.principal);
+  assert.ok(!descriptor.inputSchema.properties.invite_id);
+  assert.match(descriptor.description, /pages:policy/);
 });
 
 test("MCP advertises typed image insertion and echoes its exact receipt as structured content", async () => {
@@ -1155,6 +1129,17 @@ test("MCP tool metadata declares the OAuth scopes needed by each operation", asy
             ...(["get_access", "manage_access"].includes(tool.name) ? ["pages:share"] : []),
           ],
         },
+        ...(["get_access", "manage_access"].includes(tool.name)
+          ? [
+              {
+                type: "oauth2",
+                scopes: [
+                  ...(tool.name === "get_access" ? ["pages:read"] : ["pages:read", "pages:write"]),
+                  "pages:policy",
+                ],
+              },
+            ]
+          : []),
       ],
       tool.name,
     );
@@ -1626,8 +1611,7 @@ test("pages:share scope gating omits sharing tools from tools/list while keeping
           name: "manage_access",
           arguments: {
             page_id: "33333333-3333-4333-8333-333333333333",
-            action: "invite",
-            email: "a@example.com",
+            action: "set_people_role_override",
             role: "viewer",
             expected_revision: 1,
             nonce: "n1",
@@ -1765,7 +1749,7 @@ test("consolidated access and project tools route cleanly and retired names retu
     ["get_access", { page_id: pageId, project_id: "prj_1" }, /never both$/],
     [
       "manage_access",
-      { action: "invite", expected_revision: 1, nonce: "n" },
+      { action: "set_agent_policy", expected_revision: 1, nonce: "n" },
       /requires page_id or project_id$/,
     ],
     ["list_projects", { project_id: "prj_1", limit: 5 }, /does not take cursor or limit/],

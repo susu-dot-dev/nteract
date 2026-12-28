@@ -25,6 +25,7 @@ import {
 } from "./render-links.ts";
 import { issueAssetDownload, openDownloadCapability } from "./asset-downloads.ts";
 import { issueAssetUpload, openUploadCapability } from "./asset-uploads.ts";
+import { signCapability } from "./operation-journal.ts";
 
 const page = "00000000-0000-4000-8000-000000000001";
 const other = "00000000-0000-4000-8000-000000000002";
@@ -39,6 +40,7 @@ const claims = {
   principal: "user:ns:owner",
   namespace: "user:ns",
   kind: "oauth",
+  actor: actorId,
   iat: now,
   exp: now + RENDER_LINK_TTL_MS,
   jti,
@@ -51,6 +53,7 @@ const oauth = {
   namespace: "user:ns",
   canWrite: true,
   credentialKind: "oauth",
+  actor: { id: actorId },
   expiresAt: now + 60_000,
 };
 
@@ -67,6 +70,8 @@ test("renderVerdict decides the claims a render capability carries", () => {
     ["long principal", { ...claims, principal: "x".repeat(1025) }],
     ["namespace type", { ...claims, namespace: 7 }],
     ["invalid actor", { ...claims, actor: "not-an-agent" }],
+    ["missing actor", { ...claims, actor: undefined }],
+    ["noncanonical actor", { ...claims, actor: "agent:authsu:%61" }],
     ["browser kind", { ...claims, kind: "oidc" }],
     ["api-key kind", { ...claims, kind: "api-key" }],
     ["kilo-token kind", { ...claims, kind: "kilo-token" }],
@@ -187,12 +192,35 @@ test("the actor claim preserves a verified agent actor on renderIdentity", async
   assert.equal(agentIdentity.expiresAt, withActor.exp);
   assert.equal(agentIdentity.upload, undefined);
   assert.ok(Object.isFrozen(agentIdentity));
-  for (const identity of [oauth, { ...oauth, actor: { id: "not-an-agent" } }]) {
-    const opened = await issued(identity);
-    assert.equal(opened.actor, undefined);
-    const rendered = renderIdentity(opened);
-    assert.equal(rendered.actor, undefined);
-    assert.equal(rendered.driver, "API");
+  for (const actor of [undefined, null, { id: "not-an-agent" }, { id: "agent:authsu:%61" }])
+    await assert.rejects(linkFor(storage, { ...oauth, actor }), {
+      status: 403,
+      code: "access_denied",
+    });
+});
+
+test("signed render links and sessions reject a missing or malformed actor", async () => {
+  const storage = new Storage();
+  for (const actor of [undefined, null, "", "not-an-agent", "agent:authsu:%61", 7]) {
+    const payload = { ...claims, actor };
+    const link = await signCapability(storage, {
+      purpose: "pages-render-link-v1",
+      prefix: "pr1",
+      payload,
+    });
+    const session = await signCapability(storage, {
+      purpose: "pages-render-session-v1",
+      prefix: "prs1",
+      payload,
+    });
+    assert.equal(await screenRenderLink(storage, link, { pageId: page, now }), null);
+    assert.equal(await screenRenderSession(storage, [session], { pageId: page, now }), null);
+    await assert.rejects(verifyRenderLink(storage, link, page, now), {
+      code: "render_link_invalid",
+    });
+    await assert.rejects(verifyRenderSession(storage, [session], page, now), {
+      code: "render_session_invalid",
+    });
   }
 });
 
@@ -382,8 +410,11 @@ test("render links are on only for PAGES_RENDER_LINKS=true", () => {
   assert.equal(renderLinksEnabled({ PAGES_RENDER_LINKS: " true\n" }), true);
 });
 
-test("canIssueRenderLink admits only OAuth credentials", () => {
-  assert.equal(canIssueRenderLink({ credentialKind: "oauth" }), true, "oauth");
+test("canIssueRenderLink admits only OAuth credentials with a canonical actor", () => {
+  assert.equal(canIssueRenderLink(oauth), true, "oauth");
+  assert.equal(canIssueRenderLink({ credentialKind: "oauth" }), false);
+  assert.equal(canIssueRenderLink({ credentialKind: "oidc" }), false);
+  assert.equal(canIssueRenderLink({ ...oauth, actor: { id: "not-an-agent" } }), false);
   for (const credentialKind of [
     "api-key",
     "kilo-token",
@@ -392,5 +423,9 @@ test("canIssueRenderLink admits only OAuth credentials", () => {
     RENDER_CREDENTIAL,
     undefined,
   ])
-    assert.equal(canIssueRenderLink({ credentialKind }), false, String(credentialKind));
+    assert.equal(
+      canIssueRenderLink({ credentialKind, actor: { id: actorId } }),
+      false,
+      String(credentialKind),
+    );
 });

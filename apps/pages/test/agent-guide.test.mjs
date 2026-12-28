@@ -47,6 +47,15 @@ const env = {
 
 const ALL_SUB_GUIDES = [...CORE_GUIDES, ...CONNECT_CLIENT_GUIDES];
 
+test("sharing guide describes authsu Project access and policy", () => {
+  const guide = agentSubGuide("/llms/sharing.txt", env);
+  assert.match(guide, /individual and email sharing are unavailable/i);
+  assert.match(guide, /set_organization_access/);
+  assert.match(guide, /set_agent_policy/);
+  assert.match(guide, /pages:share or pages:policy/);
+  assert.doesNotMatch(guide, /set_role|revoke_invite|domainOptions/);
+});
+
 function allGuideText(config) {
   return [
     agentGuide(config),
@@ -159,7 +168,7 @@ test("GET llms.txt is a compact index and every sub-guide is readable without au
     "delete_node",
     "move_nodes",
     "never streams keystrokes",
-    "only the owner can manage access",
+    "a Page creator with active",
     "expected_revision",
     "create_page_asset_upload's file argument",
     "openai/fileParams",
@@ -381,7 +390,11 @@ test("the guide's curl line and create_page_asset_upload's example send the same
   };
   const issued = await issueAssetUpload(storage, {
     pageId,
-    identity: { principal: "user:authsu:guide", credentialKind: "oauth" },
+    identity: {
+      principal: "user:authsu:guide",
+      credentialKind: "oauth",
+      actor: { id: "agent:authsu:guide-agent" },
+    },
     args: { page_id: pageId, content_type: "image/png" },
     origin,
   });
