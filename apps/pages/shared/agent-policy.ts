@@ -1,13 +1,30 @@
 export type AgentRole = "viewer" | "commenter" | "editor";
 export type PeopleRole = "viewer" | "commenter" | "contractor" | "editor";
+/** People override roles valid on an individual Page. "contractor" is a
+ * Project-level role (create & edit own Pages, comment on others') and has no
+ * distinct effect on a single Page beyond "commenter". */
+export type PagePeopleRole = AgentRole;
 export const PEOPLE_ROLES: readonly PeopleRole[] = Object.freeze([
   "viewer",
   "commenter",
   "contractor",
   "editor",
 ]);
+export const PAGE_PEOPLE_ROLES: readonly PagePeopleRole[] = Object.freeze([
+  "viewer",
+  "commenter",
+  "editor",
+]);
 export const isPeopleRole = (value: unknown): value is PeopleRole =>
   typeof value === "string" && (PEOPLE_ROLES as readonly string[]).includes(value);
+export const isPagePeopleRole = (value: unknown): value is PagePeopleRole =>
+  typeof value === "string" && (PAGE_PEOPLE_ROLES as readonly string[]).includes(value);
+/** Whether a Project People role grants a Page creator edit + Page-override
+ * authority on Pages they created (aligned with the unified bucket model:
+ * Contractor and Editor grant own-Page edit; Reader and Reviewer cap creators
+ * to Read / Comment just like Agents). */
+export const peopleRoleAllowsOwnPageEdit = (role: PeopleRole | null | undefined): boolean =>
+  role === "contractor" || role === "editor";
 export const PEOPLE_ROLE_LABELS: Readonly<Record<PeopleRole, string>> = Object.freeze({
   viewer: "Reader",
   commenter: "Reviewer",
@@ -20,6 +37,20 @@ export const PEOPLE_ROLE_DESCRIPTIONS: Readonly<Record<PeopleRole, string>> = Ob
   contractor: "Creates Pages and edits the ones they created. Comments on other Pages.",
   editor: "Creates Pages and edits any Page in this Project.",
 });
+export const PAGE_PEOPLE_ROLE_DESCRIPTIONS: Readonly<Record<PagePeopleRole, string>> =
+  Object.freeze({
+    viewer: "Can read this Page. Cannot comment or edit.",
+    commenter: "Can read and comment on this Page. Cannot edit.",
+    editor: "Can edit this Page.",
+  });
+export const PAGE_AGENT_PRESET_DESCRIPTIONS: Readonly<Record<AgentPolicyPresetId, string>> =
+  Object.freeze({
+    read: "Can read this Page. Cannot comment or edit.",
+    comment: "Can read and comment on this Page. Cannot edit.",
+    own_pages: "Only the agent that created this Page can edit it. Other agents can comment.",
+    user_pages: "The creator's agents can edit this Page. Other people's agents can comment.",
+    edit: "Any agent with access can edit this Page.",
+  });
 export const peopleRoleToLinkRole = (role: PeopleRole): AgentRole =>
   role === "contractor" ? "commenter" : role;
 export const peopleRoleToPresetId = (

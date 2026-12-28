@@ -836,12 +836,11 @@ function sharingGuide({ origin, provider, part, emailInviteNote }: GuideContext)
 Share a whole Project or an individual Page through manage_access (passing
 project_id or page_id, never both). Project membership covers the Project's content and
 its Pages at every depth. Sharing a Page grants read, comment or edit access to that
-Page and every active sub-page beneath it (additive with Project and direct sub-page
-grants; owner-only actions such as sharing, moving and trashing do not inherit).
-Grants stay independent per resource: removing Project membership does not remove a
-direct Page grant; removing a direct grant does not remove Project or parent-inherited
-access. Existing live sync access from Project or parent inheritance can remain valid
-for up to 60 seconds if a push is missed, though revocations and moves push immediately.
+Page alone: sub-pages are a layout tree only and do not inherit permissions from their
+parent Page. Grants stay independent per resource: removing Project membership does not
+remove a direct Page grant; removing a direct grant does not remove Project-inherited
+access. Existing live sync access from Project inheritance can remain valid for up to
+60 seconds if a push is missed, though revocations and moves push immediately.
 
 ${part.sharingScopeParagraph}${emailInviteNote}
 
@@ -1205,8 +1204,8 @@ descendants, and never grants access to its Project or sibling Pages.
   its Project or Your items, or across them: Your items into a Project, a
   Project out to Your items, one Project to another. Its sub-pages move with
   it, trashed ones included, counted as descendants and trashed_descendants.
-  Inherited access follows the new location: moving into a shared Project or
-  under a shared parent grants that access to the moved subtree (refused
+  Inherited access follows the new Project: moving into a shared Project
+  grants that Project's access to the moved subtree (refused
   for a client that can't share), and moving
   out ends previously inherited access while direct Page grants stay. The Page keeps its ID, URL,
   content, comments, direct sharing and revision; only the owner's catalog changes, and

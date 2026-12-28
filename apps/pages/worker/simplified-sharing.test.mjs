@@ -496,7 +496,7 @@ test("org-space-index stays isolated from upstream CATALOG_MIGRATIONS and suppor
     undefined,
   );
   assert.equal(ORG_SPACES_MIGRATIONS.length, 1);
-  assert.equal(ORG_SPACES_MIGRATIONS[0].name, "pages_org_spaces");
+  assert.equal(ORG_SPACES_MIGRATIONS[0].name, "pages_catalog_org_spaces");
 
   const db = new SqliteD1(":memory:");
   await migrateCatalogIndex(db);
@@ -994,24 +994,46 @@ test("Page creator owns Page access and peopleRoleOverride overrides Project def
   assert.equal(aliceAccess.canManageAccess, false);
   assert.equal(aliceAccess.role, "viewer");
 
-  // If Bob loses Project visibility (Project switched to Private), Bob can no longer access the Page.
+  // If Bob loses Project visibility (Project switched to Private), Bob loses access
+  // and Alice (sole Private Project owner) retains full admin so the Page is never orphaned.
   const privateProject = makeProject({ organizationAccess: null });
   const privateBobPage = makeProjectPage(privateProject, {
     creator: { principal: "user:authsu:bob" },
   });
   assert.equal(pageAccess(privateBobPage, bobId, { now }).canRead, false);
+  const alicePrivate = pageAccess(privateBobPage, aliceId, { now });
+  assert.equal(alicePrivate.canWrite, true);
+  assert.equal(alicePrivate.canManageAccess, true);
 
-  // In a viewer-shared Project, peopleRoleOverride: "editor" raises Project-visible people to editor.
+  // Under a Reader (viewer) Project, People align with Agents and PermissionLevelsTable:
+  // non-owner creator Bob is capped to viewer (no stealth edit/share after freeze),
+  // Project owner Alice retains admin so she can manage overrides, and peopleRoleOverride:
+  // "editor" widens Project-visible people (like Bob and Carol) to editor.
   const viewerProject = makeProject({
     organizationAccess: { ...org, role: "viewer" },
   });
+  const frozenBobPage = makeProjectPage(viewerProject, {
+    creator: { principal: "user:authsu:bob" },
+  });
+  const bobFrozen = pageAccess(frozenBobPage, bobId, { now });
+  assert.equal(bobFrozen.role, "viewer");
+  assert.equal(bobFrozen.canWrite, false);
+  assert.equal(bobFrozen.canManageAccess, false);
+  const aliceFrozen = pageAccess(frozenBobPage, aliceId, { now });
+  assert.equal(aliceFrozen.canWrite, true);
+  assert.equal(aliceFrozen.canManageAccess, true);
+
   const widenedBobPage = makeProjectPage(viewerProject, {
     creator: { principal: "user:authsu:bob" },
     acl: { revision: 1, peopleRoleOverride: "editor" },
   });
-  const aliceWidened = pageAccess(widenedBobPage, aliceId, { now });
-  assert.equal(aliceWidened.canWrite, true);
-  assert.equal(aliceWidened.canManageAccess, false);
+  const carolId = makeIdentity("user:authsu:carol");
+  const carolWidened = pageAccess(widenedBobPage, carolId, { now });
+  assert.equal(carolWidened.canWrite, true);
+  assert.equal(carolWidened.canManageAccess, false);
+  const bobWidened = pageAccess(widenedBobPage, bobId, { now });
+  assert.equal(bobWidened.canWrite, true);
+  assert.equal(bobWidened.canManageAccess, false);
 });
 
 test("set_people_role_override allows Page creators to override and reset Project People defaults on authsu", async (t) => {
@@ -1388,4 +1410,121 @@ test("Page overrides accept unified agent presets, keep pageGrant aligned, and n
   );
   assert.equal(narrowedReverse.acl.peopleRoleOverride, "commenter");
   assert.equal(narrowedReverse.acl.agentRoleOverride, "own_pages");
+});
+
+test("security & alignment regressions: contractor viewer isolation, expired-lease owner cap, creating-agent admin, Private/contractor override rejection, and memo actor basis", async () => {
+  const { publicSpace } = await import("./spaces.ts");
+  const { accessBasis } = await import("./project-read-memo.ts");
+  const { isUnconditionalPageOwner } = await import("./authz.ts");
+  const { proposeSharingMutation } = await import("./sharing.ts");
+
+  // 1. Direct viewer member on a contractor Project MUST NOT receive create_items.
+  const contractorProject = makeProject({
+    organizationAccess: { ...org, role: "commenter" },
+    peopleDefaultRole: "contractor",
+    members: {
+      "user:authsu:eve": { role: "viewer", generation: 1 },
+    },
+  });
+  const eveViewer = makeIdentity("user:authsu:eve", { organizations: [] });
+  const eveProjectDecision = decide(
+    principalOf(eveViewer),
+    NO_ACTOR_CHAIN,
+    projectObject(contractorProject),
+    now,
+  );
+  assert.equal(eveProjectDecision.capabilities.includes("create_items"), false);
+
+  // 2. Org member on a contractor Project gets create_items AND publicSpace exposes can_create_pages: true.
+  const liveNow = Date.now();
+  const bobOrg = makeIdentity("user:authsu:bob", {
+    expiresAt: liveNow + 60_000,
+    organizations: [{ ...org, expiresAt: liveNow + 60_000 }],
+  });
+  const bobPublicSpace = publicSpace(contractorProject, bobOrg);
+  assert.equal(bobPublicSpace.role, "commenter");
+  assert.equal(bobPublicSpace.can_create_pages, true);
+  assert.equal(
+    publicSpace(contractorProject, { ...eveViewer, expiresAt: liveNow + 60_000 }).can_create_pages,
+    undefined,
+  );
+
+  // 3. Project owner with an expired org lease on a contractor Project is NOT promoted to editor on Bob's Page.
+  const ownerExpiredOrg = makeIdentity("user:authsu:owner", { organizations: [] });
+  const bobContractorPage = makeProjectPage(contractorProject, {
+    creator: { principal: "user:authsu:bob", agentId: "agent:authsu:b1" },
+  });
+  const ownerAccess = pageAccess(bobContractorPage, ownerExpiredOrg, { now });
+  assert.equal(ownerAccess.role, "commenter");
+  assert.equal(ownerAccess.canWrite, false);
+
+  // 4. Under own_pages (Contractor), creating agent gets edit+share on its own Page,
+  // while a sibling agent gets only comment (no share); under read preset, non-owner
+  // agents get read-only (no share).
+  const bobCreatingAgent = makeIdentity("user:authsu:bob", { actor: { id: "agent:authsu:b1" } });
+  const bobSiblingAgent = makeIdentity("user:authsu:bob", { actor: { id: "agent:authsu:b2" } });
+  assert.equal(pageAccess(bobContractorPage, bobCreatingAgent, { now }).canWrite, true);
+  assert.equal(pageAccess(bobContractorPage, bobCreatingAgent, { now }).canManageAccess, true);
+  assert.equal(pageAccess(bobContractorPage, bobSiblingAgent, { now }).canWrite, false);
+  assert.equal(pageAccess(bobContractorPage, bobSiblingAgent, { now }).canManageAccess, false);
+  const readAgentContractorProject = makeProject({
+    organizationAccess: { ...org, role: "commenter" },
+    peopleDefaultRole: "contractor",
+    agentPolicy: presetToAgentPolicy("read"),
+  });
+  const bobAgentPage = makeProjectPage(readAgentContractorProject, {
+    creator: { principal: "user:authsu:bob", agentId: "agent:authsu:b1" },
+  });
+  assert.equal(pageAccess(bobAgentPage, bobCreatingAgent, { now }).canManageAccess, false);
+  assert.equal(pageAccess(bobAgentPage, bobCreatingAgent, { now }).canWrite, false);
+
+  // 5. set_people_role_override rejects "contractor" on a Page and rejects overrides on Private Projects.
+  const bobId = makeIdentity("user:authsu:bob");
+  await assert.rejects(
+    () =>
+      proposeSharingMutation(
+        bobContractorPage,
+        bobId,
+        {
+          action: "set_people_role_override",
+          role: "contractor",
+          expected_revision: 1,
+          nonce: "n-contractor-reject",
+        },
+        now,
+        {},
+      ),
+    /Choose Reader, Reviewer, Editor or Project default/,
+  );
+  const privateProject = makeProject({ organizationAccess: null });
+  const ownerPrivatePage = makeProjectPage(privateProject, {
+    creator: { principal: "user:authsu:owner" },
+  });
+  await assert.rejects(
+    () =>
+      proposeSharingMutation(
+        ownerPrivatePage,
+        makeIdentity("user:authsu:owner"),
+        {
+          action: "set_people_role_override",
+          role: "viewer",
+          expected_revision: 1,
+          nonce: "n-private-reject",
+        },
+        now,
+        {},
+      ),
+    /Share this Project before setting a Page People override/,
+  );
+
+  // 6. isUnconditionalPageOwner forces Project access resolution for non-creator owners and agents.
+  assert.equal(isUnconditionalPageOwner(ownerPrivatePage, "user:authsu:owner", false), true);
+  assert.equal(isUnconditionalPageOwner(ownerPrivatePage, "user:authsu:owner", true), false);
+  assert.equal(isUnconditionalPageOwner(bobContractorPage, "user:authsu:owner", false), false);
+
+  // 7. project-read-memo accessBasis distinguishes human vs agent callers.
+  assert.notEqual(
+    accessBasis(makeIdentity("user:authsu:bob")),
+    accessBasis(makeIdentity("user:authsu:bob", { actor: { id: "agent:authsu:b1" } })),
+  );
 });

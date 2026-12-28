@@ -36,7 +36,7 @@ export type ToolResponses = {
     projects?: readonly (Pick<
       Project,
       "project_id" | "title" | "description" | "document_id" | "role"
-    > & { page_count?: number })[];
+    > & { page_count?: number; can_create_pages?: boolean })[];
     principal?: string;
     [key: string]: unknown;
   };

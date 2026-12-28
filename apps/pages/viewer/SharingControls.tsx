@@ -6,11 +6,14 @@ import { AddPerson } from "./AddPerson.tsx";
 import { request } from "./request.ts";
 import { isResponseObject } from "./response-values.ts";
 import {
-  PEOPLE_ROLES,
+  PAGE_AGENT_PRESET_DESCRIPTIONS,
+  PAGE_PEOPLE_ROLES,
+  PAGE_PEOPLE_ROLE_DESCRIPTIONS,
   PEOPLE_ROLE_LABELS,
   agentPolicyPreset,
   agentPolicyToPreset,
   agentRoleOverrideToPreset,
+  isPagePeopleRole,
   isPeopleRole,
   type AgentPolicy,
   type AgentPolicyPresetId,
@@ -524,17 +527,22 @@ function PageSharing({
             ? {
                 id: "page-people-role",
                 ariaLabel: "People role on this Page",
-                value: peopleOverride ?? "",
+                value: peopleOverride && isPagePeopleRole(peopleOverride) ? peopleOverride : "",
                 effectiveRole: effectivePeopleRole,
-                options: PEOPLE_ROLES,
+                options: PAGE_PEOPLE_ROLES,
                 defaultOptionLabel: projectPeopleLabel
-                  ? `Inherit From Parent (${projectPeopleLabel})`
-                  : "Inherit From Parent",
+                  ? `Project default (${projectPeopleLabel})`
+                  : "Project default",
                 formatOptionLabel: (optionRole, baseLabel) =>
                   optionRole === projectPeopleRole ? `${baseLabel} (override)` : baseLabel,
                 sourceLabel: peopleOverride ? "Page override" : "From project",
                 disabled: Boolean(busy),
                 status: inlineStatus("people"),
+                description: effectivePeopleRole
+                  ? isPagePeopleRole(effectivePeopleRole)
+                    ? PAGE_PEOPLE_ROLE_DESCRIPTIONS[effectivePeopleRole]
+                    : PAGE_PEOPLE_ROLE_DESCRIPTIONS.commenter
+                  : null,
                 onChange: (next) =>
                   void mutate(
                     { action: "set_people_role_override", role: next === "" ? null : next },
@@ -550,8 +558,8 @@ function PageSharing({
           effectivePresetId: effectiveAgentPresetId,
           defaultOptionLabel: isProjectPage
             ? projectAgentLabel
-              ? `Inherit From Parent (${projectAgentLabel})`
-              : "Inherit From Parent"
+              ? `Project default (${projectAgentLabel})`
+              : "Project default"
             : "No limit (default)",
           formatOptionLabel: isProjectPage
             ? (presetId, baseLabel) =>
@@ -565,7 +573,7 @@ function PageSharing({
           disabled: Boolean(busy),
           status: inlineStatus("agents"),
           description: effectiveAgentPresetId
-            ? (agentPolicyPreset(effectiveAgentPresetId)?.description ?? null)
+            ? PAGE_AGENT_PRESET_DESCRIPTIONS[effectiveAgentPresetId]
             : !hasProjectPolicy
               ? "Your agents can read, comment, and edit this page."
               : null,
@@ -575,6 +583,11 @@ function PageSharing({
               "agents",
             ),
         }}
+        legendNote={
+          isProjectPage
+            ? "On an individual Page, People overrides apply to other Project members; Create is set by the Project."
+            : undefined
+        }
       />
     ) : null;
   const summary = [

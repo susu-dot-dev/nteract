@@ -1,5 +1,4 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
-import { deriveLocation } from "../model/location.ts";
 import type { AuthenticatedPagesIdentity } from "./auth.ts";
 import { HttpError, json, logFailure, maySharePages, sharingRefusalCode } from "./auth.ts";
 import type { CountedPrefix, countedStorage } from "./catalog-counts.ts";
@@ -408,25 +407,23 @@ async function requirePrivateRestore(
   const { location } = await restoreTarget(storage, pageId);
   const entries = await locationEntries(storage);
   const parentId = typeof location.parent_id === "string" ? location.parent_id : null;
-  const parent = parentId ? deriveLocation(entries, parentId) : null;
   const audience = await inheritedAudience(host.env as ProjectAccessEnv, identity.principal, {
     spaceId: parentId
       ? projectOf(entries, parentId)
       : typeof location.space_id === "string"
         ? location.space_id
         : null,
-    ancestors: parentId ? [parentId, ...(parent?.ok ? parent.ancestors : [])] : [],
   });
   if (audience === "unavailable")
     throw new HttpError(
       503,
-      "The sharing of this Page's parent or Project is temporarily unavailable",
+      "The sharing of this Page's Project is temporarily unavailable",
       "project_policy_unavailable",
     );
   if (audience !== "private")
     throw new HttpError(
       403,
-      `Pages sharing permission is required to restore a Page ${audience === "project" ? "into a shared Project" : "under a shared parent"}. Its owner can restore it in the browser`,
+      "Pages sharing permission is required to restore a Page into a shared Project. Its owner can restore it in the browser",
       sharingRefusalCode(identity),
     );
 }

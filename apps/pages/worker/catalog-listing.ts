@@ -654,8 +654,7 @@ export async function listSharedProjectPages(
         ))
     )
       throw spaceNotFound();
-    if (policy)
-      listing = listingProject({ ...policy, scan: stamp }, identity.principal, { parents: [] });
+    if (policy) listing = listingProject({ ...policy, scan: stamp }, identity.principal);
   }
   if (listing && !(await currentScan(host, listing)))
     return listSharedProjectPages(host, request, identity, options, false);
@@ -673,7 +672,7 @@ export async function listSharedProjectPages(
       listing,
       memberRows,
       // A batched check and a delegated row know the Project's grant alone,
-      // which a grant on an ancestor Page or through an organization can
+      // which a direct grant on the Page or through an organization can
       // exceed. No row here claims a role.
       partialAccess: true,
       // Filtered after each Page's access check, never before it.

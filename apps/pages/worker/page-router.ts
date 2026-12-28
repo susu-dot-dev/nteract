@@ -1,5 +1,5 @@
 import { LISTING_FENCE, memberListingEnabled } from "./member-listing.ts";
-import { pageAccess } from "./access.ts";
+import { isUnconditionalPageOwner, pageAccess } from "./access.ts";
 import { timingFor, withOpenTiming } from "./server-timing.ts";
 import type { DurableObjectState } from "@cloudflare/workers-types";
 import * as A from "@automerge/automerge";
@@ -56,7 +56,6 @@ import { pagePreview } from "../model/page-preview.ts";
 import { pageCard } from "../model/page-card.ts";
 import { currentSnapshots, saveViewSnapshot } from "./view-snapshots.ts";
 import {
-  authenticate,
   requireAccessActionScope,
   requireAccessInspection,
   requireWrite,
@@ -100,10 +99,8 @@ import { validPageId } from "./registration.ts";
 import { DatasetCopyRequired, checkHintedAssets, copyRequiredResponse } from "./dataset-copies.ts";
 import { SourceCopyRequired, sourceCopyRequiredResponse } from "./source-copies.ts";
 import {
-  claimParentInvitations,
   claimProjectInvitation,
   resolveInheritedAccess,
-  type ParentAccessSnapshot,
   type ProjectAccessEnv,
   LISTING_HEADER,
   type ListingProject,
@@ -303,7 +300,6 @@ export interface PageRouterHost {
   cacheTitle(identity?: Partial<CompactIdentity> | null): void;
   projectAccessForCaller(identity?: object | null): ProjectAccessSnapshot | null;
   projectAccessResolutionUnavailable?(identity?: object | null): boolean;
-  parentAccessForCaller(identity?: object | null): readonly ParentAccessSnapshot[];
   inheritedPartial(identity?: object | null): boolean;
   refreshProjectAccessFor(identity: object, metadata: PageHostRecord): Promise<void>;
   pageTitle(): unknown;
@@ -524,8 +520,11 @@ async function admitSubjectProfiles(
     wanted.size > admittedUsers.size &&
     !hasFreshProjectAccess &&
     host.metadata &&
-    identity.principal === host.metadata.owner &&
-    (!host.metadata.creator?.principal || identity.principal === host.metadata.creator.principal) &&
+    isUnconditionalPageOwner(
+      host.metadata,
+      identity.principal,
+      Boolean("actor" in identity && identity.actor?.id),
+    ) &&
     typeof host.refreshProjectAccessFor === "function"
   ) {
     try {
@@ -1083,20 +1082,13 @@ export async function run(
         identity.principal !== metadata.owner
       ) {
         const project = host.projectAccessForCaller(identity);
-        const parents = host.parentAccessForCaller(identity);
         const projectClaimed = await claimProjectInvitation(
           host.env as ProjectAccessEnv,
           request,
           project,
           identity as SharingIdentity,
         );
-        const parentClaimed = await claimParentInvitations(
-          host.env as ProjectAccessEnv,
-          request,
-          parents,
-          identity as SharingIdentity,
-        );
-        if (projectClaimed || parentClaimed) {
+        if (projectClaimed) {
           await host.refreshProjectAccessFor(identity, metadata);
         }
       }
@@ -1237,7 +1229,6 @@ export async function run(
           {
             ...loadedPageValue(host.metadata, "metadata"),
             projectAccess: host.projectAccessForCaller(identity),
-            parentAccess: host.parentAccessForCaller(identity),
           },
           identity,
           {
@@ -1272,7 +1263,6 @@ export async function run(
         projectAccess: mayResolveInherited
           ? (inherited?.project ?? host.projectAccessForCaller(identity))
           : host.projectAccessForCaller(identity),
-        parentAccess: host.parentAccessForCaller(identity),
       };
       if (!pageAccess(effective, identity).canManageAccess && identity.credentialKind === "oauth")
         throw new HttpError(403, "Only the Page owner can manage sharing");
@@ -1399,7 +1389,7 @@ export async function run(
       // A viewer that wrote comments waits for those heads too.
       if (comment_heads !== undefined && host.commentsHandle)
         await host.waitForHeads(comment_heads, schema_features, host.commentsHandle);
-      loadedPageValue(host.policy, "access policy").account(await authenticate(request, host.env));
+      loadedPageValue(host.policy, "access policy").account(await host.identify(request));
       const durableHeads = A.getHeads(
         pageDocument(loadedPageValue(host.handle, "document handle").doc()),
       );
@@ -1809,7 +1799,7 @@ export async function run(
               // The Page queue orders ACL changes; OAuth/key expiry and revocation
               // can still happen while immutable object metadata is being read.
               loadedPageValue(host.policy, "access policy").account(
-                await authenticate(request, host.env),
+                await host.identify(request),
                 true,
               );
             }

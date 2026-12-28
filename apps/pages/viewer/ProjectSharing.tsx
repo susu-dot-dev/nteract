@@ -9,6 +9,7 @@ import { copyLinkPath } from "../shared/routes.ts";
 import {
   agentPolicyToPreset,
   isPeopleRole,
+  peopleRoleRank,
   type AgentPolicy,
   type AgentPolicyPresetId,
   type PeopleRole,
@@ -764,12 +765,11 @@ export function ProjectSharing({
                 const peopleOptions: readonly PeopleRole[] = isOrgLink
                   ? ["viewer", "commenter", "contractor", "editor"]
                   : ["viewer", "commenter", "editor"];
-                const roleRank = ["viewer", "commenter", "editor"];
                 const activePresetId =
                   state.value.agentPolicyPreset ??
                   agentPolicyToPreset(state.value.agentPolicy) ??
                   null;
-                const domainRank = linkAccess?.role ? roleRank.indexOf(linkAccess.role) : -1;
+                const currentRank = currentRole ? peopleRoleRank(currentRole) : 0;
                 return (
                   <PermissionsSection
                     headingId={`${dialogId}-defaults`}
@@ -794,12 +794,12 @@ export function ProjectSharing({
                               state.name !== "ready" ||
                               (linkAccess.unverified && !linkAccess.narrowOnly),
                             isOptionDisabled: (optionRole) => {
-                              const rank = roleRank.indexOf(optionRole);
+                              const rank = peopleRoleRank(optionRole);
                               return Boolean(
                                 linkAccess.narrowOnly &&
-                                rank !== -1 &&
-                                domainRank !== -1 &&
-                                rank > domainRank,
+                                rank > 0 &&
+                                currentRank > 0 &&
+                                rank > currentRank,
                               );
                             },
                             status: inlineStatus("people"),

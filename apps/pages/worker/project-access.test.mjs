@@ -6,8 +6,6 @@ import { DocumentPolicy, leaseExpiryError } from "./policy.ts";
 import { projectUnavailable } from "./page-hibernation.ts";
 import {
   listingSnapshot,
-  PARENT_ACCESS_EMPTY,
-  parentAccessStep,
   PROJECT_ACCESS_EMPTY,
   PROJECT_ACCESS_LEASE_MS,
   projectAccessStep,
@@ -182,72 +180,8 @@ test("Project snapshots come only from complete owner Catalog placement", async 
   assert.equal(await resolveProjectAccess(env, metadata, now), null);
 });
 
-const near = "00000000-0000-4000-8000-0000000000a1";
-const root = "00000000-0000-4000-8000-0000000000a2";
-const ancestor = (id, revision, location = "under-root") => ({
-  type: "page",
-  id,
-  owner: "user:owner",
-  revision,
-  location,
-  members: {},
-  valid_until: 16000,
-});
-const chain = (nearRevision, rootRevision, location) => [
-  ancestor(near, nearRevision, location),
-  ancestor(root, rootRevision, location),
-];
-const stepParents = (state, parents, observed = state, owner = "user:owner") =>
-  parentAccessStep(state, { parents, observed, owner });
-
-test("ancestor snapshots install from empty, replace what they observed and clear to a fence", () => {
-  const first = stepParents(PARENT_ACCESS_EMPTY, chain(1, 1));
-  assert.equal(first.name, "available");
-  assert.deepEqual(first.fence.revisions, { [near]: 1, [root]: 1 });
-
-  const renewed = chain(1, 1).map((entry) => ({ ...entry, valid_until: 32000 }));
-  assert.equal(stepParents(first, renewed).parents[0].valid_until, 32000);
-
-  const cleared = stepParents(first, []);
-  assert.equal(cleared.name, "unavailable");
-  assert.deepEqual(cleared.parents, []);
-  assert.deepEqual(cleared.fence, first.fence, "a cleared chain keeps its fence");
-  assert.equal(stepParents(cleared, chain(0, 1)), cleared, "the fence outlives the grant");
-  assert.equal(stepParents(cleared, chain(1, 1), first), cleared, "a late read cannot re-grant");
-  assert.equal(stepParents(cleared, chain(1, 1)).name, "available");
-  assert.deepEqual(stepParents(PARENT_ACCESS_EMPTY, []).parents, []);
-});
-
-test("a late ancestor read installs only a newer revision of the same placement", () => {
-  const before = stepParents(PARENT_ACCESS_EMPTY, chain(1, 1));
-  const revoked = stepParents(before, chain(2, 1));
-  for (const [label, late] of [
-    ["older", chain(1, 1)],
-    ["equal", chain(2, 1)],
-    ["newer root, older parent", chain(1, 2)],
-    ["another placement", chain(3, 3, "moved")],
-    ["no ancestors", []],
-  ])
-    assert.equal(stepParents(revoked, late, before), revoked, label);
-  assert.deepEqual(stepParents(revoked, chain(2, 2), before).fence.revisions, {
-    [near]: 2,
-    [root]: 2,
-  });
-  // A read that observed the current state still cannot lower any revision.
-  assert.equal(stepParents(revoked, chain(1, 2)), revoked);
-});
-
-test("another placement or owner supersedes the ancestor state it observed", () => {
-  const before = stepParents(PARENT_ACCESS_EMPTY, chain(5, 5));
-  const moved = stepParents(before, [ancestor(root, 5, "under-root-directly")]);
-  assert.deepEqual(moved.fence.revisions, { [root]: 5 });
-  assert.equal(stepParents(moved, chain(6, 6), before), moved, "the old placement arrives late");
-  assert.equal(stepParents(before, chain(0, 0), before, "user:other").fence.owner, "user:other");
-});
-
-test("listingSnapshot ignores parent rows and resolveInheritedAccess does not fetch ancestor policies", async () => {
-  const row = { id: near, revision: 3, member: { role: "viewer", generation: 1 } };
-  const body = (parents) => ({
+test("listingSnapshot carries only Project policy and reparenting within the same Project does not fail resolution", async () => {
+  const body = {
     page_id: "page",
     project: {
       scan: "scan",
@@ -257,29 +191,28 @@ test("listingSnapshot ignores parent rows and resolveInheritedAccess does not fe
       revision: 0,
       member: null,
       valid_until: Date.now() + 10_000,
-      parents,
     },
-  });
-  const read = (parents, revision, owner = "user:owner") =>
-    listingSnapshot(body(parents), metadata, identity.principal, null, {
-      owner,
-      location: "scan",
-      revisions: { [near]: revision },
-    });
-  assert.deepEqual(read([row], 3), { project: null, parents: [] });
-  assert.deepEqual(read([], 4), { project: null, parents: [] });
-  assert.equal(read(undefined, 0), undefined);
-
-  const location = {
-    complete: true,
-    state: "active",
-    page_id: "page",
-    space_id: project.space_id,
-    ancestors: [near, root],
   };
+  assert.deepEqual(listingSnapshot(body, metadata, identity.principal, null), { project: null });
+
+  // Reparenting inside the same Project changes `ancestors` between placement
+  // reads without changing `space_id`; access resolution succeeds because
+  // sub-pages do not affect permissions.
+  let placementReads = 0;
   let parentReads = 0;
   const env = {
-    CATALOGS: { getByName: () => ({ fetch: async () => Response.json(location) }) },
+    CATALOGS: {
+      getByName: () => ({
+        fetch: async () =>
+          Response.json({
+            complete: true,
+            state: "active",
+            page_id: "page",
+            space_id: project.space_id,
+            ancestors: placementReads++ === 0 ? ["parent-a"] : ["parent-b"],
+          }),
+      }),
+    },
     PROJECTS: { getByName: () => ({ fetch: async () => Response.json(project) }) },
     PAGES: {
       getByName: () => ({
@@ -292,12 +225,10 @@ test("listingSnapshot ignores parent rows and resolveInheritedAccess does not fe
   };
   const resolved = await resolveInheritedAccess(env, metadata, now);
   assert.equal(resolved.project.id, project.space_id);
-  assert.deepEqual(resolved.parents, []);
-  assert.equal(resolved.parentsUnavailable, undefined);
   assert.equal(parentReads, 0);
 });
 
-test("a caller this request saw removed from the Project is refused, not told to retry", () => {
+test("projectUnavailable tells a previously admitted caller to retry only when this read failed", () => {
   const snapshot = (members, revision) => ({
     ...projectObject({ ...project, acl: { revision, members } }),
     members,
@@ -307,17 +238,14 @@ test("a caller this request saw removed from the Project is refused, not told to
   const host = (resolved) => ({
     metadata: { ...metadata, projectAccess: undefined },
     projectAccessState: { name: "available", snapshot: snapshot(member, 1), fence: null },
-    parentAccessState: PARENT_ACCESS_EMPTY,
-    projectAccessResolutions: new WeakMap([[identity, { parents: [], ...resolved }]]),
+    projectAccessResolutions: new WeakMap([[identity, resolved]]),
   });
   const caller = { ...identity, expiresAt: Date.now() + 60_000 };
   const ask = (resolved) => {
     const state = host(resolved);
-    state.projectAccessResolutions.set(caller, { parents: [], ...resolved });
+    state.projectAccessResolutions.set(caller, resolved);
     return projectUnavailable(state, caller);
   };
-  const partial = { unavailable: false, parentsUnavailable: true };
-  assert.equal(ask({ ...partial, snapshot: snapshot({}, 2) }), false);
-  assert.equal(ask({ ...partial, snapshot: snapshot(member, 2) }), true);
+  assert.equal(ask({ unavailable: false, snapshot: snapshot({}, 2) }), false);
   assert.equal(ask({ unavailable: true, snapshot: null }), true, "nothing read: last known");
 });

@@ -108,32 +108,6 @@ test("sharing responses replace snapshots without disclosing unrequested profile
       organizationOptions: [{ id: "org", name: "Old org" }],
       organizationAccess: { id: "org", name: "Old org", role: "viewer" },
       projectOrganizationAccess: { id: "org", name: "Your organization", role: "editor" },
-      inheritedFrom: [
-        {
-          page_id: "parent-1",
-          title: "Parent",
-          members: 1,
-          invites: 0,
-          domainView: null,
-          organizationAccess: { id: "org", name: "Organization", role: "viewer" },
-        },
-        {
-          page_id: "parent-2",
-          title: "Missing Org Parent",
-          members: 0,
-          invites: 0,
-          domainView: null,
-          organizationAccess: { id: "missing-org", name: "Stale Name", role: "editor" },
-        },
-        {
-          page_id: "parent-3",
-          title: "No Org Parent",
-          members: 2,
-          invites: 0,
-          domainView: null,
-          organizationAccess: null,
-        },
-      ],
     }),
   );
   const body = await response.json();
@@ -150,9 +124,6 @@ test("sharing responses replace snapshots without disclosing unrequested profile
   assert.equal(body.organizationOptions[0].name, "Current org");
   assert.equal(body.organizationAccess.name, "Current org");
   assert.equal(body.projectOrganizationAccess.name, "Current org");
-  assert.equal(body.inheritedFrom[0].organizationAccess.name, "Current org");
-  assert.equal(body.inheritedFrom[1].organizationAccess.name, "Organization");
-  assert.equal(body.inheritedFrom[2].organizationAccess, null);
 });
 
 test("missing storage does not return stale sharing labels", async () => {

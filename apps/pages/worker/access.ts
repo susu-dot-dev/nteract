@@ -4,12 +4,17 @@
  * relation model. */
 import { projectGrantGeneration } from "../shared/grant-generation.ts";
 import {
+  agentPolicyToPreset,
   agentRoleOverrideRank,
   isAgentRoleOverride,
   isPeopleRole,
+  peopleRoleAllowsOwnPageEdit,
   peopleRoleRank,
   peopleRoleToLinkRole,
+  resolveAgentPolicy,
+  type AgentPolicyPresetId,
   type AgentRoleOverride,
+  type PeopleRole,
 } from "../shared/agent-policy.ts";
 import {
   NO_ACTOR_CHAIN,
@@ -18,11 +23,14 @@ import {
   effectiveAgentCap,
   heldRelation,
   holdsOrganizationGrant,
+  isUnconditionalPageOwner,
   memberRow,
   pageObject,
   pageState,
   principalOf,
 } from "./authz.ts";
+
+export { isUnconditionalPageOwner };
 
 export { pageState };
 
@@ -81,7 +89,7 @@ export type PageGrant = {
   generation: number | string;
 };
 export type PageAccessProjection = PageGrant & {
-  source?: "organization" | "domain" | "project" | "parent";
+  source?: "organization" | "domain" | "project";
   canRead: boolean;
   canWrite: boolean;
   canComment: boolean;
@@ -159,13 +167,52 @@ export function pageGrant(
     projectRole = (["editor", "commenter", "viewer"] as readonly LinkRole[]).find((role) =>
       container.relations?.[role]?.some((subject) => subject.id === principal),
     );
+    const hasNonOwnerAccess =
+      Boolean(
+        container.organizationAccess &&
+        typeof container.organizationAccess.role === "string" &&
+        MEMBER_ROLES.includes(container.organizationAccess.role as LinkRole),
+      ) ||
+      Boolean(
+        container.relations?.editor?.length ||
+        container.relations?.commenter?.length ||
+        container.relations?.viewer?.length,
+      );
+    const containerPeopleRole: PeopleRole | null = isPeopleRole(container.people_default_role)
+      ? container.people_default_role
+      : typeof container.organizationAccess?.role === "string" &&
+          MEMBER_ROLES.includes(container.organizationAccess.role as LinkRole)
+        ? (container.organizationAccess.role as PeopleRole)
+        : ((["editor", "commenter", "viewer"] as readonly LinkRole[]).find((role) =>
+            container.relations?.[role]?.some((subject) => subject.type === "organization"),
+          ) ?? null);
+    const creatorHasControl =
+      creatorPrincipal !== null &&
+      (Boolean(
+        container.relations?.editor?.some(
+          (subject) => subject.type === "user" && subject.id === creatorPrincipal,
+        ),
+      ) ||
+        peopleRoleAllowsOwnPageEdit(containerPeopleRole));
+    if (
+      principal === metadata.owner &&
+      creatorPrincipal !== null &&
+      (!hasNonOwnerAccess || !creatorHasControl)
+    )
+      return { role: "owner", revision, generation: 0 };
     if (
       !projectRole &&
       creatorPrincipal &&
       container.relations?.owner?.some((subject) => subject.id === principal)
-    )
-      projectRole = "editor";
-    if (projectRole && creatorPrincipal && principal === creatorPrincipal)
+    ) {
+      const orgFallback =
+        typeof container.organizationAccess?.role === "string" &&
+        MEMBER_ROLES.includes(container.organizationAccess.role as LinkRole)
+          ? (container.organizationAccess.role as LinkRole)
+          : null;
+      projectRole = orgFallback ?? "editor";
+    }
+    if (projectRole === "editor" && creatorPrincipal && principal === creatorPrincipal)
       return { role: "owner", revision, generation: 0 };
     if (projectRole && isPeopleRole(metadata.acl?.peopleRoleOverride))
       projectRole = peopleRoleToLinkRole(metadata.acl.peopleRoleOverride);
@@ -297,7 +344,6 @@ export function pageAccess(
         : ("domain" as const),
     }),
     ...(decision.basis.via === "project" && { source: "project" as const }),
-    ...(decision.basis.via === "parent" && { source: "parent" as const }),
     canRead: can("read"),
     canWrite: can("edit"),
     canComment: can("comment"),
@@ -450,39 +496,94 @@ export function restrictAccessDuringCommit<T extends AccessMetadata>(
         agentRoleOverride: stricterAgentOverride(
           acl.agentRoleOverride,
           proposed.acl?.agentRoleOverride,
+          previous.projectAccess
+            ? agentPolicyToPreset(
+                resolveAgentPolicy(
+                  previous.projectAccess.agent_policy,
+                  previous.projectAccess.agent_default_role,
+                ),
+              )
+            : undefined,
+          Boolean(previous.projectAccess),
         ),
       }),
       ...((acl.peopleRoleOverride || proposed.acl?.peopleRoleOverride) && {
         peopleRoleOverride: stricterPeopleOverride(
           acl.peopleRoleOverride,
           proposed.acl?.peopleRoleOverride,
+          projectPeopleDefault(previous.projectAccess),
         ),
       }),
     },
   };
 }
 
-function stricterPeopleOverride(
-  before: import("../shared/agent-policy.ts").PeopleRole | null | undefined,
-  after: import("../shared/agent-policy.ts").PeopleRole | null | undefined,
-): import("../shared/agent-policy.ts").PeopleRole | null {
-  if (!before) return after ?? null;
-  if (!after) return before;
-  return peopleRoleRank(after) < peopleRoleRank(before) ? after : before;
+function projectPeopleDefault(
+  container: AccessMetadata["projectAccess"],
+): PeopleRole | null | undefined {
+  if (!container) return undefined;
+  if (isPeopleRole(container.people_default_role)) return container.people_default_role;
+  const orgRole = container.organizationAccess?.role;
+  if (typeof orgRole === "string" && MEMBER_ROLES.includes(orgRole as LinkRole))
+    return orgRole as PeopleRole;
+  return null;
 }
 
-/** Tighter of two per-Page agentRoleOverrides during the commit barrier. */
+/** Tighter of two per-Page peopleRoleOverrides during the commit barrier.
+ * Never widens access before persistence commits: when transitioning to/from
+ * `null` (Project default), compares against the Project's People default. */
+function stricterPeopleOverride(
+  before: PeopleRole | null | undefined,
+  after: PeopleRole | null | undefined,
+  projectDefault?: PeopleRole | null,
+): PeopleRole | null {
+  const validBefore = isPeopleRole(before) ? before : null;
+  const validAfter = isPeopleRole(after) ? after : null;
+  if (validBefore && validAfter)
+    return peopleRoleRank(validAfter) < peopleRoleRank(validBefore) ? validAfter : validBefore;
+  if (!validBefore && validAfter) {
+    if (projectDefault)
+      return peopleRoleRank(validAfter) < peopleRoleRank(projectDefault) ? validAfter : null;
+    // Without a known Project default, only the strictest role ("viewer") is
+    // guaranteed not to widen access before persistence commits.
+    return validAfter === "viewer" ? "viewer" : null;
+  }
+  if (validBefore && !validAfter) {
+    if (projectDefault && peopleRoleRank(projectDefault) < peopleRoleRank(validBefore)) return null;
+    return validBefore;
+  }
+  return null;
+}
+
+/** Tighter of two per-Page agentRoleOverrides during the commit barrier.
+ * Never widens access before persistence commits: compares `null` against the
+ * Project's resolved agent preset (or unrestricted for a standalone Page). */
 function stricterAgentOverride(
   before: AgentRoleOverride | null | undefined,
   after: AgentRoleOverride | null | undefined,
+  projectPreset?: AgentPolicyPresetId | null,
+  inProject = false,
 ): AgentRoleOverride | null {
   const validBefore = isAgentRoleOverride(before) ? before : null;
   const validAfter = isAgentRoleOverride(after) ? after : null;
-  if (!validBefore) return validAfter;
-  if (!validAfter) return validBefore;
-  return agentRoleOverrideRank(validAfter) < agentRoleOverrideRank(validBefore)
-    ? validAfter
-    : validBefore;
+  if (validBefore && validAfter)
+    return agentRoleOverrideRank(validAfter) < agentRoleOverrideRank(validBefore)
+      ? validAfter
+      : validBefore;
+  if (!validBefore && validAfter) {
+    if (!inProject) return validAfter;
+    if (projectPreset)
+      return agentRoleOverrideRank(validAfter) < agentRoleOverrideRank(projectPreset)
+        ? validAfter
+        : null;
+    return agentRoleOverrideRank(validAfter) === 1 ? validAfter : null;
+  }
+  if (validBefore && !validAfter) {
+    if (projectPreset && agentRoleOverrideRank(projectPreset) < agentRoleOverrideRank(validBefore))
+      return null;
+    return validBefore;
+  }
+  return null;
 }
 
 /**

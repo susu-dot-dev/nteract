@@ -187,12 +187,14 @@ export function requireCreateItems(
   const { allowed, readable, role } = createItemsDecision(record, identity, now);
   if (allowed) return;
   if (readable || ["viewer", "commenter", "editor", "owner"].includes(role)) {
-    const blockedByAgentPolicy = Boolean(identity.actor?.id) && ["editor", "owner"].includes(role);
+    const blockedByAgentPolicy =
+      Boolean(identity.actor?.id) &&
+      createItemsDecision(record, { ...identity, actor: undefined }, now).allowed;
     throw new HttpError(
       403,
       blockedByAgentPolicy
         ? "This Project's agent policy does not allow agents to create new Pages."
-        : `Only a Project's owner and editors can add Pages to it; your role in this Project is ${role}.`,
+        : `Only a Project's owner, editors and contractors can add Pages to it; your role in this Project is ${role}.`,
       "project_create_forbidden",
     );
   }

@@ -5,10 +5,9 @@
  * a members ACL with a revision, and one content document created with it
  * (`document_id`, an ordinary Page document outside the Page tree). The Space
  * Durable Object is the authority for that record. Members inherit content
- * access to every Page; editors and the owner add Pages, and only the owner
- * manages sharing and moves or trashes Pages. Direct Page grants inherit
- * downward to active descendants (additively with Project grants) and never
- * reach a Page's Project or siblings.
+ * access to every Page; editors, contractors, and the owner add Pages, and
+ * only the owner manages Project sharing and moves or trashes Pages. Sub-pages
+ * are a layout tree only and do not inherit or affect permissions.
  *
  * The owner's Catalog records where each Page is (catalog-location.ts), with
  * the nesting limit from model/location.ts. Page records carry no location.
@@ -358,12 +357,17 @@ export function publicSpace(
   record: SpaceRecord,
   identity?: Partial<PagesCompactIdentity> | null | undefined,
 ) {
+  const decision = identity ? projectDecision(record, identity) : null;
+  const role = decision ? (decision.basis.relation ?? "none") : "owner";
   return {
     space_id: record.space_id,
     title: record.title,
     description: record.description ?? "",
     document_id: record.document_id,
-    role: identity ? (projectDecision(record, identity).basis.relation ?? "none") : "owner",
+    role,
+    ...(decision?.capabilities.includes("create_items") && role !== "owner" && role !== "editor"
+      ? { can_create_pages: true }
+      : {}),
     revision: record.revision ?? 0,
     owner: record.owner,
     created_at: record.created_at,

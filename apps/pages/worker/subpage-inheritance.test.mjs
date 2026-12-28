@@ -465,38 +465,6 @@ test("an unreadable ancestor does not affect Project members or owner get_page_a
   }
 });
 
-test("a parent's access change reaches sub-pages while the owner's Catalog queue is busy", async (t) => {
-  const w = await world(t);
-  const parent = (await w.createPage({})).body.page_id;
-  const child = (await w.createPage({ parent_id: parent })).body.page_id;
-  await w.settle();
-  let pushed;
-  const notified = new Promise((resolve) => (pushed = resolve));
-  const getByName = w.env.PAGES.getByName;
-  w.env.PAGES.getByName = (name) => {
-    const stub = getByName(name);
-    return {
-      fetch: (request, init) => {
-        if (new URL(request.url).pathname === "/internal/project-access-changed") pushed(name);
-        return stub.fetch(request, init);
-      },
-    };
-  };
-  let release;
-  const held = w.catalog().queue(() => new Promise((resolve) => (release = resolve)));
-  t.after(() => release());
-  const answer = await w.catalog().fetch(
-    new Request("https://pages.internal/internal/page/access-changed", {
-      method: "POST",
-      body: JSON.stringify({ page_id: parent }),
-    }),
-  );
-  assert.deepEqual(await answer.json(), { ok: true, notified: 1 });
-  assert.equal(await notified, child);
-  release();
-  await held;
-});
-
 test("OAuth token without pages:share can't restore a Page into an org-shared Project on authsu", async (t) => {
   const { w, callAs, ownerFull, ownerWriteOnly, memberPerson, orgId, authsu } = await oauthWorld(t);
   const member = authsu.appToken(memberPerson, {

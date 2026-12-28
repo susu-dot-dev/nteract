@@ -98,7 +98,13 @@ import type { ProjectLease } from "./project-lease.ts";
 import { COMMENTS_DOC, PAGE_DOC, SOURCES_DOC, recoverDocumentMutations } from "./mutations.ts";
 import { claimInvitation, rememberDirectMemberName } from "./sharing.ts";
 import { openedAudienceKey } from "./organization-access.ts";
-import { pageAccess, pageRelation, pageState, restrictAccessDuringCommit } from "./access.ts";
+import {
+  isUnconditionalPageOwner,
+  pageAccess,
+  pageRelation,
+  pageState,
+  restrictAccessDuringCommit,
+} from "./access.ts";
 import { catalogTitle } from "./catalog.ts";
 import {
   CONTENT_ACTIVITY_KEY,
@@ -139,19 +145,14 @@ import { isPlaced, placedAccounts } from "./catalog-recipients.ts";
 import { validPageId } from "./registration.ts";
 import { deleteUploadedAssets } from "./image-assets.ts";
 import {
-  claimableParentIds,
   hasClaimableProjectInvitation,
   LISTING_HEADER,
-  listingAncestors,
   listingProject,
   listingSnapshot,
-  PARENT_ACCESS_EMPTY,
-  parentAccessStep,
   PROJECT_ACCESS_EMPTY,
   PROJECT_ACCESS_LEASE_MS,
   projectAccessStep,
   resolveInheritedAccess,
-  type ParentAccessState,
 } from "./project-access.ts";
 import { type AfterQueue, serialQueueBounds } from "./serial-queue.ts";
 import { holdUntilSettled } from "./request-hold.ts";
@@ -299,7 +300,6 @@ export class Page {
   declare bootError?: unknown;
   declare booting: Promise<void> | undefined;
   declare projectAccessState: ReturnType<typeof projectAccessStep>;
-  declare parentAccessState: ParentAccessState;
   declare extendingLeases: boolean | undefined;
   declare alarmFailures: number | undefined;
   declare handle?: HostHandle;
@@ -600,13 +600,10 @@ export class Page {
       return null;
     const identity = await this.identify(request, listing);
     const hasActor = "actor" in identity && Boolean(identity.actor?.id);
-    const projectAccess =
-      identity.principal === metadata?.owner && !hasActor
-        ? null
-        : await this.projectAccessFor(identity, metadata);
-    const parentAccess =
-      identity.principal === metadata?.owner ? [] : this.parentAccessForCaller(identity);
-    const effective = { ...metadata, projectAccess, parentAccess };
+    const projectAccess = isUnconditionalPageOwner(metadata, identity.principal, hasActor)
+      ? null
+      : await this.projectAccessFor(identity, metadata);
+    const effective = { ...metadata, projectAccess };
     const hidden = this.hiddenRefusal(identity, false, metadata);
     if (hidden) throw hidden;
     const deleted = this.deletedRefusal(identity, false, metadata);
@@ -614,7 +611,6 @@ export class Page {
     if (pageState(metadata) === "trashed") return null;
     if (await claimInvitation(metadata, identity, this.env)) return null;
     if (await hasClaimableProjectInvitation(projectAccess, identity, this.env)) return null;
-    if ((await claimableParentIds(parentAccess, identity, this.env)).length > 0) return null;
     new DocumentPolicy({
       metadata: () => effective,
       projectUnavailable: (who) => this.projectUnavailable(who),
@@ -754,13 +750,7 @@ export class Page {
     // Every non-owner, any non-creator (even the Project owner), and every agent
     // must resolve Project access so Project visibility and Page overrides apply.
     const hasActor = "actor" in identity && Boolean(identity.actor?.id);
-    const nonCreatorOwner =
-      Boolean(this.metadata?.creator?.principal) &&
-      identity.principal !== this.metadata?.creator?.principal;
-    if (
-      this.metadata &&
-      (identity.principal !== this.metadata.owner || nonCreatorOwner || hasActor)
-    ) {
+    if (this.metadata && !isUnconditionalPageOwner(this.metadata, identity.principal, hasActor)) {
       const metadata = this.metadata;
       const snapshot =
         !!listing &&
@@ -769,13 +759,7 @@ export class Page {
         !this.pendingAccess &&
         !this.pendingLifecycle &&
         !this.hasOpenSyncSockets()
-          ? listingSnapshot(
-              listing,
-              metadata,
-              identity.principal,
-              this.projectAccessState?.fence,
-              this.parentAccessState?.fence,
-            )
+          ? listingSnapshot(listing, metadata, identity.principal, this.projectAccessState?.fence)
           : undefined;
       if (snapshot !== undefined) {
         // The listing knows only this caller's inherited grants. Never install
@@ -785,7 +769,6 @@ export class Page {
           pageId: metadata.pageId,
           listing: true,
           snapshot: snapshot.project,
-          parents: snapshot.parents,
           unavailable: false,
         });
       } else
@@ -811,19 +794,13 @@ export class Page {
     const metadata = this.policyMetadata ?? this.metadata;
     if (!metadata?.owner || !metadata.pageId) return;
     const resolved = this.projectAccessResolutions?.get(identity);
-    if (!resolved || resolved.unavailable || resolved.parentsUnavailable) return;
+    if (!resolved || resolved.unavailable) return;
     if (resolved.snapshot !== this.projectAccessForCaller(identity)) return;
-    const parents = listingAncestors(metadata, resolved.parents, identity.principal);
-    if (!parents) return;
-    const scan = resolved.snapshot?.scan ?? resolved.parents[0]?.scan ?? resolved.scan;
-    const validUntil =
-      resolved.snapshot?.valid_until ??
-      resolved.parents[0]?.valid_until ??
-      Date.now() + PROJECT_ACCESS_LEASE_MS;
+    const scan = resolved.snapshot?.scan ?? resolved.scan;
+    const validUntil = resolved.snapshot?.valid_until ?? Date.now() + PROJECT_ACCESS_LEASE_MS;
     return listingProject(resolved.snapshot, identity.principal, {
       scan,
       owner: metadata.owner,
-      parents,
       validUntil,
     });
   }
@@ -915,13 +892,7 @@ export class Page {
     metadata: Parameters<typeof resolveInheritedAccess>[1],
   ) {
     const observed = this.projectAccessState ?? PROJECT_ACCESS_EMPTY;
-    const observedParents = this.parentAccessState ?? PARENT_ACCESS_EMPTY;
-    const {
-      snapshot,
-      parents = [],
-      unavailable,
-      parentsUnavailable,
-    } = await this.resolveProjectAccessFor(identity, metadata);
+    const { snapshot, unavailable } = await this.resolveProjectAccessFor(identity, metadata);
     // An unfinished read is this caller's alone. Only a settled answer
     // replaces the snapshot every caller is decided against.
     if (
@@ -935,12 +906,6 @@ export class Page {
         owner: metadata.owner,
         snapshot,
       });
-      if (!parentsUnavailable)
-        this.parentAccessState = parentAccessStep(this.parentAccessState ?? PARENT_ACCESS_EMPTY, {
-          observed: observedParents,
-          owner: metadata.owner,
-          parents,
-        });
       this.applyProjectAccessUpdate();
     }
   }
@@ -953,16 +918,9 @@ export class Page {
     return this.projectAccessState?.snapshot ?? null;
   }
 
-  get parentAccess() {
-    return this.parentAccessState?.name === "available" ? this.parentAccessState.parents : [];
-  }
-
-  /** Whether `deadline` is when this host's Project or ancestor lease ends.
-   * The two are installed separately, so they can end at different times. */
+  /** Whether `deadline` is when this host's Project lease ends. */
   isInheritedLeaseEnd(deadline: number) {
-    return (
-      this.projectAccess?.valid_until === deadline || this.parentAccess[0]?.valid_until === deadline
-    );
+    return this.projectAccess?.valid_until === deadline;
   }
 
   enforcedMetadata(identity?: Partial<CompactIdentity> | null) {
@@ -975,10 +933,6 @@ export class Page {
 
   projectAccessResolutionUnavailable(identity?: object | null) {
     return pageHibernation.projectAccessResolutionUnavailable(this, identity);
-  }
-
-  parentAccessForCaller(identity?: object | null) {
-    return pageHibernation.parentAccessForCaller(this, identity);
   }
 
   inheritedPartial(identity?: object | null) {
@@ -2617,21 +2571,6 @@ export class Page {
     this.searchPush?.pump();
     this.commentInbox?.request();
     this.commentInbox?.pump();
-  }
-
-  notifyDescendantsAccessChanged(metadata: PageHostRecord) {
-    if (!this.env.CATALOGS || !metadata.owner || !metadata.pageId) return;
-    const push = this.env.CATALOGS.getByName(metadata.owner)
-      .fetch(
-        new Request("https://pages.internal/internal/page/access-changed", {
-          method: "POST",
-          body: JSON.stringify({ page_id: metadata.pageId }),
-        }),
-      )
-      .then((response) => response.body?.cancel())
-      .catch(() => {});
-    if (typeof this.ctx.waitUntil === "function") this.ctx.waitUntil(push);
-    else void push;
   }
 
   /** The refusal for opening this Page's documents, or undefined. A record

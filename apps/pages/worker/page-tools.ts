@@ -20,7 +20,7 @@ import type { ViewEvent } from "./view-lifecycle.ts";
 import { agentFromProvenance } from "./client-provenance.ts";
 import { ASSET_UPLOAD_OPERATION } from "./asset-uploads.ts";
 import { canIssueRenderLink, renderLinksEnabled } from "./render-links.ts";
-import { authenticate, HttpError, logFailure } from "./auth.ts";
+import { HttpError, logFailure } from "./auth.ts";
 import { operationEntryBytes, readRevisions, requireJournalRoom } from "./operation-journal.ts";
 import { headsFor } from "./revisions.ts";
 import { SOURCES_MODULE, STATE_MODULE, VIEW_MODULE, keyedDoc } from "./document-modules.ts";
@@ -601,7 +601,7 @@ async function takeViewSlot(
     // Access can change while the view list is read. The credential is the
     // request's own, so it names the principal the write is attributed to,
     // or the write is refused.
-    const current = await authenticate(request, host.env);
+    const current = await host.identify(request);
     if (current.principal !== identity.principal)
       throw new HttpError(403, "Document access denied");
     loadedPageValue(host.policy, "access policy").account(current, true);

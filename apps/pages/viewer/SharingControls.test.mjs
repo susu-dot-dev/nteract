@@ -1567,7 +1567,7 @@ test("SharingControls simplifies standalone authsu Pages, hides empty Manage acc
   assert.ok(legacy.container.querySelector(".share-access-entry"));
 });
 
-test("SharingControls on Project Pages uses a single editable Permissions section with Go to project link and Inherit From Parent / override options", async (t) => {
+test("SharingControls on Project Pages uses a single editable Permissions section with Go to project link and Project default / override options", async (t) => {
   const posts = [];
   const projectId = "prj_3b160b47-6df1-4983-81eb-489ca5a26812";
   const projectHref = `/project/${projectId}/Product-Specs`;
@@ -1640,12 +1640,12 @@ test("SharingControls on Project Pages uses a single editable Permissions sectio
   );
   assert.deepEqual(
     [...peopleSelect.options].map((option) => option.textContent),
-    ["Inherit From Parent (Contractor)", "Reader", "Reviewer", "Contractor (override)", "Editor"],
+    ["Project default (Contractor)", "Reader", "Reviewer", "Editor"],
   );
   assert.deepEqual(
     [...agentSelect.options].map((option) => option.textContent),
     [
-      "Inherit From Parent (Contractor)",
+      "Project default (Contractor)",
       "Reader",
       "Reviewer",
       "Contractor (override)",
@@ -1654,11 +1654,11 @@ test("SharingControls on Project Pages uses a single editable Permissions sectio
     ],
   );
 
-  // Pinning People to Contractor (override) flips its source tag to Page override and shows saved check.
-  await choose(peopleSelect, "contractor");
+  // Pinning People to Reviewer flips its source tag to Page override and shows saved check.
+  await choose(peopleSelect, "commenter");
   assert.deepEqual(posts.at(-1), {
     action: "set_people_role_override",
-    role: "contractor",
+    role: "commenter",
     expected_revision: 1,
     nonce: posts.at(-1).nonce,
   });
@@ -1669,7 +1669,7 @@ test("SharingControls on Project Pages uses a single editable Permissions sectio
   assert.ok(defaults.querySelector('.project-save-indicator[data-save-state="saved"]'));
   assert.doesNotMatch(f.container.textContent, /Access updated\./);
 
-  // Picking Inherit From Parent clears the override back to From project.
+  // Picking Project default clears the override back to From project.
   await choose(peopleSelect, "");
   assert.equal(posts.at(-1).action, "set_people_role_override");
   assert.equal(posts.at(-1).role, null);

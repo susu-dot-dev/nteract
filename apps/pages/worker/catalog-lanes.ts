@@ -92,11 +92,7 @@ export const EVENT_OPERATIONS = Object.freeze([
 ]);
 
 /** Host-only routes of the `discovery` lane. */
-const DISCOVERY_PATHS = new Set([
-  "/internal/project-discovery",
-  "/internal/space/access-changed",
-  "/internal/page/access-changed",
-]);
+const DISCOVERY_PATHS = new Set(["/internal/project-discovery", "/internal/space/access-changed"]);
 
 /** Host-only routes of the `search` lane. */
 const SEARCH_PATHS = new Set(["/internal/search-push", "/internal/search-remove"]);

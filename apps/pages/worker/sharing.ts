@@ -5,6 +5,7 @@ import {
   isAgentPolicy,
   isAgentPolicyPresetId,
   isAgentRoleOverride,
+  isPagePeopleRole,
   isPeopleRole,
   peopleRoleToLinkRole,
   presetToAgentPolicy,
@@ -666,8 +667,16 @@ export async function proposeSharingMutation<T extends AccessMetadata>(
     if (isProject) throw new HttpError(400, "Use set_organization_access on a Project");
     if (args.role !== null && !metadata.projectAccess)
       throw new HttpError(400, "Move this Page into a Project before setting a People role");
-    if (args.role !== null && !isPeopleRole(args.role))
-      throw new HttpError(400, "Choose Reader, Reviewer, Contractor, Editor or Project default");
+    const hasProjectPeople = Boolean(
+      metadata.projectAccess?.organizationAccess ||
+      metadata.projectAccess?.relations?.editor?.length ||
+      metadata.projectAccess?.relations?.commenter?.length ||
+      metadata.projectAccess?.relations?.viewer?.length,
+    );
+    if (args.role !== null && !hasProjectPeople)
+      throw new HttpError(400, "Share this Project before setting a Page People override");
+    if (args.role !== null && !isPagePeopleRole(args.role))
+      throw new HttpError(400, "Choose Reader, Reviewer, Editor or Project default");
     if (args.role === null) delete acl.peopleRoleOverride;
     else acl.peopleRoleOverride = args.role;
     acl.revision++;

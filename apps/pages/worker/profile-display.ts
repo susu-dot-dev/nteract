@@ -250,7 +250,6 @@ export async function enrichAccessProfiles(
   const projectOrganizationAccess = isMap(body.projectOrganizationAccess)
     ? body.projectOrganizationAccess
     : null;
-  const inheritedFrom = Array.isArray(body.inheritedFrom) ? body.inheritedFrom : null;
   const ids = [
     ...new Set([
       ...options.flatMap((option) =>
@@ -266,14 +265,6 @@ export async function enrichAccessProfiles(
       projectOrganizationAccess.id.length > 0
         ? [projectOrganizationAccess.id]
         : []),
-      ...(inheritedFrom ?? []).flatMap((source) =>
-        isMap(source) &&
-        isMap(source.organizationAccess) &&
-        typeof source.organizationAccess.id === "string" &&
-        source.organizationAccess.id.length > 0
-          ? [source.organizationAccess.id]
-          : [],
-      ),
     ]),
   ];
   let userProfiles: ProfileReadResult["users"];
@@ -350,12 +341,6 @@ export async function enrichAccessProfiles(
   if (organization) body.organizationAccess = org(organization);
   if (organizationAccess) body.organization_access = org(organizationAccess);
   if (projectOrganizationAccess) body.projectOrganizationAccess = org(projectOrganizationAccess);
-  if (inheritedFrom)
-    body.inheritedFrom = inheritedFrom.map((source) =>
-      isMap(source) && isMap(source.organizationAccess)
-        ? { ...source, organizationAccess: org(source.organizationAccess) }
-        : source,
-    );
   const headers = new Headers(response.headers);
   headers.delete("content-length");
   return new Response(JSON.stringify(body), {

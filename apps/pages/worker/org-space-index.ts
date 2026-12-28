@@ -54,11 +54,11 @@ export type OrgSpaceBackfillResult = {
 export const ORG_SPACES_MIGRATIONS = Object.freeze([
   Object.freeze({
     version: 1,
-    name: "pages_org_spaces",
+    name: "pages_catalog_org_spaces",
     statements: Object.freeze([
       // Normative in each Project's Space DO; projected here for org-wide
       // Project discovery without modifying upstream `pages_catalog_spaces`.
-      `CREATE TABLE IF NOT EXISTS pages_org_spaces (
+      `CREATE TABLE IF NOT EXISTS pages_catalog_org_spaces (
         space_id TEXT PRIMARY KEY,
         owner_principal TEXT NOT NULL,
         audience_namespace TEXT NOT NULL,
@@ -66,10 +66,10 @@ export const ORG_SPACES_MIGRATIONS = Object.freeze([
         audience_role TEXT NOT NULL,
         updated_at TEXT NOT NULL
       ) WITHOUT ROWID`,
-      `CREATE INDEX IF NOT EXISTS pages_org_spaces_audience_idx
-        ON pages_org_spaces (audience_namespace, audience_key, updated_at DESC, space_id DESC)`,
-      `CREATE INDEX IF NOT EXISTS pages_org_spaces_owner_idx
-        ON pages_org_spaces (owner_principal, space_id)`,
+      `CREATE INDEX IF NOT EXISTS pages_catalog_org_spaces_audience_idx
+        ON pages_catalog_org_spaces (audience_namespace, audience_key, updated_at DESC, space_id DESC)`,
+      `CREATE INDEX IF NOT EXISTS pages_catalog_org_spaces_owner_idx
+        ON pages_catalog_org_spaces (owner_principal, space_id)`,
     ]),
   }),
 ]);
@@ -79,7 +79,7 @@ export function migrateOrgSpacesIndex(
   migrations: typeof ORG_SPACES_MIGRATIONS = ORG_SPACES_MIGRATIONS,
   now: () => string = () => new Date().toISOString(),
 ) {
-  return migrateSchema(db, { table: "pages_org_spaces_schema", migrations, now });
+  return migrateSchema(db, { table: "pages_catalog_org_spaces_schema", migrations, now });
 }
 
 const schemaReady = isolateSetup((db: PagesD1Database) => migrateOrgSpacesIndex(db));
@@ -118,7 +118,7 @@ export async function syncOrgSpaceIndex(
   const audience =
     record && !record.deletion ? validAudience(record.acl?.organizationAccess) : null;
   if (!audience || !record) {
-    await db.prepare("DELETE FROM pages_org_spaces WHERE space_id = ?").bind(spaceId).run();
+    await db.prepare("DELETE FROM pages_catalog_org_spaces WHERE space_id = ?").bind(spaceId).run();
     return "removed";
   }
   const updatedAt =
@@ -127,7 +127,7 @@ export async function syncOrgSpaceIndex(
       : new Date().toISOString();
   await db
     .prepare(
-      `INSERT INTO pages_org_spaces (
+      `INSERT INTO pages_catalog_org_spaces (
         space_id, owner_principal, audience_namespace, audience_key, audience_role, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(space_id) DO UPDATE SET
@@ -167,7 +167,7 @@ export async function orgSpaceCandidates(
   const result = await db
     .prepare(
       `SELECT space_id, owner_principal, updated_at
-       FROM pages_org_spaces
+       FROM pages_catalog_org_spaces
        WHERE (${clauses.join(" OR ")})
          AND owner_principal != ?
        ORDER BY updated_at DESC, space_id DESC

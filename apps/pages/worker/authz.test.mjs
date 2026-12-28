@@ -269,7 +269,7 @@ test("schema.zed declares the model decide() implements", () => {
     assert.deepEqual(capabilities.sort(), [...OBJECT_CAPABILITIES[type]].sort(), type);
   }
   assert.deepEqual(definitions.page.relations.project, ["project"]);
-  assert.deepEqual(definitions.page.relations.parent, ["page"]);
+  assert.equal(definitions.page.relations.parent, undefined);
   assert.deepEqual(definitions.page.relations.removed, ["user"]);
   assert.deepEqual(definitions.page.relations.commenter, shared);
   // The proposal's rewrites.
