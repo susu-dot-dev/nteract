@@ -5,6 +5,7 @@ import {
   pageAccess,
   type AccessMetadata,
 } from "./access.ts";
+import { normalizeOrgId } from "./quota-rule-match.ts";
 import { projectPolicyUnavailable, type DocumentPolicy } from "./policy.ts";
 import { timingFor, withOpenTiming } from "./server-timing.ts";
 import type { DurableObjectState } from "@cloudflare/workers-types";
@@ -272,6 +273,11 @@ export interface PageRouterHost {
     pageId: unknown,
     identity: PageIdentity,
   ): Promise<unknown>;
+  requireOrgCreation(
+    orgId: unknown,
+    pageId: unknown,
+    identity: PageIdentity,
+  ): Promise<import("./page-tools.ts").OrgCreationPin>;
   finishCreation(intent: PageCreationIntent): Promise<void>;
   flush(): Promise<void>;
   createdReply(
@@ -857,21 +863,40 @@ export async function run(
     if (url.pathname === "/internal/create") {
       requireWrite(identity);
       const args = await pageArguments(request);
-      // A Project member's creation names the Project owner. Only the
-      // owner's Catalog can vouch for it (requireDelegatedCreation).
+      // An org-hosted creation names the canonical `org_id`; only that org's
+      // `OrgCatalog` can vouch for it (requireOrgCreation). A legacy Project
+      // member's delegated creation names the Project owner.
+      const hasOrgId = args.org_id !== undefined && args.org_id !== null;
+      const orgId = hasOrgId ? normalizeOrgId(args.org_id) : null;
+      if (hasOrgId && !orgId) throw new HttpError(400, "Invalid org_id");
       const owner = args.owner;
       if (owner !== undefined && (typeof owner !== "string" || !owner))
         throw new HttpError(400, "Invalid owner");
       const delegated = owner !== undefined && owner !== identity.principal;
+      if (orgId && delegated)
+        throw new HttpError(400, "Organization Pages cannot use delegated personal ownership");
       if (host.metadata) {
-        if (delegated) {
+        const storedOrgId = normalizeOrgId(host.metadata.orgId);
+        // Metadata can be installed before creation persistence succeeds.
+        // Replaying the recorded import preserves its exact history.
+        const creation = await host.ctx.storage.get<PageCreationIntent>("host/creation");
+        if (orgId || storedOrgId) {
+          if (!orgId || storedOrgId !== orgId) throw new HttpError(403, "Document access denied");
+          if (creation) {
+            if (host.metadata.owner !== identity.principal)
+              throw new HttpError(403, "Document access denied");
+            await host.requireOrgCreation(orgId, host.metadata.pageId, identity);
+          } else {
+            // Finished creation replay: always enforce live access policy so
+            // revocation or org departure is never bypassed even when org_id
+            // and owner match.
+            loadedPageValue(host.policy, "access policy").account(identity);
+          }
+        } else if (delegated) {
           if (host.metadata.owner !== args.owner)
             throw new HttpError(403, "Document access denied");
           await host.requireDelegatedCreation(args.owner, host.metadata.pageId, identity);
         } else loadedPageValue(host.policy, "access policy").account(identity);
-        // Metadata can be installed before creation persistence succeeds.
-        // Replaying the recorded import preserves its exact history.
-        const creation = await host.ctx.storage.get<PageCreationIntent>("host/creation");
         if (creation) await host.finishCreation(creation);
         else await host.flush();
         return json(
@@ -889,12 +914,21 @@ export async function run(
       if (!validPageId(args?.page_id) || (host.ctx.id.name && args.page_id !== host.ctx.id.name))
         throw new HttpError(400, "Invalid page_id");
       validateCreateInput(args);
+      const orgPin = orgId ? await host.requireOrgCreation(orgId, args.page_id, identity) : null;
       if (delegated) await host.requireDelegatedCreation(args.owner, args.page_id, identity);
       let intent = await host.ctx.storage.get<PageCreationIntent>("host/creation");
       let created;
       if (intent) {
-        // Catalog handles argument replay; this DO independently pins ownership.
-        if (
+        // Catalog / OrgCatalog handles argument replay; this DO independently pins ownership.
+        if (orgPin) {
+          if (
+            normalizeOrgId(intent.metadata.orgId) !== orgPin.orgId ||
+            intent.metadata.owner !== orgPin.owner ||
+            (intent.metadata.agentId ?? null) !== orgPin.agentId
+          )
+            throw new HttpError(403, "Document access denied");
+        } else if (
+          normalizeOrgId(intent.metadata.orgId) !== null ||
           intent.metadata.owner !== (delegated ? owner : identity.principal) ||
           (delegated && intent.metadata.creator?.principal !== identity.principal)
         )
@@ -915,38 +949,58 @@ export async function run(
           const documentId = interpretAsDocumentId(generateAutomergeUrl());
           const creatorReference = creationReference(identity);
           const creatorAgentId = creatorReference.agentId;
-          const metadata: PageHostRecord = {
-            recordStorage: "automerge",
-            ...(memberListingEnabled(host.env) && { memberListing: 1 }),
-            pageId: args.page_id,
-            owner: delegated ? owner : identity.principal,
-            // Record who asked for the Page: principal when delegated (a
-            // Project member adding a Page the Project owner owns), and the
-            // creating agent id whenever an agent created it so linked-actor
-            // authz lets agents edit their own Pages.
-            ...((delegated || creatorAgentId) && {
-              creator: {
-                ...(delegated && { principal: identity.principal }),
-                ...(creatorAgentId && { agentId: creatorAgentId }),
-              },
-            }),
-            documentId,
-            // The Page's comments document, by its deployment-relative id.
-            comments_doc: await commentsDocUuid(args.page_id),
-            // The format of each document type the Page holds. The comments
-            // document is created at boot, in the format named here.
-            documentFormats: { ...MEMBER_FORMATS },
-            deleted: false,
-            // Location lives in the owner's Catalog; the receipt there adds it.
-            // The Page's initial nodes' ids, so the first edit needs no read.
-            createdReceipt: {
-              page_id: args.page_id,
-              title: doc.title,
-              heads: A.getHeads(doc),
-              ...firstBlockAddresses(doc),
-              ...(warnings.length ? { warnings } : {}),
-            },
-          };
+          const metadata: PageHostRecord = orgPin
+            ? {
+                recordStorage: "automerge",
+                // Org-hosted Pages never opt into personal Catalog `memberListing` delegation.
+                pageId: args.page_id,
+                owner: orgPin.owner,
+                ...(orgPin.agentId && { agentId: orgPin.agentId }),
+                orgId: orgPin.orgId,
+                documentId,
+                comments_doc: await commentsDocUuid(args.page_id),
+                documentFormats: { ...MEMBER_FORMATS },
+                deleted: false,
+                createdReceipt: {
+                  page_id: args.page_id,
+                  title: doc.title,
+                  heads: A.getHeads(doc),
+                  ...firstBlockAddresses(doc),
+                  ...(warnings.length ? { warnings } : {}),
+                },
+              }
+            : {
+                recordStorage: "automerge",
+                ...(memberListingEnabled(host.env) && { memberListing: 1 }),
+                pageId: args.page_id,
+                owner: delegated ? owner : identity.principal,
+                // Record who asked for the Page: principal when delegated (a
+                // Project member adding a Page the Project owner owns), and the
+                // creating agent id whenever an agent created it so linked-actor
+                // authz lets agents edit their own Pages.
+                ...((delegated || creatorAgentId) && {
+                  creator: {
+                    ...(delegated && { principal: identity.principal }),
+                    ...(creatorAgentId && { agentId: creatorAgentId }),
+                  },
+                }),
+                documentId,
+                // The Page's comments document, by its deployment-relative id.
+                comments_doc: await commentsDocUuid(args.page_id),
+                // The format of each document type the Page holds. The comments
+                // document is created at boot, in the format named here.
+                documentFormats: { ...MEMBER_FORMATS },
+                deleted: false,
+                // Location lives in the owner's Catalog; the receipt there adds it.
+                // The Page's initial nodes' ids, so the first edit needs no read.
+                createdReceipt: {
+                  page_id: args.page_id,
+                  title: doc.title,
+                  heads: A.getHeads(doc),
+                  ...firstBlockAddresses(doc),
+                  ...(warnings.length ? { warnings } : {}),
+                },
+              };
           // The receipt's revision is minted in the put that records the
           // intent, so every reply to this creation names the same one.
           const clock = await revisionClock(host.ctx.storage);

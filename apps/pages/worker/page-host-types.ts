@@ -160,6 +160,10 @@ export type PageHostRecord = AccessMetadata &
     documentId: string;
     pageId: string;
     owner: string;
+    /** Normalized creating agent ID when created by an agent (top-level; never duplicated in `creator`). */
+    agentId?: string;
+    /** Canonical organization ID home-pointer for org-hosted Pages backed by `OrgCatalog`. */
+    orgId?: string;
     recordStorage: string;
     /** Normative promise to withdraw listing authority before mutation, even after restart. */
     memberListing?: 1;

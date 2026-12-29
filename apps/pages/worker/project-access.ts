@@ -1,6 +1,7 @@
 import { isMap } from "../model/view-record.ts";
 import { memberRow, projectObject, type OrganizationAccessRecord } from "./authz.ts";
 import { projectPolicyUnavailable } from "./policy.ts";
+import { normalizeOrgId } from "./quota-rule-match.ts";
 import type { StoredInvite } from "./sharing.ts";
 
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
@@ -13,6 +14,7 @@ export type NamedDurableObjectNamespace = { getByName(name: string): PagesDurabl
 export type ProjectAccessEnv = PagesEnv & {
   CATALOGS?: NamedDurableObjectNamespace;
   PROJECTS?: NamedDurableObjectNamespace;
+  ORG_CATALOGS?: NamedDurableObjectNamespace;
 };
 export type ProjectAccessSnapshot = ReturnType<typeof projectObject> & {
   location: string;
@@ -131,12 +133,71 @@ export function projectAccessStep(
  * Project read, or a Project change mid-read, throws
  * `project_policy_unavailable` so the caller fails closed.
  */
+async function resolveOrgInheritedAccess(
+  env: ProjectAccessEnv,
+  orgId: string,
+  metadata: PageMetadataRecord,
+  now: number,
+  options: { includeTrashed?: boolean; spaceDeletionId?: string },
+): Promise<InheritedAccessSnapshot> {
+  if (!env.ORG_CATALOGS) throw projectPolicyUnavailable();
+  if (!metadata.pageId) return { project: null };
+  const response = await read(() =>
+    env.ORG_CATALOGS!.getByName(orgId).fetch(
+      new Request("https://pages.internal/internal/location", {
+        method: "POST",
+        body: JSON.stringify({
+          org_id: orgId,
+          page_id: metadata.pageId,
+          ...(options.includeTrashed === true ? { include_trashed: true } : {}),
+          ...(options.spaceDeletionId ? { space_deletion_id: options.spaceDeletionId } : {}),
+        }),
+      }),
+    ),
+  );
+  if (!response.ok) throw projectPolicyUnavailable();
+  const body = (await response.json()) as {
+    org_id?: string | null;
+    project_id?: string | null;
+    state?: string | null;
+    kind?: string | null;
+    project?: (ProjectRecord & { visibility?: "private" | "organization" | null }) | null;
+  };
+  if (normalizeOrgId(body?.org_id) !== orgId) throw projectPolicyUnavailable();
+  if (!body.project_id || !body.project) return { project: null };
+  if (typeof body.project.org_namespace !== "string" || !body.project.org_namespace)
+    throw projectPolicyUnavailable();
+  const isContent = body.kind === "project_content";
+  const record: ProjectRecord = {
+    space_id: body.project.space_id ?? body.project_id,
+    org_id: orgId,
+    org_namespace: body.project.org_namespace,
+    ...(body.project.visibility ? { visibility: body.project.visibility } : {}),
+    owner: body.project.owner,
+    acl: body.project.acl,
+  };
+  const project: ProjectAccessSnapshot = {
+    ...projectObject(record),
+    organizationAccess: record.acl?.organizationAccess,
+    members: record.acl?.members,
+    invites: record.acl?.invites as Record<string, StoredInvite> | undefined,
+    valid_until: now + PROJECT_ACCESS_LEASE_MS,
+    location: JSON.stringify({ space_id: body.project_id, content: isContent, org_id: orgId }),
+    ...(isContent && { content: true }),
+  };
+  return { project };
+}
+
 export async function resolveInheritedAccess(
   env: ProjectAccessEnv,
   metadata: PageMetadataRecord | null | undefined,
   now: number = Date.now(),
   options: { includeTrashed?: boolean; spaceDeletionId?: string } = {},
 ): Promise<InheritedAccessSnapshot> {
+  const orgId = normalizeOrgId(metadata?.orgId);
+  if (orgId) {
+    return resolveOrgInheritedAccess(env, orgId, metadata as PageMetadataRecord, now, options);
+  }
   if (!metadata?.owner || !env.CATALOGS || !env.PROJECTS) return { project: null };
   const includeTrashed = options.includeTrashed === true;
   const owner = metadata.owner;

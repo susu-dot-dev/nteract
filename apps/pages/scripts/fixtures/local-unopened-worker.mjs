@@ -8,7 +8,7 @@
 // cold over the record and opens neither document.
 import worker, { Page as PageHost } from "../../worker/index.ts";
 import { fixtureAuthsuFetch } from "./local-authsu-fetch.mjs";
-export { Catalog, PageRecords, Space, Profiles } from "../../worker/index.ts";
+export { Catalog, PageRecords, Space, Profiles, OrgCatalog } from "../../worker/index.ts";
 
 const UNOPEN_PATH = "/__e2e/unopen";
 // A Page document format no build writes (worker/document-types.test.mjs).

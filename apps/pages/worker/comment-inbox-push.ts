@@ -33,6 +33,7 @@ import { byCreated, createdOrder } from "../model/comment-order.ts";
 import { commentBodyProjection } from "../model/comment-read.ts";
 import { commentThreads } from "../model/comments-doc.ts";
 import { memberRow, pageState } from "./authz.ts";
+import { normalizeOrgId } from "./quota-rule-match.ts";
 
 /**
  * The comment push record, normative in the Page host's storage: `{
@@ -77,7 +78,12 @@ export const COMMENT_INBOX_SOURCES: readonly InboxSource[] = Object.freeze(["own
  * What crosses from a Page host to a Catalog, and the host's own row.
  */
 export type InboxSource = "owned" | "shared";
-export type InboxRecipient = { principal: string; source: InboxSource };
+export type InboxRecipient = {
+  principal: string;
+  source: InboxSource;
+  /** Deliver all threads on the Page (used for org-hosted Page owners whose inbox source is `shared` for live access verification). */
+  allThreads?: boolean;
+};
 export type InboxAuthor = {
   principal: string;
   displayName: string;
@@ -259,7 +265,12 @@ export function inboxRecipients(
     return [];
   const members = metadata.acl?.members;
 
-  const recipients: InboxRecipient[] = [{ principal: metadata.owner, source: "owned" }];
+  const isOrgHosted = normalizeOrgId(metadata.orgId) !== null;
+  const recipients: InboxRecipient[] = [
+    isOrgHosted
+      ? { principal: metadata.owner, source: "shared", allThreads: true }
+      : { principal: metadata.owner, source: "owned" },
+  ];
   const seen = new Set([metadata.owner]);
   for (const thread of threads)
     for (const principal of thread.participants) {
@@ -318,10 +329,10 @@ export function inboxPush(
     lifecycleRevision: number;
     state: { revision: number };
   },
-  { principal, source }: InboxRecipient,
+  { principal, source, allThreads }: InboxRecipient,
 ): InboxPush {
   const rows =
-    source === "owned"
+    source === "owned" || allThreads === true
       ? threads
       : threads.filter((thread) => thread.participants.includes(principal));
   const encoder = new TextEncoder();

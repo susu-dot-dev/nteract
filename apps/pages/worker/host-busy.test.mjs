@@ -264,6 +264,7 @@ test("refusals name the object the gateway called", async (t) => {
     CATALOGS: /^Your account's Catalog /,
     PROJECTS: /^This Project /,
     PROFILES: /^The Profile service /,
+    ORG_CATALOGS: /^This organization's Catalog /,
     OTHER: /^This Pages object /,
   };
   for (const [binding, subject] of Object.entries(subjects)) {

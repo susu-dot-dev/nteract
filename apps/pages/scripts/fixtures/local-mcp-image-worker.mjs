@@ -3,7 +3,7 @@
 import worker from "../../worker/index.ts";
 import { fixtureAuthsuFetch } from "./local-authsu-fetch.mjs";
 import { fixtureImageFetch } from "./local-mcp-images.mjs";
-export { Page, Catalog, PageRecords, Space, Profiles } from "../../worker/index.ts";
+export { Page, Catalog, PageRecords, Space, Profiles, OrgCatalog } from "../../worker/index.ts";
 
 const origin = PAGES_E2E_ORIGIN;
 // Identifies this isolate in the image source's report. Nothing depends on it.

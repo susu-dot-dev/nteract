@@ -148,6 +148,8 @@ export interface PagesEnv {
   CATALOG?: PagesDurableObjectNamespace;
   SPACE?: PagesDurableObjectNamespace;
   PROFILES?: PagesDurableObjectNamespace;
+  ORG_CATALOGS?: PagesDurableObjectNamespace;
+  PAGES_ORG_PROJECTS?: string;
   [key: string]: unknown;
 }
 

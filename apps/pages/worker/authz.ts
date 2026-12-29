@@ -44,6 +44,7 @@ import {
   type AgentRoleOverride,
   type PeopleRole,
 } from "../shared/agent-policy.ts";
+import { normalizeOrgId } from "./quota-rule-match.ts";
 
 export type Capability =
   | "read"
@@ -86,6 +87,8 @@ export type AuthzRelations = {
 export type AuthzContainer = {
   type: "project";
   id: string | null | undefined;
+  org_id?: string | null;
+  org_namespace?: string | null;
   revision?: number;
   relations?: AuthzRelations;
   valid_until?: number;
@@ -98,6 +101,8 @@ export type AuthzContainer = {
 export type AuthzObject = {
   type: ObjectType;
   id: string | null;
+  org_id?: string | null;
+  org_namespace?: string | null;
   revision?: number;
   lifecycle: PageLifecycle | string;
   relations?: AuthzRelations;
@@ -144,6 +149,8 @@ export type AclRecord = {
 export type PageMetadataRecord = {
   pageId?: string | null;
   owner?: string;
+  agentId?: string | null;
+  orgId?: string | null;
   creator?: { principal?: string; agentId?: string | null } | null;
   deleted?: boolean;
   trash?: unknown;
@@ -153,6 +160,9 @@ export type PageMetadataRecord = {
 };
 export type ProjectRecord = {
   space_id?: string | null;
+  org_id?: string | null;
+  org_namespace?: string | null;
+  visibility?: "private" | "organization" | null;
   owner?: string;
   acl?: AclRecord | null;
 };
@@ -483,16 +493,28 @@ function effectivePagePaths(
   const container = object.container;
   if (!container) return { paths, creatorCapabilities: null };
   const creatorPrincipal = object.creator_principal ?? null;
+  const isOrgHosted = Boolean(object.org_id);
   if (creatorPrincipal !== null && principal.id === creatorPrincipal) {
-    if (principal.id === object.owner) return { paths, creatorCapabilities: PAGE_CAPABILITIES };
-    // Non-owner creator gets own-Page edit, share, and lifecycle rights only
-    // while their Project path grants own-Page editing (direct editor, org
-    // editor, or org contractor). Under Reader/Reviewer Projects, creators
+    if (!isOrgHosted && principal.id === object.owner)
+      return { paths, creatorCapabilities: PAGE_CAPABILITIES };
+    if (
+      isOrgHosted &&
+      paths.some(
+        (path) =>
+          path.via === "project" && (path.relation === "owner" || path.relation === "org_admin"),
+      )
+    )
+      return { paths, creatorCapabilities: PAGE_CAPABILITIES };
+    // Non-owner creator (and org-hosted Page owner on a shared org Project)
+    // gets own-Page edit, share, and lifecycle rights only while their Project
+    // path grants own-Page editing (direct editor on legacy Projects, or org
+    // editor / org contractor). Under Reader/Reviewer Projects, creators
     // follow the Project role (and any Page peopleRoleOverride) unless they
     // are a human org_admin.
     const creatorCanEditOwn = paths.some(
       (path) =>
         path.via === "project" &&
+        (!isOrgHosted || path.projectVia === "organization") &&
         (path.relation === "editor" ||
           (path.projectVia === "organization" && container.people_default_role === "contractor")),
     );
@@ -504,8 +526,10 @@ function effectivePagePaths(
   // membership).
   const projectOwnerKeepsAdmin =
     creatorPrincipal !== null &&
-    principal.id === object.owner &&
-    !projectHasNonOwnerAccess(container);
+    !projectHasNonOwnerAccess(container) &&
+    (isOrgHosted
+      ? paths.some((path) => path.via === "project" && path.relation === "owner")
+      : principal.id === object.owner);
   if (projectOwnerKeepsAdmin) return { paths, creatorCapabilities: PAGE_CAPABILITIES };
 
   const hasOtherProjectPath = paths.some(
@@ -573,10 +597,37 @@ function evaluate(
   }
   let basisPaths: readonly RelationPath[] = effectivePaths;
   if (object.lifecycle === "trashed") {
+    // Org-wide Trash ACL: scoped strictly to org-shared OrgCatalog Projects
+    // AND strictly to callers whose own path reaches the Project via the
+    // organization grant (never external direct viewers/commenters, never
+    // legacy Space Projects). Purge stays restricted to Page owner + human
+    // org_admin (the latter already carries restore + purge via INHERITED).
+    const isOrgSharedProject =
+      object.type === "page" &&
+      Boolean(object.org_id) &&
+      Boolean(object.org_namespace) &&
+      object.container?.org_id === object.org_id &&
+      object.container?.org_namespace === object.org_namespace &&
+      object.container?.organizationAccess?.id === object.org_id &&
+      object.container?.organizationAccess?.namespace === object.org_namespace;
+    const orgGrantTrashPaths = isOrgSharedProject
+      ? effectivePaths.filter(
+          (path) => path.via === "project" && path.projectVia === "organization",
+        )
+      : [];
+    if (isOrgSharedProject && orgGrantTrashPaths.length > 0) {
+      capabilities.add("read");
+      capabilities.add("restore");
+      if (principal.id === object.owner) capabilities.add("purge");
+    }
     if (!capabilities.has("restore")) capabilities = new Set();
     else capabilities = new Set([...capabilities].filter((name) => TRASHED_KEEP.has(name)));
     basisPaths = capabilities.size
-      ? effectivePaths.filter((path) => path.grants.includes("restore"))
+      ? effectivePaths.filter(
+          (path) =>
+            path.grants.includes("restore") ||
+            (isOrgSharedProject && path.via === "project" && path.projectVia === "organization"),
+        )
       : [];
   } else if (object.lifecycle !== "active") {
     capabilities = new Set();
@@ -811,6 +862,7 @@ export function isUnconditionalPageOwner(
   hasActor = false,
 ): boolean {
   if (!metadata || typeof principal !== "string" || principal !== metadata.owner) return false;
+  if (normalizeOrgId(metadata.orgId) !== null) return false;
   if (hasActor) return false;
   const creatorPrincipal =
     typeof metadata.creator?.principal === "string" && metadata.creator.principal.length > 0
@@ -839,8 +891,12 @@ export function pageObject(
 ): AuthzObject {
   const lifecycle = pageState(metadata);
   const { editor, commenter, viewer, removed } = scopedPageRelations(metadata?.acl, principal);
-  const creatorPrincipal =
-    typeof metadata?.creator?.principal === "string" && metadata.creator.principal.length > 0
+  const orgId = normalizeOrgId(metadata?.orgId);
+  const creatorPrincipal = orgId
+    ? typeof metadata?.owner === "string" && metadata.owner.length > 0
+      ? metadata.owner
+      : null
+    : typeof metadata?.creator?.principal === "string" && metadata.creator.principal.length > 0
       ? metadata.creator.principal
       : null;
   const isOwner = isUnconditionalPageOwner(metadata, principal, false);
@@ -854,16 +910,29 @@ export function pageObject(
   const rawPeopleOverride = metadata?.acl?.peopleRoleOverride ?? null;
   const peopleRoleOverride = isPeopleRole(rawPeopleOverride) ? rawPeopleOverride : null;
   const creatorAgentId =
-    typeof metadata?.creator?.agentId === "string" && metadata.creator.agentId.length > 0
-      ? metadata.creator.agentId
+    typeof metadata?.agentId === "string" && metadata.agentId.length > 0
+      ? metadata.agentId
+      : typeof metadata?.creator?.agentId === "string" && metadata.creator.agentId.length > 0
+        ? metadata.creator.agentId
+        : null;
+  const orgNamespace =
+    orgId &&
+    container?.org_id === orgId &&
+    typeof container.org_namespace === "string" &&
+    container.org_namespace.length > 0
+      ? container.org_namespace
       : null;
   return {
     type: "page",
     id: metadata?.pageId ?? null,
+    ...(orgId ? { org_id: orgId } : {}),
+    ...(orgNamespace ? { org_namespace: orgNamespace } : {}),
     revision: metadata?.acl?.revision ?? 0,
     lifecycle,
     relations: {
-      owner: container ? [] : [user(metadata?.owner)],
+      // Org-hosted Pages never fall back to unconditional direct owner,
+      // even if container resolution returned null.
+      owner: orgId || container ? [] : [user(metadata?.owner)],
       project: container ? [{ type: "project", id: container.id }] : [],
       editor,
       commenter,
@@ -890,6 +959,28 @@ export function pageObject(
 export function projectObject(
   record: ProjectRecord | null | undefined,
 ): AuthzObject & { type: "project" } {
+  const orgId = normalizeOrgId(record?.org_id);
+  const orgNamespace =
+    typeof record?.org_namespace === "string" && record.org_namespace.length > 0
+      ? record.org_namespace
+      : null;
+  const shared = record?.acl?.organizationAccess;
+  const sharedRole =
+    typeof shared?.role === "string" && LINK_ROLES.has(shared.role)
+      ? (shared.role as LinkRole)
+      : null;
+  // For org-hosted Projects, require both `id` and `namespace` to match the
+  // Project's owning `(org_id, org_namespace)`. Legacy Space Projects have no
+  // `org_id` and keep existing behavior.
+  const sharedMatchesOrg =
+    !orgId ||
+    Boolean(orgNamespace && shared && shared.id === orgId && shared.namespace === orgNamespace);
+  const organization =
+    sharedRole && sharedMatchesOrg && accountOrganization(shared?.namespace, shared?.id);
+  // Shared OrgCatalog Projects (and any org Project claiming shared visibility,
+  // even if `organizationAccess` is corrupt or missing) keep their creator
+  // neutral (no `relations.owner`) so corruption can never escalate to owner.
+  const isSharedOrgProject = Boolean(orgId && (shared || record?.visibility === "organization"));
   const relations: {
     owner: Subject[];
     org_admin: Subject[];
@@ -897,7 +988,7 @@ export function projectObject(
     commenter: Subject[];
     viewer: Subject[];
   } = {
-    owner: record ? [user(record.owner)] : [],
+    owner: record && !isSharedOrgProject ? [user(record.owner)] : [],
     org_admin: [],
     editor: [],
     commenter: [],
@@ -908,15 +999,12 @@ export function projectObject(
     const row = memberRow(members, principal);
     if (row && row.role !== "none") relations[row.role].push(user(principal));
   }
-  const shared = record?.acl?.organizationAccess;
-  const sharedRole =
-    typeof shared?.role === "string" && LINK_ROLES.has(shared.role)
-      ? (shared.role as LinkRole)
-      : null;
-  const organization = sharedRole && accountOrganization(shared?.namespace, shared?.id);
   if (organization && sharedRole) {
     relations[sharedRole].push({ type: "organization", id: organization });
     relations.org_admin.push({ type: "organization-admin", id: organization });
+  } else if (orgId && orgNamespace && !shared && record?.visibility !== "organization") {
+    const privateOrg = accountOrganization(orgNamespace, orgId);
+    if (privateOrg) relations.org_admin.push({ type: "organization-admin", id: privateOrg });
   }
   const agentPolicy = resolveAgentPolicy(record?.acl?.agentPolicy, record?.acl?.agentDefaultRole);
   const peopleDefaultRole = isPeopleRole(record?.acl?.peopleDefaultRole)
@@ -925,6 +1013,8 @@ export function projectObject(
   return {
     type: "project",
     id: record?.space_id ?? null,
+    ...(orgId ? { org_id: orgId } : {}),
+    ...(orgId && orgNamespace ? { org_namespace: orgNamespace } : {}),
     revision: record?.acl?.revision ?? 0,
     lifecycle: record ? "active" : "missing",
     relations,

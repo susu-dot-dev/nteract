@@ -27,6 +27,7 @@ export function workerShape() {
         // Projects, and celld 0.6.3 refuses renamed_classes migrations.
         { name: "PROJECTS", class_name: "Space" },
         { name: "PROFILES", class_name: "Profiles" },
+        { name: "ORG_CATALOGS", class_name: "OrgCatalog" },
       ],
     },
     migrations: [
@@ -34,6 +35,7 @@ export function workerShape() {
       { tag: "v2", new_sqlite_classes: ["PageRecords"] },
       { tag: "v3", new_sqlite_classes: ["Space"] },
       { tag: "v4", new_sqlite_classes: ["Profiles"] },
+      { tag: "v5", new_sqlite_classes: ["OrgCatalog"] },
     ],
     triggers: { crons: [...CRONS] },
     // The Worker runs in server flow on every deployment.
