@@ -37,6 +37,7 @@
       { "name": "PAGE_RECORDS", "class_name": "PageRecords" },
       { "name": "PROJECTS", "class_name": "Space" },
       { "name": "PROFILES", "class_name": "Profiles" },
+      { "name": "ORG_CATALOGS", "class_name": "OrgCatalog" },
     ],
   },
   "migrations": [
@@ -44,6 +45,7 @@
     { "tag": "v2", "new_sqlite_classes": ["PageRecords"] },
     { "tag": "v3", "new_sqlite_classes": ["Space"] },
     { "tag": "v4", "new_sqlite_classes": ["Profiles"] },
+    { "tag": "v5", "new_sqlite_classes": ["OrgCatalog"] },
   ],
   "triggers": { "crons": ["5 0 * * *", "35 * * * *"] },
   "preview_urls": false,

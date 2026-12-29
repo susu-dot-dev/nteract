@@ -36,6 +36,7 @@ const SUBJECTS: Readonly<Record<string, string>> = Object.freeze({
   CATALOGS: "Your account's Catalog",
   PROJECTS: "This Project",
   PROFILES: "The Profile service",
+  ORG_CATALOGS: "This organization's Catalog",
 });
 
 const subjectOf = (binding: string | undefined): string =>
@@ -269,7 +270,7 @@ function legibleStub<T>(stub: T, binding?: string): T {
   });
 }
 
-const LEGIBLE_NAMESPACES = new Set(["PAGES", "CATALOGS", "PROJECTS", "PROFILES"]);
+const LEGIBLE_NAMESPACES = new Set(["PAGES", "CATALOGS", "PROJECTS", "PROFILES", "ORG_CATALOGS"]);
 
 /**
  * The gateway's bindings, with every object namespace made legible. Other

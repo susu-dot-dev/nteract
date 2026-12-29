@@ -26,6 +26,7 @@
  */
 import { SEARCH_BUILDER_VERSION } from "../model/search-sections.ts";
 import { memberRow, pageState } from "./authz.ts";
+import { normalizeOrgId } from "./quota-rule-match.ts";
 
 export type SearchRecipientSource = "owned" | "shared";
 export type SearchRecipient = { principal: string; source: SearchRecipientSource };
@@ -83,6 +84,7 @@ export type SearchPushPayload = {
 };
 export type PageMetadataLike = {
   owner?: string;
+  orgId?: string | null;
   pageId?: string;
   lifecycleRevision?: number;
   acl?: { revision?: number; members?: Record<string, unknown> } | null;
@@ -109,7 +111,14 @@ export function searchRecipients(metadata: PageMetadataLike | null | undefined):
   if (!metadata || pageState(metadata) !== "active") return [];
   const members = metadata.acl?.members;
 
-  const recipients: SearchRecipient[] = [{ principal: metadata.owner as string, source: "owned" }];
+  // Org-hosted Pages mark the author's personal search entry as `shared`
+  // (never `owned`) so hits always live-verify with the Page DO if the user
+  // leaves the organization.
+  const ownerSource: SearchRecipientSource =
+    normalizeOrgId(metadata.orgId) !== null ? "shared" : "owned";
+  const recipients: SearchRecipient[] = [
+    { principal: metadata.owner as string, source: ownerSource },
+  ];
   for (const principal of Object.keys(members ?? {})) {
     const role = memberRow(members, principal)?.role;
     if (principal !== metadata.owner && typeof role === "string" && READER_ROLES.has(role))

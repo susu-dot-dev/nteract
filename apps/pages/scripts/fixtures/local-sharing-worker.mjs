@@ -2,7 +2,7 @@
 // into a temporary directory without a deployment receipt. Never deploy it.
 import worker from "../../worker/index.ts";
 import { fixtureAuthsuFetch } from "./local-authsu-fetch.mjs";
-export { Page, Catalog, PageRecords, Space, Profiles } from "../../worker/index.ts";
+export { Page, Catalog, PageRecords, Space, Profiles, OrgCatalog } from "../../worker/index.ts";
 
 const origin = PAGES_E2E_ORIGIN;
 const outbound = fixtureAuthsuFetch(

@@ -63,8 +63,10 @@ import {
   type PageIdentity,
   type PageToolCall,
   type ViewEntry,
+  creationReference,
   loadedPageValue,
 } from "./page-host-types.ts";
+import { normalizeOrgId } from "./quota-rule-match.ts";
 
 export interface PageToolsHost {
   readonly ctx: DurableObjectState;
@@ -129,6 +131,67 @@ export async function requireDelegatedCreation(
   if (creation?.page_id !== pageId || creation.creator !== identity.principal)
     throw new HttpError(403, "Document access denied");
   return creation;
+}
+
+export type OrgCreationPin = {
+  orgId: string;
+  projectId: string;
+  owner: string;
+  agentId: string | null;
+};
+
+/**
+ * Confirm that `orgId`'s `OrgCatalog` reserved `pageId` in `pending` state for
+ * this caller's human `owner` and optional `agent_id`. Fails loudly when
+ * `ORG_CATALOGS` is unbound, and refuses forged orgs, mismatched owners or
+ * agent IDs, or non-pending creations.
+ */
+export async function requireOrgCreation(
+  host: PageToolsHost,
+  orgId: unknown,
+  pageId: unknown,
+  identity: PageIdentity,
+): Promise<OrgCreationPin> {
+  const normalizedOrgId = normalizeOrgId(orgId);
+  if (!normalizedOrgId) throw new HttpError(400, "Invalid org_id");
+  if (!host.env.ORG_CATALOGS)
+    throw new HttpError(503, "OrgCatalog binding is unavailable", "org_catalog_unavailable");
+  const response = await host.env.ORG_CATALOGS.getByName(normalizedOrgId).fetch(
+    new Request("https://pages.internal/internal/creation-check", {
+      method: "POST",
+      body: JSON.stringify({ org_id: normalizedOrgId, page_id: pageId }),
+    }),
+  );
+  if (response.status === 404) throw new HttpError(403, "Document access denied");
+  if (!response.ok)
+    throw new HttpError(503, "Unable to confirm organization creation", "org_catalog_unavailable");
+  const creation = (await response.json()) as {
+    org_id?: unknown;
+    page_id?: unknown;
+    project_id?: unknown;
+    owner?: unknown;
+    agent_id?: unknown;
+  };
+  const expectedAgentId = creationReference(identity).agentId ?? null;
+  const pinnedAgentId =
+    typeof creation.agent_id === "string" && creation.agent_id.length > 0
+      ? creation.agent_id
+      : null;
+  if (
+    normalizeOrgId(creation.org_id) !== normalizedOrgId ||
+    creation.page_id !== pageId ||
+    typeof creation.project_id !== "string" ||
+    !creation.project_id ||
+    creation.owner !== identity.principal ||
+    pinnedAgentId !== expectedAgentId
+  )
+    throw new HttpError(403, "Document access denied");
+  return {
+    orgId: normalizedOrgId,
+    projectId: creation.project_id,
+    owner: creation.owner,
+    agentId: pinnedAgentId,
+  };
 }
 
 /** This Page's revision handles, as the agent-edge reads use them:

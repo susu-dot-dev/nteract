@@ -8,6 +8,7 @@ import type { NamedDurableObjectNamespace } from "./project-access.ts";
 export type HostEnv = ProjectContentEnv & {
   DB?: PagesD1Database;
   PROFILES?: NamedDurableObjectNamespace | PagesDurableObjectNamespace;
+  ORG_CATALOGS?: NamedDurableObjectNamespace;
 } & CatalogEnv & {
     NOTEBOOK_CLOUD_PUBLIC_ORIGIN?: string;
     PAGES_ASSETS?: AssetR2Bucket & CardR2Bucket;
@@ -21,6 +22,7 @@ export type HostEnv = ProjectContentEnv & {
     PAGES_MCP_EVENTS?: string;
     PAGES_OAUTH_METADATA_EGRESS?: string;
     PAGES_AUDIT_LOG?: string;
+    PAGES_ORG_PROJECTS?: string;
   };
 
 export type CatalogHostEnv = HostEnv &

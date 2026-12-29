@@ -57,6 +57,7 @@ import { acceptedTime, validTime } from "./content-activity.ts";
 import { migrateSchema } from "./d1-schema.ts";
 import { bookmarkOf, openSession, timeQuery } from "./d1-sessions.ts";
 import { pageAudience } from "./organization-access.ts";
+import { normalizeOrgId } from "./quota-rule-match.ts";
 import { validPageId } from "./registration.ts";
 import { TagError, parseTagExpression, tagPredicate } from "./page-tags.ts";
 import { holdUntilSettled } from "./request-hold.ts";
@@ -121,6 +122,7 @@ export type AudienceReader = {
 export type PageHostMetadata = {
   pageId: string;
   owner: string;
+  orgId?: string | null;
   deleted?: boolean;
   purged?: unknown;
   lifecycleRevision?: number;
@@ -1234,6 +1236,24 @@ export async function reportPageIndex(
 ): Promise<void> {
   const state = indexedState(metadata);
   if (state === "deleted") return;
+  // Org-hosted Pages skip D1 `pages_catalog_access` completely. Only clear an
+  // existing `pages_catalog_pages` trashed fence after a restore so `page_tags`
+  // writes succeed again.
+  if (normalizeOrgId(metadata.orgId) !== null) {
+    const lifecycle = lifecycleOf(metadata);
+    if (state !== "active" || lifecycle === 0) return;
+    const db = await catalogIndexDatabase(env, ctx);
+    await db
+      .prepare(
+        `UPDATE pages_catalog_pages
+         SET state = 'active', trashed_at = NULL, updated_at = max(updated_at, ?),
+           lifecycle_revision = ?
+         WHERE page_id = ? AND state = 'trashed' AND lifecycle_revision <= ?`,
+      )
+      .bind(observedAt, lifecycle, metadata.pageId, lifecycle)
+      .run();
+    return;
+  }
   const db = await catalogIndexDatabase(env, ctx);
   const projection = accessRows(metadata, env, state === "active" ? reader : undefined);
   const listed =
@@ -1333,6 +1353,8 @@ export async function restrictPageIndex(
   metadata: PageHostMetadata,
   revision: number = revisionOf(metadata),
 ): Promise<void> {
+  // Org-hosted Pages hold no `pages_catalog_access` rows.
+  if (normalizeOrgId(metadata.orgId) !== null) return;
   const db = await catalogIndexDatabase(env, ctx);
   const pageId = metadata.pageId;
   const active = indexedState(metadata) === "active";
@@ -1395,6 +1417,42 @@ export async function retirePageIndex(
   if (state === "active") return;
   const db = await catalogIndexDatabase(env, ctx);
   const pageId = metadata.pageId;
+  if (normalizeOrgId(metadata.orgId) !== null) {
+    const lifecycle = lifecycleOf(metadata);
+    // Org-hosted Pages never write `pages_catalog_access` rows, but still
+    // maintain the `pages_catalog_pages` lifecycle fence so `page_tags`
+    // (`PAGE_OPEN`) and `block_stats` reject late writes to trashed/deleted Pages.
+    if (state === "deleted") {
+      await db.batch([
+        db
+          .prepare(
+            `INSERT INTO pages_catalog_pages
+              (page_id, owner, title, title_search, state, created_at, updated_at, lifecycle_revision)
+            VALUES (?, ?, '', '', 'deleted', ?, ?, ?)
+            ON CONFLICT (page_id) DO UPDATE SET state = 'deleted', title = '', title_search = '',
+              lifecycle_revision = max(lifecycle_revision, excluded.lifecycle_revision)`,
+          )
+          .bind(pageId, metadata.owner, now, now, lifecycle),
+        db.prepare("DELETE FROM pages_catalog_page_blocks WHERE page_id = ?").bind(pageId),
+      ]);
+      return;
+    }
+    await db
+      .prepare(
+        `INSERT INTO pages_catalog_pages
+          (page_id, owner, title, title_search, state, created_at, updated_at, trashed_at, lifecycle_revision)
+        VALUES (?, ?, '', '', 'trashed', ?, ?, ?, ?)
+        ON CONFLICT (page_id) DO UPDATE SET
+          state = 'trashed',
+          trashed_at = excluded.trashed_at,
+          updated_at = max(updated_at, excluded.updated_at),
+          lifecycle_revision = excluded.lifecycle_revision
+        WHERE state != 'deleted' AND lifecycle_revision <= excluded.lifecycle_revision`,
+      )
+      .bind(pageId, metadata.owner, now, now, trashedAt(metadata), lifecycle)
+      .run();
+    return;
+  }
   if (state === "deleted") {
     await db.batch(tombstoneStatements(db, pageId, metadata.owner, lifecycleOf(metadata), now));
     return;

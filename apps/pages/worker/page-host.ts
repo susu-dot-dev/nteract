@@ -7,6 +7,7 @@ import {
 } from "./member-listing.ts";
 import { listOperationEntries } from "./operation-journal.ts";
 import type { HostEnv } from "./host-env.ts";
+import { normalizeOrgId } from "./quota-rule-match.ts";
 import { ActiveNodes, activeNodesEnabled } from "./active-nodes.ts";
 import { pageDocument } from "./page-document.ts";
 import type { DurableObjectState, WebSocket as WorkerSocket } from "@cloudflare/workers-types";
@@ -640,10 +641,14 @@ export class Page {
   async pagePolicyResponse(request: Request): Promise<Response> {
     const body = (await request.json().catch(() => null)) as {
       owner?: unknown;
+      org_id?: unknown;
       page_id?: unknown;
     } | null;
+    const hasOrgId = body?.org_id !== undefined && body?.org_id !== null;
+    const orgId = hasOrgId ? normalizeOrgId(body?.org_id) : null;
+    if (hasOrgId && !orgId) return json({ error: "Invalid org_id" }, 400);
     const owner = typeof body?.owner === "string" ? body.owner : "";
-    if (!owner) return json({ error: "Owner required" }, 400);
+    if (!orgId && !owner) return json({ error: "Owner required" }, 400);
     const loaded = this.startup.name === "ready";
     const storage = this.ctx.storage;
     const [metadata, creation, projection, projectionPending] = await Promise.all([
@@ -654,10 +659,14 @@ export class Page {
       loaded && this.handle ? null : storage.get<StoredTitleProjection>(TITLE_PROJECTION_KEY),
       loaded && this.handle ? null : storage.get<boolean>(PROJECTION_PENDING),
     ]);
+    const storedOrgId = normalizeOrgId(metadata?.orgId);
+    const callerMatches = storedOrgId
+      ? orgId === storedOrgId && (!owner || metadata?.owner === owner)
+      : !orgId && metadata?.owner === owner;
     if (
       !metadata ||
       creation ||
-      metadata.owner !== owner ||
+      !callerMatches ||
       pageState(metadata) !== "active" ||
       (typeof body?.page_id === "string" && body.page_id !== metadata.pageId)
     )
@@ -670,6 +679,8 @@ export class Page {
     return json({
       page_id: metadata.pageId,
       owner: metadata.owner,
+      ...(storedOrgId && { orgId: storedOrgId }),
+      ...(metadata.agentId && { agentId: metadata.agentId }),
       ...(typeof title === "string" && { title }),
       ...(metadata.creator && { creator: metadata.creator }),
       acl: metadata.acl ?? { revision: 0, members: {}, invites: {} },
@@ -746,6 +757,7 @@ export class Page {
       const metadata = this.metadata;
       const snapshot =
         !!listing &&
+        !metadata.orgId &&
         path === "/internal/catalog" &&
         pageState(metadata) === "active" &&
         !this.pendingAccess &&
@@ -793,7 +805,7 @@ export class Page {
   parentListing(request: Request, identity: PageIdentity) {
     if (request.headers.get(LISTING_HEADER) !== "parent") return;
     const metadata = this.policyMetadata ?? this.metadata;
-    if (!metadata?.owner || !metadata.pageId) return;
+    if (!metadata?.owner || !metadata.pageId || metadata.orgId) return;
     const resolved = this.projectAccessResolutions?.get(identity);
     if (!resolved || resolved.unavailable) return;
     if (resolved.snapshot !== this.projectAccessForCaller(identity)) return;
@@ -1253,9 +1265,13 @@ export class Page {
     });
   }
 
-  /** Whether this host may call `principal`'s Catalog. The owner's exists:
-   * it made this Page. */
+  /** Whether this host may call `principal`'s personal Catalog. For legacy
+   * Pages, the owner's personal Catalog exists because it created the Page.
+   * For org-hosted Pages (`orgId` set), the owner may never have a personal
+   * Catalog DO, so every recipient — owner included — must be checked via
+   * `isPlaced`. */
   async reaches(principal: string) {
+    if (normalizeOrgId(this.metadata?.orgId) !== null) return isPlaced(this.env, principal);
     return principal === this.metadata?.owner || (await isPlaced(this.env, principal));
   }
 
@@ -1453,29 +1469,50 @@ export class Page {
   async reportContent(value: string) {
     if (!this.metadata || pageState(this.metadata) !== "active") return;
     const pageId = this.metadata.pageId;
+    const orgId = normalizeOrgId(this.metadata.orgId);
     const tasks = [];
-    if (this.env.CATALOGS)
+    if (orgId) {
+      if (!this.env.ORG_CATALOGS)
+        throw new HttpError(503, "OrgCatalog binding is unavailable", "org_catalog_unavailable");
       tasks.push(
         withTimeout(
-          this.env.CATALOGS.getByName(this.metadata.owner).fetch(
+          this.env.ORG_CATALOGS.getByName(orgId).fetch(
             new Request("https://pages.internal/internal/content-activity", {
               method: "POST",
-              body: JSON.stringify({ page_id: pageId, content_updated_at: value }),
+              body: JSON.stringify({ org_id: orgId, page_id: pageId, content_updated_at: value }),
             }),
           ),
           serialQueueBounds.projectionMs,
-          "Catalog projection timed out",
+          "OrgCatalog content projection timed out",
         ).then((response) => {
-          if (!response.ok) throw Error(`Content projection failed with ${response.status}`);
+          if (!response.ok)
+            throw Error(`OrgCatalog content projection failed with ${response.status}`);
         }),
       );
-    if (catalogIndexEpoch(this.env))
-      tasks.push(
-        withTimeout(
-          reportContentActivity(this.env, this.ctx, { pageId, contentUpdatedAt: value }),
-          catalogIndexTimeouts.write,
-        ),
-      );
+    } else {
+      if (this.env.CATALOGS)
+        tasks.push(
+          withTimeout(
+            this.env.CATALOGS.getByName(this.metadata.owner).fetch(
+              new Request("https://pages.internal/internal/content-activity", {
+                method: "POST",
+                body: JSON.stringify({ page_id: pageId, content_updated_at: value }),
+              }),
+            ),
+            serialQueueBounds.projectionMs,
+            "Catalog projection timed out",
+          ).then((response) => {
+            if (!response.ok) throw Error(`Content projection failed with ${response.status}`);
+          }),
+        );
+      if (catalogIndexEpoch(this.env))
+        tasks.push(
+          withTimeout(
+            reportContentActivity(this.env, this.ctx, { pageId, contentUpdatedAt: value }),
+            catalogIndexTimeouts.write,
+          ),
+        );
+    }
     // Block stats ride along but never fail the flush: a missed row is
     // rewritten by the next flush or the hourly backfill.
     if (blockStatsEnabled(this.env))
@@ -2309,7 +2346,66 @@ export class Page {
     // A failed delivery can resume from any caller, including a member's
     // Catalog check before this host can open the document format.
     const contentUpdatedAt = this.catalogContentTime();
-    const { owner, pageId } = loadedPageValue(this.metadata, "metadata");
+    const metadata = loadedPageValue(this.metadata, "metadata");
+    const orgId = normalizeOrgId(metadata.orgId);
+    const { owner, pageId } = metadata;
+    if (orgId) {
+      // Org-hosted Pages project titles exclusively to their `OrgCatalog` DO.
+      // Never touch personal `Catalog` DOs or D1 `pages_catalog_access`.
+      if (fanout) {
+        const body = JSON.stringify({
+          org_id: orgId,
+          page_id: pageId,
+          title,
+          observed_at: observedAt,
+          ...(keepTime && { keep_time: true }),
+          ...(contentUpdatedAt && { content_updated_at: contentUpdatedAt }),
+        });
+        const delivery = this.env.ORG_CATALOGS
+          ? withTimeout(
+              this.env.ORG_CATALOGS.getByName(orgId).fetch(
+                new Request("https://pages.internal/internal/projection", { method: "POST", body }),
+              ),
+              serialQueueBounds.projectionMs,
+              "OrgCatalog projection timed out",
+            ).then(
+              (response) => response.ok,
+              (error) => {
+                logFailure(error, "org-catalog-projection");
+                return false;
+              },
+            )
+          : Promise.resolve().then(() => {
+              logFailure(
+                new HttpError(503, "OrgCatalog binding is unavailable", "org_catalog_unavailable"),
+                "org-catalog-projection",
+              );
+              return false;
+            });
+        this.ctx.waitUntil(
+          delivery.then((ok) => {
+            this.advanceTitleProjection({
+              ...fanout,
+              type: "deliverFinished",
+              ok,
+            });
+          }),
+        );
+      }
+      // If this org-hosted Page was previously trashed and restored, clear
+      // only the `pages_catalog_pages` trashed fence (never `pages_catalog_access`).
+      if (fanout && catalogIndexEpoch(this.env) && (metadata.lifecycleRevision ?? 0) > 0) {
+        this.ctx.waitUntil(
+          this.reportIndex({
+            title,
+            observedAt,
+            contentUpdatedAt,
+            keepTime,
+          }).catch((error) => logFailure(error, "catalog-index-report")),
+        );
+      }
+      return;
+    }
     // An account with no Catalog yet finds this Page in D1 instead, from the
     // report below (catalog-recipients.ts).
     const others = recipients.filter((principal) => principal !== owner);
@@ -2434,6 +2530,11 @@ export class Page {
   /** Repeat a report that failed earlier, possibly before a restart. */
   async repairIndex() {
     if (!catalogIndexEpoch(this.env) || !this.handle || this.metadata?.deleted) return;
+    if (
+      normalizeOrgId(this.metadata?.orgId) !== null &&
+      (this.metadata?.lifecycleRevision ?? 0) === 0
+    )
+      return;
     this.indexReportPending ??=
       (await this.ctx.storage.get<boolean>(INDEX_REPORT_PENDING)) === true;
     if (!this.indexReportPending || this.indexRepairing) return;
@@ -2463,6 +2564,7 @@ export class Page {
     metadata: Parameters<typeof restrictPageIndex>[2],
     revision: Parameters<typeof restrictPageIndex>[3],
   ) {
+    if (normalizeOrgId(metadata?.orgId) !== null) return;
     try {
       await withTimeout(
         restrictPageIndex(this.env, this.ctx, metadata, revision),
@@ -2648,6 +2750,7 @@ export class Page {
   listingBlocked(metadata: PageHostRecord | undefined = this.metadata) {
     return (
       !memberListingEnabled(this.env) ||
+      normalizeOrgId(metadata?.orgId) !== null ||
       metadata?.memberListing !== 1 ||
       Boolean(metadata.acl) ||
       this.listingState === "sync" ||
@@ -2728,7 +2831,7 @@ export class Page {
    * obligation and refuses the mutation with 503. Retrying withdrawal is safe. */
   async withdrawListing(socket = false) {
     const metadata = this.metadata;
-    if (metadata?.memberListing !== 1) return;
+    if (normalizeOrgId(metadata?.orgId) !== null || metadata?.memberListing !== 1) return;
     const state = this.listingState ?? "owed";
     if (state === "owed" || state === "owedSync") {
       try {
@@ -2748,7 +2851,12 @@ export class Page {
   /** Serialize a withdrawal barrier onto the Page queue for unqueued routes
    * (such as `/api/sync` or `/api/saved` title-drift recovery). */
   async withdrawListingOnQueue(socket = false) {
-    if (this.metadata?.memberListing !== 1 || this.listingState === "sync") return;
+    if (
+      normalizeOrgId(this.metadata?.orgId) !== null ||
+      this.metadata?.memberListing !== 1 ||
+      this.listingState === "sync"
+    )
+      return;
     const barrier = this.tail.then(() => this.withdrawListing(socket));
     this.tail = barrier.catch(noop);
     await barrier;
@@ -2911,6 +3019,10 @@ export class Page {
 
   requireDelegatedCreation(owner: unknown, pageId: unknown, identity: PageIdentity) {
     return pageTools.requireDelegatedCreation(this, owner, pageId, identity);
+  }
+
+  requireOrgCreation(orgId: unknown, pageId: unknown, identity: PageIdentity) {
+    return pageTools.requireOrgCreation(this, orgId, pageId, identity);
   }
 
   /** The create_page receipt as an agent reads it: the created revision as a

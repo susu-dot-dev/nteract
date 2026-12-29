@@ -14,3 +14,4 @@ export { Space } from "./spaces.ts";
 export { Catalog } from "./catalog-host.ts";
 export { Page } from "./page-host.ts";
 export { Profiles } from "./profiles-host.ts";
+export { OrgCatalog } from "./org-catalog-host.ts";

@@ -27,6 +27,7 @@ import {
   pageState,
   principalOf,
 } from "./authz.ts";
+import { normalizeOrgId } from "./quota-rule-match.ts";
 
 export { isUnconditionalPageOwner };
 
@@ -145,11 +146,16 @@ export function pageGrant(
   const revision = revisionOf(metadata);
   if (!metadata || pageState(metadata) === "deleted" || typeof principal !== "string")
     return { role: "none", revision, generation: 0 };
-  const creatorPrincipal =
-    typeof metadata.creator?.principal === "string" && metadata.creator.principal.length > 0
+  const isOrgHosted = normalizeOrgId(metadata.orgId) !== null;
+  const creatorPrincipal = isOrgHosted
+    ? typeof metadata.owner === "string" && metadata.owner.length > 0
+      ? metadata.owner
+      : null
+    : typeof metadata.creator?.principal === "string" && metadata.creator.principal.length > 0
       ? metadata.creator.principal
       : null;
   if (
+    !isOrgHosted &&
     principal === metadata.owner &&
     (!creatorPrincipal || creatorPrincipal === metadata.owner || !metadata.projectAccess)
   )
@@ -175,8 +181,11 @@ export function pageGrant(
         container.relations?.commenter?.length ||
         container.relations?.viewer?.length,
       );
-    if (principal === metadata.owner && creatorPrincipal !== null && !hasNonOwnerAccess)
-      return { role: "owner", revision, generation: 0 };
+    const isPrivateProjectOwner = isOrgHosted
+      ? !hasNonOwnerAccess &&
+        Boolean(container.relations?.owner?.some((subject) => subject.id === principal))
+      : principal === metadata.owner && creatorPrincipal !== null && !hasNonOwnerAccess;
+    if (isPrivateProjectOwner) return { role: "owner", revision, generation: 0 };
     if (
       !projectRole &&
       creatorPrincipal &&
@@ -251,9 +260,16 @@ export function audienceEditUntil(
 
 /**
  * Whether `identity` is authorized for a lifecycle action (`trash`, `restore`,
- * or `purge`), evaluated against the active state so replays and barrier
- * retries on trashed/deleted Pages and state-machine refusals on active Pages
- * still run.
+ * or `purge`).
+ *
+ * `trash` evaluates against the active state (so replays and barrier retries
+ * on already-trashed/deleted Pages still run). `restore` and `purge` evaluate
+ * against the trashed state so org-wide Trash `restore` (and Page owner
+ * `purge` under Reader/Reviewer org Projects) applies consistently across
+ * active, trashed, and replay states. Callers rely on the lifecycle state
+ * machine to refuse restoring an already-active Page; do not use
+ * `agentAllowsLifecycle(..., "restore")` as an owner/editor gate on active
+ * Pages.
  */
 export function agentAllowsLifecycle(
   metadata: PageMetadataRecord | null | undefined,
@@ -263,11 +279,20 @@ export function agentAllowsLifecycle(
   if (!metadata) return false;
   const capability: Capability =
     action === "restore" ? "restore" : action === "purge" ? "purge" : "trash";
-  const active =
-    pageState(metadata) === "active"
-      ? metadata
-      : { ...metadata, deleted: false, trash: undefined, purged: undefined };
-  return pageDecision(active, identity).capabilities.includes(capability);
+  const evaluated =
+    action === "trash"
+      ? pageState(metadata) === "active"
+        ? metadata
+        : { ...metadata, deleted: false, trash: undefined, purged: undefined }
+      : pageState(metadata) === "trashed"
+        ? metadata
+        : {
+            ...metadata,
+            deleted: true,
+            trash: metadata.trash ?? { trashed_at: "" },
+            purged: undefined,
+          };
+  return pageDecision(evaluated, identity).capabilities.includes(capability);
 }
 
 /**
