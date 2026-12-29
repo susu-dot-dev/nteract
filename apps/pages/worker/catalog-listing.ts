@@ -223,7 +223,9 @@ export async function listPages(
     if (await storage.verifyCounts(counts)) {
       logCountRepair(counts);
       host.syncOrgQuotaCounts?.(orgId, identity.principal);
-    } else if (!hadSeq) {
+    } else if (!hadSeq && (counts["page/"] > 0 || counts["trash/"] > 0)) {
+      // Empty accounts already contribute 0 to SUM(*); skipping the D1 write
+      // keeps a newcomer's first Home listing on the replica.
       host.syncOrgQuotaCounts?.(orgId, identity.principal);
     }
     host.scans.verified(scanned.token);
