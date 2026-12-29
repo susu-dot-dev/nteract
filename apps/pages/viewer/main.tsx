@@ -2308,10 +2308,15 @@ function App() {
     placementProjectRecord?.can_create_pages === true;
   // The Project's owner, editors, and contractors add Pages to it; a Page they
   // add belongs to the Project owner. Viewers and commenters read the tree.
-  // Keep Page Move and Trash scoped to the Page's Catalog owner until cross-owner
-  // Page lifecycle routing exists. Inherited org_admin access (`source === "project"`)
-  // still keeps "Delete Project…" enabled below.
-  const canMoveOrTrashPage = Boolean(session?.canDelete && session.access?.source !== "project");
+  // Keep "Move to…" scoped to the Page's Catalog owner (cross-owner move_page
+  // is out of scope). "Move to Trash" is shown whenever the host grants
+  // `canDelete` (owners, non-owner Page creators in editable Projects, and
+  // human org_admin on org-shared Projects). Inherited org_admin access
+  // (`source === "project"`) still keeps "Delete Project…" enabled below.
+  const canTrashPage = Boolean(session?.canDelete);
+  const canMovePage = Boolean(
+    session?.canDelete && session.access?.source !== "project" && session.access?.canMove !== false,
+  );
   const addsToProject =
     !!placement?.project_id &&
     !!session &&
@@ -2421,7 +2426,7 @@ function App() {
         },
         // Project content cannot be moved as a Page. Until read_page says
         // where the Page is, Move to… asks when chosen (startMove).
-        canMoveOrTrashPage &&
+        canMovePage &&
           !projectOpen &&
           placement?.kind !== "project" && {
             key: "move",
@@ -2440,7 +2445,7 @@ function App() {
           },
         // read_page never answers for a Page the host stopped for its format,
         // so its placement stays unknown and the host decides.
-        canMoveOrTrashPage &&
+        canTrashPage &&
           !projectOpen &&
           (placement
             ? placement.kind !== "project"

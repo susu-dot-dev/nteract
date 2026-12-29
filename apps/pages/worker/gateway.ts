@@ -365,6 +365,37 @@ async function resolveSpaceCatalogOwner(
   return typeof body.owner === "string" && body.owner ? body.owner : fallbackPrincipal;
 }
 
+/** Resolve the Catalog DO that owns `args.page_id` for `delete_page`,
+ * `restore_page`, and `purge_page` via an authenticated Page DO check so
+ * unauthorized callers never hit another user's Catalog DO. Missing Pages
+ * return `{ owner: fallback }` so caller-local unknown-ID and tombstone
+ * semantics stay unchanged. */
+async function resolveLifecycleCatalogOwner(
+  request: Request,
+  env: GatewayEnv,
+  identity: Identity,
+  operation: keyof typeof lifecycleRoutes,
+  args: Args,
+  signal?: AbortSignal,
+): Promise<{ owner: string } | { response: Response }> {
+  const pageId = requirePageIdArgument(args.page_id);
+  const action =
+    operation === "restore_page" ? "restore" : operation === "purge_page" ? "purge" : "trash";
+  const response = await env.PAGES.getByName(pageId).fetch(
+    forwarded(request, "/internal/lifecycle-owner", {
+      page_id: pageId,
+      action,
+      ...(typeof args.nonce === "string" ? { nonce: args.nonce } : {}),
+    }),
+    { signal },
+  );
+  if (!response.ok) return { response };
+  const body = (await response.json()) as { owner?: unknown };
+  return {
+    owner: typeof body.owner === "string" && body.owner ? body.owner : identity.principal,
+  };
+}
+
 /** The resolved org quota snapshot for a Catalog forward (org-quota.ts). It sits
  * beside `arguments`, never inside them, so a caller can't forge it, and
  * /internal/catalog is reachable only through the host. Timed as `quota`. */
@@ -580,28 +611,51 @@ async function invoke(
     };
     const safe = safeToRepeat(operation, catalogArgs);
     const routeBySpaceOwner = operation === "update_space" || operation === "delete_project";
+    const routeByLifecycleOwner =
+      operation === "delete_page" || operation === "restore_page" || operation === "purge_page";
     // `catalog` is the call as the gateway sees it: the Catalog's queue wait
     // and its work, which its own `cat_` phases break down.
     const response = await timing.measure("catalog", () =>
       withinToolDeadline(
         async (signal) => {
-          const catalogOwner = routeBySpaceOwner
-            ? await untilAborted(
-                resolveSpaceCatalogOwner(
-                  env,
-                  catalogArgs.space_id as string,
-                  identity.principal,
-                  signal,
-                ),
+          let catalogOwner = identity.principal;
+          if (routeBySpaceOwner) {
+            catalogOwner = await untilAborted(
+              resolveSpaceCatalogOwner(
+                env,
+                catalogArgs.space_id as string,
+                identity.principal,
                 signal,
-              )
-            : identity.principal;
+              ),
+              signal,
+            );
+          } else if (routeByLifecycleOwner) {
+            if (
+              catalogArgs.expected_principal !== undefined &&
+              catalogArgs.expected_principal !== identity.principal
+            )
+              throw new HttpError(403, "Sign in with this Page's original account to change it");
+            const resolved = await untilAborted(
+              resolveLifecycleCatalogOwner(request, env, identity, operation, catalogArgs, signal),
+              signal,
+            );
+            if ("response" in resolved)
+              return bufferedResponse(
+                await withRepeatSafety(resolved.response, safe, signal),
+                signal,
+              );
+            catalogOwner = resolved.owner;
+          }
+          const catalogBody =
+            routeBySpaceOwner || routeByLifecycleOwner
+              ? { ...body, catalog_owner: catalogOwner }
+              : body;
           return takeCatalogPhases(
             await bufferedResponse(
               await withRepeatSafety(
                 await untilAborted(
                   env.CATALOGS.getByName(catalogOwner).fetch(
-                    askCatalogPhases(forwarded(request, "/internal/catalog", body), timing),
+                    askCatalogPhases(forwarded(request, "/internal/catalog", catalogBody), timing),
                     { signal },
                   ),
                   signal,

@@ -66,12 +66,18 @@ import {
   json,
 } from "./auth.ts";
 import { incompleteHistory } from "./history-admission.ts";
-import { revisionClock } from "./operation-journal.ts";
+import { revisionClock, validNonce } from "./operation-journal.ts";
 import { headsFor, revisionPlan } from "./revisions.ts";
 import type { HOST_SENDER_ID, PlainSync } from "./plain-sync.ts";
 import { ADMISSION_ROUTES, admissionErrorResponse } from "./admission-reasons.ts";
 import type { ProjectLease } from "./project-lease.ts";
-import { COMMENTS_DOC, PAGE_DOC, documentMutation, fingerprint } from "./mutations.ts";
+import {
+  COMMENTS_DOC,
+  PAGE_DOC,
+  documentMutation,
+  fingerprint,
+  operationKey,
+} from "./mutations.ts";
 import { proposeSharingMutation, sharingProjection } from "./sharing.ts";
 import { pageState } from "./access.ts";
 import { memberRow } from "./authz.ts";
@@ -133,6 +139,7 @@ import {
   catalogAnswer,
   firstBlockAddresses,
   formatsReported,
+  lifecycleReceiptKey,
   searchSyncBody,
 } from "./host-support.ts";
 import {
@@ -271,6 +278,7 @@ export interface PageRouterHost {
     receipt: Record<string, unknown> & { heads?: string[]; revision?: unknown },
   ): Promise<Record<string, unknown>>;
   initializeRepo(metadata: PageHostRecord): Promise<void>;
+  disclosesDeletion(principal: string | null | undefined, metadata?: PageHostRecord): boolean;
   hiddenRefusal(identity: PageIdentity, admissionRoute: boolean): unknown;
   formatRefusal(): unknown;
   loadDocument(): Promise<void>;
@@ -799,6 +807,52 @@ export async function run(
     if (host.pendingAccess && !unqueued) await host.installAccess(host.pendingAccess);
     // Likewise a lifecycle transition whose barrier failed completes first.
     if (host.pendingLifecycle && !unqueued) await host.settleLifecycle();
+    if (url.pathname === "/internal/lifecycle-owner") {
+      requireWrite(identity);
+      const args = await pageArguments(request);
+      if (args.action !== "trash" && args.action !== "restore" && args.action !== "purge")
+        throw new HttpError(400, "Invalid lifecycle action");
+      if (!host.metadata) return json({ owner: null });
+      if (args.page_id !== host.metadata.pageId) throw new HttpError(400, "Invalid page_id");
+      const expectedOperation = LIFECYCLE_OPERATIONS[args.action];
+      const hasMatchingReceipt = async () => {
+        if (!validNonce(args.nonce)) return false;
+        const key = await operationKey(args, identity, "lifecycle");
+        const recorded = await host.ctx.storage.get<{ operation?: unknown }>(
+          lifecycleReceiptKey(key),
+        );
+        return recorded?.operation === expectedOperation;
+      };
+      if (pageState(host.metadata) === "deleted") {
+        if (await hasMatchingReceipt()) return json({ owner: host.metadata.owner });
+        throw new HttpError(404, "Page not found", "page_not_found");
+      }
+      const enforced = host.enforcedMetadata?.(identity) ?? {
+        ...host.metadata,
+        projectAccess: host.projectAccessForCaller(identity),
+      };
+      if (host.projectUnavailable?.(identity)) {
+        if (host.metadata.owner === identity.principal && (await hasMatchingReceipt()))
+          return json({ owner: host.metadata.owner });
+        throw projectPolicyUnavailable();
+      }
+      if (agentAllowsLifecycle(enforced, identity, args.action))
+        return json({ owner: host.metadata.owner });
+      if (host.metadata.owner === identity.principal && (await hasMatchingReceipt()))
+        return json({ owner: host.metadata.owner });
+      const hidden = host.hiddenRefusal(identity, false);
+      if (hidden) throw hidden;
+      const active =
+        pageState(enforced) === "trashed"
+          ? { ...enforced, deleted: false, trash: undefined, purged: undefined }
+          : enforced;
+      if (
+        !host.disclosesDeletion(identity.principal) &&
+        !pageAccess(active, identity, { now: Date.now() }).canRead
+      )
+        throw new HttpError(404, "Page not found", "page_not_found");
+      throw new HttpError(403, "Document access denied", "page_access_denied");
+    }
     if (url.pathname === "/internal/register") return await host.register(request, identity);
     if (url.pathname === "/internal/create") {
       requireWrite(identity);

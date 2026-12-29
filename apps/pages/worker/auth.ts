@@ -178,6 +178,7 @@ const AGENT_ROUTES = Object.freeze([
   "/internal/project-create",
   // read_page: the Project host checks membership before returning module hints.
   "/internal/project-modules",
+  "/internal/lifecycle-owner",
   "/internal/trash",
   "/internal/restore",
   "/internal/purge",

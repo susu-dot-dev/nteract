@@ -91,6 +91,7 @@ export type PageAccessProjection = PageGrant & {
   canComment: boolean;
   canManageAccess: boolean;
   canDelete: boolean;
+  canMove?: boolean;
   canRestore?: boolean;
   canPurge?: boolean;
   trashed?: boolean;
@@ -347,6 +348,7 @@ export function pageAccess(
     canComment: can("comment"),
     canManageAccess: can("share"),
     canDelete: can("trash"),
+    ...(can("trash") && !can("move_within") && !can("move_out") && { canMove: false }),
   };
 }
 

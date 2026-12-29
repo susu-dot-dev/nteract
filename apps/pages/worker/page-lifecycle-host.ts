@@ -20,7 +20,13 @@ import { PAGE_MODULE, SOURCES_MODULE } from "./document-modules.ts";
 import { type PlainSync, clearPrefixes, treeOf } from "./plain-sync.ts";
 import type { ProjectLease } from "./project-lease.ts";
 import { PAGE_DOC, fingerprint, operationKey, requireNonce } from "./mutations.ts";
-import { agentAllowsLifecycle, pageRelation, pageState, type AccessMetadata } from "./access.ts";
+import {
+  agentAllowsLifecycle,
+  pageAccess,
+  pageRelation,
+  pageState,
+  type AccessMetadata,
+} from "./access.ts";
 import { projectPolicyUnavailable } from "./policy.ts";
 import { previewRecordKey } from "./image-assets.ts";
 import { catalogTitle } from "./catalog.ts";
@@ -190,13 +196,44 @@ export async function lifecycle(
   const enforced = host.enforcedMetadata?.(identity) ?? host.metadata;
   const action = route === "restore" ? "restore" : route === "purge" ? "purge" : "trash";
   const hasActor = "actor" in identity && Boolean(identity.actor?.id);
-  const owner = directOwner || (!hasActor && agentAllowsLifecycle(enforced, identity, action));
+  const directOrPolicyOwner = directOwner || agentAllowsLifecycle(enforced, identity, action);
+  let args: Record<string, unknown> | undefined;
+  let prechecked: { key: string; digest: string; recorded: LifecycleJournalEntry } | undefined;
+  let replayingDeleted = false;
+  if (!directOrPolicyOwner && route === "purge" && pageState(host.metadata) === "deleted") {
+    const candidate = await pageArguments(request);
+    if (
+      candidate.page_id === loadedPageValue(host.metadata, "metadata").pageId &&
+      typeof candidate.nonce === "string" &&
+      candidate.nonce.length > 0
+    ) {
+      const candidateKey = await operationKey(candidate, identity, "lifecycle");
+      const recorded = await host.ctx.storage.get<LifecycleJournalEntry>(
+        lifecycleReceiptKey(candidateKey),
+      );
+      if (recorded) {
+        const { expected_revision: _expected, replay_only: _replay, ...requested } = candidate;
+        const candidateDigest = await fingerprint(LIFECYCLE_OPERATIONS[route], requested, identity);
+        if (recorded.fingerprint === candidateDigest) {
+          args = candidate;
+          prechecked = { key: candidateKey, digest: candidateDigest, recorded };
+          replayingDeleted = true;
+        }
+      }
+    }
+  }
+  const owner = directOrPolicyOwner || replayingDeleted;
+  const active =
+    pageState(enforced) === "trashed"
+      ? { ...enforced, deleted: false, trash: undefined, purged: undefined }
+      : enforced;
   const actor = owner
     ? "owner"
-    : host.disclosesDeletion(identity.principal)
+    : host.disclosesDeletion(identity.principal) ||
+        pageAccess(active, identity, { now: Date.now() }).canRead
       ? "member"
       : "stranger";
-  // A non-owner is refused before the body is read.
+  // A non-owner is refused here (after the deleted-purge replay check above).
   if (!owner) {
     if (host.projectUnavailable?.(identity)) throw projectPolicyUnavailable();
     const type = route === "purge" ? "purgeConfirm" : route;
@@ -206,8 +243,10 @@ export async function lifecycle(
   // `agentPolicy` and per-Page `agentRoleOverride` on lifecycle transitions.
   // Check the cap independently of the Page's current lifecycle state so
   // replays and barrier retries on deleted Pages and state-machine refusals on
-  // active Pages still reach the lifecycle machine.
-  if (hasActor) {
+  // active Pages still reach the lifecycle machine. An exact replay of an
+  // already-committed deletion receipt skips this check because Project
+  // placement is already gone.
+  if (hasActor && !replayingDeleted) {
     if (host.projectUnavailable?.(identity)) throw projectPolicyUnavailable();
     if (!agentAllowsLifecycle(enforced, identity, action)) {
       throw new HttpError(
@@ -217,7 +256,7 @@ export async function lifecycle(
       );
     }
   }
-  const args = await pageArguments(request);
+  args ??= await pageArguments(request);
   if (args.page_id !== loadedPageValue(host.metadata, "metadata").pageId)
     throw new HttpError(400, "Invalid page_id");
   const type =
@@ -225,11 +264,18 @@ export async function lifecycle(
   const event: LifecycleRequestEvent = { type, actor };
   const context: LifecycleContext = { identity };
   if (event.type !== "purgePreview") {
-    const key = await operationKey(args, identity, "lifecycle");
-    // The Catalog adds compare-and-set controls; they never change identity.
-    const { expected_revision: _expected, replay_only: _replay, ...requested } = args;
-    const digest = await fingerprint(LIFECYCLE_OPERATIONS[route], requested, identity);
-    const recorded = await host.ctx.storage.get<LifecycleJournalEntry>(lifecycleReceiptKey(key));
+    let key: string;
+    let digest: string;
+    let recorded: LifecycleJournalEntry | undefined;
+    if (prechecked) {
+      ({ key, digest, recorded } = prechecked);
+    } else {
+      key = await operationKey(args, identity, "lifecycle");
+      // The Catalog adds compare-and-set controls; they never change identity.
+      const { expected_revision: _expected, replay_only: _replay, ...requested } = args;
+      digest = await fingerprint(LIFECYCLE_OPERATIONS[route], requested, identity);
+      recorded = await host.ctx.storage.get<LifecycleJournalEntry>(lifecycleReceiptKey(key));
+    }
     Object.assign(context, { key, digest, recorded });
     event.key = !recorded ? "fresh" : recorded.fingerprint === digest ? "recorded" : "conflict";
     if (recorded && event.key === "recorded") event.recorded = summarizeReceipt(recorded.receipt);

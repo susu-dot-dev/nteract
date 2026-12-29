@@ -10,6 +10,7 @@ export type LocalIdentity = { principal: string };
 export type LocalAccessRecord = {
   role?: string;
   canRead?: boolean;
+  canMove?: boolean;
   revision?: number;
   generation?: unknown;
   trashed?: boolean;
