@@ -1,7 +1,7 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
 import type { AuthenticatedPagesIdentity } from "./auth.ts";
 import { HttpError, json, logFailure, maySharePages, sharingRefusalCode } from "./auth.ts";
-import type { CountedPrefix, countedStorage } from "./catalog-counts.ts";
+import type { countedStorage } from "./catalog-counts.ts";
 import type { OwnedIndexItem, PageIndexMark } from "./catalog-index.ts";
 import { markPagesForIndex } from "./catalog-index.ts";
 import { locationEntries, projectOf, restoreTarget } from "./catalog-location.ts";
@@ -9,6 +9,7 @@ import type { CatalogObject } from "./catalog-spaces.ts";
 import { catalogObject } from "./catalog-spaces.ts";
 import type { CatalogEntry, LifecycleSnapshot } from "./catalog.ts";
 import {
+  countSlot,
   intentState,
   knownRevision,
   lifecycleIndexItem,
@@ -45,6 +46,7 @@ import type {
 import { holdsSlot, operationIntent, replies } from "./operation-intent.ts";
 import type { OperationEntry, inspectOperation } from "./operation-journal.ts";
 import { reserveOperation } from "./operation-journal.ts";
+import { quotaUnavailableError, type ForwardedOrgQuota } from "./org-quota.ts";
 import { quotaRefusal } from "./page-quota.ts";
 import { callerLifecycleArguments } from "./page-request.ts";
 import { inheritedAudience, type ProjectAccessEnv } from "./project-access.ts";
@@ -52,14 +54,10 @@ import { inheritedAudience, type ProjectAccessEnv } from "./project-access.ts";
 export interface CatalogLifecycleHost {
   env: CatalogHostEnv;
   readonly storage: ReturnType<typeof countedStorage<DurableObjectStorage>>;
-  capacity(
-    prefix: CountedPrefix,
-    limit: number,
-    slotKey?: string,
-  ): Promise<{ room: boolean; count: number }>;
   pageLifecycle(pageId: string, ms?: number): Promise<LifecycleSnapshot>;
   notifyTombstone(pageId: string): Promise<void>;
   indexInBackground(principal: string, items: OwnedIndexItem[], marks: PageIndexMark[]): void;
+  syncOrgQuotaCounts?(orgId: string | null | undefined, principal: string): void;
   checkLeaf(pageId: string): Promise<LeafEvent>;
 }
 
@@ -72,31 +70,45 @@ type LifecycleRun = {
   pageId: string;
   key: string;
   digest: string;
-  limit: number;
+  orgQuota: ForwardedOrgQuota | null;
+  orgId: string | null;
   principal: string;
+  countsChanged?: boolean;
   row?: OperationEntry;
   reply?: Response;
   capacity?: { room: boolean; count: number; limit: number };
 };
 
-/** Room at a lifecycle request's destination: `{ room, count, limit }`.
- * Restore applies the account's Page limit, and Trash the same limit, except
- * that a paused account (limit 0) can always move Pages to Trash. Its Trash
- * then holds at most the Pages it already had, since it can't create more. */
+/** Room at a lifecycle request's destination from D1 org quota:
+ * `{ room, count, limit }`. Preserves operation-intent slot hygiene by
+ * settling/removing a stale `slotKey` in storage if present. Restore checks
+ * org `active_count < limit`; Trash checks org `trash_count < limit`, except
+ * that a paused org (limit 0) can always move Pages to Trash. Fails closed
+ * with 503 quota_unavailable when D1 quota state is unavailable. */
 async function destinationCapacity(
   host: CatalogLifecycleHost,
   run: LifecycleRun,
   slotKey?: string,
 ) {
   if (run.operation === "purge_page") throw new Error("Purge does not reserve capacity");
-  const limit = run.limit;
+  if (!run.orgQuota || run.orgQuota.unavailable) throw quotaUnavailableError();
+  if (slotKey) {
+    const before = await host.storage.get<CatalogEntry>(slotKey);
+    await countSlot(host.storage, slotKey, {
+      current: (pageId) => host.pageLifecycle(pageId),
+    });
+    if (before?.reservation) {
+      const after = await host.storage.get<CatalogEntry>(slotKey);
+      if (!after || after.reservation !== before.reservation || after.page_id !== before.page_id) {
+        run.countsChanged = true;
+      }
+    }
+  }
+  const limit = run.orgQuota.limit;
   const exempt = run.operation === "delete_page" && limit === 0;
-  const capacity = await host.capacity(
-    slotPrefix[run.operation] as CountedPrefix,
-    exempt ? Infinity : limit,
-    slotKey,
-  );
-  return { ...capacity, limit };
+  const count =
+    run.operation === "delete_page" ? run.orgQuota.trash_count : run.orgQuota.active_count;
+  return { room: exempt || count < limit, count, limit };
 }
 
 /**
@@ -115,13 +127,15 @@ export async function runLifecycle(
     key,
     digest,
     inspected,
-    limit,
+    orgQuota,
+    orgId = null,
     identity,
   }: {
     key: string;
     digest: string;
     inspected: Inspection;
-    limit: number;
+    orgQuota: ForwardedOrgQuota | null;
+    orgId?: string | null;
     identity: AuthenticatedPagesIdentity;
   },
 ) {
@@ -134,10 +148,17 @@ export async function runLifecycle(
     pageId,
     key,
     digest,
-    limit,
+    orgQuota,
+    orgId,
     principal: identity.principal,
   };
   run.row = inspected.entry;
+  const reply = (response: Response) => {
+    // Sync D1 only after all intent effects and storage.sync() finish so a
+    // background rebuildCounts() never overlaps an open lifecycle transaction.
+    if (run.countsChanged && run.principal) host.syncOrgQuotaCounts?.(run.orgId, run.principal);
+    return response;
+  };
   let state = await intentState(storage, key, operation, pageId);
   let outcome;
   // A permanent deletion this account observed is terminal, even when a
@@ -149,7 +170,7 @@ export async function runLifecycle(
     (await storage.get(`host/deleted/${pageId}`))
   ) {
     outcome = await stepIntent(host, run, state, { type: "tombstone" });
-    if (outcome.reply) return outcome.reply;
+    if (outcome.reply) return reply(outcome.reply);
     state = outcome.state;
   }
   if (
@@ -157,13 +178,20 @@ export async function runLifecycle(
     !maySharePages(identity) &&
     ["absent", "reserved", "forwarded"].includes(state.name)
   ) {
-    await requirePrivateRestore(host, pageId, identity);
+    try {
+      await requirePrivateRestore(host, pageId, identity, () => {
+        run.countsChanged = true;
+      });
+    } catch (error) {
+      if (run.countsChanged && run.principal) host.syncOrgQuotaCounts?.(run.orgId, run.principal);
+      throw error;
+    }
     // Settling this Page's reservation can have moved the intent on.
     state = await intentState(storage, key, operation, pageId);
   }
   if (state.name === "absent") {
     outcome = await stepIntent(host, run, state, await newIntentFacts(host, run));
-    if (outcome.reply) return outcome.reply;
+    if (outcome.reply) return reply(outcome.reply);
     state = outcome.state;
   }
   let event: OperationIntentEvent = { type: "request" };
@@ -171,7 +199,7 @@ export async function runLifecycle(
     ({ event, state } = await pendingIntentFacts(host, run, state));
   for (;;) {
     outcome = await stepIntent(host, run, state, event);
-    if (outcome.reply) return outcome.reply;
+    if (outcome.reply) return reply(outcome.reply);
     if (!outcome.next) throw new Error("An operation intent stopped without a reply");
     ({ state, next: event } = outcome);
   }
@@ -302,10 +330,12 @@ async function runIntentEffect(
       const marks = item ? await markPagesForIndex(host.env, storage, [pageId]) : [];
       await projectLifecycle(storage, pageId, effect.current, { marked: true, now });
       if (item && run.principal) host.indexInBackground(run.principal, [item], marks);
+      run.countsChanged = true;
       return;
     }
     case "forget_trash":
       await storage.delete(`trash/${pageId}`);
+      run.countsChanged = true;
       return;
     case "notify_tombstone":
       await host.notifyTombstone(pageId);
@@ -398,18 +428,27 @@ async function requirePrivateRestore(
   host: CatalogLifecycleHost,
   pageId: string,
   identity: AuthenticatedPagesIdentity,
-) {
+  onSettled?: () => void,
+): Promise<void> {
   const storage = host.storage;
+  const hadPageSlot = !!(await storage.get<CatalogEntry>(`page/${pageId}`))?.reservation;
+  const hadTrashSlot = !!(await storage.get<CatalogEntry>(`trash/${pageId}`))?.reservation;
   await settleReservation(host, pageId);
+  if (hadPageSlot || hadTrashSlot) onSettled?.();
   const trashed = await storage.get<CatalogEntry>(`trash/${pageId}`);
   if (!trashed || trashed.reservation || trashed.project_content) return;
+  const parentId = trashed.parent_id;
+  const hadParentSlot =
+    typeof parentId === "string" &&
+    !!(await storage.get<CatalogEntry>(`trash/${parentId}`))?.reservation;
   await settleRestoreParent(host, pageId);
+  if (hadParentSlot) onSettled?.();
   const { location } = await restoreTarget(storage, pageId);
   const entries = await locationEntries(storage);
-  const parentId = typeof location.parent_id === "string" ? location.parent_id : null;
+  const targetParentId = typeof location.parent_id === "string" ? location.parent_id : null;
   const audience = await inheritedAudience(host.env as ProjectAccessEnv, identity.principal, {
-    spaceId: parentId
-      ? projectOf(entries, parentId)
+    spaceId: targetParentId
+      ? projectOf(entries, targetParentId)
       : typeof location.space_id === "string"
         ? location.space_id
         : null,

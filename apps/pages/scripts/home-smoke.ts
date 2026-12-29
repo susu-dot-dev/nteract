@@ -764,7 +764,9 @@ try {
 
     count = 900;
     await view.reload();
-    await expect(view.locator(".quota-banner")).toContainText("You're using 900 of 900 Pages");
+    await expect(view.locator(".quota-banner")).toContainText(
+      "Your organization is using 900 of 900 Pages",
+    );
     await view.waitForLoadState("networkidle");
     assert.ok(await noSidewaysScroll(view), `no sideways overflow at the limit at ${width}px`);
     await capture(view, `home-at-limit-${width}-${scheme}`);

@@ -43,7 +43,6 @@
  */
 import { HttpError } from "./auth.ts";
 import { NO_ACTOR_CHAIN, decide, heldRelation, principalOf, projectObject } from "./authz.ts";
-import { pageCount } from "./page-quota.ts";
 
 export type PagesCompactIdentity = import("../types/pages.d.ts").PagesCompactIdentity;
 export type ProjectRecord = import("./authz.ts").ProjectRecord;
@@ -199,23 +198,6 @@ export function requireCreateItems(
     );
   }
   throw notFound();
-}
-
-/**
- * The refusal when the Project owner's Catalog is at its Page limit. A Page
- * added to a Project counts against its owner's limit, never the creator's.
- */
-export function projectOwnerQuotaError(limit: number): HttpError & { details: { limit: number } } {
-  return Object.assign(
-    new HttpError(
-      409,
-      limit === 0
-        ? "This Project's owner can't create Pages right now, and Pages added to a Project count against its owner's limit. Ask the owner."
-        : `This Project's owner has reached their limit of ${pageCount(limit)}. Pages added to a Project count against its owner's limit; ask the owner to free space.`,
-      "project_owner_quota_exceeded",
-    ),
-    { details: { limit } },
-  );
 }
 
 /** The ACL revision moved between the caller's decision and the owner's. */

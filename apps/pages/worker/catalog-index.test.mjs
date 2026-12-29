@@ -1163,9 +1163,14 @@ test("an ACL commit and a restore move updated_at, including through a retried p
         await f.settle();
         const call = async (name, args) =>
           (
-            await f
-              .catalog(owner)
-              .fetch(f.request(owner, "/internal/catalog", { operation: name, arguments: args }))
+            await f.catalog(owner).fetch(
+              f.request(owner, "/internal/catalog", {
+                operation: name,
+                arguments: args,
+                org_id: "org-index-fixture",
+                org_quota: { limit: 250, active_count: 0, trash_count: 0 },
+              }),
+            )
           ).json();
         if (operation === "restore") {
           const trashed = await call("delete_page", {
@@ -1278,9 +1283,14 @@ test("Trash and restore through the Catalog move a Page between indexed listings
   await f.settle();
   const call = async (operation, args) =>
     (
-      await f
-        .catalog(owner)
-        .fetch(f.request(owner, "/internal/catalog", { operation, arguments: args }))
+      await f.catalog(owner).fetch(
+        f.request(owner, "/internal/catalog", {
+          operation,
+          arguments: args,
+          org_id: "org-index-fixture",
+          org_quota: { limit: 250, active_count: 0, trash_count: 0 },
+        }),
+      )
     ).json();
   const ids = async (principal, args) =>
     (await f.list(principal, args)).body.pages.map((entry) => entry.page_id);
@@ -2437,9 +2447,14 @@ test("restoring a Page and trashing it again moves it to the top of Trash", asyn
       for (let pass = 0; pass < 3; pass++) await f.list(owner);
       const call = async (operation, args) =>
         (
-          await f
-            .catalog(owner)
-            .fetch(f.request(owner, "/internal/catalog", { operation, arguments: args }))
+          await f.catalog(owner).fetch(
+            f.request(owner, "/internal/catalog", {
+              operation,
+              arguments: args,
+              org_id: "org-index-fixture",
+              org_quota: { limit: 250, active_count: 0, trash_count: 0 },
+            }),
+          )
         ).json();
       let requests = 0;
       // Trash times have millisecond resolution; space the transitions so

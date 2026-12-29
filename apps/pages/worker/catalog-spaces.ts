@@ -30,6 +30,7 @@ import {
   withTimeout,
 } from "./catalog-index.ts";
 import { orgSpaceCandidates } from "./org-space-index.ts";
+import type { ForwardedOrgQuota } from "./org-quota.ts";
 import { organizationLeases } from "./organization-memberships.ts";
 import { placedCounts, projectHoldsPages } from "./catalog-location.ts";
 import type { locationScanMemo } from "./catalog-scan-memo.ts";
@@ -90,7 +91,8 @@ export interface CatalogSpacesHost {
   projectReads: ReturnType<typeof projectReads>;
   scans: ReturnType<typeof locationScanMemo>;
   locationShape(): Promise<unknown>;
-  requirePageRoom(limit: number): Promise<void>;
+  requireOrgPageRoom(orgQuota: ForwardedOrgQuota | null): void;
+  syncOrgQuotaCounts?(orgId: string | null | undefined, principal: string): void;
   indexInBackground(principal: string, items: OwnedIndexItem[], marks: PageIndexMark[]): void;
 }
 
@@ -166,6 +168,8 @@ export type DeletionRun = {
   key: string;
   intent: ProjectDeletion;
   principal: string | null;
+  orgId?: string | null;
+  countsChanged?: boolean;
   reply?: Response;
 };
 
@@ -227,7 +231,8 @@ export async function createSpace(
   request: Request,
   identity: AuthenticatedPagesIdentity,
   args: CatalogObject,
-  limit: number,
+  orgQuota: ForwardedOrgQuota | null,
+  orgId: string | null = null,
 ) {
   const storage = host.storage;
   const { title, description } = validateSpaceInput(args, { creating: true });
@@ -260,7 +265,13 @@ export async function createSpace(
         `This prototype permits ${SPACE_LIMIT} Projects per account`,
         "project_capacity",
       );
-    await host.requirePageRoom(limit);
+    if (visibility === "organization" && !identity.organizations?.length)
+      throw new HttpError(
+        403,
+        "Sign in again to verify your organization membership before creating an organization-shared Project",
+        "organization_proof_required",
+      );
+    host.requireOrgPageRoom(orgQuota);
     const createdAt = new Date().toISOString();
     intent = await reserveOperation(storage, {
       key,
@@ -300,7 +311,7 @@ export async function createSpace(
     });
   }
   if (!projectCreation(intent)) throw new Error("Invalid project creation journal entry");
-  return completeSpaceCreation(host, request, key, intent, identity.principal);
+  return completeSpaceCreation(host, request, key, intent, identity.principal, orgId);
 }
 
 /** Run the creation lifecycle from its persisted state. Each effect is
@@ -312,6 +323,7 @@ export async function completeSpaceCreation(
   key: string,
   intent: ProjectCreation,
   principal: string,
+  orgId: string | null = null,
 ) {
   const storage = host.storage;
   intent.phase ??= "reserved";
@@ -380,6 +392,7 @@ export async function completeSpaceCreation(
     await storage.put(key, intent);
   }
   await storage.sync();
+  host.syncOrgQuotaCounts?.(orgId, principal);
   return json(intent.receipt);
 }
 
@@ -594,6 +607,7 @@ export async function deleteSpace(
   request: Request,
   identity: AuthenticatedPagesIdentity,
   args: CatalogObject,
+  orgId: string | null = null,
 ) {
   const storage = host.storage;
   const action = validateSpaceDeletion(args);
@@ -613,7 +627,7 @@ export async function deleteSpace(
     }
     if (recorded) {
       if (!projectDeletion(recorded)) throw new Error("Invalid project deletion journal entry");
-      return await runSpaceDeletion(host, request, key, recorded);
+      return await runSpaceDeletion(host, request, key, recorded, orgId);
     }
   }
   const entry = await storage.get<CatalogSpaceEntry>(`space/${spaceId}`);
@@ -648,7 +662,7 @@ export async function deleteSpace(
     },
   });
   await storage.put(key, intent);
-  return await runSpaceDeletion(host, request, key, intent);
+  return await runSpaceDeletion(host, request, key, intent, orgId);
 }
 
 /** The refusal for a Project this Catalog doesn't own: the owner-only
@@ -713,8 +727,9 @@ export async function runSpaceDeletion(
   request: Request,
   key: string,
   intent: ProjectDeletion,
+  orgId: string | null = null,
 ) {
-  const run: DeletionRun = { request, key, intent, principal: host.ctx.id.name ?? null };
+  const run: DeletionRun = { request, key, intent, principal: host.ctx.id.name ?? null, orgId };
   let state: SpaceDeletionState = { name: intent.phase };
   let event: SpaceDeletionEvent = { type: "resume" };
   for (;;) {
@@ -723,6 +738,7 @@ export async function runSpaceDeletion(
     for (const effect of result.effects)
       next = (await runDeletionEffect(host, run, effect)) ?? next;
     if (result.response) {
+      if (run.countsChanged && run.principal) host.syncOrgQuotaCounts?.(run.orgId, run.principal);
       if ("reply" in result.response && result.response.reply === "receipt")
         return json(intent.receipt);
       if ("reply" in result.response) {
@@ -886,6 +902,7 @@ export async function runDeletionEffect(
       await storage.delete(spaceKey);
       await markSpaceIndexDirty(storage);
       if (item && run.principal) host.indexInBackground(run.principal, [item], marks);
+      run.countsChanged = true;
       return { type: "forgotten" };
     }
     case "remove_space": {

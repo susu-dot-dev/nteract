@@ -107,11 +107,16 @@ export async function world(
   const member = "user:anaconda-fixture:member-user";
   const stranger = "user:anaconda-fixture:stranger-user";
   const principals = { owner, member, stranger };
+  const defaultOrgs = {
+    owner: "org-owner-fixture",
+    member: "org-member-fixture",
+    stranger: "org-stranger-fixture",
+  };
   const tokens = {
-    owner: auth.token(),
-    member: auth.token({ userId: "member-user" }),
-    stranger: auth.token({ userId: "stranger-user" }),
-    reader: auth.token({ scopes: ["pages:read"] }),
+    owner: auth.token({ orgId: defaultOrgs.owner }),
+    member: auth.token({ userId: "member-user", orgId: defaultOrgs.member }),
+    stranger: auth.token({ userId: "stranger-user", orgId: defaultOrgs.stranger }),
+    reader: auth.token({ scopes: ["pages:read"], orgId: defaultOrgs.owner }),
   };
   const db = sqliteD1(t).open();
   const providerEnv = {
@@ -307,7 +312,16 @@ export async function world(
    * caller's Catalog, without the Project API. */
   const oldGateway = async (who, operation, args = {}) => {
     const response = await env.CATALOGS.getByName(who === "owner" ? owner : member).fetch(
-      await request(who, "/internal/catalog", { operation, arguments: args }),
+      await request(who, "/internal/catalog", {
+        operation,
+        arguments: args,
+        ...(operation === "create_space" || operation === "create_page"
+          ? {
+              org_id: defaultOrgs[who] ?? defaultOrgs.owner,
+              org_quota: { limit: 250, active_count: 0, trash_count: 0 },
+            }
+          : {}),
+      }),
     );
     return { status: response.status, body: await response.json() };
   };
@@ -348,6 +362,7 @@ export async function world(
         : (descriptionOrExtra ?? {});
     const created = await call("owner", "create_project", {
       title,
+      ...(!orgSeed && { visibility: "private" }),
       ...extra,
       nonce: key(),
     });

@@ -59,8 +59,8 @@ export const usageLabel = (usage: QuotaUsage): string => usageParts(usage).join(
 
 /** What the library's banner says once no new Page can be made, or null. */
 export function quotaBanner(usage: QuotaUsage | null): string | null {
-  if (usage?.level === "off") return "Creating Pages is turned off for this account.";
+  if (usage?.level === "off") return "Creating Pages is turned off for your organization.";
   if (usage?.level === "full")
-    return `You're using ${usageLabel(usage)}, the limit for this alpha release. Move Pages to Trash to make room for new ones.`;
+    return `Your organization is using ${usageLabel(usage)}, the limit for this alpha release. Move Pages to Trash to make room for new ones.`;
   return null;
 }

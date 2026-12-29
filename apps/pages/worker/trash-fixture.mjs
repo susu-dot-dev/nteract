@@ -79,10 +79,15 @@ export async function fixture(
   if (!shared) t.mock.method(globalThis, "fetch", auth.fetch);
   const owner = `user:anaconda-fixture:${auth.subject}`;
   const member = "user:anaconda-fixture:member-user";
+  const defaultOrgs = {
+    owner: "org-owner-fixture",
+    member: "org-member-fixture",
+    stranger: "org-stranger-fixture",
+  };
   const tokens = {
-    owner: auth.token(),
-    member: auth.token({ userId: "member-user" }),
-    stranger: auth.token({ userId: "stranger-user" }),
+    owner: auth.token({ orgId: defaultOrgs.owner }),
+    member: auth.token({ userId: "member-user", orgId: defaultOrgs.member }),
+    stranger: auth.token({ userId: "stranger-user", orgId: defaultOrgs.stranger }),
   };
   let doc;
   let commentsDoc = A.clone(commentsGenesis(commentsUuid));
@@ -122,6 +127,10 @@ export async function fixture(
   }).acl;
   const storage = new Storage();
   const tasks = [];
+  const jobs = [];
+  const settle = async () => {
+    while (jobs.length) await Promise.allSettled(jobs.splice(0));
+  };
   const catalogs = new Map();
   let removed = 0;
   // `lost` drops that many Page responses after the Page has handled them.
@@ -150,7 +159,14 @@ export async function fixture(
           const catalogStorage = search ? new SqlStorage(t) : new Storage();
           catalogs.set(principal, {
             storage: catalogStorage,
-            catalog: new Catalog({ id: { name: principal }, storage: catalogStorage }, env),
+            catalog: new Catalog(
+              {
+                id: { name: principal },
+                storage: catalogStorage,
+                waitUntil: (promise) => jobs.push(promise),
+              },
+              env,
+            ),
           });
         }
         const entry = catalogs.get(principal);
@@ -269,8 +285,18 @@ export async function fixture(
     return sent;
   };
   const catalogCall = async (who, operation, args = {}) => {
-    const response = await catalogOf(who === "member" ? member : owner).catalog.fetch(
-      request(tokens[who], "/internal/catalog", { operation, arguments: args }),
+    const entry = catalogOf(who === "member" ? member : owner);
+    const limitRaw = env.PAGES_DEFAULT_PAGE_QUOTA;
+    const limit = limitRaw !== undefined ? Number(limitRaw) : 250;
+    const active_count = (await entry.storage.list({ prefix: "page/" })).size;
+    const trash_count = (await entry.storage.list({ prefix: "trash/" })).size;
+    const response = await entry.catalog.fetch(
+      request(tokens[who], "/internal/catalog", {
+        operation,
+        arguments: args,
+        org_id: defaultOrgs[who] ?? defaultOrgs.owner,
+        org_quota: { limit, active_count, trash_count },
+      }),
     );
     return { status: response.status, body: await response.json() };
   };
@@ -298,6 +324,7 @@ export async function fixture(
     env,
     initial,
     build,
+    settle,
     request,
     asPerson,
     identity,

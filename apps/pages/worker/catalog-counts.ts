@@ -29,15 +29,16 @@ export type PagesDurableObjectStorage = import("../types/pages.d.ts").PagesDurab
 export type WaitUntilContext = import("./request-hold.ts").WaitUntilContext;
 export type CountedPrefix = "page/" | "trash/";
 export type CatalogCounts = Record<CountedPrefix, number>;
+export type CatalogCountsWithSeq = CatalogCounts & { seq: number };
 export type CountCacheState =
   | { name: "unloaded" }
-  | { name: "loaded"; counts: CatalogCounts | null }
+  | { name: "loaded"; counts: CatalogCounts | null; seq: number }
   | { name: "writing"; prior: CountCacheState }
   | { name: "invalid" };
 export type CountCacheEvent =
-  | { type: "read"; counts: CatalogCounts | null }
+  | { type: "read"; counts: CatalogCounts | null; seq: number }
   | { type: "begin" }
-  | { type: "commit"; counts?: CatalogCounts | null }
+  | { type: "commit"; counts?: CatalogCounts | null; seq?: number }
   | { type: "fail" };
 export type CountableStorage = PagesDurableObjectStorage & {
   put(
@@ -52,7 +53,10 @@ export type CountableStorage = PagesDurableObjectStorage & {
   transaction?: <T>(closure: (txn: CountableStorage) => Promise<T>) => Promise<T>;
   transactionSync?: <T>(closure: () => T) => T;
 };
-export type CountTally = { counts?: CatalogCounts | null };
+export type CountTally = {
+  counts?: CatalogCounts | null;
+  seq?: number;
+};
 export type OnWriteHook = (keys: string[] | typeof ALL_KEYS) => () => void;
 
 /** Where each counted prefix keeps its count. */
@@ -61,13 +65,18 @@ export const COUNT_KEYS = Object.freeze({
   "trash/": "host/count/trash",
 });
 
+/** Monotonic positive sequence number bumped whenever counts are written. */
+export const HOST_COUNT_SEQ = "host/count/seq";
+
 const COUNTED: readonly CountedPrefix[] = Object.keys(COUNT_KEYS) as CountedPrefix[];
 
 const countedPrefix = (key: unknown): CountedPrefix | undefined =>
   typeof key === "string" ? COUNTED.find((prefix) => key.startsWith(prefix)) : undefined;
 
-const countEntries = (counts: CatalogCounts): Record<string, number> =>
-  Object.fromEntries(COUNTED.map((prefix) => [COUNT_KEYS[prefix], counts[prefix]]));
+const countEntries = (counts: CatalogCounts, seq: number): Record<string, number> => ({
+  ...Object.fromEntries(COUNTED.map((prefix) => [COUNT_KEYS[prefix], counts[prefix]])),
+  [HOST_COUNT_SEQ]: seq,
+});
 
 const sameCounts = (a: CatalogCounts | null, b: CatalogCounts | null): boolean =>
   a === b || (!!a && !!b && COUNTED.every((prefix) => a[prefix] === b[prefix]));
@@ -93,19 +102,24 @@ export function countCache(
   switch (event.type) {
     case "read":
       if (state.name === "writing") return reject("a write holds the turn");
-      return { state: { name: "loaded", counts: event.counts } };
+      return { state: { name: "loaded", counts: event.counts, seq: event.seq } };
     case "begin":
       if (state.name === "writing") return reject("a write already holds the turn");
       return { state: { name: "writing", prior: state } };
     case "commit":
       if (state.name !== "writing") return reject("no write holds the turn");
+      if (event.counts !== undefined) {
+        const priorSeq = state.prior.name === "loaded" ? state.prior.seq : 0;
+        return {
+          state: {
+            name: "loaded",
+            counts: event.counts,
+            seq: event.seq ?? priorSeq,
+          },
+        };
+      }
       return {
-        state:
-          event.counts !== undefined
-            ? { name: "loaded", counts: event.counts }
-            : state.prior.name === "loaded"
-              ? state.prior
-              : { name: "unloaded" },
+        state: state.prior.name === "loaded" ? state.prior : { name: "unloaded" },
       };
     case "fail":
       if (state.name !== "writing") return reject("no write holds the turn");
@@ -124,6 +138,11 @@ async function readCounts(storage: PagesDurableObjectStorage): Promise<CatalogCo
     Number.isSafeInteger(trash)
     ? { "page/": active, "trash/": trash }
     : null;
+}
+
+async function readCountSeq(storage: PagesDurableObjectStorage): Promise<number> {
+  const seq = await storage.get(HOST_COUNT_SEQ);
+  return typeof seq === "number" && Number.isSafeInteger(seq) && seq >= 1 ? seq : 0;
 }
 
 /**
@@ -157,13 +176,18 @@ function transactionWriter(target: CountableStorage, tally: CountTally) {
   };
 
   const next = async (change: CatalogCounts | null): Promise<Record<string, number> | null> => {
-    if (tally.counts === undefined) tally.counts = await readCounts(target);
+    if (tally.counts === undefined) {
+      tally.counts = await readCounts(target);
+      tally.seq = await readCountSeq(target);
+    }
     if (!change || !tally.counts) return null;
     const prev = tally.counts;
+    const seq = (tally.seq ?? 0) + 1;
     tally.counts = Object.fromEntries(
       COUNTED.map((prefix) => [prefix, Math.max(0, prev[prefix] + change[prefix])]),
     ) as CatalogCounts;
-    return countEntries(tally.counts);
+    tally.seq = seq;
+    return countEntries(tally.counts, seq);
   };
   return {
     put: (
@@ -193,12 +217,16 @@ function transactionWriter(target: CountableStorage, tally: CountTally) {
         return result;
       }),
     /**
-     * Store `counts` as given.
+     * Store `counts` as given, bumping the monotonic sequence number.
      */
-    store: (counts: CatalogCounts) =>
+    store: (counts: CatalogCounts): Promise<CatalogCountsWithSeq> =>
       inTurn(async () => {
-        await target.put(countEntries(counts));
+        if (tally.seq === undefined) tally.seq = await readCountSeq(target);
+        const seq = tally.seq + 1;
+        await target.put(countEntries(counts, seq));
         tally.counts = { ...counts };
+        tally.seq = seq;
+        return { ...counts, seq };
       }),
   };
 }
@@ -239,10 +267,17 @@ const unwatched: OnWriteHook = () => () => {};
  */
 export function countedStorage<S extends CountableStorage>(
   storage: S,
-  { ctx, onWrite = unwatched }: { ctx?: WaitUntilContext; onWrite?: OnWriteHook } = {},
+  {
+    ctx,
+    onWrite = unwatched,
+  }: {
+    ctx?: WaitUntilContext;
+    onWrite?: OnWriteHook;
+  } = {},
 ): S & {
   counts: () => Promise<CatalogCounts | null>;
-  rebuildCounts: () => Promise<CatalogCounts>;
+  countsWithSeq: () => Promise<CatalogCountsWithSeq | null>;
+  rebuildCounts: () => Promise<CatalogCountsWithSeq>;
   verifyCounts: (scanned: CatalogCounts) => Promise<boolean>;
 } {
   const watched = <T>(keys: string[] | typeof ALL_KEYS, issue: () => T): T => {
@@ -302,7 +337,7 @@ export function countedStorage<S extends CountableStorage>(
           tally = {};
           return work(transactionWriter(target, tally), target);
         });
-        step({ type: "commit", counts: tally.counts });
+        step({ type: "commit", counts: tally.counts, seq: tally.seq });
         return result;
       } catch (error) {
         step({ type: "fail" });
@@ -310,11 +345,29 @@ export function countedStorage<S extends CountableStorage>(
       }
     });
 
+  const ensureLoaded = async (): Promise<{
+    name: "loaded";
+    counts: CatalogCounts | null;
+    seq: number;
+  }> => {
+    if (cache.name !== "loaded") {
+      const [loadedCounts, loadedSeq] = await Promise.all([
+        readCounts(storage),
+        readCountSeq(storage),
+      ]);
+      step({ type: "read", counts: loadedCounts, seq: loadedSeq });
+    }
+    return cache as { name: "loaded"; counts: CatalogCounts | null; seq: number };
+  };
   const counts = (): Promise<CatalogCounts | null> =>
     inTurn(async () => {
-      if (cache.name !== "loaded") step({ type: "read", counts: await readCounts(storage) });
-      const loaded = cache as { name: "loaded"; counts: CatalogCounts | null };
+      const loaded = await ensureLoaded();
       return loaded.counts && { ...loaded.counts };
+    });
+  const countsWithSeq = (): Promise<CatalogCountsWithSeq | null> =>
+    inTurn(async () => {
+      const loaded = await ensureLoaded();
+      return loaded.counts && loaded.seq >= 1 ? { ...loaded.counts, seq: loaded.seq } : null;
     });
   const deleteAllFn = storage.deleteAll;
   const transactionSyncFn = storage.transactionSync;
@@ -348,26 +401,32 @@ export function countedStorage<S extends CountableStorage>(
     }),
     /** The stored counts, or null before they are first stored. */
     counts,
-    /** Count every key under both prefixes and store the result. */
+    /** The stored counts with monotonic sequence number, or null if uninitialized. */
+    countsWithSeq,
+    /** Count every key under both prefixes, bump seq, and store the result. */
     rebuildCounts: () =>
       write(async (writer, target) => {
         const counted: CatalogCounts = {
           "page/": (await listAll(target, "page/")).size,
           "trash/": (await listAll(target, "trash/")).size,
         };
-        await writer.store(counted);
-        return counted;
+        return writer.store(counted);
       }),
     /**
      * Store `scanned`, counts read by a full scan, if they differ from the
-     *   stored ones. Returns true when stored counts existed and disagreed. A
-     *   count written between the scan and this turn is overwritten by the
-     *   scan, so callers scan inside the Catalog's serial queue.
+     * stored ones (or initialize seq when missing). Returns true when stored
+     * counts existed and disagreed. A count written between the scan and this
+     * turn is overwritten by the scan, so callers scan inside the Catalog's
+     * serial queue.
      */
     verifyCounts: (scanned: CatalogCounts) =>
       write(async (writer, target) => {
         const stored = await readCounts(target);
-        if (sameCounts(stored, scanned)) return false;
+        const seq = await readCountSeq(target);
+        if (sameCounts(stored, scanned)) {
+          if (stored !== null && seq < 1) await writer.store(scanned);
+          return false;
+        }
         await writer.store(scanned);
         return stored !== null;
       }),

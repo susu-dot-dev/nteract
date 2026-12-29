@@ -62,8 +62,6 @@ export async function createdProjectId(response: unknown) {
     return undefined;
   }
 }
-/** The fallback limit from the owner's last listing (rememberPageLimit). */
-export const PAGE_LIMIT_KEY = "host/page-limit";
 /** The Page route that reports a Project content document's heads and
  * discussion to its owner's Catalog for delete_project. */
 export const CONTENT_IMPACT_PATH = "/internal/content-impact";

@@ -38,7 +38,8 @@ state, find out which kind it is.
 | Normative, in a Durable Object | The `mcp_event_*` tables and `catalog_alarms` in a Catalog object's SQLite | [MCP Events](REFERENCE.md#mcp-events): webhook subscriptions with their signing secrets, messages on their way, checked callbacks, the order Pages changed in, and when each alarm job runs. Written once the account polls or subscribes; `catalog_alarms` also holds the search backfill's time | Subscriptions end, and a client subscribes again at its next refresh |
 | Normative, in a Durable Object | `host/render-link/<jti>` in a Page host | The render links spent on the Page that have not expired, so each opens once. Written only while `PAGES_RENDER_LINKS` is `true` | Backup only. Losing a record lets its link open again until it expires, ten minutes at most |
 | Normative, in a Durable Object | `Profiles` object (`PROFILES` binding, `v4` migration `new_sqlite_classes: ["Profiles"]`): `users`, `agents`, `organizations`, `profiles_meta`, and `profile_subscriptions` SQLite tables (versioned in `profiles_schema`) | Versioned per-subject profile rows ([profile-subject.ts](model/profile-subject.ts)) holding display name, picture URL, removal state, verified-agent owner, monotonic `version`, and `store_epoch` for batched HTTP/MCP reads and in-band JSON WebSocket delta sync; ephemeral per-socket subscriptions | Backup only for profile rows (providers without a push feed also upsert on sign-in); `profile_subscriptions` rows are ephemeral per open WebSocket. After restoring a backup/rollback, rotate `profiles_meta.store_epoch` (delete or replace the `store_epoch` row) so cached browser profiles refresh cleanly |
-| Normative, in D1 only | `pages_quota_rules`, `pages_organization_memberships`, `pages_placed_catalogs`, `pages_project_holds`, and the browser session tables (`oidc_server_sessions`, `authsu_login_transactions`) | Quota overrides, organization evidence, which accounts have a Catalog, Projects held for those that don't, and sign-in sessions | Backup. Sessions and memberships also renew when the person signs in again; deleting session rows signs people out |
+| Normative, in D1 only | `org_quota_rules` (versioned in `org_quota_schema`), legacy `pages_quota_rules` (retained for rollback, no longer consulted), `pages_organization_memberships`, `pages_placed_catalogs`, `pages_project_holds`, and the browser session tables (`oidc_server_sessions`, `authsu_login_transactions`) | Organization quota limits, organization evidence, which accounts have a Catalog, Projects held for those that don't, and sign-in sessions | Backup. Sessions and memberships also renew when the person signs in again; deleting session rows signs people out |
+| Derived projection, in D1 (not `pages_catalog_*`) | `org_quota_accounts` (versioned in `org_quota_schema`) | Per-account active/Trash count projections fenced by `count_seq` from each account's `Catalog` Durable Object (kept outside `pages_catalog_*` so catalog-index rebuilds do not clear it) | Healed by live writes, initial `list_pages` `seq` seeding, and the hourly `orgQuotaSeed` pass |
 | Normative, in D1 only | `authsu_user_grants` | Each authsu person's one grant: the sealed refresh and access tokens, a generation counter, the refresh lease and the cached authsu API token | Backup. Nothing can rebuild a row. Deleting one ends that person's sessions at their next renewal until they sign in again |
 | Normative, in D1 only | `pages_authsu_backfill` | The one-time authsu profile scan's progress, pending IDs, and completion per issuer and principal namespace | Backup. Losing it starts the scan again and loses any unprocessed IDs held only by the pending page |
 
@@ -807,53 +808,104 @@ does the `v2 new_sqlite_classes: ["PageRecords"]` migration tag.
 
 ## Page quotas
 
-Each account may hold a limited number of active Pages and, separately, the
-same number in Trash. `PAGES_DEFAULT_PAGE_QUOTA` sets the deployment's default.
-Without the variable the Worker uses 250. Changing the default needs a deploy
-with the new value.
+Each organization shares one Page limit that bounds both active Pages and,
+separately, Pages in Trash across all members (including revoked members whose
+Pages remain until purged). `PAGES_DEFAULT_PAGE_QUOTA` sets the deployment's
+default. Without the variable the Worker uses 250. Changing the default needs a
+deploy with the new value.
 
-Rules in D1 override the default for one account (`principal`):
+D1 is the single source of truth for organization quota admission. Two tables
+live in their own `org_quota_schema` chain (isolated from rebuildable
+`pages_catalog_*` projections): `org_quota_rules` is normative in D1, and
+`org_quota_accounts` is a D1 projection derived from each account's `Catalog`
+Durable Object (`host/count/*`):
 
 ```sql
-CREATE TABLE pages_quota_rules (
-  match_kind TEXT NOT NULL CHECK (match_kind IN ('principal', 'email', 'domain')),
-  match_value TEXT NOT NULL,
-  page_limit INTEGER NOT NULL CHECK (page_limit >= 0),
-  note TEXT,
-  updated_at INTEGER NOT NULL,
-  PRIMARY KEY (match_kind, match_value)
-);
+CREATE TABLE IF NOT EXISTS org_quota_rules (
+  org_id     TEXT PRIMARY KEY,
+  page_limit INTEGER NOT NULL CHECK (page_limit >= 0 AND page_limit <= 10000),
+  note       TEXT,
+  updated_at INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS org_quota_accounts (
+  org_id       TEXT NOT NULL,
+  principal    TEXT NOT NULL,
+  active_count INTEGER NOT NULL CHECK (active_count >= 0),
+  trash_count  INTEGER NOT NULL CHECK (trash_count >= 0),
+  count_seq    INTEGER NOT NULL DEFAULT 0,
+  updated_at   INTEGER NOT NULL,
+  PRIMARY KEY (org_id, principal)
+) WITHOUT ROWID;
 ```
 
-The schema retains `email` and `domain` in its `CHECK` constraint for backward
-compatibility with existing tables, but the Worker matches `principal` rules
-only (legacy `email` and `domain` rows are ignored).
+The legacy `pages_quota_rules` table is left intact for safe rollback, but is no
+longer consulted in runtime paths.
 
 | Precedence | Source | Example |
 | --- | --- | --- |
-| 1 | `principal` rule equal to the authenticated account ID | `('principal', 'user:authsu:usr_...', 1000)` |
-| 2 | `entitlement` from authsu's optional `pages_page_limit` claim | `pages_page_limit: 500` |
-| 3 | the deployment default | `PAGES_DEFAULT_PAGE_QUOTA` |
+| 1 | `org_quota_rules` row for `org_id` | `('org_123', 1000, 'design partner', ...)` |
+| 2 | the deployment default | `PAGES_DEFAULT_PAGE_QUOTA` |
 
-A rule replaces the default and may be lower. Setting `0` pauses the account:
-it cannot create, restore, or add sub-pages or Projects, while existing Pages
-stay readable and movable to Trash. With no matching rule or entitlement, every
-account gets the default.
+A rule replaces the default and may be lower. Setting `0` pauses the
+organization: members cannot create, restore, or add sub-pages or Projects,
+while existing Pages stay readable and movable to Trash. With no matching rule,
+every organization gets the default.
 
-- **Principal matching.** Copy the exact case-sensitive `principal` from the
-  account's `list_pages` result (`user:authsu:...`). It applies across both
-  browser sessions and authsu OAuth bearer tokens. A Project editor adding a
-  Page uses the owner's current principal rule, even while the owner is offline.
-- **Caching and D1 failures.** The Worker creates the table on first use (via
-  its own `pages_quota_schema` version table) and refreshes it once per isolate
-  every 5 minutes, so changes take up to 5 minutes to apply. With
+- **Single source of truth & fail-closed admission.** On quota-checked writes
+  (`create_page`, `register_page`, `create_space`, `restore_page`,
+  `delete_page`), the Worker never falls back to a `Catalog` DO's local count or
+  a default limit. If D1 is unavailable, times out, or `org_id` is missing, the
+  write fails closed with retryable `503` (`code: "quota_unavailable"`), while
+  already-completed `nonce` replays still return their saved receipt.
+- **No reservation table.** Usage is summed across `org_quota_accounts` for the
+  organization (`SUM(active_count)`, `SUM(trash_count)`). Simultaneous creates
+  may briefly overshoot the limit by a few Pages; that tradeoff is intentional.
+- **Monotonic count sync.** Each `Catalog` DO maintains `host/count/seq` bumped
+  atomically alongside `host/count/active` and `host/count/trash`. After writes
+  (and opportunistically on `list_pages`), it upserts its counts into
+  `org_quota_accounts` guarded by `WHERE excluded.count_seq >= org_quota_accounts.count_seq`
+  so out-of-order writes never regress newer counts and live counts
+  (`count_seq >= 1`) always overwrite a `count_seq = 0` pre-seed.
+- **Caching and D1 failures.** The Worker creates `org_quota_rules` and
+  `org_quota_accounts` on first use (via `org_quota_schema`) and caches the
+  rules table once per isolate for 5 minutes via `readReplica`. With
   [read replicas](#read-replicas) on, add the replica's lag, which D1 doesn't
-  bound: a refresh from a replica without the change keeps the old rules for
-  another 5 minutes. If D1 fails, resolution falls back to the deployment default
-  (preserving any lower authsu entitlement such as a `0` freeze) and the Worker
-  logs a `page-quota` failure; failed reads retry after 30 seconds, and a hanging
-  schema setup is abandoned after 30 seconds so a recovered D1 resumes applying
-  rules without a restart.
+  bound. Failed reads are not negative-cached and return `unavailable` (`503`
+  on quota-checked writes; `quota` omitted on `list_pages`), so a transient D1
+  blip recovers on the next request.
+
+### Day-1 bootstrap seed (`orgQuotaSeed`)
+
+The hourly cron (`35 * * * *`) runs the bounded, idempotent `orgQuotaSeed` task
+([scheduled.ts](worker/scheduled.ts)): it selects up to 50 `(org_id, principal)`
+pairs in `pages_organization_memberships` (including revoked members) that have
+no row in `org_quota_accounts` or have `count_seq = 0`, reads each account's
+live counts via `Catalog` `/internal/counts`, and upserts them into
+`org_quota_accounts`. Once every account has `count_seq >= 1`, the query returns
+0 rows and exits immediately.
+
+To populate non-zero org usage at deploy minute 0 before the first cron tick,
+optionally run this one-statement SQL pre-seed (`count_seq = 0`):
+
+```sql
+INSERT OR IGNORE INTO org_quota_accounts
+  (org_id, principal, active_count, trash_count, count_seq, updated_at)
+SELECT
+  json_extract(m.organizations, '$[0].id') AS org_id,
+  m.principal,
+  COALESCE(SUM(CASE WHEN p.state IN ('active', 'pending') THEN 1 ELSE 0 END), 0) AS active_count,
+  COALESCE(SUM(CASE WHEN p.state = 'trashed' THEN 1 ELSE 0 END), 0) AS trash_count,
+  0 AS count_seq,
+  CAST(unixepoch('now') * 1000 AS INTEGER) AS updated_at
+FROM pages_organization_memberships m
+LEFT JOIN pages_catalog_pages p ON p.owner = m.principal
+WHERE json_extract(m.organizations, '$[0].id') IS NOT NULL
+  AND length(json_extract(m.organizations, '$[0].id')) > 0
+  AND length(json_extract(m.organizations, '$[0].id')) <= 256
+  AND trim(json_extract(m.organizations, '$[0].id')) = json_extract(m.organizations, '$[0].id')
+GROUP BY org_id, m.principal;
+```
 
 A listing that finds a Catalog's stored Page counts wrong rewrites them and logs
 one line without the account:
@@ -868,41 +920,40 @@ it points at a write path that skips the counts.
 ### Changing quota rules
 
 [quota-rules.mjs](scripts/quota-rules.mjs) prints the SQL that reads or
-changes rules. It runs nothing: execute the statements against the
+changes organization rules. It runs nothing: execute the statements against the
 deployment's auth D1 (the Worker's `DB` binding) with that deployment's own D1
 tooling, such as `wrangler d1 execute` for a Cloudflare deployment.
 
 ```bash
 node scripts/quota-rules.mjs check      # tables, schema version, rule count
 node scripts/quota-rules.mjs list
-node scripts/quota-rules.mjs get    principal user:authsu:usr_123
-node scripts/quota-rules.mjs set    principal user:authsu:usr_123 1000 --note "design partner"
-node scripts/quota-rules.mjs set    principal user:authsu:usr_456 0
-node scripts/quota-rules.mjs delete principal user:authsu:usr_123
-node scripts/quota-rules.mjs delete principal user:authsu:usr_123 --rows preflight.json
+node scripts/quota-rules.mjs get    org org_123
+node scripts/quota-rules.mjs set    org org_123 1000 --note "design partner"
+node scripts/quota-rules.mjs set    org org_456 0
+node scripts/quota-rules.mjs delete org org_123
+node scripts/quota-rules.mjs delete org org_123 --rows preflight.json
 ```
 
 | Option | Meaning |
 | --- | --- |
-| `--note TEXT` | `set` only: a note of at most 200 characters. |
+| `--note TEXT` | `set` only: a note of at most 500 characters. |
 | `--rows FILE` | `delete` only: the rows the preflight returned, as JSON. |
 
 `check`, `list` and `get` print one read-only statement each. `set` and
 `delete` print a `-- preflight` statement and a `-- write` statement apart.
-Run the preflight first and run the write only if the preflight shows both
-`pages_quota_rules` and `pages_quota_schema` and schema version 2. A `set` also needs fewer than 1,000
-rules or a stored row for the rule. The script prints these conditions under
-the write.
+Run the preflight first and run the write only if the preflight shows
+`org_quota_accounts`, `org_quota_rules`, and `org_quota_schema` at schema
+version 1. A `set` also needs fewer than 1,000 rules or a stored row for the
+org. The script prints these conditions under the write.
 
-- **Values.** The script never accepts SQL. The kind is `principal`. Values are
-  validated by `worker/quota-rule-match.ts` (shared with the Worker), and a
-  value no account could match is refused. The limit is a whole number from 0 to
-  10,000. Values and notes reach the SQL only as `CAST(X'<hex>' AS TEXT)`. Run
-  it with Node 22.18 or later, which loads that module's TypeScript import
-  without a build step.
-- **Limit 0** pauses Page creation for the match: the account can't create or
-  restore Pages, or add sub-pages or Projects. It keeps its Pages, can read
-  them, and can still move them to Trash.
+- **Values.** The script never accepts SQL. The kind is `org`. Values are
+  validated by `worker/quota-rule-match.ts` (shared with the Worker). The limit
+  is a whole number from 0 to 10,000. Values and notes reach the SQL only as
+  `CAST(X'<hex>' AS TEXT)`. Run it with Node 22.18 or later, which loads that
+  module's TypeScript import without a build step.
+- **Limit 0** pauses Page creation for the organization: members can't create or
+  restore Pages, or add sub-pages or Projects. Existing Pages remain readable
+  and movable to Trash.
 - **`set` writes the whole rule.** Leaving out `--note` clears the note. The
   write reads the row back in the same transaction. It adds no new rule when
   the table already holds 1,000, because past that the Worker ignores every
@@ -910,17 +961,14 @@ the write.
 - **`delete` needs the preflight's rows.** Without `--rows`, `delete` prints
   only the preflight. Save its rows as JSON, either an array of rows or the
   result sets that hold them in `results`, and pass the file with `--rows`.
-  The script then prints the write, which removes every matching stored row and
-  lists those rows. Each row is deleted only if its `updated_at` still matches
-  the preflight, so a row changed since then survives and shows up in the
-  write's read-back.
+  The script then prints the write, which removes the matching stored row if its
+  `updated_at` still matches the preflight.
 - **The Worker owns the tables.** The script never creates a table. After
   deploying a quota build, call `list_pages` once before the first rule.
 - **Five-minute cache.** Each Worker isolate reads the rule table at most once
   every five minutes. A change can take that long to apply, plus the lag of any
-  read replica, and different isolates can disagree until then. To pause an
-  account, don't assume it's paused until `quota.limit` says so. Poll `list_pages` for `quota.limit` rather
-  than expecting it at once.
+  read replica, and different isolates can disagree until then. Poll
+  `list_pages` for `quota.limit` rather than expecting it at once.
 - **A failed write may have committed.** A D1 error doesn't prove that nothing
   was written. Read the rule back with the `get` statement before running a
   write again.

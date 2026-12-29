@@ -174,6 +174,8 @@ for (const operation of ["create_page", "delete_page"]) {
             title: "New Page",
             nonce: "new-operation",
           },
+          org_id: "org-receipt-fixture",
+          org_quota: { limit: 250, active_count: 0, trash_count: 0 },
         }),
       }),
     );

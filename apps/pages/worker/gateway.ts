@@ -183,7 +183,7 @@ import {
   contentSelector,
   resolveProjectContent,
 } from "./project-content.ts";
-import { resolvePageQuota } from "./page-quota.ts";
+import { primaryOrgId, readOrgQuotaSnapshot } from "./org-quota.ts";
 import {
   CARDS_LANE,
   CARDS_LANE_HEADER,
@@ -324,7 +324,7 @@ export const publicIdentity = ({ principal, displayName, driver, actor }: Identi
   // pair must not degrade to the person alone (model/author.ts requireActor).
   ...(requireActor({ actor }) && { actor: requireActor({ actor }) }),
 });
-/** Catalog operations that apply the account's Page limit, or report it. */
+/** Catalog operations that apply the organization's Page limit, or report it. */
 const QUOTA_OPERATIONS = new Set([
   "list_pages",
   "create_page",
@@ -333,8 +333,10 @@ const QUOTA_OPERATIONS = new Set([
   "delete_page",
   "restore_page",
 ]);
-/** The resolved Page limit for a Catalog forward (page-quota.ts). It sits
- * beside `arguments`, never inside them, so a caller can't set it, and
+/** Catalog operations that only need `org_id` forwarded for post-commit count sync. */
+const ORG_ID_OPERATIONS = new Set(["purge_page", "delete_project"]);
+/** The resolved org quota snapshot for a Catalog forward (org-quota.ts). It sits
+ * beside `arguments`, never inside them, so a caller can't forge it, and
  * /internal/catalog is reachable only through the host. Timed as `quota`. */
 async function quotaFields(
   env: GatewayEnv,
@@ -342,14 +344,22 @@ async function quotaFields(
   operation: string,
   timing = NO_TIMING,
 ) {
-  if (!QUOTA_OPERATIONS.has(operation)) return {};
-  const listing = operation === "list_pages";
-  const quota = await timing.measure("quota", () =>
-    resolvePageQuota(env, identity, Date.now(), { includeFallback: listing, timing }),
+  if (!QUOTA_OPERATIONS.has(operation) && !ORG_ID_OPERATIONS.has(operation)) return {};
+  const orgId = primaryOrgId(identity);
+  if (ORG_ID_OPERATIONS.has(operation)) return orgId ? { org_id: orgId } : {};
+  if (!orgId) return { org_id: null, org_quota: { unavailable: true } };
+  const snapshot = await timing.measure("quota", () =>
+    readOrgQuotaSnapshot(env, orgId, { timing }),
   );
   return {
-    page_limit: quota.limit,
-    ...(listing && { page_fallback_limit: quota.fallbackLimit ?? quota.limit }),
+    org_id: orgId,
+    org_quota: snapshot.ok
+      ? {
+          limit: snapshot.limit,
+          active_count: snapshot.activeCount,
+          trash_count: snapshot.trashCount,
+        }
+      : { unavailable: true },
   };
 }
 

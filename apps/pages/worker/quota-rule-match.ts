@@ -1,6 +1,6 @@
 /**
  * Quota rule values and limits, shared by the Worker's resolver
- * (page-quota.ts) and the operator script (scripts/quota-rules.mjs), so a
+ * (org-quota.ts) and the operator script (scripts/quota-rules.mjs), so a
  * rule the script writes is the rule the Worker matches.
  */
 import { validateAccessPrincipal } from "./access.ts";
@@ -8,10 +8,25 @@ import { validateAccessPrincipal } from "./access.ts";
 /** The largest limit any rule or default can set. Catalog scans that read
  * every entry stay bounded by it. */
 export const MAX_PAGE_QUOTA = 10_000;
-/** The most rules one snapshot reads. A larger table resolves every account
- * to the default until it is trimmed. */
+/** The most rules one snapshot reads. A larger table fails closed until it is
+ * trimmed. */
 export const QUOTA_RULE_LIMIT = 1000;
-export const RULE_KINDS = Object.freeze(["principal"]);
+export const MAX_ORG_ID_LENGTH = 256;
+
+export function normalizeOrgId(value: unknown): string | null {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.length > MAX_ORG_ID_LENGTH ||
+    value.trim() !== value ||
+    value.includes("\0") ||
+    value.includes("\r") ||
+    value.includes("\n")
+  ) {
+    return null;
+  }
+  return value;
+}
 
 export function validPageLimit(value: unknown) {
   return (

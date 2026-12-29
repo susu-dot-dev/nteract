@@ -74,6 +74,8 @@ for (const operation of ["create_page", "delete_page"]) {
         body: JSON.stringify({
           operation,
           arguments: { page_id: pageId, title: "Created", nonce: "catalog-retry" },
+          org_id: "org-retry-fixture",
+          org_quota: { limit: 250, active_count: 0, trash_count: 0 },
         }),
       });
     assert.equal((await catalog.fetch(request())).status, 500);

@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { loadTable, runTable } from "../shared/machine-test.ts";
+import { migrateOrgQuota } from "./org-quota.ts";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import {
   accountIndexMachine,
@@ -430,6 +431,7 @@ const pageMarks = async (w) => [
 
 test("creating a Page or a Project marks the Page, answers, then writes the owner's D1 row", async (t) => {
   const w = await world(t);
+  await migrateOrgQuota(w.db);
   assert.equal((await list(w, { limit: 1 })).source, "index", "an empty account is ready");
   // Each request answers while its D1 write is still held back.
   let release;
@@ -623,6 +625,7 @@ test("Trash, restore and purge write the owner's D1 row after answering, so the 
 
 test("more pending creation marks than a listing settles keep D1 out until every one settles", async (t) => {
   const w = await world(t);
+  await migrateOrgQuota(w.db);
   w.env.PAGES_DEFAULT_PAGE_QUOTA = "1000";
   await list(w, { limit: 1 });
   // Every background write fails, so all 100 marks stay. Reads stay healthy.

@@ -5,7 +5,7 @@ import { starterContent } from "../shared/starter-content.ts";
 import { partsAssets } from "../shared/starter-parts.ts";
 import type { AuthenticatedPagesIdentity } from "./auth.ts";
 import { HttpError, authenticate, errorResponse, json, readJson, requireWrite } from "./auth.ts";
-import type { CountedPrefix, countedStorage } from "./catalog-counts.ts";
+import type { countedStorage } from "./catalog-counts.ts";
 import type { OwnedIndexItem, PageIndexMark } from "./catalog-index.ts";
 import { markPagesForIndex } from "./catalog-index.ts";
 import {
@@ -20,11 +20,16 @@ import type { CatalogEntry, LifecycleSnapshot } from "./catalog.ts";
 import { catalogTitle, countSlot } from "./catalog.ts";
 import { forwarded } from "./gateway-forward.ts";
 import type { CatalogHostEnv } from "./host-env.ts";
-import { PAGE_LIMIT_KEY } from "./host-support.ts";
 import { fingerprint } from "./mutations.ts";
 import type { OperationEntry, inspectOperation } from "./operation-journal.ts";
 import { reserveOperation } from "./operation-journal.ts";
-import { forwardedPageLimit, resolvePageQuota, validPageLimit } from "./page-quota.ts";
+import {
+  lookupMemberOrgId,
+  normalizeOrgId,
+  quotaUnavailableError,
+  readOrgQuotaSnapshot,
+} from "./org-quota.ts";
+import { quotaError } from "./page-quota.ts";
 import { validateCreateInput } from "./page-request.ts";
 import type { ForwardedCreationState } from "./project-create.ts";
 import {
@@ -35,7 +40,6 @@ import {
   forwardKey,
   forwardedCreationState,
   forwardedCreationTransition,
-  projectOwnerQuotaError,
   requireCreateItems,
   validForwardId,
 } from "./project-create.ts";
@@ -49,11 +53,8 @@ export interface CatalogCreationHost {
   env: CatalogHostEnv;
   readonly storage: ReturnType<typeof countedStorage<DurableObjectStorage>>;
   locationShape(): Promise<unknown>;
-  capacity(
-    prefix: CountedPrefix,
-    limit: number,
-    slotKey?: string,
-  ): Promise<{ room: boolean; count: number }>;
+  ownerOrgId?(owner: string): Promise<string | null>;
+  syncOrgQuotaCounts?(orgId: string | null | undefined, principal: string): void;
   pageLifecycle(pageId: string, ms?: number): Promise<LifecycleSnapshot>;
   indexInBackground(principal: string, items: OwnedIndexItem[], marks: PageIndexMark[]): void;
 }
@@ -95,6 +96,7 @@ export async function completeCreation(
     registering = false,
     resumed,
     owner,
+    orgId = null,
   }: {
     key: string;
     intent: Creation;
@@ -102,6 +104,7 @@ export async function completeCreation(
     registering?: boolean;
     resumed: boolean;
     owner: string;
+    orgId?: string | null;
   },
 ) {
   const pageId = intent.pageId;
@@ -134,6 +137,7 @@ export async function completeCreation(
     await host.storage.delete(`page/${pageId}`);
     await host.storage.delete(key);
     await host.storage.sync();
+    host.syncOrgQuotaCounts?.(orgId, owner);
   }
   if (!response.ok) return response;
   // The receipt reports the location this Catalog recorded.
@@ -190,26 +194,8 @@ export async function completeCreation(
   });
   await host.storage.sync();
   host.indexInBackground(owner, [{ entry, state: "active" }], marks);
+  host.syncOrgQuotaCounts?.(orgId, owner);
   return json(intent.receipt);
-}
-
-/** Keep the fallback from the owner's listing for Project editors. The
- * current principal override is resolved independently on each creation. */
-export async function rememberPageLimit(host: CatalogCreationHost, limit: unknown) {
-  if (!validPageLimit(limit)) return;
-  if ((await host.storage.get<{ limit: number }>(PAGE_LIMIT_KEY))?.limit === limit) return;
-  await host.storage.put(PAGE_LIMIT_KEY, { limit, at: Date.now() });
-}
-
-/** The owner may be offline while an editor adds a Page. Only the email
- * fallback needs the owner's last listing; the principal is known here. */
-async function ownerPageLimit(host: CatalogCreationHost, owner: string) {
-  const quota = await resolvePageQuota(host.env, { principal: owner, canWrite: false });
-  if (quota.source === "principal") return quota.limit;
-  return forwardedPageLimit(
-    (await host.storage.get<{ limit: number }>(PAGE_LIMIT_KEY))?.limit,
-    host.env,
-  );
 }
 
 /** Whether create_page's placement names a Project or parent this account
@@ -496,11 +482,17 @@ export async function projectCreate(host: CatalogCreationHost, request: Request)
       await storage.sync();
       return json(intent.receipt);
     }
+    let ownerOrgId: string | null = null;
     if (!intent) {
-      await forwardedPolicy(host, identity, body, parentId);
-      const limit = await ownerPageLimit(host, owner);
-      const { room } = await host.capacity("page/", limit);
-      if (!room) throw projectOwnerQuotaError(limit);
+      const policy = await forwardedPolicy(host, identity, body, parentId);
+      ownerOrgId =
+        (await host.ownerOrgId?.(owner)) ??
+        (await lookupMemberOrgId(host.env, owner)) ??
+        normalizeOrgId(policy.acl?.organizationAccess?.id);
+      const snapshot = await readOrgQuotaSnapshot(host.env, ownerOrgId);
+      if (!snapshot.ok) throw quotaUnavailableError();
+      if (snapshot.activeCount >= snapshot.limit)
+        throw quotaError("page/", { limit: snapshot.limit, count: snapshot.activeCount });
       const { location, rekeyed } = await resolveLocation(
         host,
         request,
@@ -527,6 +519,8 @@ export async function projectCreate(host: CatalogCreationHost, request: Request)
           ...location,
         },
       });
+    } else {
+      ownerOrgId = (await host.ownerOrgId?.(owner)) ?? (await lookupMemberOrgId(host.env, owner));
     }
     if (!hasCreationId(intent)) throw new Error("Missing creation page ID");
     return await completeCreation(host, request, {
@@ -535,6 +529,7 @@ export async function projectCreate(host: CatalogCreationHost, request: Request)
       args: body,
       resumed: reserved,
       owner,
+      orgId: ownerOrgId,
     });
   } catch (error) {
     const response = errorResponse(error, "catalog");

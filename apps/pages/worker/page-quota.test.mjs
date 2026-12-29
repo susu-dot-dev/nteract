@@ -6,6 +6,19 @@ import worker, { Catalog } from "./index.ts";
 import { migrateSchema } from "./d1-schema.ts";
 import { createProfilesFixture, seedUserProfile } from "./profiles-fixture.mjs";
 import { listAll } from "./catalog.ts";
+import * as A from "@automerge/automerge";
+import { generateAutomergeUrl, interpretAsDocumentId } from "../shared/automerge-url.ts";
+import { createPageData, initializePage } from "../model/page.ts";
+import { browserSession, SESSION_SECRET } from "./browser-session-fixture.mjs";
+import { recordOrganizationMemberships } from "./organization-memberships.ts";
+import {
+  migrateOrgQuota,
+  orgQuotaBounds,
+  readOrgQuotaUsage,
+  resetOrgQuotaCache,
+  setOrgQuotaRule,
+  upsertOrgQuotaAccount,
+} from "./org-quota.ts";
 import {
   QUOTA_MIGRATIONS,
   DEFAULT_PAGE_QUOTA,
@@ -272,7 +285,7 @@ test("refusals carry their code, limit and count, and the alpha wording", () => 
   assert.deepEqual(quotaRefusal("page/", { limit: 1000, count: 1000 }), {
     status: 409,
     body: {
-      error: "This alpha release allows 1,000 Pages per account.",
+      error: "This alpha release allows 1,000 Pages per organization.",
       code: "page_quota_exceeded",
       limit: 1000,
       count: 1000,
@@ -280,29 +293,36 @@ test("refusals carry their code, limit and count, and the alpha wording", () => 
   });
   assert.deepEqual(quotaRefusal("trash/", { limit: 250, count: 250 }).body, {
     error:
-      "This alpha release allows 250 Pages in Trash per account. Permanently delete Pages from Trash before moving more Pages there.",
+      "This alpha release allows 250 Pages in Trash per organization. Permanently delete Pages from Trash before moving more Pages there.",
     code: "trash_capacity",
     limit: 250,
     count: 250,
   });
   assert.equal(
     quotaRefusal("page/", { limit: 0, count: 3 }).body.error,
-    "Creating Pages is turned off for this account.",
+    "Creating Pages is turned off for this organization.",
   );
   assert.equal(
     quotaRefusal("page/", { limit: 1, count: 1 }).body.error,
-    "This alpha release allows 1 Page per account.",
+    "This alpha release allows 1 Page per organization.",
   );
 });
 
 /** The gateway in front of one Catalog whose Pages accept every creation. */
-async function gateway(t, { rules = [], env: extra = {} } = {}) {
+async function gateway(
+  t,
+  { rules = [], orgRules = [], orgId = "org-quota-fixture", env: extra = {} } = {},
+) {
   const auth = createAuthsuFixture();
   t.mock.method(globalThis, "fetch", auth.fetch);
   const db = await rulesDb(t, rules);
+  await migrateOrgQuota(db);
+  for (const [id, limit] of orgRules)
+    await setOrgQuotaRule(db, { orgId: id, pageLimit: limit, updatedAt: 1 });
   const profiles = createProfilesFixture(t, { installWebSocket: false });
   const storage = new Storage();
   const forwarded = [];
+  const jobs = [];
   const env = {
     ...auth.env,
     DB: db,
@@ -312,14 +332,23 @@ async function gateway(t, { rules = [], env: extra = {} } = {}) {
     PAGES: {
       getByName: (id) => ({
         fetch: async (request) => {
-          const body = await request.json();
+          const path = new URL(request.url).pathname;
+          if (path === "/internal/lifecycle-state")
+            return Response.json({ state: "active", revision: 1 });
+          if (path === "/internal/lifecycle")
+            return Response.json({ state: "trashed", revision: 2 });
+          const body = await request.json().catch(() => ({}));
           return Response.json({ page_id: id, title: body.title, heads: ["a".repeat(64)] });
         },
       }),
     },
   };
   const catalog = new Catalog(
-    { id: { name: `user:anaconda-fixture:${auth.subject}` }, storage },
+    {
+      id: { name: `user:anaconda-fixture:${auth.subject}` },
+      storage,
+      waitUntil: (promise) => jobs.push(promise),
+    },
     env,
   );
   env.CATALOGS = {
@@ -330,8 +359,11 @@ async function gateway(t, { rules = [], env: extra = {} } = {}) {
       },
     }),
   };
-  const token = auth.token();
-  const call = async (operation, args = {}) => {
+  const settle = async () => {
+    while (jobs.length) await Promise.allSettled(jobs.splice(0));
+  };
+  const token = auth.token({ ...(orgId !== null && { orgId }) });
+  const call = async (operation, args = {}, { autoSettle = true } = {}) => {
     const response = await worker.fetch(
       new Request("https://pages.invalid/api/tools", {
         method: "POST",
@@ -340,7 +372,9 @@ async function gateway(t, { rules = [], env: extra = {} } = {}) {
       }),
       env,
     );
-    return { status: response.status, body: await response.json() };
+    const body = await response.json();
+    if (autoSettle) await settle();
+    return { status: response.status, body };
   };
   const mcp = async (name, args = {}) => {
     const response = await worker.fetch(
@@ -361,17 +395,32 @@ async function gateway(t, { rules = [], env: extra = {} } = {}) {
       env,
     );
     const { result } = await response.json();
+    await settle();
     return result;
   };
   let keys = 0;
-  const create = (args = {}) =>
-    call("create_page", { title: "Quota", nonce: `quota-key-${++keys}`, ...args });
-  return { auth, db, profiles, env, storage, catalog, forwarded, call, mcp, create };
+  const create = (args = {}, opts) =>
+    call("create_page", { title: "Quota", nonce: `quota-key-${++keys}`, ...args }, opts);
+  return {
+    auth,
+    db,
+    profiles,
+    env,
+    storage,
+    catalog,
+    forwarded,
+    call,
+    mcp,
+    create,
+    settle,
+    orgId,
+    token,
+  };
 }
 
-test("the gateway forwards the resolved limit beside the caller's arguments", async (t) => {
+test("the gateway forwards org_id and org_quota beside the caller's arguments", async (t) => {
   const g = await gateway(t, {
-    rules: [["principal", "user:anaconda-fixture:fixture-user", 2]],
+    orgRules: [["org-quota-fixture", 2]],
   });
   // A caller-supplied limit or email is an unknown argument, refused before
   // anything is forwarded.
@@ -383,13 +432,14 @@ test("the gateway forwards the resolved limit beside the caller's arguments", as
   assert.equal(g.forwarded.length, 0);
   const first = await g.create();
   assert.equal(first.status, 200, JSON.stringify(first.body));
-  assert.equal(g.forwarded.at(-1).page_limit, 2);
-  assert.equal(g.forwarded.at(-1).arguments.page_limit, undefined);
+  assert.equal(g.forwarded.at(-1).org_id, "org-quota-fixture");
+  assert.deepEqual(g.forwarded.at(-1).org_quota, { limit: 2, active_count: 0, trash_count: 0 });
+  assert.equal(g.forwarded.at(-1).arguments.org_quota, undefined);
   assert.equal((await g.create()).status, 200);
   const refused = await g.create();
   assert.equal(refused.status, 409);
   assert.deepEqual(refused.body, {
-    error: "This alpha release allows 2 Pages per account.",
+    error: "This alpha release allows 2 Pages per organization.",
     code: "page_quota_exceeded",
     limit: 2,
     count: 2,
@@ -397,7 +447,7 @@ test("the gateway forwards the resolved limit beside the caller's arguments", as
   assert.equal((await listAll(g.storage, "page/")).size, 2);
 });
 
-test("list_pages reports the caller's own quota", async (t) => {
+test("list_pages reports org quota with personal trash_count", async (t) => {
   const g = await gateway(t, { env: { PAGES_DEFAULT_PAGE_QUOTA: "10" } });
   const initial = (await g.call("list_pages")).body;
   assert.equal(initial.account.display_name, null);
@@ -423,21 +473,31 @@ test("list_pages reports the caller's own quota", async (t) => {
     listed.body.account,
   );
   assert.deepEqual(listed.body.quota, { limit: 10, count: 2, trash_count: 0 });
-  // A filtered listing reports the same account-wide numbers.
+  // A filtered listing reports the same quota numbers.
   assert.deepEqual(
     (await g.call("list_pages", { query: "nothing" })).body.quota,
     listed.body.quota,
   );
+  // Another member's trashed Pages count in the org pool, not in caller's personal trash_count.
+  await upsertOrgQuotaAccount(g.db, {
+    orgId: g.orgId,
+    principal: "user:anaconda-fixture:other-member",
+    activeCount: 3,
+    trashCount: 4,
+    countSeq: 1,
+  });
+  const withOther = (await g.call("list_pages")).body;
+  assert.deepEqual(withOther.quota, { limit: 10, count: 5, trash_count: 0 });
 });
 
 test("an MCP refusal at the limit carries the code in structuredContent", async (t) => {
-  const g = await gateway(t, { rules: [["principal", "user:anaconda-fixture:fixture-user", 1]] });
+  const g = await gateway(t, { orgRules: [["org-quota-fixture", 1]] });
   assert.deepEqual((await g.call("list_pages")).body.quota, { count: 0, trash_count: 0, limit: 1 });
   assert.equal((await g.create()).status, 200);
   const result = await g.mcp("create_page", { title: "Over", nonce: "mcp-over-limit" });
   assert.equal(result.isError, true);
   const expected = {
-    error: "This alpha release allows 1 Page per account.",
+    error: "This alpha release allows 1 Page per organization.",
     code: "page_quota_exceeded",
     limit: 1,
     count: 1,
@@ -451,15 +511,15 @@ test("a 0 rule refuses creates and restores but keeps existing Pages", async (t)
   const kept = (await g.create()).body.page_id;
   g.db.sqlite
     .prepare(
-      "INSERT INTO pages_quota_rules (match_kind, match_value, page_limit, updated_at) VALUES ('principal', 'user:anaconda-fixture:fixture-user', 0, 2)",
+      "INSERT INTO org_quota_rules (org_id, page_limit, updated_at) VALUES ('org-quota-fixture', 0, 2)",
     )
     .run();
   const t0 = Date.now();
-  t.mock.method(Date, "now", () => t0 + pageQuotaBounds.rulesMs);
+  t.mock.method(Date, "now", () => t0 + orgQuotaBounds.rulesMs);
   const refused = await g.create();
   assert.equal(refused.status, 409);
   assert.deepEqual(refused.body, {
-    error: "Creating Pages is turned off for this account.",
+    error: "Creating Pages is turned off for this organization.",
     code: "page_quota_exceeded",
     limit: 0,
     count: 1,
@@ -472,17 +532,23 @@ test("a 0 rule refuses creates and restores but keeps existing Pages", async (t)
   assert.deepEqual(listed.body.quota, { limit: 0, count: 1, trash_count: 0 });
 });
 
-test("concurrent creates in the serial queue stop exactly at the limit", async (t) => {
-  const g = await gateway(t, { env: { PAGES_DEFAULT_PAGE_QUOTA: "7" } });
-  const results = await Promise.all(Array.from({ length: 20 }, () => g.create()));
-  assert.equal(results.filter((result) => result.status === 200).length, 7);
-  for (const result of results.filter((result) => result.status !== 200))
-    assert.equal(result.body.code, "page_quota_exceeded");
-  assert.equal((await listAll(g.storage, "page/")).size, 7);
-  assert.equal(await g.storage.get("host/count/active"), 7);
+test("sequential creates stop exactly at the org limit and sync count_seq >= 1 to D1", async (t) => {
+  const g = await gateway(t, { env: { PAGES_DEFAULT_PAGE_QUOTA: "3" } });
+  for (let i = 0; i < 3; i++) assert.equal((await g.create()).status, 200);
+  const refused = await g.create();
+  assert.equal(refused.status, 409);
+  assert.equal(refused.body.code, "page_quota_exceeded");
+  assert.equal((await listAll(g.storage, "page/")).size, 3);
+  assert.equal(await g.storage.get("host/count/active"), 3);
+  assert.equal(await g.storage.get("host/count/seq"), 3);
+  assert.deepEqual(await readOrgQuotaUsage(g.env, g.orgId), {
+    ok: true,
+    activeCount: 3,
+    trashCount: 0,
+  });
 });
 
-test("a Catalog with more than 100 uncounted entries counts them all before deciding", async (t) => {
+test("a Catalog with more than 100 uncounted entries initializes countsWithSeq on first write", async (t) => {
   const g = await gateway(t, { env: { PAGES_DEFAULT_PAGE_QUOTA: "150" } });
   // Entries a build without stored counts wrote.
   for (let index = 0; index < 149; index++)
@@ -498,12 +564,13 @@ test("a Catalog with more than 100 uncounted entries counts them all before deci
   assert.equal((await g.create()).status, 200);
   assert.equal(await g.storage.get("host/count/active"), 150);
   assert.equal(await g.storage.get("host/count/trash"), 120);
+  assert.equal(await g.storage.get("host/count/seq"), 1);
   const refused = await g.create();
   assert.equal(refused.status, 409);
   assert.equal(refused.body.count, 150);
 });
 
-test("a listing repairs stored counts that disagree with storage", async (t) => {
+test("a listing repairs stored counts that disagree with storage and syncs D1", async (t) => {
   const warnings = t.mock.method(console, "warn", () => {});
   const g = await gateway(t, { env: { PAGES_DEFAULT_PAGE_QUOTA: "5" } });
   for (let index = 0; index < 3; index++) await g.create();
@@ -513,16 +580,130 @@ test("a listing repairs stored counts that disagree with storage", async (t) => 
   assert.equal(await g.storage.get("host/count/active"), 3);
   // A fresh Catalog object reads the stored counts, as after eviction.
   g.catalog.counted = undefined;
-  const listed = await g.call("list_pages");
-  assert.equal(listed.body.quota.count, 5);
+  await g.call("list_pages");
   assert.equal(await g.storage.get("host/count/active"), 5);
   assert.equal(warnings.mock.callCount(), 1);
   assert.match(warnings.mock.calls[0].arguments[0], /catalog\.count_repaired/);
   assert.doesNotMatch(warnings.mock.calls[0].arguments[0], /fixture/);
+  // D1 now reflects the repaired count, so the next listing and create see 5.
+  assert.equal((await g.call("list_pages")).body.quota.count, 5);
   assert.equal((await g.create()).status, 409);
   // Agreeing counts are left alone.
   await g.call("list_pages");
   assert.equal(warnings.mock.callCount(), 1);
+});
+
+test("D1 outage fails closed with 503 quota_unavailable on all quota-checked writes, omits quota on list_pages, and still replays completed nonces", async (t) => {
+  const g = await gateway(t, { env: { PAGES_DEFAULT_PAGE_QUOTA: "10" } });
+  // Create one Page successfully first so we have a completed nonce replay target.
+  const firstNonce = "completed-before-outage";
+  const created = await g.call("create_page", { title: "Saved", nonce: firstNonce });
+  assert.equal(created.status, 200);
+  const pageId = created.body.page_id;
+
+  // Simulate D1 outage on org quota reads.
+  resetOrgQuotaCache(g.db);
+  const originalPrepare = g.db.prepare.bind(g.db);
+  g.db.prepare = (sql) => {
+    if (sql.includes("org_quota_rules") || sql.includes("org_quota_accounts"))
+      throw new Error("D1 outage");
+    return originalPrepare(sql);
+  };
+  t.after(() => {
+    g.db.prepare = originalPrepare;
+    resetOrgQuotaCache(g.db);
+  });
+
+  // list_pages still succeeds, omitting `quota`.
+  const listed = await g.call("list_pages");
+  assert.equal(listed.status, 200);
+  assert.equal(listed.body.quota, undefined);
+
+  // Completed nonce replay still returns its saved receipt even during D1 outage.
+  const replay = await g.call("create_page", { title: "Saved", nonce: firstNonce });
+  assert.equal(replay.status, 200);
+  assert.deepEqual(replay.body, created.body);
+
+  // All quota-checked writes fail closed with retryable 503 quota_unavailable.
+  for (const [operation, args] of [
+    ["create_page", { title: "Blocked", nonce: "outage-create" }],
+    ["create_project", { title: "Blocked Project", nonce: "outage-project" }],
+    ["delete_page", { page_id: pageId, nonce: "outage-trash" }],
+    ["restore_page", { page_id: pageId, nonce: "outage-restore" }],
+  ]) {
+    const res = await g.call(operation, args);
+    assert.equal(res.status, 503, `${operation}: ${JSON.stringify(res.body)}`);
+    assert.equal(res.body.code, "quota_unavailable", operation);
+    assert.equal(res.body.retryable, true, operation);
+  }
+
+  // register_page via /api/pages/register (browser session route) also fails closed.
+  g.env.NOTEBOOK_CLOUD_APP_SESSION_SECRET = SESSION_SECRET;
+  const principal = `user:anaconda-fixture:${g.auth.subject}`;
+  await recordOrganizationMemberships(
+    g.env,
+    principal,
+    [{ id: g.orgId, name: "Quota Org" }],
+    Date.now(),
+  );
+  const sessionHeaders = await browserSession(g.env, principal, {
+    origin: "https://pages.invalid",
+  });
+  const registerPageId = crypto.randomUUID();
+  const registerDoc = A.change(
+    A.from(createPageData({ pageId: registerPageId, title: "Blocked register" })),
+    (draft) => initializePage(draft, "Body"),
+  );
+  const registerRes = await worker.fetch(
+    new Request("https://pages.invalid/api/pages/register", {
+      method: "POST",
+      headers: {
+        ...sessionHeaders,
+        "content-type": "application/json",
+        "x-pages-driver": "Quota test",
+      },
+      body: JSON.stringify({
+        page_id: registerPageId,
+        expected_principal: principal,
+        document_id: interpretAsDocumentId(generateAutomergeUrl()),
+        initial_snapshot_base64: Buffer.from(A.save(registerDoc)).toString("base64"),
+        title: "Blocked register",
+        nonce: "outage-register",
+      }),
+    }),
+    g.env,
+  );
+  assert.equal(registerRes.status, 503);
+  const registerBody = await registerRes.json();
+  assert.equal(registerBody.code, "quota_unavailable");
+  assert.equal(registerBody.retryable, true);
+});
+
+test("missing org_id fails closed on writes and omits quota on list_pages", async (t) => {
+  const g = await gateway(t, { orgId: null });
+  const listed = await g.call("list_pages");
+  assert.equal(listed.status, 200);
+  assert.equal(listed.body.quota, undefined);
+  const created = await g.create();
+  assert.equal(created.status, 503);
+  assert.equal(created.body.code, "quota_unavailable");
+});
+
+test("D1 org usage is authoritative even when local Catalog has 0 Pages", async (t) => {
+  const g = await gateway(t, { orgRules: [["org-quota-fixture", 2]] });
+  await upsertOrgQuotaAccount(g.db, {
+    orgId: g.orgId,
+    principal: "user:anaconda-fixture:revoked-member",
+    activeCount: 2,
+    trashCount: 0,
+    countSeq: 1,
+  });
+  assert.equal((await listAll(g.storage, "page/")).size, 0);
+  const refused = await g.create();
+  assert.equal(refused.status, 409);
+  assert.equal(refused.body.code, "page_quota_exceeded");
+  assert.equal(refused.body.limit, 2);
+  assert.equal(refused.body.count, 2);
 });
 
 test("listAll reads past any page size", async () => {

@@ -282,10 +282,10 @@ export function quotaRefusal(
 } {
   const trash = prefix === "trash/";
   const error = trash
-    ? `This alpha release allows ${pageCount(limit)} in Trash per account. Permanently delete Pages from Trash before moving more Pages there.`
+    ? `This alpha release allows ${pageCount(limit)} in Trash per organization. Permanently delete Pages from Trash before moving more Pages there.`
     : limit === 0
-      ? "Creating Pages is turned off for this account."
-      : `This alpha release allows ${pageCount(limit)} per account.`;
+      ? "Creating Pages is turned off for this organization."
+      : `This alpha release allows ${pageCount(limit)} per organization.`;
   return {
     status: 409,
     body: { error, code: trash ? "trash_capacity" : "page_quota_exceeded", limit, count },

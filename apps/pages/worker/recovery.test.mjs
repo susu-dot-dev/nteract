@@ -345,7 +345,14 @@ test("a new purge key completes failed deletion barriers before clearing its cat
     },
   );
   const call = (operation, args) =>
-    catalog.fetch(requestFor(token, "/internal/catalog", { operation, arguments: args }));
+    catalog.fetch(
+      requestFor(token, "/internal/catalog", {
+        operation,
+        arguments: args,
+        org_id: "org-recovery-fixture",
+        org_quota: { limit: 250, active_count: 0, trash_count: 0 },
+      }),
+    );
   const trashed = await call("delete_page", { page_id: pageId, nonce: "trash-first" });
   assert.equal(trashed.status, 200);
   assert.equal(deletions, 0);
@@ -410,6 +417,8 @@ test("deleting a missing Page durably removes only the caller's stale catalog en
     requestFor(auth.token(), "/internal/catalog", {
       operation: "delete_page",
       arguments: { page_id: pageId, nonce: "missing-delete" },
+      org_id: "org-recovery-fixture",
+      org_quota: { limit: 250, active_count: 0, trash_count: 0 },
     }),
   );
   assert.equal(response.status, 200);

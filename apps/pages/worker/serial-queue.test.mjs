@@ -158,7 +158,12 @@ test("a Catalog stuck on a Page fetch resets, and listings queued behind it do n
     new Request("https://pages.invalid/internal/catalog", {
       method: "POST",
       headers: { authorization: `Bearer ${token}` },
-      body: JSON.stringify({ operation, arguments: args }),
+      body: JSON.stringify({
+        operation,
+        arguments: args,
+        org_id: "org-serial-fixture",
+        org_quota: { limit: 250, active_count: 0, trash_count: 0 },
+      }),
     });
   const create = catalog.fetch(request("create_page", { title: "Stuck", nonce: "stuck-create" }));
   await Promise.race([

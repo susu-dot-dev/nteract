@@ -372,8 +372,8 @@ ${part.authErrorItems}
 - nonce_conflict (409): nonce already used with a different payload; send a new nonce.
 - creation_conflict (409): Page already created; read it instead.
 - operation_pending (409), operation_receipt_capacity / pending_operation_capacity (429): retry same nonce and payload shortly.
-- page_quota_exceeded, trash_capacity: account limit reached (\`limit\`, \`count\`); tell the person.
-- Projects: project_not_found (404), project_pending (retry same nonce/payload), project_capacity, project_revision_conflict (reread \`list_projects\`), project_not_empty (empty before \`delete_project\`), project_id_as_page_id, page_id_as_project_id, project_create_forbidden (403), project_owner_quota_exceeded (409), project_access_changed (409, retry).
+- page_quota_exceeded, trash_capacity: organization limit reached (\`limit\`, \`count\`); tell the person.
+- Projects: project_not_found (404), project_pending (retry same nonce/payload), project_capacity, project_revision_conflict (reread \`list_projects\`), project_not_empty (empty before \`delete_project\`), project_id_as_page_id, page_id_as_project_id, project_create_forbidden (403), project_access_changed (409, retry).
 - Placement & \`move_page\`: placement_mismatch, parent_unavailable, nesting_depth_exceeded (>9 levels), placement_cycle, project_content_protected, not_page_owner, page_access_denied (403; agent policy blocks lifecycle or move on this Page), oauth_insufficient_scope or sharing_not_allowed (403; moving or restoring into a shared Project or parent shares it), move_destination_required, invalid_position, position_sibling_unknown, move_policy_unavailable (503, retryable:true), move_unconfirmed (503, retryable:true; retry same nonce/payload).
 - Trash: page_trashed, page_not_in_trash, page_has_children, purge_preview_required, purge_preview_invalid, lifecycle_unsettled (retry shortly).
 - Comments: comment_access_denied, comment_not_author, comment_too_many_lines (400; exceeds rich-text line limit, split into replies or move table to document).
@@ -391,7 +391,7 @@ ${part.authErrorItems}
 - Uploads: unsupported_file_download_host (400), invalid_file_download_url (400; see \`/llms/assets-and-sources.txt\`), unsupported_media_type (415), request_canceled (408), upload_capability_expired (401), upload_capability_invalid (401), upload_mismatch (400).
 - Reads: invalid_read_selector, invalid_change_selector, read_target_not_found, ambiguous_section, comment_not_found, read_revision_changed, read_budget_exceeded, changes_budget_exceeded, read_metadata_budget_exceeded, mcp_request_id_too_large (413), search_unavailable (404, search off), search_scope_unavailable (404, Project not owned).
 - Sharing: organization_proof_required (403), standalone_sharing_disabled (403).
-- Availability & retries: page_recovery_blocked (tell person), shared_page_unavailable (503, retryable:true), project_policy_unavailable (503, retryable:true), profile_unavailable (503, retryable:true), page_busy (503, retryable:true; wait \`retry_after_ms\` + backoff), page_transient_failure (503), request_timeout (60s), read_failed (retryable:true), outcome_unknown (with nonce + \`retryable:true\`, retry exact nonce/payload; otherwise read and reconcile).
+- Availability & retries: page_recovery_blocked (tell person), quota_unavailable (503, retryable:true), shared_page_unavailable (503, retryable:true), project_policy_unavailable (503, retryable:true), profile_unavailable (503, retryable:true), page_busy (503, retryable:true; wait \`retry_after_ms\` + backoff), page_transient_failure (503), request_timeout (60s), read_failed (retryable:true), outcome_unknown (with nonce + \`retryable:true\`, retry exact nonce/payload; otherwise read and reconcile).
 - HTTP status fallbacks: invalid_request (400), unauthenticated (401), access_denied (403), not_found (404), conflict (409), gone (410), request_too_large (413), rate_limited (429), server_error (5xx; treat writes like \`outcome_unknown\`), request_refused.
 
 retryable:true means a retry can succeed; the code says whether to read first.
@@ -1039,7 +1039,7 @@ do; do not treat it as success.
   Only trashed Pages can be purged (otherwise page_not_in_trash).
 
 Trash has no automatic expiry: Pages stay there until restored or purged. Trash
-holds up to your account's Page limit (trash_capacity when full). Restoring
+holds up to your organization's Page limit (trash_capacity when full). Restoring
 needs a free slot under that limit (page_quota_exceeded otherwise). Purging
 also erases the Page's uploaded images and datasets, best-effort: any it
 misses are no longer served.

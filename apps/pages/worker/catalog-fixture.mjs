@@ -108,7 +108,12 @@ export async function catalogFixture(
           authorization: `Bearer ${tokens[principal]}`,
           ...(lane && { [CATALOG_LANE_HEADER]: lane }),
         },
-        body: JSON.stringify({ operation, arguments: args }),
+        body: JSON.stringify({
+          operation,
+          arguments: args,
+          org_id: "org-catalog-fixture",
+          org_quota: { limit: 250, active_count: 0, trash_count: 0 },
+        }),
       }),
     );
   /** One list_pages call, whatever its status. */
