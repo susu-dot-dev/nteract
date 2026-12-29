@@ -624,7 +624,7 @@ test("a paused account (limit 0) can move a Page to Trash but can't restore it",
   });
   assert.equal(refused.status, 409);
   assert.deepEqual(refused.body, {
-    error: "Creating Pages is turned off for this account.",
+    error: "Creating Pages is turned off for this organization.",
     code: "page_quota_exceeded",
     limit: 0,
     count: 0,
@@ -640,7 +640,7 @@ test("Trash and restore respect their capacity limits", async (t) => {
   const full = await f.catalogCall("owner", "delete_page", trashArgs(f));
   assert.equal(full.status, 409);
   assert.deepEqual(full.body, {
-    error: `This alpha release allows ${LIMIT} Pages in Trash per account. Permanently delete Pages from Trash before moving more Pages there.`,
+    error: `This alpha release allows ${LIMIT} Pages in Trash per organization. Permanently delete Pages from Trash before moving more Pages there.`,
     code: "trash_capacity",
     limit: LIMIT,
     count: LIMIT,
@@ -654,7 +654,7 @@ test("Trash and restore respect their capacity limits", async (t) => {
   });
   assert.equal(quota.status, 409);
   assert.deepEqual(quota.body, {
-    error: `This alpha release allows ${LIMIT} Pages per account.`,
+    error: `This alpha release allows ${LIMIT} Pages per organization.`,
     code: "page_quota_exceeded",
     limit: LIMIT,
     count: LIMIT,
@@ -980,16 +980,17 @@ test("a forwarded restore keeps its slot past expiry until the Page state reconc
   const now = Date.now();
   t.mock.method(Date, "now", () => now + 8 * 24 * 60 * 60 * 1000);
   assert.equal(await countCapacity(owned, "page/"), 100);
-  // Counting through the Catalog asks the Page, which already restored: the
-  // slot becomes the real entry and a competing create is refused.
+  // Under D1 org quotas, create_page refuses from org quota without scanning
+  // unrelated reservation slots; retrying restore_page reconciles the slot
+  // against the Page host.
   const competing = await f.catalogCall("owner", "create_page", {
     title: "Competing",
     nonce: "competing-after-expiry",
   });
   assert.equal(competing.status, 409);
-  assert.equal((await owned.get(`page/${pageId}`)).reservation, undefined);
   const retry = await f.catalogCall("owner", "restore_page", restore);
   assert.equal(retry.body.restored, true);
+  assert.equal((await owned.get(`page/${pageId}`)).reservation, undefined);
   assert.equal((await owned.get(await f.receiptKey("applied-restore"))).pending, false);
   assert.equal((await owned.list({ prefix: "page/" })).size, 100);
 });
@@ -1134,17 +1135,19 @@ test("an expired slot for a restore whose barrier failed never lets the quota pa
   const now = Date.now();
   t.mock.method(Date, "now", () => now + 8 * 24 * 60 * 60 * 1000);
   const create = (key) => f.catalogCall("owner", "create_page", { title: "Competing", nonce: key });
-  // The Page cannot settle yet, so it reports nothing and the slot counts.
+  // Competing creates are refused while the org is at 100.
   assert.equal((await create("competing-while-settling")).status, 409);
   assert.equal((await owned.get(`page/${pageId}`)).reservation, "restore_page");
-  // Next time the Page finishes the restore before answering: the slot
-  // becomes the real entry and the quota stays full.
-  assert.equal((await create("competing-after-settling")).status, 409);
-  assert.equal(pageState(f.page.metadata), "active");
-  assert.equal((await owned.get(`page/${pageId}`)).reservation, undefined);
-  assert.equal((await owned.list({ prefix: "page/" })).size, 100);
+  // Retrying restore_page while the durability barrier still fails stays
+  // unsettled (409); once the sync failures clear, the retry settles and
+  // promotes the slot.
+  const failedRetry = await f.catalogCall("owner", "restore_page", restore);
+  assert.equal(failedRetry.status, 409);
+  assert.equal(failedRetry.body.code, "lifecycle_unsettled");
   const retry = await f.catalogCall("owner", "restore_page", restore);
   assert.equal(retry.body.restored, true);
+  assert.equal(pageState(f.page.metadata), "active");
+  assert.equal((await owned.get(`page/${pageId}`)).reservation, undefined);
   assert.equal((await owned.list({ prefix: "page/" })).size, 100);
 });
 

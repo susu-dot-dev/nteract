@@ -1,37 +1,31 @@
 #!/usr/bin/env node
 // @ts-check
-// Print the SQL that reads or changes Page quota rules (`pages_quota_rules` in
-// a deployment's auth D1, the Worker's DB binding). The operator runs it with
-// that deployment's own D1 tooling. See "Page quotas" in DEPLOYMENT.md.
+// Print the SQL that reads or changes organization Page quota rules
+// (`org_quota_rules` in a deployment's auth D1, the Worker's DB binding). The
+// operator runs it with that deployment's own D1 tooling. See "Page quotas" in
+// DEPLOYMENT.md.
 //
 // The SQL is built here from validated values. No argument reaches the SQL
-// text: match values and notes travel as hex literals, limits as digits.
+// text: organization IDs and notes travel as hex literals, limits as digits.
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import {
-  QUOTA_RULE_LIMIT,
-  RULE_KINDS,
-  normalizeRuleMatch,
-  validPageLimit,
-} from "../worker/quota-rule-match.ts";
+import { QUOTA_RULE_LIMIT, normalizeOrgId, validPageLimit } from "../worker/quota-rule-match.ts";
 
-/** The newest `pages_quota_schema` version this script knows: the last entry
- * of QUOTA_MIGRATIONS in worker/page-quota.ts. A newer schema may change the
- * columns, so a write is safe only up to this version. */
-export const QUOTA_SCHEMA_VERSION = 2;
-export const NOTE_LIMIT = 200;
-/** pageQuotaBounds.rulesMs in worker/page-quota.ts. */
+/** The newest `org_quota_schema` version this script knows: the last entry
+ * of ORG_QUOTA_MIGRATIONS in worker/org-quota.ts. */
+export const QUOTA_SCHEMA_VERSION = 1;
+export const NOTE_LIMIT = 500;
+/** orgQuotaBounds.rulesMs in worker/org-quota.ts. */
 export const RULE_CACHE_MINUTES = 5;
-/** The most rows of one kind a scan reads. The Worker reads at most
- * QUOTA_RULE_LIMIT in all, so a larger table is already broken. */
+/** The most rows a scan reads. The Worker reads at most QUOTA_RULE_LIMIT. */
 export const SCAN_LIMIT = 10_000;
 
 export const USAGE = `Usage:
   node scripts/quota-rules.mjs check
   node scripts/quota-rules.mjs list
-  node scripts/quota-rules.mjs get    principal VALUE
-  node scripts/quota-rules.mjs set    principal VALUE LIMIT [--note TEXT]
-  node scripts/quota-rules.mjs delete principal VALUE [--rows FILE]
+  node scripts/quota-rules.mjs get    org ORG_ID
+  node scripts/quota-rules.mjs set    org ORG_ID LIMIT [--note TEXT]
+  node scripts/quota-rules.mjs delete org ORG_ID [--rows FILE]
 
 Prints SQL for the deployment's auth D1 (the Worker's DB binding). Nothing
 runs: execute it with the deployment's own D1 tooling.
@@ -41,7 +35,7 @@ Options:
   --rows FILE       delete: the rows the preflight returned, as JSON. Without
                     it, delete prints only the preflight
 
-LIMIT is a whole number from 0 to 10000. 0 pauses Page creation for the match.
+LIMIT is a whole number from 0 to 10000. 0 pauses Page creation for the org.
 Changes take effect within ${RULE_CACHE_MINUTES} minutes.`;
 
 export class UsageError extends Error {
@@ -53,7 +47,7 @@ export class QuotaRulesError extends Error {
   name = "QuotaRulesError";
 }
 
-/** @typedef {{ kind: string; value: string }} Rule
+/** @typedef {{ kind: "org"; value: string }} Rule
  * @typedef {Record<string, unknown>} StoredRow
  * @typedef {{command: "help" | "list" | "check"} | {command: "get"; rule: Rule} |
  *   {command: "set"; rule: Rule; limit: number; note: string | null} |
@@ -73,18 +67,19 @@ const VALUED = new Set(["--note", "--rows"]);
 /** A rule match from the command line, normalized as the Worker compares it.
  * @param {string | undefined} kind
  * @param {unknown} value
+ * @returns {Rule}
  */
 export function parseRule(kind, value) {
-  if (typeof kind !== "string" || !RULE_KINDS.includes(kind))
-    throw new UsageError(`Use a principal rule. Unknown kind: ${JSON.stringify(kind)}`);
+  if (kind !== "org")
+    throw new UsageError(`Use an org rule. Unknown kind: ${JSON.stringify(kind)}`);
   if (typeof value !== "string" || !value.isWellFormed())
-    throw new UsageError(`The ${kind} is not well-formed text`);
-  const normalized = normalizeRuleMatch(kind, value);
+    throw new UsageError("The org ID is not well-formed text");
+  const normalized = normalizeOrgId(value);
   if (!normalized)
     throw new UsageError(
-      `${JSON.stringify(value)} is not a valid ${kind}, so no account could ever match it`,
+      `${JSON.stringify(value)} is not a valid org ID, so no organization could ever match it`,
     );
-  return { kind, value: normalized };
+  return { kind: "org", value: normalized };
 }
 
 /** @param {string | undefined} text */
@@ -146,7 +141,7 @@ export function parseArgs(argv) {
   if (rest.length !== COMMANDS[command])
     throw new UsageError(
       COMMANDS[command]
-        ? `${command} takes principal VALUE${command === "set" ? " LIMIT" : ""}`
+        ? `${command} takes org ORG_ID${command === "set" ? " LIMIT" : ""}`
         : `${command} takes no arguments`,
     );
   if (command !== "set" && note !== undefined) throw new UsageError("--note applies only to set");
@@ -165,7 +160,7 @@ export function parseArgs(argv) {
 
 // --- SQL --------------------------------------------------------------------
 
-const COLUMNS = "match_kind, match_value, page_limit, note, updated_at";
+const COLUMNS = "org_id, page_limit, note, updated_at";
 
 /** A TEXT literal whose SQL carries only hex digits.
  * @param {unknown} value
@@ -176,108 +171,86 @@ export function hexText(value) {
   return `CAST(X'${Buffer.from(value, "utf8").toString("hex")}' AS TEXT)`;
 }
 
-/** @param {string} kind */
-function kindLiteral(kind) {
-  if (!RULE_KINDS.includes(kind)) throw new TypeError(`Unknown rule kind ${kind}`);
-  return `'${kind}'`;
-}
-
 /** @param {Rule} rule */
-const whereRule = ({ kind, value }) =>
-  `match_kind = ${kindLiteral(kind)} AND match_value = ${hexText(value)}`;
+const whereRule = ({ value }) => `org_id = ${hexText(value)}`;
 
-/** Every stored row of one kind, in the order the Worker reads them. The
- * Worker normalizes stored values again, so a row stored as `Example.COM`
- * still matches `example.com`; only a scan finds every row that matches.
- * @param {string} kind
+/** Read stored row(s) for `rule`.
+ * @param {Rule} rule
  */
-const selectKind = (kind) =>
-  `SELECT 'rule' AS r, ${COLUMNS} FROM pages_quota_rules WHERE match_kind = ${kindLiteral(kind)} ORDER BY match_value LIMIT ${SCAN_LIMIT + 1};`;
+const selectRule = (rule) =>
+  `SELECT 'rule' AS r, ${COLUMNS} FROM org_quota_rules WHERE ${whereRule(rule)} ORDER BY org_id LIMIT ${SCAN_LIMIT + 1};`;
 
-// D1 tooling can print every statement's rows as one stream, so each SELECT
-// tags its rows with `r`. Every statement ends in ";", the last one included.
 /** @param {...string} lines */
 const statements = (...lines) => lines.join("\n") + "\n";
 
-/** Both tables, the schema version and the rule count; with `rule`, every
- * stored row of its kind. A missing table fails with "no such table".
+/** Quota tables, schema version, and rule count; with `rule`, the matching row.
  * @param {Rule} [rule]
  */
 export function checkSql(rule) {
   return statements(
-    "SELECT 'table' AS r, name FROM sqlite_master WHERE type = 'table' AND name IN ('pages_quota_rules', 'pages_quota_schema') ORDER BY name;",
-    "SELECT 'count' AS r, count(*) AS n FROM pages_quota_rules;",
-    "SELECT 'schema' AS r, max(version) AS version FROM pages_quota_schema;",
-    ...(rule ? [selectKind(rule.kind)] : []),
+    "SELECT 'table' AS r, name FROM sqlite_master WHERE type = 'table' AND name IN ('org_quota_accounts', 'org_quota_rules', 'org_quota_schema') ORDER BY name;",
+    "SELECT 'count' AS r, count(*) AS n FROM org_quota_rules;",
+    "SELECT 'schema' AS r, max(version) AS version FROM org_quota_schema;",
+    ...(rule ? [selectRule(rule)] : []),
   );
 }
 
 export function listSql() {
   return statements(
-    `SELECT 'rule' AS r, ${COLUMNS} FROM pages_quota_rules ORDER BY match_kind, match_value LIMIT ${QUOTA_RULE_LIMIT + 1};`,
+    `SELECT 'rule' AS r, ${COLUMNS} FROM org_quota_rules ORDER BY org_id LIMIT ${QUOTA_RULE_LIMIT + 1};`,
   );
 }
 
 /** @param {Rule} rule */
-export const getSql = (rule) => statements(selectKind(rule.kind));
+export const getSql = (rule) => statements(selectRule(rule));
 
-/** Upsert one rule and read it back in the same transaction. A new rule is
- * added only while the table holds fewer than QUOTA_RULE_LIMIT rows, because
- * the Worker ignores every rule past that.
+/** Upsert one organization rule and read it back in the same transaction.
  * @param {{rule: Rule; limit: number; note?: string | null; now: number}} input
  */
 export function setSql({ rule, limit, note = null, now }) {
   if (!validPageLimit(limit)) throw new TypeError("Invalid page limit");
   if (!Number.isSafeInteger(now) || now <= 0) throw new TypeError("Invalid timestamp");
   return statements(
-    `INSERT INTO pages_quota_rules (${COLUMNS})`,
-    `SELECT ${kindLiteral(rule.kind)}, ${hexText(rule.value)}, ${limit}, ${note === null ? "NULL" : hexText(note)}, ${now}`,
-    `WHERE (SELECT count(*) FROM pages_quota_rules) < ${QUOTA_RULE_LIMIT} OR EXISTS (SELECT 1 FROM pages_quota_rules WHERE ${whereRule(rule)})`,
-    "ON CONFLICT (match_kind, match_value) DO UPDATE SET page_limit = excluded.page_limit, note = excluded.note, updated_at = excluded.updated_at;",
-    selectKind(rule.kind),
+    `INSERT INTO org_quota_rules (${COLUMNS})`,
+    `SELECT ${hexText(rule.value)}, ${limit}, ${note === null ? "NULL" : hexText(note)}, ${now}`,
+    `WHERE (SELECT count(*) FROM org_quota_rules) < ${QUOTA_RULE_LIMIT} OR EXISTS (SELECT 1 FROM org_quota_rules WHERE ${whereRule(rule)})`,
+    "ON CONFLICT (org_id) DO UPDATE SET page_limit = excluded.page_limit, note = excluded.note, updated_at = excluded.updated_at;",
+    selectRule(rule),
   );
 }
 
-/** Delete exactly the stored `rows` (from matchingRows), each fenced by the
- * `updated_at` the preflight read, so a row changed since then survives and
- * shows up in the read-back.
+/** Delete exactly the stored `rows` (from matchingRows), fenced by `updated_at`.
  * @param {Rule} rule
  * @param {StoredRow[]} rows
  */
 export function deleteSql(rule, rows) {
   if (!rows?.length) throw new TypeError("deleteSql needs the stored rows to delete");
   const fences = rows.map((row) => {
-    if (row.match_kind !== rule.kind || typeof row.match_value !== "string")
-      throw new TypeError("deleteSql takes rows of the rule's kind");
+    if (typeof row.org_id !== "string") throw new TypeError("deleteSql takes org_quota_rules rows");
     if (!isInteger(row.updated_at))
       throw new QuotaRulesError(
-        `The row stored as ${JSON.stringify(row.match_value)} has no integer updated_at, so it can't be deleted safely; fix it by hand`,
+        `The row stored as ${JSON.stringify(row.org_id)} has no integer updated_at, so it can't be deleted safely; fix it by hand`,
       );
-    return `(match_value = ${hexText(row.match_value)} AND updated_at = ${row.updated_at})`;
+    return `(org_id = ${hexText(row.org_id)} AND updated_at = ${row.updated_at})`;
   });
   return statements(
-    `DELETE FROM pages_quota_rules WHERE match_kind = ${kindLiteral(rule.kind)} AND (${fences.join(" OR ")});`,
+    `DELETE FROM org_quota_rules WHERE ${fences.join(" OR ")};`,
     "SELECT 'deleted' AS r, changes() AS n;",
-    selectKind(rule.kind),
+    selectRule(rule),
   );
 }
 
-/** The stored rows the Worker resolves as `rule`, in the order it applies
- * them (worker/page-quota.ts ruleSet): by updated_at, the last one winning.
+/** Stored rows matching `rule`.
  * @param {StoredRow[]} rows
  * @param {Rule} rule
  */
 export function matchingRows(rows, rule) {
   return rows
-    .filter(
-      (row) =>
-        row.match_kind === rule.kind &&
-        normalizeRuleMatch(row.match_kind, row.match_value) === rule.value,
-    )
+    .filter((row) => normalizeOrgId(row.org_id) === rule.value)
     .sort((a, b) => Number(a.updated_at ?? 0) - Number(b.updated_at ?? 0));
 }
 
-/** The row whose limit the Worker uses, or null.
+/** The effective row, or null.
  * @param {StoredRow[]} matches
  */
 export function effectiveRow(matches) {
@@ -287,24 +260,21 @@ export function effectiveRow(matches) {
 // --- Output -----------------------------------------------------------------
 
 /** @param {Rule} rule */
-const describe = ({ kind, value }) => `${kind} rule for ${value}`;
+const describe = ({ value }) => `org rule for ${value}`;
 
-/** One stored row, flagged when the Worker reads it differently.
+/** One stored row.
  * @param {StoredRow} row
  * @param {{shadowed?: boolean}} [options]
  */
 export function formatRule(row, { shadowed = false } = {}) {
   const note = row.note === null || row.note === undefined ? "" : `  note: ${row.note}`;
   const at = isInteger(row.updated_at) ? new Date(row.updated_at).toISOString() : "?";
-  const normalized =
-    typeof row.match_kind === "string" ? normalizeRuleMatch(row.match_kind, row.match_value) : null;
+  const normalized = normalizeOrgId(row.org_id);
   const flags = [];
   if (normalized === null) flags.push("never matches");
-  else if (normalized !== row.match_value)
-    flags.push(`not canonical: the Worker reads it as ${normalized}`);
   if (shadowed) flags.push("shadowed by a newer row");
   const caveat = flags.length ? `  (${flags.join("; ")})` : "";
-  return `${row.match_kind}\t${JSON.stringify(row.match_value)}\t${row.page_limit}\t${at}${note}${caveat}`;
+  return `org\t${JSON.stringify(row.org_id)}\t${row.page_limit}\t${at}${note}${caveat}`;
 }
 
 /** @param {StoredRow[]} matches */
@@ -313,9 +283,7 @@ function formatMatches(matches) {
   return matches.map((row) => formatRule(row, { shadowed: matches.length > 1 && row !== winner }));
 }
 
-/** Rows from the preflight's output: a JSON array of rows, or of result sets
- * that each hold their rows in `results`. Rows of other statements, which
- * carry no `match_kind`, are ignored by matchingRows.
+/** Rows from the preflight's output: a JSON array of rows, or of result sets.
  * @param {string} text
  * @returns {StoredRow[]}
  */
@@ -335,39 +303,29 @@ export function parseStoredRows(text) {
   );
   if (!rows.every(isRow))
     throw new QuotaRulesError("Each row in the rows file must be a JSON object");
-  const rules = rows.filter((row) => row.r === "rule" || row.match_kind !== undefined);
+  const rules = rows.filter((row) => row.r === "rule" || row.org_id !== undefined);
   if (rules.length > SCAN_LIMIT)
     throw new QuotaRulesError(
-      `More than ${SCAN_LIMIT} stored rules of one kind: too many to search safely. Trim the table by hand.`,
+      `More than ${SCAN_LIMIT} stored rules: too many to search safely. Trim the table by hand.`,
     );
   return rules;
 }
 
-/** What the preflight must show before the write runs. Only a `set` can add a
- * row, so only a `set` depends on the rule count.
+/** What the preflight must show before the write runs.
  * @param {Extract<Arguments, {command: "set" | "delete"}>} args
  */
-function preflightConditions({ command, rule }) {
-  const oldest = rule.kind === "principal" ? 2 : 1;
-  const version =
-    oldest === QUOTA_SCHEMA_VERSION
-      ? `schema version ${oldest}`
-      : `a schema version from ${oldest} to ${QUOTA_SCHEMA_VERSION}`;
+function preflightConditions({ command }) {
   return [
     "Run the write only if the preflight shows:",
-    "  - both pages_quota_rules and pages_quota_schema;",
-    `  - ${version}${command === "set" ? ";" : "."}`,
+    "  - org_quota_accounts, org_quota_rules and org_quota_schema;",
+    `  - schema version ${QUOTA_SCHEMA_VERSION}${command === "set" ? ";" : "."}`,
     ...(command === "set"
-      ? [`  - fewer than ${QUOTA_RULE_LIMIT} rules, or a stored row for this rule.`]
+      ? [`  - fewer than ${QUOTA_RULE_LIMIT} rules, or a stored row for this org.`]
       : []),
   ];
 }
 
-/** The statements for one command, as text: each under a `-- name` line, then
- * what the operator needs to know before running a write. A delete removes
- * exactly the stored rows its preflight found, so its write needs those
- * `stored` rows; without them it prints the preflight only.
- * @param {Arguments} args
+/** @param {Arguments} args
  * @param {number} now
  * @param {StoredRow[]} [stored]
  */

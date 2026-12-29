@@ -3615,57 +3615,60 @@ counts the changes but decodes none.
 
 ### Page quotas
 
-Each account has one Page limit. It bounds the account's active Pages and,
-separately, its Pages in Trash. [page-quota.ts](worker/page-quota.ts) resolves
-it from the first match of:
+Each organization shares one Page limit that bounds its active Pages and,
+separately, its Pages in Trash across all members (including revoked members
+whose Pages remain until purged). [org-quota.ts](worker/org-quota.ts) resolves
+the limit from the first match of:
 
 | Rule | Matches |
 | --- | --- |
-| `principal` | the exact, case-sensitive authenticated account ID (`user:authsu:...`) across all its credentials |
-| `entitlement` | optional numeric `pages_page_limit` claim from authsu (`entitledPageLimit`) |
+| `org` | D1 `org_quota_rules` row matching `org_id` |
 | default | `PAGES_DEFAULT_PAGE_QUOTA` for the deploy target, 250 when unset |
 
 A matching rule replaces the default, so it can lower it. `0` pauses the
-account: it can't create or restore Pages, but it can still move them to Trash. A quota never deletes or hides existing Pages. Only `principal` rules in D1's `pages_quota_rules` table are matched (legacy `email` and `domain` rows are ignored). The gateway reads the table whole
-(at most 1,000 rows) once per isolate every five minutes, from a D1 replica when
-one is nearer. A changed rule applies within five minutes plus the replica's lag. A failed or slow read
-falls back to the deployment default (preserving any lower authsu entitlement such as a `0` freeze) for 30 seconds and logs the failure; it never
-lifts a limit.
+organization: members can't create or restore Pages, but can still move them to
+Trash. A quota never deletes or hides existing Pages. The gateway reads
+`org_quota_rules` (at most 1,000 rows) once per isolate every five minutes from
+a D1 replica when one is nearer, and sums usage across `org_quota_accounts`
+(`SUM(active_count)`, `SUM(trash_count)`). Legacy `pages_quota_rules` is kept in
+D1 for rollback safety but is no longer consulted.
 
-The gateway forwards the resolved limit as `page_limit`, beside the caller's
-arguments, on Catalog calls that can add a Page to either listing
-(`create_page`, `register_page`, `create_space`, `delete_page`, `restore_page`)
-and on `list_pages`. The Catalog stays the authority for the count. It keeps
-`host/count/active` and `host/count/trash` equal to the number of `page/` and
-`trash/` keys, reservations and pending creations included
-([catalog-counts.ts](worker/catalog-counts.ts)). Each counted write runs in
-one storage transaction that reads the key's existence and the stored counts
-and writes both, and counted writes run one at a time, so concurrent writes in
-a settle pass never derive counts from the same value. Memory caches the counts
-only after a transaction commits; a failed write invalidates the cache. Below the limit
-a check reads only the stored count. At the limit, or before the counts exist,
-it counts every entry, releasing stale reservations, and rebuilds them. Every
-`list_pages` reads every owned entry for location anyway and rewrites counts
-that disagree, logging `catalog.count_repaired`; a rollback build that writes
-entries without counts leaves that to repair. That read is the location scan,
-which the Catalog keeps in memory (below); a listing checks the counts against
-each kept scan once, since nothing can change either until a write drops it.
+D1 is the single source of truth for org quota admission — the gateway never
+falls back to a `Catalog` DO's local count or default limit. On quota-checked
+writes (`create_page`, `register_page`, `create_space`, `delete_page`,
+`restore_page`), the gateway forwards `org_id` and `org_quota` beside
+`arguments`. If D1 cannot be read or `org_id` is missing, the `Catalog` DO
+checks its operation receipt journal first (so already-completed `nonce` replays
+still return their saved receipt) and then fails closed with retryable `503`
+(`code: "quota_unavailable"`). On `purge_page` and `delete_project`, the gateway
+forwards `org_id` so post-commit count sync updates `org_quota_accounts`.
+
+Each `Catalog` DO keeps `host/count/active`, `host/count/trash`, and monotonic
+`host/count/seq` updated atomically inside storage transactions
+([catalog-counts.ts](worker/catalog-counts.ts)). After writes (and
+opportunistically on `list_pages`), the `Catalog` DO schedules a `waitUntil`
+upsert to `org_quota_accounts` guarded by
+`WHERE excluded.count_seq >= org_quota_accounts.count_seq` (initializing via
+`rebuildCounts()` if uninitialized so brand-new DOs always publish
+`count_seq >= 1`). The hourly `orgQuotaSeed` cron task seeds up to 50 unseeded
+or `count_seq = 0` accounts per tick via `/internal/counts`.
 
 At the limit, creating or restoring returns `409 page_quota_exceeded` and moving
 to Trash returns `409 trash_capacity`, each with `limit` and `count`.
-`list_pages` returns `quota: {limit, count, trash_count}` for the caller's own
-account, whatever the listing's filters, and `principal`, the account that
-answered. `list_projects` returns `principal` too. The account menu shows usage
-once a listing has answered ([quota.ts](viewer/quota.ts)), with a dot on the
-avatar from 90% of the limit. At the limit, or when the limit is 0, Home and
-`/pages` also show a banner under the header.
+`list_pages` returns `quota: {limit, count, trash_count}` where `limit` and
+`count` are organization-wide while `trash_count` stays strictly personal
+(caller's own `counts["trash/"]`) so the sidebar Trash badge matches `/trash`.
+When D1 is unavailable on `list_pages`, `quota` is omitted so the listing still
+succeeds and the meter hides cleanly. `list_projects` returns `principal` too.
+The account menu shows usage once a listing has answered
+([quota.ts](viewer/quota.ts)), with a dot on the avatar from 90% of the limit.
+At the limit, or when the limit is 0, Home and `/pages` also show a banner under
+the header.
 
-A Page a Project editor adds counts against the Project owner's limit, never the
-editor's. The owner's Catalog checks the current principal rule when it admits
-a new Page from an editor. If there is no principal rule, the Catalog uses
-the entitlement or default limit from the owner's last `list_pages`, or the
-target default before the first listing. A full owner limit refuses the editor with
-`409 project_owner_quota_exceeded`, carrying `limit` but not the owner's count.
+A Page a Project editor adds charges the Project owner's organization pool (from
+`host/owner` or `pages_organization_memberships`). When that pool is full,
+creation fails with `409 page_quota_exceeded` carrying `{ limit, count }`
+(`project_owner_quota_exceeded` is retired).
 
 ## Build updates
 
@@ -4766,7 +4769,7 @@ the point of refusal:
 | `400 table_column_mismatch` | `insert_markdown` after a table row has a cell count different from the table's header width (passage edits guarded past a changed revision refuse deleted rows with `409 target_structure_changed`; unguarded native CRDT merges from a browser typing into a concurrently deleted row keep the typed text in the preceding row, matching top-level `delete_node`) |
 | `400 replace_match_too_large` | `replace_match` change exceeds diff budget with no unique-word split point |
 | `400 invalid_comment_selector` | Comment action on missing thread, message, or block (`thread_ids` batch adds `not_found_thread_ids`) |
-| `409 page_quota_exceeded` / `409 trash_capacity` | Account or Trash at capacity; both carry `limit` and `count` (see [Page quotas](#page-quotas)) |
+| `409 page_quota_exceeded` / `409 trash_capacity` | Organization or Trash at capacity; both carry `limit` and `count` (see [Page quotas](#page-quotas)) |
 | `503 page_busy` | Page hit celld's per-cell request limit or Cloudflare overload (`retryable: true`, `retry_after_ms`) |
 | `503 page_transient_failure` | Transient Cloudflare error between gateway and object (retryable when request is safe to repeat) |
 | `503 shared_page_unavailable` | Listing hit an unavailable shared Page (see [Request limits](#request-limits)) |
@@ -5141,7 +5144,7 @@ upload authorized before Trash that lands later, stay unreferenced, and no
 deleted Page serves them.
 
 Trash has no automatic expiry. Pages stay there until the owner restores or
-purges them, up to the account's Page limit ([Page quotas](#page-quotas), 250
+purges them, up to the organization's Page limit ([Page quotas](#page-quotas), 250
 by default). Each trash record identifies its root Page.
 This implementation trashes and restores individual Pages.
 

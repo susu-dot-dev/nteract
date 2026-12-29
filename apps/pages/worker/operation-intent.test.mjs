@@ -180,6 +180,7 @@ class Drive {
       { id: { name: owner }, storage: this.storage },
       {
         ...auth.env,
+        DB: undefined,
         PAGES: { getByName: (id) => ({ fetch: (request) => this.respond(request, id) }) },
       },
     );
@@ -388,9 +389,11 @@ class Drive {
       if (mutation.key === this.slotKey) return { type: "release_slot" };
       return { type: "unexpected", op: "delete", key: mutation.key };
     }
-    // The Catalog's key counts ride along with the writes that change them,
-    // and a delete writes them right after; neither is a machine effect.
-    const names = Object.keys(mutation.entries).filter((name) => !name.startsWith("host/count/"));
+    // The Catalog's key counts and owner record ride along with writes;
+    // neither is a machine effect.
+    const names = Object.keys(mutation.entries).filter(
+      (name) => !name.startsWith("host/count/") && name !== "host/owner",
+    );
     if (!names.length) return undefined;
     if (names.includes("host/index/dirty")) {
       this.endProjection();
@@ -546,7 +549,12 @@ class Drive {
         body: JSON.stringify({
           operation: this.operation,
           arguments: argsFor[this.operation],
-          page_limit: LIMIT,
+          org_id: "org-intent-fixture",
+          org_quota: {
+            limit: LIMIT,
+            active_count: (await this.storage.list({ prefix: "page/" })).size,
+            trash_count: (await this.storage.list({ prefix: "trash/" })).size,
+          },
         }),
       }),
     );
@@ -630,7 +638,7 @@ const SUMMARY = { rows: 70, pairs: 22, unreachable: 20, cases: 46 };
 /** Every storage write the table's rows make, and the projections among them.
  * Points include the key-count writes: one after each counted delete, and one
  * when a capacity check first stores or rebuilds the counts. */
-const SWEEP = { points: 142, projections: 24 };
+const SWEEP = { points: 151, projections: 24 };
 
 test("the operation-intent machine gives every row's result", async () => {
   assert.deepEqual(await runTable(operationIntent, loadTable(TABLE)), SUMMARY);
@@ -716,7 +724,7 @@ test("a retargeted Trash keeps its slot, so its lost reply can't overfill Trash"
       },
     },
   );
-  const trash = (id, idempotency) =>
+  const trash = async (id, idempotency) =>
     catalog.fetch(
       new Request("https://pages.invalid/internal/catalog", {
         method: "POST",
@@ -724,7 +732,12 @@ test("a retargeted Trash keeps its slot, so its lost reply can't overfill Trash"
         body: JSON.stringify({
           operation: "delete_page",
           arguments: { page_id: id, revision: "r1", nonce: idempotency },
-          page_limit: LIMIT,
+          org_id: "org-intent-fixture",
+          org_quota: {
+            limit: LIMIT,
+            active_count: (await storage.list({ prefix: "page/" })).size,
+            trash_count: (await storage.list({ prefix: "trash/" })).size,
+          },
         }),
       }),
     );

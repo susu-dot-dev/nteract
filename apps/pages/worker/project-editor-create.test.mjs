@@ -7,7 +7,7 @@ import {
   PROJECT_CREATE_PATH,
   forwardedCreationTransition,
 } from "./project-create.ts";
-import { resetPageQuotaCache } from "./page-quota.ts";
+import { resetOrgQuotaCache, setOrgQuotaRule } from "./org-quota.ts";
 
 const stranger = "user:anaconda-fixture:stranger-user";
 
@@ -21,7 +21,12 @@ async function sharedProject(w, role, title = "Shared") {
 const setRole = (w, project, role) =>
   w.seedProjectMember(project.project_id, w.member, role ?? "none");
 
-const pageCount = async (w, who) => (await w.call(who, "list_pages")).body.quota.count;
+const OWNER_ORG = "org-owner-fixture";
+
+const pageCount = async (w, who) => {
+  await w.settle();
+  return (await w.call(who, "list_pages")).body.quota.count;
+};
 
 /** Wrap the owner Catalog's forwarded-creation route. `around(run)` gets
  * the real call and returns the Response the member's Catalog sees. */
@@ -163,25 +168,27 @@ test("someone outside the Project sees it as missing", async (t) => {
 test("a full owner quota refuses the editor with the owner's limit, not the editor's", async (t) => {
   const w = await world(t);
   const project = await sharedProject(w, "editor");
-  // The owner's gateway resolves a limit of 2: the Project's content
+  // The owner's org resolves a limit of 2: the Project's content
   // document and one Page fill it.
   w.env.PAGES_DEFAULT_PAGE_QUOTA = "2";
-  resetPageQuotaCache(w.db);
+  resetOrgQuotaCache(w.db);
   await w.createPage({ title: "Fills it", project_id: project.project_id });
+  await w.settle();
   assert.equal((await w.call("owner", "list_pages")).body.quota.count, 2);
   w.env.PAGES_DEFAULT_PAGE_QUOTA = "250";
-  resetPageQuotaCache(w.db);
+  resetOrgQuotaCache(w.db);
+  // Set an explicit org limit of 2 so D1 remains full while default rises.
+  await setOrgQuotaRule(w.db, { orgId: OWNER_ORG, pageLimit: 2 });
   const refused = await w.createPage({ project_id: project.project_id }, "member");
   assert.equal(refused.status, 409, JSON.stringify(refused.body));
-  assert.equal(refused.body.code, "project_owner_quota_exceeded");
-  assert.match(refused.body.error, /Project's owner has reached their limit of 2 Pages/);
+  assert.equal(refused.body.code, "page_quota_exceeded");
   assert.equal(refused.body.limit, 2);
-  assert.equal(refused.body.count, undefined);
+  assert.equal(refused.body.count, 2);
   assert.equal((await w.catalogStorage(w.member).list({ prefix: "host/operation/" })).size, 0);
-  // The editor's own account still has room for its own Pages.
+  // The editor's own org still has room for its own Pages.
   assert.equal((await w.createPage({ title: "Mine" }, "member")).status, 200);
-  // Room in the owner's account lets the same request through.
-  await w.catalogStorage(w.owner).put("host/page-limit", { limit: 10, at: Date.now() });
+  // Room in the owner's org lets the same request through.
+  await setOrgQuotaRule(w.db, { orgId: OWNER_ORG, pageLimit: 10 });
   const retried = await w.call("member", "create_page", {
     title: "Untitled",
     project_id: project.project_id,
@@ -190,32 +197,29 @@ test("a full owner quota refuses the editor with the owner's limit, not the edit
   assert.equal(retried.status, 200, JSON.stringify(retried.body));
 });
 
-test("editor creation follows changes to the owner's principal quota between owner listings", async (t) => {
+test("editor creation follows changes to the owner's org quota between owner listings", async (t) => {
   const w = await world(t);
   const project = await sharedProject(w, "editor");
-  // Email and domain rules are no longer consulted (page-quota.ts); only principal rules apply.
-  const override = w.db.sqlite.prepare(
-    "INSERT OR REPLACE INTO pages_quota_rules VALUES ('principal', ?, ?, NULL, 2)",
-  );
-  override.run(w.owner, 1);
-  resetPageQuotaCache(w.db);
+  await w.settle();
+  await setOrgQuotaRule(w.db, { orgId: OWNER_ORG, pageLimit: 1 });
   assert.equal((await w.call("owner", "list_pages")).body.quota.limit, 1);
   const create = () => w.createPage({ project_id: project.project_id }, "member");
-  assert.equal((await create()).body.limit, 1);
+  const refused = await create();
+  assert.equal(refused.status, 409);
+  assert.equal(refused.body.code, "page_quota_exceeded");
+  assert.equal(refused.body.limit, 1);
+  assert.equal(refused.body.count, 1);
 
-  override.run(w.owner, 5);
-  resetPageQuotaCache(w.db);
+  await setOrgQuotaRule(w.db, { orgId: OWNER_ORG, pageLimit: 5 });
   assert.equal((await create()).status, 200);
   assert.equal((await w.call("owner", "list_pages")).body.quota.limit, 5);
-  override.run(w.owner, 0);
-  resetPageQuotaCache(w.db);
+  await setOrgQuotaRule(w.db, { orgId: OWNER_ORG, pageLimit: 0 });
   const paused = await create();
-  assert.equal(paused.body.code, "project_owner_quota_exceeded");
+  assert.equal(paused.status, 409);
+  assert.equal(paused.body.code, "page_quota_exceeded");
   assert.equal(paused.body.limit, 0);
-  w.db.sqlite
-    .prepare("DELETE FROM pages_quota_rules WHERE match_kind = 'principal' AND match_value = ?")
-    .run(w.owner);
-  resetPageQuotaCache(w.db);
+  w.db.sqlite.prepare("DELETE FROM org_quota_rules WHERE org_id = ?").run(OWNER_ORG);
+  resetOrgQuotaCache(w.db);
   assert.equal((await w.call("owner", "list_pages")).body.quota.limit, 250);
   assert.equal((await create()).status, 200);
 });
@@ -398,4 +402,42 @@ test("a lost Page host answer resumes through the owner's pending entry, after a
     }),
   );
   assert.equal(replay.status, 403);
+});
+
+test("editor creation in an org-shared Project succeeds even before the owner writes host/owner or D1 memberships", async (t) => {
+  const acme = { id: "org-acme-fallback", name: "Acme" };
+  const w = await world(t, {
+    organizations: { owner: [acme], member: [acme] },
+  });
+  const project = await w.createProject("Shared", { visibility: "organization" });
+  const managed = await w.asPerson("owner", "manage_project_access", {
+    project_id: project.project_id,
+    action: "set_organization_access",
+    organization_id: acme.id,
+    role: "editor",
+    expected_revision: 0,
+    nonce: w.key(),
+  });
+  assert.equal(managed.status, 200, JSON.stringify(managed.body));
+  await w.settle();
+  // Remove owner's host/owner and D1 membership row to simulate a pre-PR-2
+  // Catalog DO whose owner has not signed in since deploy.
+  await w.catalogStorage(w.owner).delete("host/owner");
+  w.catalog(w.owner).ownerInfo = undefined;
+  w.db.sqlite
+    .prepare("DELETE FROM pages_organization_memberships WHERE principal = ?")
+    .run(w.owner);
+  const created = await w.createPage(
+    { title: "Fallback Org Page", project_id: project.project_id },
+    "member",
+  );
+  assert.equal(created.status, 200, JSON.stringify(created.body));
+  await w.settle();
+  const rows = w.db.rows(
+    "SELECT org_id, principal, active_count FROM org_quota_accounts WHERE org_id = ? AND principal = ?",
+    acme.id,
+    w.owner,
+  );
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].active_count, 2);
 });

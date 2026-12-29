@@ -4,14 +4,15 @@
 
 /** Daily usage rollup and purge (worker/usage-store.ts). */
 export const USAGE_CRON = "5 0 * * *";
-/** Hourly auth sweep and authsu and block stats backfills. */
+/** Hourly auth sweep, authsu and block stats backfills, and org quota seed. */
 export const AUTH_CRON = "35 * * * *";
 export const CRONS = Object.freeze([USAGE_CRON, AUTH_CRON]);
 
 /**
  * The auth sweep runs on every occurrence. Usage maintenance runs on every
  * occurrence except the hourly auth cron, so an unnamed or unknown trigger
- * still gets the daily rollup. The backfills run only on the hourly cron.
+ * still gets the daily rollup. The backfills and org quota seed run only on
+ * the hourly cron.
  */
 export function scheduledTasks(cron: string | undefined) {
   return {
@@ -19,5 +20,6 @@ export function scheduledTasks(cron: string | undefined) {
     auth: true,
     authsuBackfill: cron === AUTH_CRON,
     blockStats: cron === AUTH_CRON,
+    orgQuotaSeed: cron === AUTH_CRON,
   };
 }

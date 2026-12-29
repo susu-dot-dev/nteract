@@ -751,7 +751,6 @@ export const CLIENT_ERROR_CODES = Object.freeze([
   "project_capacity",
   "project_revision_conflict",
   "project_create_forbidden",
-  "project_owner_quota_exceeded",
   "project_access_changed",
   "tool_renamed",
   "argument_renamed",
@@ -798,6 +797,8 @@ export const RETRYABLE_SERVER_CODES = Object.freeze([
   // A Page's Project could not be read, so inherited access is unknown
   // (project-access.ts).
   "project_policy_unavailable",
+  // D1 org quota rules or usage could not be read (org-quota.ts).
+  "quota_unavailable",
 ]);
 
 const LOGGED_ERROR_TYPES = [
@@ -931,10 +932,6 @@ export function errorResponse(error: unknown, stage: string = "request"): Respon
           limit,
           count,
         }),
-      // The Project owner's limit, never the owner's Page count.
-      ...(code === "project_owner_quota_exceeded" &&
-        typeof limit === "number" &&
-        Number.isSafeInteger(limit) && { limit }),
       ...(code === "unsupported_schema_feature" &&
         Array.isArray(details?.features) && {
           unsupported_features: details.features.slice(0, 32).map((id) => String(id).slice(0, 64)),

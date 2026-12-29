@@ -20,6 +20,8 @@ import { cardBucket } from "./card-bucket-fixture.mjs";
 import { plainStub } from "./plain-stub.mjs";
 import { applyLifecycle, register } from "./page-lifecycle-host.ts";
 import { PageReferenceStore } from "./page-reference-store.ts";
+import { recordOrganizationMemberships } from "./organization-memberships.ts";
+import { upsertOrgQuotaAccount } from "./org-quota.ts";
 import { browserSession, SESSION_SECRET } from "./browser-session-fixture.mjs";
 
 class Storage {
@@ -67,6 +69,11 @@ async function fixture(t) {
   t.mock.method(globalThis, "fetch", auth.fetch);
   const catalogs = new Map(),
     pages = new Map();
+  const orgId = "org-reg-fixture";
+  const jobs = [];
+  const settle = async () => {
+    while (jobs.length) await Promise.allSettled(jobs.splice(0));
+  };
   const env = {
     ...auth.env,
     NOTEBOOK_CLOUD_APP_SESSION_SECRET: SESSION_SECRET,
@@ -131,25 +138,33 @@ async function fixture(t) {
       getByName(principal) {
         if (!catalogs.has(principal)) {
           const storage = new Storage();
-          const catalog = new Catalog({ id: { name: principal }, storage }, env);
+          const catalog = new Catalog(
+            { id: { name: principal }, storage, waitUntil: (promise) => jobs.push(promise) },
+            env,
+          );
           catalogs.set(principal, { storage, fetch: (request) => catalog.fetch(request) });
         }
         return catalogs.get(principal);
       },
     },
   };
-  const token = auth.token();
+  const token = auth.token({ orgId });
   const sessions = new Map();
-  const session = (user = auth.subject) => {
-    if (!sessions.has(user))
-      sessions.set(
-        user,
-        browserSession(env, `user:anaconda-fixture:${user}`, { origin: "https://pages.invalid" }),
+  const session = async (user = auth.subject) => {
+    if (!sessions.has(user)) {
+      const principal = `user:anaconda-fixture:${user}`;
+      await recordOrganizationMemberships(
+        env,
+        principal,
+        [{ id: orgId, name: "Registration Org" }],
+        Date.now(),
       );
+      sessions.set(user, browserSession(env, principal, { origin: "https://pages.invalid" }));
+    }
     return sessions.get(user);
   };
-  const send = async (args, { key, user, path = "/api/pages/register", headers = {} } = {}) =>
-    worker.fetch(
+  const send = async (args, { key, user, path = "/api/pages/register", headers = {} } = {}) => {
+    const response = await worker.fetch(
       new Request(`https://pages.invalid${path}`, {
         method: "POST",
         headers: {
@@ -163,8 +178,13 @@ async function fixture(t) {
       }),
       env,
     );
+    await settle();
+    return response;
+  };
   return {
     auth,
+    orgId,
+    settle,
     session,
     send,
     pages,
@@ -374,7 +394,10 @@ test("malformed and mismatched snapshots reserve no capacity and leave the key r
     },
   ]) {
     assert.equal((await f.send({ ...args, ...changes })).status, 400);
-    assert.equal(f.catalog().storage.values.size, 0);
+    assert.deepEqual(
+      [...f.catalog().storage.values.keys()].filter((k) => k !== "host/owner"),
+      [],
+    );
   }
   assert.equal((await f.send(args)).status, 200);
 });
@@ -443,13 +466,19 @@ test("registration obeys account quota, same-origin and browser credential gates
     (await f.send(args, { headers: { origin: "https://foreign.invalid" } })).status,
     403,
   );
-  // Entries a Catalog wrote before it stored key counts: the first capacity
-  // check counts them.
+  // Seed D1 org usage at the limit to match the uncounted Catalog entries.
   for (let i = 0; i < DEFAULT_PAGE_QUOTA; i++) await f.catalog().storage.put(`page/${i}`, {});
+  await upsertOrgQuotaAccount(f.env.DB, {
+    orgId: f.orgId,
+    principal: `user:anaconda-fixture:${f.auth.subject}`,
+    activeCount: DEFAULT_PAGE_QUOTA,
+    trashCount: 0,
+    countSeq: 1,
+  });
   const refused = await f.send(args);
   assert.equal(refused.status, 409);
   assert.deepEqual(await refused.json(), {
-    error: "This alpha release allows 250 Pages per account.",
+    error: "This alpha release allows 250 Pages per organization.",
     code: "page_quota_exceeded",
     limit: DEFAULT_PAGE_QUOTA,
     count: DEFAULT_PAGE_QUOTA,
@@ -702,7 +731,10 @@ test("registration refuses a draft stamped with a schema feature this host lacks
   const refused = await f.send(request);
   assert.equal(refused.status, 409);
   assert.equal((await refused.json()).code, "unsupported_schema_feature");
-  assert.equal(f.catalog().storage.values.size, 0);
+  assert.deepEqual(
+    [...f.catalog().storage.values.keys()].filter((k) => k !== "host/owner"),
+    [],
+  );
   assert.equal(f.pages.size, 0);
   // The same draft without the stamp registers.
   assert.equal((await f.send(args)).status, 200);
@@ -844,7 +876,10 @@ test("a draft from before the comments stamp replays once registered, and is ref
   const fresh = await f.send(old);
   assert.equal(fresh.status, 409);
   assert.equal((await fresh.json()).code, "stored_form_unsupported");
-  assert.equal(f.catalog().storage.values.size, 0);
+  assert.deepEqual(
+    [...f.catalog().storage.values.keys()].filter((k) => k !== "host/owner"),
+    [],
+  );
   // An earlier build accepted it: register the current draft, then rewrite
   // the stored request digests as the unstamped draft's.
   const seen = [];

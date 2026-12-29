@@ -175,7 +175,7 @@ try {
       status: 409,
       contentType: "application/json",
       body: JSON.stringify({
-        error: "This alpha release allows 250 Pages per account.",
+        error: "This alpha release allows 250 Pages per organization.",
         code: "page_quota_exceeded",
         limit: 250,
         count: 250,

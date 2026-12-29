@@ -575,6 +575,7 @@ test("a tag write waits on D1 outside the Page's queue", async (t) => {
 test("control: a Page that is already in Trash is refused in the queue, before any D1 work", async (t) => {
   const { f, db, rows } = await tagged(t);
   await trash(f);
+  await f.settle();
   const before = db.calls;
   const refused = await add(f, "owner", "code");
   assert.equal(refused.status, 409);

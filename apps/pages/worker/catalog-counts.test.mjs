@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { listAll } from "./catalog.ts";
-import { countCache, countedStorage } from "./catalog-counts.ts";
+import { HOST_COUNT_SEQ, countCache, countedStorage } from "./catalog-counts.ts";
 
 /** One microtask turn, so concurrent callers interleave between reads. */
 const yieldTurn = () => Promise.resolve();
@@ -114,22 +114,22 @@ test("the count cache machine covers every state and event", () => {
   const counts = { "page/": 1, "trash/": 0 };
   const states = {
     unloaded: { name: "unloaded" },
-    loaded: { name: "loaded", counts },
-    writingFromLoaded: { name: "writing", prior: { name: "loaded", counts } },
+    loaded: { name: "loaded", counts, seq: 1 },
+    writingFromLoaded: { name: "writing", prior: { name: "loaded", counts, seq: 1 } },
     writingFromUnloaded: { name: "writing", prior: { name: "unloaded" } },
     invalid: { name: "invalid" },
   };
   const next = { "page/": 2, "trash/": 0 };
   const table = {
     unloaded: {
-      read: { name: "loaded", counts },
+      read: { name: "loaded", counts, seq: 1 },
       begin: { name: "writing", prior: states.unloaded },
       commit: "no write holds the turn",
       commitNone: "no write holds the turn",
       fail: "no write holds the turn",
     },
     loaded: {
-      read: { name: "loaded", counts },
+      read: { name: "loaded", counts, seq: 1 },
       begin: { name: "writing", prior: states.loaded },
       commit: "no write holds the turn",
       commitNone: "no write holds the turn",
@@ -138,20 +138,20 @@ test("the count cache machine covers every state and event", () => {
     writingFromLoaded: {
       read: "a write holds the turn",
       begin: "a write already holds the turn",
-      commit: { name: "loaded", counts: next },
+      commit: { name: "loaded", counts: next, seq: 2 },
       commitNone: states.loaded,
       fail: { name: "invalid" },
     },
     writingFromUnloaded: {
       read: "a write holds the turn",
       begin: "a write already holds the turn",
-      commit: { name: "loaded", counts: next },
+      commit: { name: "loaded", counts: next, seq: 2 },
       // A write that never read the counts learns nothing about them.
       commitNone: { name: "unloaded" },
       fail: { name: "invalid" },
     },
     invalid: {
-      read: { name: "loaded", counts },
+      read: { name: "loaded", counts, seq: 1 },
       begin: { name: "writing", prior: states.invalid },
       commit: "no write holds the turn",
       commitNone: "no write holds the turn",
@@ -159,9 +159,9 @@ test("the count cache machine covers every state and event", () => {
     },
   };
   const events = {
-    read: { type: "read", counts },
+    read: { type: "read", counts, seq: 1 },
     begin: { type: "begin" },
-    commit: { type: "commit", counts: next },
+    commit: { type: "commit", counts: next, seq: 2 },
     commitNone: { type: "commit", counts: undefined },
     fail: { type: "fail" },
   };
@@ -174,9 +174,9 @@ test("the count cache machine covers every state and event", () => {
       } else assert.deepEqual(result, { state: expected }, `${stateName} × ${eventName}`);
     }
   assert.equal(countCache(states.loaded, { type: "other" }).rejected, "unknown event");
-  // A read that found no stored counts is a loaded null.
-  assert.deepEqual(countCache(states.unloaded, { type: "read", counts: null }), {
-    state: { name: "loaded", counts: null },
+  // A read that found no stored counts is a loaded null at seq 0.
+  assert.deepEqual(countCache(states.unloaded, { type: "read", counts: null, seq: 0 }), {
+    state: { name: "loaded", counts: null, seq: 0 },
   });
 });
 
@@ -294,4 +294,42 @@ test("verifyCounts repairs counts and reports only a disagreement", async () => 
   raw.values.set("page/b", {});
   assert.equal(await storage.verifyCounts({ "page/": 2, "trash/": 0 }), true);
   assert.deepEqual(await storage.counts(), { "page/": 2, "trash/": 0 });
+});
+
+test("host/count/seq bumps atomically and skips rolled-back transactions", async () => {
+  const raw = new TransactionalStorage();
+  raw.values.set("page/a", {});
+  const storage = countedStorage(raw);
+
+  // Uninitialized before rebuildCounts or verifyCounts.
+  assert.equal(await storage.countsWithSeq(), null);
+  const rebuilt = await storage.rebuildCounts();
+  assert.deepEqual(rebuilt, { "page/": 1, "trash/": 0, seq: 1 });
+  assert.equal(raw.values.get(HOST_COUNT_SEQ), 1);
+
+  // Mutating page/ and trash/ bumps seq.
+  await storage.put("page/b", {});
+  assert.deepEqual(await storage.countsWithSeq(), { "page/": 2, "trash/": 0, seq: 2 });
+  await storage.delete("page/a");
+  assert.deepEqual(await storage.countsWithSeq(), { "page/": 1, "trash/": 0, seq: 3 });
+
+  // Rolled-back transaction does not bump seq.
+  await assert.rejects(
+    storage.transaction(async (txn) => {
+      await txn.put("trash/b", {});
+      throw new Error("rollback");
+    }),
+    /rollback/,
+  );
+  assert.equal(raw.values.get(HOST_COUNT_SEQ), 3);
+
+  // verifyCounts initializes missing seq on pre-PR2 stored counts.
+  const legacyRaw = new TransactionalStorage();
+  legacyRaw.values.set("page/1", {});
+  legacyRaw.values.set("host/count/active", 1);
+  legacyRaw.values.set("host/count/trash", 0);
+  const legacy = countedStorage(legacyRaw);
+  assert.equal(await legacy.countsWithSeq(), null);
+  assert.equal(await legacy.verifyCounts({ "page/": 1, "trash/": 0 }), false);
+  assert.deepEqual(await legacy.countsWithSeq(), { "page/": 1, "trash/": 0, seq: 1 });
 });

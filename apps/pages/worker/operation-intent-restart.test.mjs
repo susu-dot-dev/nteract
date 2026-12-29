@@ -30,11 +30,11 @@ const KEY = "sweep-key-0001";
 const RECEIPT = await operationKey({ nonce: KEY }, { principal: owner }, "catalog");
 const LIMIT = 100;
 // The cuts after the forwarded mark and before the retarget's write.
-const RETARGET_LOST = [2, 3, 4, 5, 6, 7];
+const RETARGET_LOST = [2, 3, 4, 5, 6];
 // The cuts after the forwarded mark and before the guarded release's sync.
-const GUARD_LOST = [2, 3, 4, 5, 6];
+const GUARD_LOST = [2, 3, 4, 5];
 let swept = 0;
-const SWEPT = 86;
+const SWEPT = 72;
 // Counting keeps a fenced reservation and counts it.
 const RETAINED_COUNTED = true;
 // The projection's transaction rolls back: nothing it wrote stays.
@@ -80,6 +80,7 @@ async function world({ location } = {}) {
   const pageStorage = new CrashStorage();
   const env = {
     ...auth.env,
+    DB: undefined,
     PAGES: {
       getByName: (id) => ({
         fetch: async (request) => {
@@ -134,7 +135,16 @@ async function world({ location } = {}) {
       new Request("https://pages.invalid/internal/catalog", {
         method: "POST",
         headers: { authorization: `Bearer ${token}`, "x-pages-driver": "ChatGPT" },
-        body: JSON.stringify({ operation, arguments: args, page_limit: LIMIT }),
+        body: JSON.stringify({
+          operation,
+          arguments: args,
+          org_id: "org-restart-fixture",
+          org_quota: {
+            limit: LIMIT,
+            active_count: (await storage.list({ prefix: "page/" })).size,
+            trash_count: (await storage.list({ prefix: "trash/" })).size,
+          },
+        }),
       }),
     );
     return { status: response.status, body: await response.json() };
@@ -291,9 +301,8 @@ test("a Trash request resumes from every cut", async (t) => {
     },
   });
   assert.deepEqual(result.unrepaired, [], result.differences);
-  // The first capacity check stores the key counts, and the delete that
-  // moves the Page writes them again.
-  assert.equal(result.writes.length, 9);
+  // Org quota checks D1 rather than rebuilding local counts before reserving.
+  assert.equal(result.writes.length, 8);
 });
 
 test("a restore to the top level resumes from every cut with its location", async (t) => {
@@ -336,7 +345,7 @@ test("a restore to the top level resumes from every cut with its location", asyn
     },
   });
   assert.deepEqual(result.unrepaired, [], result.differences);
-  assert.equal(result.writes.length, 8);
+  assert.equal(result.writes.length, 7);
 });
 
 test("a purge confirmation resumes from every cut", async (t) => {
@@ -387,18 +396,16 @@ test("a Trash request against a stale index retargets once from every cut", asyn
     },
   });
   assert.deepEqual(result.writes, [
-    `put host/count/active+host/count/trash+${RECEIPT}+trash/<id>`,
+    `put ${RECEIPT}+trash/<id>`,
     `put ${RECEIPT}`,
     "put host/index/dirty",
     "put page/<id>",
     "delete trash/<id>",
-    "put host/count/active+host/count/trash",
-    "put host/count/active+host/count/trash+trash/<id>",
+    "put trash/<id>",
     `put ${RECEIPT}`,
     "put host/index/dirty",
     "put trash/<id>",
     "delete page/<id>",
-    "put host/count/active+host/count/trash",
     `put ${RECEIPT}`,
     "sync",
   ]);
@@ -471,12 +478,11 @@ test("a resumed Trash reruns the leaf guard before it retargets, from every cut"
     },
   });
   assert.deepEqual(result.writes, [
-    "put host/count/active+host/count/trash+trash/<id>",
+    "put trash/<id>",
     `put ${RECEIPT}`,
     "put host/index/dirty",
     "put page/<id>",
     "delete trash/<id>",
-    "put host/count/active+host/count/trash",
     `delete ${RECEIPT}`,
     "sync",
   ]);

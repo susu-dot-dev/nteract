@@ -69,6 +69,7 @@ import {
 import { deliverOffers, listingQuery, readMemberRows, type MemberRows } from "./member-listing.ts";
 import { attachOwners, listedRole, type Sharers } from "./listing-owners.ts";
 import { identityAudienceKeys } from "./organization-access.ts";
+import type { ForwardedOrgQuota } from "./org-quota.ts";
 import {
   pageTagsDatabase as openPageTags,
   readPageTags,
@@ -92,6 +93,8 @@ export interface CatalogListingHost {
   scans: ReturnType<typeof locationScanMemo>;
   /** Run `work` in this Catalog's queue once the current request has answered. */
   afterAnswer(work: () => Promise<void>): void;
+  /** Opportunistically sync this Catalog's exact counts into D1 `org_quota_accounts`. */
+  syncOrgQuotaCounts?(orgId: string | null | undefined, principal: string): void;
   verifyShared(
     request: Request,
     pageId: string,
@@ -187,7 +190,8 @@ export async function listPages(
   request: Request,
   identity: AuthenticatedPagesIdentity,
   args: CatalogObject,
-  limit: number,
+  orgQuota: ForwardedOrgQuota | null,
+  orgId: string | null = null,
   batch = true,
 ): Promise<Response> {
   const timing = timingFor(request);
@@ -215,11 +219,27 @@ export async function listPages(
   if (scanned.hit) timing.count("scan_memo");
   const { entries: locations, counts } = scanned.scan;
   if (!scanned.verified) {
-    if (await storage.verifyCounts(counts)) logCountRepair(counts);
+    const hadSeq = (await storage.countsWithSeq()) !== null;
+    if (await storage.verifyCounts(counts)) {
+      logCountRepair(counts);
+      host.syncOrgQuotaCounts?.(orgId, identity.principal);
+    } else if (!hadSeq) {
+      host.syncOrgQuotaCounts?.(orgId, identity.principal);
+    }
     host.scans.verified(scanned.token);
   }
   endScan();
-  const quota = { limit, count: counts["page/"], trash_count: counts["trash/"] };
+  // Keep `trash_count` strictly personal (caller's own `counts["trash/"]`)
+  // so the sidebar Trash badge matches `/trash`; omit `quota` when D1 is
+  // unavailable instead of falling back to local `counts["page/"]`.
+  const quota =
+    orgQuota && !orgQuota.unavailable
+      ? {
+          limit: orgQuota.limit,
+          count: orgQuota.active_count,
+          trash_count: counts["trash/"],
+        }
+      : undefined;
   // Child IDs of a shared parent, from its owner's Catalog.
   let sharedChildren: string[] | null | undefined;
   let listing: ListingProject | undefined;
@@ -333,7 +353,7 @@ export async function listPages(
       pages: [],
       limit: options.limit,
       next_cursor: null,
-      quota,
+      ...(quota !== undefined && { quota }),
       ...(!options.inTrash && { loose_count: placedCounts(scanned.token, locations).loose }),
       principal: identity.principal,
       account,
@@ -483,7 +503,7 @@ export async function listPages(
   // batch. Rediscover candidates and use individual checks once, without
   // delivering offers from the aborted scan.
   if (listing && result.pages.length && !(await currentScan(host, listing)))
-    return listPages(host, request, identity, args, limit, false);
+    return listPages(host, request, identity, args, orgQuota, orgId, false);
   if (
     memberRows?.offers.length &&
     (!listing || result.pages.length || (await currentScan(host, listing)))
@@ -503,7 +523,7 @@ export async function listPages(
           result.next,
         )
       : null,
-    quota,
+    ...(quota !== undefined && { quota }),
     ...(!options.inTrash && { loose_count: placedCounts(scanned.token, locations).loose }),
     principal: identity.principal,
     account,

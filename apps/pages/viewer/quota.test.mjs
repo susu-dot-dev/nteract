@@ -19,9 +19,9 @@ test("the banner shows only once no new Page can be made", () => {
   assert.equal(banner(250, 249), null);
   assert.equal(
     banner(1000, 1000),
-    "You're using 1,000 of 1,000 Pages, the limit for this alpha release. Move Pages to Trash to make room for new ones.",
+    "Your organization is using 1,000 of 1,000 Pages, the limit for this alpha release. Move Pages to Trash to make room for new ones.",
   );
-  assert.equal(banner(0, 4), "Creating Pages is turned off for this account.");
+  assert.equal(banner(0, 4), "Creating Pages is turned off for your organization.");
   assert.equal(quotaBanner(null), null);
 });
 

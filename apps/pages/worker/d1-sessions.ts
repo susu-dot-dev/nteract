@@ -8,8 +8,8 @@
  *
  * So a read picks its rule here, by what a stale answer would do:
  *
- * - `readReplica`: a stale answer is harmless. Invitation candidates and quota
- *   rules use it.
+ * - `readReplica`: a stale answer is harmless. Invitation candidates, org
+ *   quota rules, and org quota usage reads use it.
  * - `openSession(db, bookmark)`: the answer must include the write the bookmark
  *   came from. The listing index uses it (catalog-index.ts `indexReader`).
  * - the binding: the answer must be current. Sessions, organization

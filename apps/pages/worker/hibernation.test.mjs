@@ -1034,6 +1034,7 @@ test("Space -> Catalog -> Page push delivers /internal/project-access-changed on
   // notifies the moved Page directly from Catalog.
   const targetProj = await w.call("owner", "create_project", {
     title: "Move Target Project",
+    visibility: "private",
     nonce: "push-proj-move-1",
   });
   assert.equal(targetProj.status, 200);

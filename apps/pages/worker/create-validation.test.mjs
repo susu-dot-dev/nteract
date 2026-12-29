@@ -71,7 +71,14 @@ async function fixture(t) {
   const receiptKey = (nonce) =>
     operationKey({ nonce }, { principal: `user:anaconda-fixture:${auth.subject}` }, "catalog");
   const create = (args) =>
-    catalog.fetch(request("/internal/catalog", { operation: "create_page", arguments: args }));
+    catalog.fetch(
+      request("/internal/catalog", {
+        operation: "create_page",
+        arguments: args,
+        org_id: "org-create-validation",
+        org_quota: { limit: 250, active_count: 0, trash_count: 0 },
+      }),
+    );
   return {
     auth,
     request,
@@ -97,7 +104,10 @@ test("invalid creates reserve neither catalog capacity nor a request key", async
   for (const input of invalidInputs) {
     const response = await f.create({ ...input, nonce: "reusable-request" });
     assert.equal(response.status, 400);
-    assert.equal(f.storage.values.size, 0);
+    assert.deepEqual(
+      [...f.storage.values.keys()].filter((k) => k !== "host/owner"),
+      [],
+    );
     assert.equal(f.calls.length, 0);
   }
   // The same key remains available because none of the rejected inputs ran.
@@ -150,11 +160,14 @@ test("a marked pre-intent size rejection frees the catalog reservation and retry
   f.rejectSize();
   const args = { title: "Too large", nonce: "oversized-create" };
   assert.equal((await f.create(args)).status, 413);
-  // Only the key counts, back at zero, and the location shape record remain.
+  // Only the location shape and owner records remain; uninitialized counts
+  // are rebuilt on the first D1 sync.
   assert.deepEqual(Object.fromEntries(f.storage.values), {
-    "host/count/active": 0,
-    "host/count/trash": 0,
-    "host/location/shape": { version: 2, state: "migrated" },
+    "host/location/shape": { state: "migrated", version: 2 },
+    "host/owner": {
+      org_id: "org-create-validation",
+      principal: "user:anaconda-fixture:fixture-user",
+    },
   });
   f.recover();
   assert.equal((await f.create({ ...args, title: "Smaller" })).status, 200);

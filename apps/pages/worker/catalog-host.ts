@@ -32,13 +32,7 @@ import { beforeAnyChange } from "./isolate-setup.ts";
 import { inspectOperation, reserveOperation } from "./operation-journal.ts";
 import { readResponseJson } from "./tool-deadline.ts";
 import { operationKey, fingerprint } from "./mutations.ts";
-import {
-  capacityFor,
-  catalogTitle,
-  countCapacity,
-  listAll,
-  refreshCatalogTitle,
-} from "./catalog.ts";
+import { catalogTitle, countCapacity, listAll, refreshCatalogTitle } from "./catalog.ts";
 import { acceptedTime, laterTime, validTime } from "./content-activity.ts";
 import { searchIndexEnabled, searchIndexEpoch } from "./search-gate.ts";
 import { commentInboxEnabled } from "./comment-inbox-gate.ts";
@@ -67,7 +61,15 @@ import { PROJECT_CREATE_PATH } from "./project-create.ts";
 import { deriveLocation } from "../model/location.ts";
 import { requirePageIdArgument, requireSpaceIdArgument, spaceNotFound } from "./spaces.ts";
 import { ALL_KEYS, countedStorage } from "./catalog-counts.ts";
-import { forwardedPageLimit, quotaError } from "./page-quota.ts";
+import {
+  normalizeOrgId,
+  parseForwardedOrgQuota,
+  primaryOrgId,
+  quotaUnavailableError,
+  upsertOrgQuotaAccount,
+  type ForwardedOrgQuota,
+} from "./org-quota.ts";
+import { quotaError } from "./page-quota.ts";
 import { AfterQueue, serialQueue } from "./serial-queue.ts";
 import { holdUntilSettled } from "./request-hold.ts";
 import {
@@ -174,7 +176,6 @@ import {
   forwardCreate,
   placedElsewhere,
   projectCreate,
-  rememberPageLimit,
   resolveLocation,
 } from "./catalog-creation.ts";
 import {
@@ -218,6 +219,8 @@ type Inspection = Awaited<ReturnType<typeof inspectOperation>>;
 // ID. An uncertain R2 write therefore consumes neither a Page slot nor a
 // second asset key after a reload.
 const STARTER_STAGE = "host/starter-dashboard-stage";
+const HOST_OWNER_KEY = "host/owner";
+type StoredHostOwner = { principal: string; org_id: string | null };
 /** Small, private per-account index. Document ownership stays in each Page DO. */
 export class Catalog {
   declare counted?: ReturnType<typeof countedStorage<DurableObjectStorage>>;
@@ -225,6 +228,7 @@ export class Catalog {
   declare backfill?: SearchBackfill;
   /** When a failed placement may be tried again (`place`), in ms. */
   declare placeAfter?: number;
+  declare ownerInfo?: StoredHostOwner;
 
   declare ctx: DurableObjectState;
   declare env: CatalogHostEnv;
@@ -452,7 +456,8 @@ export class Catalog {
     identity: AuthenticatedPagesIdentity,
     operation: string,
     args: CatalogObject,
-    limit: number,
+    orgQuota: ForwardedOrgQuota | null,
+    orgId: string | null = null,
   ) {
     if (operation === "get_space") return await this.getSpace(request, args);
     if (operation === "manage_project_access") {
@@ -462,26 +467,77 @@ export class Catalog {
       );
     }
     requireWrite(identity);
-    if (operation === "create_space") return await this.createSpace(request, identity, args, limit);
+    if (operation === "create_space")
+      return await this.createSpace(request, identity, args, orgQuota, orgId);
     if (operation === "update_space") return await this.updateSpace(request, identity, args);
-    return await this.deleteSpace(request, identity, args);
+    return await this.deleteSpace(request, identity, args, orgId);
   }
   async countEntries(prefix: CountedPrefix) {
     return countCapacity(this.storage, prefix, { current: (pageId) => this.pageLifecycle(pageId) });
   }
-  /** Room for one more entry under `prefix` within `limit`: `{ room, count }`.
-   * `slotKey` names the caller's own reservation slot, which is counted (and
-   * released when stale) first, as a full count would. */
-  async capacity(prefix: CountedPrefix, limit: number, slotKey?: string) {
-    return capacityFor(this.storage, prefix, limit, {
-      slotKey,
-      current: (pageId) => this.pageLifecycle(pageId),
-    });
+  /** Persist `{ principal, org_id }` once so internal `/internal/counts` and
+   * background org-quota syncs always know the Catalog owner's org. */
+  async rememberOwner(principal: string, orgId: string | null | undefined) {
+    const normalizedOrgId = normalizeOrgId(orgId);
+    if (
+      this.ownerInfo?.principal === principal &&
+      (this.ownerInfo.org_id !== null || normalizedOrgId === null)
+    )
+      return;
+    const stored = await this.storage.get<StoredHostOwner>(HOST_OWNER_KEY);
+    if (
+      stored?.principal === principal &&
+      (typeof stored.org_id === "string" || normalizedOrgId === null)
+    ) {
+      this.ownerInfo = { principal: stored.principal, org_id: normalizeOrgId(stored.org_id) };
+      return;
+    }
+    const next: StoredHostOwner = { principal, org_id: normalizedOrgId };
+    await this.storage.put(HOST_OWNER_KEY, next);
+    this.ownerInfo = next;
   }
-  /** Refuse a new Page when the account is at its limit. */
-  async requirePageRoom(limit: number) {
-    const { room, count } = await this.capacity("page/", limit);
-    if (!room) throw quotaError("page/", { limit, count });
+  /** Return the persisted `org_id` for this Catalog's owner, if known. */
+  async ownerOrgId(_owner: string): Promise<string | null> {
+    if (this.ownerInfo?.org_id) return this.ownerInfo.org_id;
+    const stored = await this.storage.get<StoredHostOwner>(HOST_OWNER_KEY);
+    if (stored?.principal) {
+      this.ownerInfo = { principal: stored.principal, org_id: normalizeOrgId(stored.org_id) };
+      return this.ownerInfo.org_id;
+    }
+    return null;
+  }
+  /** Schedule a best-effort `count_seq`-fenced upsert of this Catalog's exact
+   * counts into D1 `org_quota_accounts`. Initializes uninitialized counts via
+   * `rebuildCounts()` so brand-new Catalog DOs always publish `count_seq >= 1`. */
+  syncOrgQuotaCounts(orgId: string | null | undefined, principal: string) {
+    const db = this.env.DB;
+    if (!principal || !db?.prepare) return;
+    const explicitOrgId = normalizeOrgId(orgId);
+    const work = (async () => {
+      try {
+        const resolvedOrgId = explicitOrgId ?? (await this.ownerOrgId(principal));
+        if (!resolvedOrgId) return;
+        let current = await this.storage.countsWithSeq();
+        if (!current) current = await this.storage.rebuildCounts();
+        await upsertOrgQuotaAccount(db, {
+          orgId: resolvedOrgId,
+          principal,
+          activeCount: current["page/"],
+          trashCount: current["trash/"],
+          countSeq: current.seq,
+        });
+      } catch (error) {
+        logFailure(error, "org-quota-sync");
+      }
+    })();
+    holdUntilSettled(this.ctx, work);
+  }
+  /** Refuse a new Page from D1 org quota state. Never falls back to local
+   * Catalog counts or default limits. */
+  requireOrgPageRoom(orgQuota: ForwardedOrgQuota | null) {
+    if (!orgQuota || orgQuota.unavailable) throw quotaUnavailableError();
+    if (orgQuota.active_count >= orgQuota.limit)
+      throw quotaError("page/", { limit: orgQuota.limit, count: orgQuota.active_count });
   }
   /** Read a Page's current lifecycle state. The Catalog may call its Pages;
    * a Page never calls its owner's Catalog.
@@ -631,6 +687,17 @@ export class Catalog {
         const principal = this.ctx.id.name;
         if (principal) await prepareCatalog(this.env, this.ctx, this.storage, principal);
         return json({ ok: true });
+      }
+      if (pathname === "/internal/counts") {
+        if (request.headers.has("authorization") || request.headers.has("cookie"))
+          throw new HttpError(403, "Host only");
+        let counts = await this.storage.countsWithSeq();
+        if (!counts) counts = await this.storage.rebuildCounts();
+        return json({
+          active_count: counts["page/"],
+          trash_count: counts["trash/"],
+          count_seq: counts.seq,
+        });
       }
       if (pathname === "/internal/project-discovery") {
         if (request.headers.has("authorization") || request.headers.has("cookie"))
@@ -859,12 +926,12 @@ export class Catalog {
       }
       if (typeof body.operation !== "string") throw new HttpError(400, "Unknown catalog operation");
       const args = catalogFields(body.arguments ?? {});
-      const limit = forwardedPageLimit(body.page_limit, this.env);
-      if (body.operation === "list_pages") {
-        // An editor's request cannot supply the owner's verified email.
-        await this.rememberPageLimit(body.page_fallback_limit ?? body.page_limit);
-        return await this.listPages(request, identity, args, limit);
-      }
+      const orgId = normalizeOrgId(body.org_id) ?? primaryOrgId(identity);
+      const orgQuota = parseForwardedOrgQuota(body.org_quota);
+      if (orgId && (!this.ctx.id.name || this.ctx.id.name === identity.principal))
+        await this.rememberOwner(identity.principal, orgId);
+      if (body.operation === "list_pages")
+        return await this.listPages(request, identity, args, orgQuota, orgId);
       if (body.operation === "page_cards") return await this.pageCards(request, identity, args);
       if (body.operation === "search_pages") return await this.searchPages(request, identity, args);
       if (INBOX_OPERATIONS.includes(body.operation))
@@ -895,7 +962,14 @@ export class Catalog {
         // A change to a Project, or a read that can claim an invitation to
         // it, drops its remembered list_projects answers before and after.
         this.projectReads.evict(args.space_id);
-        const response = await this.changeProject(request, identity, body.operation, args, limit);
+        const response = await this.changeProject(
+          request,
+          identity,
+          body.operation,
+          args,
+          orgQuota,
+          orgId,
+        );
         this.projectReads.evict(args.space_id ?? (await createdProjectId(response)));
         return response;
       }
@@ -936,6 +1010,7 @@ export class Catalog {
         if (args.action === "preview") {
           if (await this.storage.get(`host/deleted/${args.page_id}`)) {
             await this.storage.delete(`trash/${args.page_id}`);
+            this.syncOrgQuotaCounts(orgId, identity.principal);
             await this.notifyTombstone(requirePageIdArgument(args.page_id));
             throw new HttpError(404, "Page not found", "page_not_found");
           }
@@ -1008,7 +1083,8 @@ export class Catalog {
             key,
             digest,
             inspected,
-            limit,
+            orgQuota,
+            orgId,
             identity,
           },
         );
@@ -1042,7 +1118,7 @@ export class Catalog {
             (partsAssets(starterContent[starter], parts).length > 0 && !this.env.PAGES_ASSETS))
         )
           throw new HttpError(400, "This starter is unavailable");
-        await this.requirePageRoom(limit);
+        this.requireOrgPageRoom(orgQuota);
         if (
           registering &&
           ((await this.storage.get<CatalogEntry>(`page/${args.page_id}`)) ||
@@ -1154,8 +1230,11 @@ export class Catalog {
         // under its Page ID is not its reservation.
         const pageKey = `page/${intent.pageId}`;
         const previous = await this.storage.get<CatalogEntry>(pageKey);
-        if (previous?.pending) await this.storage.delete(pageKey);
-        await this.requirePageRoom(limit);
+        if (previous?.pending) {
+          await this.storage.delete(pageKey);
+          this.syncOrgQuotaCounts(orgId, identity.principal);
+        }
+        this.requireOrgPageRoom(orgQuota);
       }
       return await this.completeCreation(request, {
         key,
@@ -1164,6 +1243,7 @@ export class Catalog {
         registering,
         resumed: !!inspected.entry,
         owner: identity.principal,
+        orgId,
       });
     } catch (error) {
       return errorResponse(error, "catalog");
@@ -1179,13 +1259,10 @@ export class Catalog {
       registering?: boolean;
       resumed: boolean;
       owner: string;
+      orgId?: string | null;
     },
   ) {
     return completeCreation(this, request, options);
-  }
-
-  async rememberPageLimit(limit: unknown) {
-    return rememberPageLimit(this, limit);
   }
 
   async placedElsewhere(args: CatalogObject) {
@@ -1217,7 +1294,8 @@ export class Catalog {
       key: string;
       digest: string;
       inspected: Inspection;
-      limit: number;
+      orgQuota: ForwardedOrgQuota | null;
+      orgId?: string | null;
       identity: AuthenticatedPagesIdentity;
     },
   ) {
@@ -1252,17 +1330,23 @@ export class Catalog {
     request: Request,
     identity: AuthenticatedPagesIdentity,
     args: CatalogObject,
-    limit: number,
+    orgQuota: ForwardedOrgQuota | null,
+    orgId: string | null = null,
   ) {
-    return createSpace(this, request, identity, args, limit);
+    return createSpace(this, request, identity, args, orgQuota, orgId);
   }
 
   async updateSpace(request: Request, identity: AuthenticatedPagesIdentity, args: CatalogObject) {
     return updateSpace(this, request, identity, args);
   }
 
-  async deleteSpace(request: Request, identity: AuthenticatedPagesIdentity, args: CatalogObject) {
-    return deleteSpace(this, request, identity, args);
+  async deleteSpace(
+    request: Request,
+    identity: AuthenticatedPagesIdentity,
+    args: CatalogObject,
+    orgId: string | null = null,
+  ) {
+    return deleteSpace(this, request, identity, args, orgId);
   }
 
   async projectSpaceTitle(
@@ -1859,9 +1943,10 @@ export class Catalog {
     request: Request,
     identity: AuthenticatedPagesIdentity,
     args: CatalogObject,
-    limit: number,
+    orgQuota: ForwardedOrgQuota | null,
+    orgId: string | null = null,
   ) {
-    return listPages(this, request, identity, args, limit);
+    return listPages(this, request, identity, args, orgQuota, orgId);
   }
 
   async scanCandidates(

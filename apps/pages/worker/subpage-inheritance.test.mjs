@@ -5,6 +5,7 @@ import { BUILD_FEATURES } from "../model/schema-features.ts";
 import { APP_CLIENT_SECRET, startLocalAuthsu } from "../scripts/fixtures/local-authsu.mjs";
 import worker, { Page } from "./index.ts";
 import { browserSession } from "./browser-session-fixture.mjs";
+import { recordOrganizationMemberships } from "./organization-memberships.ts";
 import { world } from "./projects-fixture.mjs";
 
 class Socket extends EventTarget {
@@ -531,7 +532,11 @@ test("an API key can't share a Page by moving or restoring it into a shared plac
 
   const parent = await create();
   const { project_id } = (
-    await w.call("owner", "create_project", { title: "Project", nonce: w.key() })
+    await w.call("owner", "create_project", {
+      title: "Project",
+      visibility: "private",
+      nonce: w.key(),
+    })
   ).body;
   const child = await create({ parent_id: parent });
   const loose = await create();
@@ -558,6 +563,12 @@ test("an API key can't share a Page by moving or restoring it into a shared plac
   assert.equal(await memberReads(child), false);
 
   // The person can restore into the shared Project, and a key can move it back out.
+  await recordOrganizationMemberships(
+    w.env,
+    w.owner,
+    [{ id: "org-owner-fixture", name: "Owner Org" }],
+    Date.now(),
+  );
   await ok(restore(inProject, w.asPerson));
   assert.equal(await memberReads(inProject), true);
   await ok(move(loose, { parent_id: parent }, w.asPerson));
