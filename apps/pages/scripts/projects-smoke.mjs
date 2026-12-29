@@ -1769,11 +1769,12 @@ try {
     await expect(tab).toHaveURL(/\/p\/[0-9a-f-]{36}(?:\/[A-Za-z0-9_-]+)?$/, { timeout: 30000 });
     const created = pageIdOf(tab.url());
     await expect(tab.getByLabel("Page title")).toBeFocused({ timeout: 30000 });
-    // A Page alice added offers New sub-page to her too, and no Move or Trash.
+    // A Page alice added offers New sub-page and Move to Trash to her, and no Move to….
     await tab.locator('summary[aria-label="Document actions"]').click();
     const actions = tab.locator(".document-actions .menu-popover").getByRole("button");
     await expect(actions.filter({ hasText: "New sub-page" })).toBeVisible({ timeout: 30000 });
-    await expect(actions.filter({ hasText: "Move to Trash" })).toHaveCount(0);
+    await expect(actions.filter({ hasText: "Move to Trash" })).toBeVisible({ timeout: 30000 });
+    await expect(actions.filter({ hasText: "Move to…" })).toHaveCount(0);
     await tab.locator('summary[aria-label="Document actions"]').click();
     const listedTeam = await ok("owner", "list_pages", { project_id: team.project_id });
     assert.ok(
