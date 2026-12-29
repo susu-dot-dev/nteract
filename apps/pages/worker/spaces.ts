@@ -83,6 +83,18 @@ export type SpaceDeletionRecord = {
   comment_heads: string[] | null;
   at: string;
 };
+/**
+ * Minimal tombstone kept after `Space.remove` deletes `space/record` so
+ * cross-account `org_admin` retries of a completed `delete_project` (or prior
+ * `update_space`) still route to the owner's Catalog DO and return the
+ * recorded receipt instead of `404`.
+ * Normative in the Space Durable Object.
+ */
+export type SpaceDeletedTombstone = {
+  space_id: string;
+  owner: string;
+  deleted_at: string;
+};
 export type SpaceRecord = {
   space_id: string;
   title: string;
@@ -126,6 +138,7 @@ export const SPACE_DESCRIPTION_LIMIT = 2000;
 const RECEIPT_LIMIT = 64;
 const RECEIPT_DELETE_BATCH = 128;
 const RECORD = "space/record";
+const DELETED_TOMBSTONE = "space/deleted";
 
 const receiptKey = (key: string): string => `host/receipt/${key.slice("host/operation/".length)}`;
 
@@ -340,7 +353,12 @@ export function publicSpace(
     description: record.description ?? "",
     document_id: record.document_id,
     role,
-    ...(decision?.capabilities.includes("create_items") && role !== "owner" && role !== "editor"
+    can_manage_access: decision ? decision.capabilities.includes("share") : true,
+    can_delete: decision ? decision.capabilities.includes("trash") : true,
+    ...(decision?.capabilities.includes("create_items") &&
+    role !== "owner" &&
+    role !== "org_admin" &&
+    role !== "editor"
       ? { can_create_pages: true }
       : {}),
     revision: record.revision ?? 0,
@@ -424,10 +442,28 @@ export class Space {
           rawArgs && typeof rawArgs === "object" ? (rawArgs as Record<string, unknown>) : {};
         requireSpaceIdArgument(args?.space_id);
         const record = (await this.ctx.storage.get(RECORD)) as SpaceRecord | undefined;
+        const includeDeleting = args?.include_deleting === true;
+        if (!record) {
+          if (includeDeleting) {
+            const tombstone = (await this.ctx.storage.get(DELETED_TOMBSTONE)) as
+              | SpaceDeletedTombstone
+              | undefined;
+            if (
+              tombstone &&
+              tombstone.space_id === args.space_id &&
+              (!this.ctx.id?.name || this.ctx.id.name === args.space_id) &&
+              typeof tombstone.owner === "string" &&
+              tombstone.owner.length > 0
+            ) {
+              await this.ctx.storage.sync();
+              return json({ page_id: null, owner: tombstone.owner, deleted: true });
+            }
+          }
+          throw spaceNotFound();
+        }
         if (
-          !record ||
           record.pending ||
-          record.deletion ||
+          (record.deletion && !includeDeleting) ||
           record.space_id !== args.space_id ||
           (this.ctx.id?.name && this.ctx.id.name !== args.space_id) ||
           !validPageId(record.document_id)
@@ -502,9 +538,13 @@ export class Space {
         const args =
           rawArgs && typeof rawArgs === "object" ? (rawArgs as Record<string, unknown>) : {};
         const record = (await this.ctx.storage.get(RECORD)) as SpaceRecord | undefined;
+        const deletionAllowed =
+          typeof args.deletion_id === "string" &&
+          args.deletion_id.length > 0 &&
+          record?.deletion?.id === args.deletion_id;
         if (
           !record ||
-          record.deletion ||
+          (record.deletion && !deletionAllowed) ||
           record.space_id !== args.space_id ||
           record.owner !== args.owner
         )
@@ -537,8 +577,8 @@ export class Space {
       if (record?.deletion) record = undefined;
       const sharingIdentity = identity as unknown as SharingIdentity;
       // A Space the caller cannot read looks exactly like a missing one.
-      if (!record || !can("read", effectiveSpaceRecord(record, this.env), identity))
-        throw spaceNotFound();
+      const effective = record ? effectiveSpaceRecord(record, this.env) : undefined;
+      if (!record || !effective || !can("read", effective, identity)) throw spaceNotFound();
       if (path === "/internal/space/read") {
         this.scheduleLazyOrgIndexSync(record);
         // get_project opens a specific Project. Listing discovery candidates and
@@ -550,6 +590,7 @@ export class Space {
             record,
             sharingIdentity,
           )) as SpaceRecord;
+        const readEffective = effectiveSpaceRecord(record, this.env);
         // An organization has no member list to fan out to, so a person who
         // opens the Project through its organization grant records an opened
         // hint (project-opened.ts) in their own Catalog. Like every hint it
@@ -558,7 +599,7 @@ export class Space {
         // lists the Project, so a failure to write it never fails the open.
         if (
           args.claim !== false &&
-          projectDecision(record, identity).basis.via === "organization"
+          projectDecision(readEffective, identity).basis.via === "organization"
         ) {
           try {
             await deliverProjectHint(this.env as RecipientEnv, identity.principal, {
@@ -568,12 +609,17 @@ export class Space {
             });
           } catch {}
         }
-        return json(publicSpace(record, identity));
+        const body = publicSpace(readEffective, identity);
+        return json(
+          args.include_capabilities === true
+            ? { ...body, can_edit: can("edit", readEffective, identity) }
+            : body,
+        );
       }
       if (path === "/internal/space/access") {
         if (args.read) requireAccessInspection(identity);
         else requireAccessActionScope(identity, args.action);
-        if (identity.principal !== record.owner)
+        if (!can("share", effective, identity))
           throw new HttpError(403, "Only the Project owner can manage access");
         if (!args.read) {
           requireWrite(identity);
@@ -633,7 +679,7 @@ export class Space {
             return json({ revision: previous.receipt.revision ?? 0 });
           }
           const proposed = await proposeSharingMutation(
-            { ...record, pageId: record.space_id },
+            { ...effective, pageId: record.space_id },
             sharingIdentity,
             args,
             Date.now(),
@@ -662,7 +708,6 @@ export class Space {
           }
           return json(receipt);
         }
-        const effective = effectiveSpaceRecord(record, this.env);
         const roster = publicProjectAccess(effective);
         // The organization choices follow the owner's leases now.
         return json({
@@ -803,9 +848,10 @@ export class Space {
     if (step === "delete" && !record) return json({ space_id: args.space_id, deleted: true });
     if (step === "reopen" && !record?.deletion)
       return json({ space_id: args.space_id, reopened: true });
-    if (!record || (record.deletion && !ours) || !can("read", record, identity))
+    const effective = record ? effectiveSpaceRecord(record, this.env) : undefined;
+    if (!record || !effective || (record.deletion && !ours) || !can("read", effective, identity))
       throw spaceNotFound();
-    if (identity.principal !== record.owner)
+    if (!can("trash", effective, identity))
       throw new HttpError(403, "Only the Project owner can delete it");
 
     const binding = ({
@@ -919,8 +965,14 @@ export class Space {
     if (this.env.DB) {
       await syncOrgSpaceIndex(this.env, null, record.space_id).catch(() => {});
     }
+    const tombstone: SpaceDeletedTombstone = {
+      space_id: record.space_id,
+      owner: record.owner,
+      deleted_at: new Date().toISOString(),
+    };
+    await this.ctx.storage.put(DELETED_TOMBSTONE, tombstone);
     for (const key of (await this.ctx.storage.list()).keys())
-      if (key !== RECORD) await this.ctx.storage.delete(key);
+      if (key !== RECORD && key !== DELETED_TOMBSTONE) await this.ctx.storage.delete(key);
     await this.ctx.storage.delete(RECORD);
     await this.ctx.storage.sync();
     return json({ space_id: record.space_id, deleted: true });
@@ -932,7 +984,7 @@ export class Space {
     record: SpaceRecord,
   ): Promise<Response> {
     requireWrite(identity);
-    if (identity.principal !== record.owner)
+    if (!can("edit", effectiveSpaceRecord(record, this.env), identity))
       throw new HttpError(403, "Only the Project owner can update it");
     const { title, description } = validateSpaceInput(args, { creating: false });
     const key = await operationKey(args, identity, "project");

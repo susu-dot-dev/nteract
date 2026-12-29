@@ -217,8 +217,10 @@ const DOCUMENTS_AND_PERMISSIONS = `## Documents and permissions
 
 Pages start private. Editors can write and comment, commenters can read and
 comment, and viewers can read. The owner can move a Page to Trash, restore it,
-or purge it. A Project owner manages Project access; a Page creator with active
-own-Page control can manage that Page's overrides. Credential scope further limits
+or purge it. A Project owner (or a human organization admin on an
+organization-shared Project) manages Project access, updates, and empty-Project
+deletion; a Page creator with active own-Page control can manage that Page's
+overrides. Credential scope further limits
 the account's permissions. See Sharing and access above for Project organization
 sharing and Page and agent policy overrides.`;
 
@@ -673,7 +675,8 @@ ${part.sharingScopeParagraph}${emailInviteNote}
   an organization. Pass the current revision as expected_revision and a nonce
   to every manage_access call. The receipt returns the new revision.
 
-Project owners manage Project access. A Page creator with active own-Page
+Project owners (and human organization admins on organization-shared Projects)
+manage Project access. A Page creator with active own-Page
 control can manage that Page's overrides. People overrides accept viewer,
 commenter or editor. Agent overrides accept those roles or the presets read,
 comment, own_pages, user_pages and edit. Project agent policy accepts a preset
@@ -925,13 +928,14 @@ project_id_as_page_id or page_id_as_project_id, naming the right tool and argume
   a retry after that is a new request that can create a second Project.
 - list_projects: optional cursor and limit to list your Projects, or pass
   project_id to read one Project. Returns project_id, title, description, revision,
-  role (owner, editor, commenter or viewer), owner, url and document_id (the ID
+  role (owner, org_admin, editor, commenter or viewer), owner, url and document_id (the ID
   of its content document). A list also gives page_count, the active Pages at any
   depth, for each Project you own.
 - manage_project (action: "update"): project_id, title and/or description, expected_revision (the
   revision from list_projects; project_revision_conflict when stale) and nonce. A retry whose revision has passed returns superseded:true and
   applied:false with the current Project; read it before deciding what to do.
-- delete_project deletes a Project you own permanently, with its content,
+- delete_project deletes a Project you own (or an organization-shared Project
+  as a human organization admin) permanently, with its content,
   comments, members and invitations; it cannot be undone. A Project that still
   holds a Page, even one in Trash, returns project_not_empty: move its Pages
   out, or trash and purge them, first. Call it with {"action": "preview"}: the

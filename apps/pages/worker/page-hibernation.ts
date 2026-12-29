@@ -128,6 +128,7 @@ export interface PageHibernationHost {
   resolveProjectAccessFor(
     identity: object,
     metadata: Parameters<typeof resolveInheritedAccess>[1],
+    options?: { spaceDeletionId?: string },
   ): Promise<ProjectAccessResolution>;
 }
 
@@ -1101,6 +1102,7 @@ export async function resolveProjectAccessFor(
   host: PageHibernationHost,
   identity: object,
   metadata: Parameters<typeof resolveInheritedAccess>[1],
+  options?: { spaceDeletionId?: string },
 ): Promise<ProjectAccessResolution> {
   let snapshot: ProjectAccessSnapshot | null = null;
   let scan: string | undefined;
@@ -1108,6 +1110,7 @@ export async function resolveProjectAccessFor(
   try {
     const inherited = await resolveInheritedAccess(host.env, metadata, Date.now(), {
       includeTrashed: pageState(metadata) === "trashed",
+      ...(options?.spaceDeletionId ? { spaceDeletionId: options.spaceDeletionId } : {}),
     });
     snapshot = inherited.project;
     scan = inherited.scan;
@@ -1119,6 +1122,7 @@ export async function resolveProjectAccessFor(
   const resolved: ProjectAccessResolution = {
     owner: metadata?.owner,
     pageId: metadata?.pageId,
+    ...(options?.spaceDeletionId ? { listing: true } : {}),
     snapshot,
     ...(scan && { scan }),
     unavailable,

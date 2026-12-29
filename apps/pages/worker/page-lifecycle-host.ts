@@ -186,7 +186,11 @@ export async function lifecycle(
   route: keyof typeof LIFECYCLE_OPERATIONS,
 ) {
   requireWrite(identity);
-  const owner = pageRelation(host.metadata, identity.principal) === "owner";
+  const directOwner = pageRelation(host.metadata, identity.principal) === "owner";
+  const enforced = host.enforcedMetadata?.(identity) ?? host.metadata;
+  const action = route === "restore" ? "restore" : route === "purge" ? "purge" : "trash";
+  const hasActor = "actor" in identity && Boolean(identity.actor?.id);
+  const owner = directOwner || (!hasActor && agentAllowsLifecycle(enforced, identity, action));
   const actor = owner
     ? "owner"
     : host.disclosesDeletion(identity.principal)
@@ -194,6 +198,7 @@ export async function lifecycle(
       : "stranger";
   // A non-owner is refused before the body is read.
   if (!owner) {
+    if (host.projectUnavailable?.(identity)) throw projectPolicyUnavailable();
     const type = route === "purge" ? "purgeConfirm" : route;
     return lifecycleReply(host, pageLifecycle.step(lifecycleState(host), { type, actor }).response);
   }
@@ -202,10 +207,9 @@ export async function lifecycle(
   // Check the cap independently of the Page's current lifecycle state so
   // replays and barrier retries on deleted Pages and state-machine refusals on
   // active Pages still reach the lifecycle machine.
-  if ("actor" in identity && identity.actor?.id) {
+  if (hasActor) {
     if (host.projectUnavailable?.(identity)) throw projectPolicyUnavailable();
-    const enforced = host.enforcedMetadata?.(identity) ?? host.metadata;
-    if (!agentAllowsLifecycle(enforced, identity)) {
+    if (!agentAllowsLifecycle(enforced, identity, action)) {
       throw new HttpError(
         403,
         "Agent policy does not allow this lifecycle action on this Page",

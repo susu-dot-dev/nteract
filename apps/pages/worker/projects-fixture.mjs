@@ -142,13 +142,18 @@ export async function world(
         const replaced = await hooks.lifecycle(id, init?.signal);
         if (replaced instanceof Response) return replaced;
       }
+      const pathname = new URL(request.url).pathname;
       const fault = faults.get(id);
       if (fault === "before") {
         faults.delete(id);
         return Response.json({ error: "Injected outage" }, { status: 500 });
       }
       const response = await target().fetch(request);
-      if (fault === "lost") {
+      if (fault === "lost" && pathname !== "/internal/space/content") {
+        faults.delete(id);
+        return Response.json({ error: "Lost response" }, { status: 500 });
+      }
+      if (fault && typeof fault === "object" && fault.mode === "lost" && pathname === fault.path) {
         faults.delete(id);
         return Response.json({ error: "Lost response" }, { status: 500 });
       }

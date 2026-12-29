@@ -335,6 +335,36 @@ const QUOTA_OPERATIONS = new Set([
 ]);
 /** Catalog operations that only need `org_id` forwarded for post-commit count sync. */
 const ORG_ID_OPERATIONS = new Set(["purge_page", "delete_project"]);
+/** Resolve the Catalog DO that owns `spaceId` so `org_admin` updates and
+ * deletions run directly on the owner's Catalog in one hop. Falls back to
+ * `fallbackPrincipal` on `404` so missing-Project and owner replay semantics
+ * stay unchanged. */
+async function resolveSpaceCatalogOwner(
+  env: GatewayEnv,
+  spaceId: string,
+  fallbackPrincipal: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  const response = await env.PROJECTS.getByName(spaceId).fetch(
+    new Request("https://pages.internal/internal/space/content", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ space_id: spaceId, include_deleting: true }),
+      ...(signal ? { signal } : {}),
+    }),
+  );
+  if (response.status === 404) {
+    await response.body?.cancel();
+    return fallbackPrincipal;
+  }
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new HttpError(503, "Project is temporarily unavailable");
+  }
+  const body = (await response.json()) as { owner?: unknown };
+  return typeof body.owner === "string" && body.owner ? body.owner : fallbackPrincipal;
+}
+
 /** The resolved org quota snapshot for a Catalog forward (org-quota.ts). It sits
  * beside `arguments`, never inside them, so a caller can't forge it, and
  * /internal/catalog is reachable only through the host. Timed as `quota`. */
@@ -549,16 +579,28 @@ async function invoke(
       ...(await quotaFields(env, identity, operation, timing)),
     };
     const safe = safeToRepeat(operation, catalogArgs);
+    const routeBySpaceOwner = operation === "update_space" || operation === "delete_project";
     // `catalog` is the call as the gateway sees it: the Catalog's queue wait
     // and its work, which its own `cat_` phases break down.
     const response = await timing.measure("catalog", () =>
       withinToolDeadline(
-        async (signal) =>
-          takeCatalogPhases(
+        async (signal) => {
+          const catalogOwner = routeBySpaceOwner
+            ? await untilAborted(
+                resolveSpaceCatalogOwner(
+                  env,
+                  catalogArgs.space_id as string,
+                  identity.principal,
+                  signal,
+                ),
+                signal,
+              )
+            : identity.principal;
+          return takeCatalogPhases(
             await bufferedResponse(
               await withRepeatSafety(
                 await untilAborted(
-                  env.CATALOGS.getByName(identity.principal).fetch(
+                  env.CATALOGS.getByName(catalogOwner).fetch(
                     askCatalogPhases(forwarded(request, "/internal/catalog", body), timing),
                     { signal },
                   ),
@@ -570,7 +612,8 @@ async function invoke(
               signal,
             ),
             timing,
-          ),
+          );
+        },
         { safe },
       ),
     );

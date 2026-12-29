@@ -12,6 +12,7 @@ import {
   type PeopleRole,
 } from "../shared/agent-policy.ts";
 import { MEMBER_ROLES, pageAccess } from "./access.ts";
+import { NO_ACTOR_CHAIN, decide, principalOf, projectObject } from "./authz.ts";
 import { HttpError } from "./auth.ts";
 import { fingerprint, operationKey } from "./mutations.ts";
 import { organizationLeases, organizationProof } from "./organization-memberships.ts";
@@ -105,9 +106,26 @@ export async function organizationSharing(
   const canManageProject =
     !isProject &&
     Boolean(
-      metadata.projectAccess?.relations?.owner?.some(
-        (subject) => subject.type === "user" && subject.id === identity.principal,
-      ),
+      metadata.projectAccess &&
+      decide(
+        principalOf(identity),
+        NO_ACTOR_CHAIN,
+        {
+          type: "project",
+          id: metadata.projectAccess.id ?? null,
+          revision: metadata.projectAccess.revision ?? 0,
+          lifecycle: "active",
+          relations: metadata.projectAccess.relations,
+          container: null,
+          ...(metadata.projectAccess.agent_policy
+            ? { agent_policy: metadata.projectAccess.agent_policy }
+            : {}),
+          ...(metadata.projectAccess.people_default_role
+            ? { people_default_role: metadata.projectAccess.people_default_role }
+            : {}),
+        },
+        now,
+      ).capabilities.includes("share"),
     );
   const projectPeopleRole: PeopleRole | null = projectOrganizationAccess
     ? isPeopleRole(metadata.projectAccess?.people_default_role)
@@ -301,8 +319,15 @@ export async function proposeSharingMutation<T extends AccessMetadata>(
   receipt: { revision: number; [key: string]: unknown };
   replay: boolean;
 }> {
-  if (!pageAccess(metadata, identity, { now }).canManageAccess)
-    throw new HttpError(403, "Only the owner can manage sharing");
+  const canManage = isProject
+    ? decide(
+        principalOf(identity),
+        NO_ACTOR_CHAIN,
+        projectObject(metadata),
+        now,
+      ).capabilities.includes("share")
+    : pageAccess(metadata, identity, { now }).canManageAccess;
+  if (!canManage) throw new HttpError(403, "Only the owner can manage sharing");
   const key = await pageReceiptKey(args, identity);
   const digest = await fingerprint("page_access", args, identity);
   const previous = metadata.acl?.receipts?.[key];
@@ -339,6 +364,16 @@ export async function proposeSharingMutation<T extends AccessMetadata>(
     Object.entries(acl.invites ?? {}).filter(([, invite]) => invite.expiresAt > now),
   );
   if (args.action === "set_organization_access") {
+    const currentOrgId = metadata.acl?.organizationAccess?.id ?? null;
+    if (
+      isProject &&
+      args.organization_id !== null &&
+      currentOrgId !== null &&
+      args.organization_id !== currentOrgId &&
+      identity.principal !== metadata.owner
+    ) {
+      throw new HttpError(403, "Only the Project owner can change the shared organization");
+    }
     if (isProject && args.organization_id !== null && isPeopleRole(args.role)) {
       acl.organizationAccess = await organizationGrant(
         acl,

@@ -967,10 +967,10 @@ test("Page creator owns Page access and peopleRoleOverride overrides Project def
   assert.equal(alicePrivate.canWrite, true);
   assert.equal(alicePrivate.canManageAccess, true);
 
-  // Under a Reader (viewer) Project, People align with Agents and PermissionLevelsTable:
-  // non-owner creator Bob is capped to viewer (no stealth edit/share after freeze),
-  // Project owner Alice retains admin so she can manage overrides, and peopleRoleOverride:
-  // "editor" widens Project-visible people (like Bob and Carol) to editor.
+  // Under an org-shared Reader (viewer) Project, the Project creator is
+  // neutral on teammates' Pages (Alice follows the Project viewer role), while a
+  // human org_admin retains override authority so the Page is never orphaned.
+  // peopleRoleOverride: "editor" widens Project-visible people (like Bob and Carol) to editor.
   const viewerProject = makeProject({
     organizationAccess: { ...org, role: "viewer" },
   });
@@ -982,8 +982,17 @@ test("Page creator owns Page access and peopleRoleOverride overrides Project def
   assert.equal(bobFrozen.canWrite, false);
   assert.equal(bobFrozen.canManageAccess, false);
   const aliceFrozen = pageAccess(frozenBobPage, aliceId, { now });
-  assert.equal(aliceFrozen.canWrite, true);
-  assert.equal(aliceFrozen.canManageAccess, true);
+  assert.equal(aliceFrozen.role, "viewer");
+  assert.equal(aliceFrozen.canWrite, false);
+  assert.equal(aliceFrozen.canManageAccess, false);
+  const orgAdminId = {
+    ...makeIdentity("user:authsu:org-admin"),
+    organizations: [{ ...org, role: "admin", expiresAt: now + 60_000 }],
+  };
+  const adminFrozen = pageAccess(frozenBobPage, orgAdminId, { now });
+  assert.equal(adminFrozen.canWrite, true);
+  assert.equal(adminFrozen.canManageAccess, true);
+  assert.equal(adminFrozen.canDelete, true);
 
   const widenedBobPage = makeProjectPage(viewerProject, {
     creator: { principal: "user:authsu:bob" },

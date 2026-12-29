@@ -62,6 +62,7 @@ import { deriveLocation } from "../model/location.ts";
 import { requirePageIdArgument, requireSpaceIdArgument, spaceNotFound } from "./spaces.ts";
 import { ALL_KEYS, countedStorage } from "./catalog-counts.ts";
 import {
+  lookupMemberOrgId,
   normalizeOrgId,
   parseForwardedOrgQuota,
   primaryOrgId,
@@ -450,6 +451,53 @@ export class Catalog {
       return errorResponse(error, "catalog-location");
     }
   }
+  /** Authorize a cross-account `update_space` or `delete_project` call routed
+   * to the Project owner's Catalog by `gateway.ts`. Allows only human
+   * `org_admin` callers on an org-shared Project owned by `hostOwner`, or an
+   * exact replay of the caller's own recorded intent in this Catalog. */
+  async authorizeCrossAccountSpaceOp(
+    request: Request,
+    identity: AuthenticatedPagesIdentity,
+    hostOwner: string,
+    operation: "update_space" | "delete_project",
+    spaceId: string,
+    args: CatalogObject,
+  ) {
+    if (typeof args.nonce === "string" && args.nonce.length > 0) {
+      const key = await operationKey(args, identity, "catalog");
+      const recorded = await this.storage.get<{ fingerprint?: string }>(key);
+      if (recorded) {
+        const digest = await fingerprint(operation, args, identity);
+        if (recorded.fingerprint === digest) return;
+      }
+    }
+    const response = await this.env.PROJECTS.getByName(spaceId).fetch(
+      forwarded(request, "/internal/space/read", {
+        space_id: spaceId,
+        claim: false,
+        include_capabilities: true,
+      }),
+    );
+    if (response.status >= 500) {
+      await response.body?.cancel();
+      throw new HttpError(503, "Project is temporarily unavailable");
+    }
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw spaceNotFound();
+    }
+    const space = (await response.json()) as {
+      owner?: unknown;
+      can_edit?: unknown;
+      can_delete?: unknown;
+    };
+    if (space.owner !== hostOwner) throw new HttpError(403, "Account access denied");
+    if (operation === "update_space" && space.can_edit !== true)
+      throw new HttpError(403, "Only the Project owner can update it");
+    if (operation === "delete_project" && space.can_delete !== true)
+      throw new HttpError(403, "Only the Project owner can delete it");
+  }
+
   /** One of PROJECT_CHANGES, run as its own route runs it. */
   async changeProject(
     request: Request,
@@ -878,17 +926,36 @@ export class Catalog {
       if (pathname === PROJECT_CREATE_PATH) return await this.projectCreate(request);
       // The own-account routes, create_page included, write nothing before this.
       const identity = await beforeAnyChange(authenticate(request, this.env));
-      if (this.ctx.id.name && this.ctx.id.name !== identity.principal)
-        throw new HttpError(403, "Account access denied");
+      const hostOwner = this.ctx.id.name ?? this.ownerInfo?.principal ?? null;
+      const isCrossAccount = Boolean(hostOwner && hostOwner !== identity.principal);
+      let preReadBody: CatalogObject | undefined;
+      if (isCrossAccount) {
+        if (pathname !== "/internal/catalog" || lane !== "queued")
+          throw new HttpError(403, "Account access denied");
+        preReadBody = catalogFields(await readJson(request));
+        if (preReadBody.operation !== "update_space" && preReadBody.operation !== "delete_project")
+          throw new HttpError(403, "Account access denied");
+        const crossArgs = catalogFields(preReadBody.arguments ?? {});
+        const spaceId = requireSpaceIdArgument(crossArgs.space_id);
+        await this.authorizeCrossAccountSpaceOp(
+          request,
+          identity,
+          hostOwner!,
+          preReadBody.operation,
+          spaceId,
+          crossArgs,
+        );
+      }
       if (pathname === INBOX_SUBJECT_PROFILES_PATH) {
         if (request.method !== "POST" || identity.credentialKind !== "oidc")
           throw new HttpError(403, "A signed-in browser session is required");
         return await this.admitInboxSubjectProfiles(request);
       }
       // A Catalog that no sign-in has opened takes what was held for it now,
-      // before it answers.
-      await this.place(identity.principal, lane);
-      const body = catalogFields(await readJson(request));
+      // before it answers. Cross-account org-admin ops never place another
+      // user's Catalog under the caller's principal.
+      if (!isCrossAccount) await this.place(identity.principal, lane);
+      const body = preReadBody ?? catalogFields(await readJson(request));
       // Only page_cards, search_pages and the comment inbox's operations
       // write no Catalog key, so only they may run outside the queue, each
       // in its own lane.
@@ -926,9 +993,18 @@ export class Catalog {
       }
       if (typeof body.operation !== "string") throw new HttpError(400, "Unknown catalog operation");
       const args = catalogFields(body.arguments ?? {});
-      const orgId = normalizeOrgId(body.org_id) ?? primaryOrgId(identity);
+      const orgId = isCrossAccount
+        ? ((await this.ownerOrgId(hostOwner!)) ??
+          (body.operation === "delete_project"
+            ? await lookupMemberOrgId(this.env, hostOwner!)
+            : null))
+        : (normalizeOrgId(body.org_id) ?? primaryOrgId(identity));
       const orgQuota = parseForwardedOrgQuota(body.org_quota);
-      if (orgId && (!this.ctx.id.name || this.ctx.id.name === identity.principal))
+      if (
+        orgId &&
+        !isCrossAccount &&
+        (!this.ctx.id.name || this.ctx.id.name === identity.principal)
+      )
         await this.rememberOwner(identity.principal, orgId);
       if (body.operation === "list_pages")
         return await this.listPages(request, identity, args, orgQuota, orgId);

@@ -891,6 +891,7 @@ export function Library({
     !!activeProject &&
     !!onCreateInProject &&
     (activeProject.role === "owner" ||
+      activeProject.role === "org_admin" ||
       activeProject.role === "editor" ||
       activeProject.can_create_pages === true);
   // What the list's head says (LibraryList.tsx ListHeader): the list's name,

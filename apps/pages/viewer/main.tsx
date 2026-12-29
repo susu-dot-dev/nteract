@@ -2303,11 +2303,15 @@ function App() {
   const placementRole = placementProjectRecord?.role ?? null;
   const placementCanCreate =
     placementRole === "owner" ||
+    placementRole === "org_admin" ||
     placementRole === "editor" ||
     placementProjectRecord?.can_create_pages === true;
   // The Project's owner, editors, and contractors add Pages to it; a Page they
   // add belongs to the Project owner. Viewers and commenters read the tree.
-  // Moving and trashing stay with the owner (session.canDelete).
+  // Keep Page Move and Trash scoped to the Page's Catalog owner until cross-owner
+  // Page lifecycle routing exists. Inherited org_admin access (`source === "project"`)
+  // still keeps "Delete Project…" enabled below.
+  const canMoveOrTrashPage = Boolean(session?.canDelete && session.access?.source !== "project");
   const addsToProject =
     !!placement?.project_id &&
     !!session &&
@@ -2417,7 +2421,7 @@ function App() {
         },
         // Project content cannot be moved as a Page. Until read_page says
         // where the Page is, Move to… asks when chosen (startMove).
-        session.canDelete &&
+        canMoveOrTrashPage &&
           !projectOpen &&
           placement?.kind !== "project" && {
             key: "move",
@@ -2436,7 +2440,7 @@ function App() {
           },
         // read_page never answers for a Page the host stopped for its format,
         // so its placement stays unknown and the host decides.
-        session.canDelete &&
+        canMoveOrTrashPage &&
           !projectOpen &&
           (placement
             ? placement.kind !== "project"
@@ -2454,14 +2458,19 @@ function App() {
         (() => {
           const deleteProjectId =
             projectOpen || (placement?.kind === "project" ? placement.project_id : null);
-          const ownsProject =
-            placementRole === "owner" ||
-            (projectDetails.value?.project_id === deleteProjectId &&
-              projectDetails.value.role === "owner");
+          const detailRecord =
+            projectDetails.value?.project_id === deleteProjectId ? projectDetails.value : null;
+          const projectCanDelete =
+            detailRecord?.can_delete ??
+            placementProjectRecord?.can_delete ??
+            (placementRole === "owner" ||
+              placementRole === "org_admin" ||
+              detailRecord?.role === "owner" ||
+              detailRecord?.role === "org_admin");
           return (
             !!deleteProjectId &&
             session.canDelete &&
-            ownsProject &&
+            projectCanDelete &&
             !session.authRequired &&
             !!session.identity?.principal &&
             session.identity?.principal === authentication.current?.identity?.principal && {

@@ -251,6 +251,7 @@ test("projectObject without member rows grants only the owner", () => {
   assert.deepEqual(Object.keys(object.relations).sort(), [
     "commenter",
     "editor",
+    "org_admin",
     "owner",
     "viewer",
   ]);

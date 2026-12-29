@@ -778,6 +778,47 @@
           "basis": { "relation": "viewer", "via": "direct" }
         }
       ]
+    },
+    {
+      "name": "org admin administers an org-shared Project",
+      "modes": ["built-in", "external"],
+      "object": "project:org_admin_shared",
+      "lifecycle": "active",
+      "revision": 1,
+      "relationships": [
+        "project:org_admin_shared#org@organization:acme",
+        "project:org_admin_shared#owner@user:alice",
+        "project:org_admin_shared#viewer@organization:acme#member",
+        "organization:acme#member@user:bob",
+        "organization:acme#admin@user:bob",
+        "organization:acme#member@user:carol"
+      ],
+      "principals": [
+        {
+          "subject": "user:bob",
+          "credential": "write",
+          "capabilities": [
+            "read",
+            "edit",
+            "share",
+            "administer",
+            "trash",
+            "restore",
+            "purge",
+            "create_items",
+            "manage_members",
+            "move_within",
+            "move_out"
+          ],
+          "basis": { "relation": "org_admin", "via": "organization" }
+        },
+        {
+          "subject": "user:carol",
+          "credential": "write",
+          "capabilities": ["read"],
+          "basis": { "relation": "viewer", "via": "organization" }
+        }
+      ]
     }
   ]
 }

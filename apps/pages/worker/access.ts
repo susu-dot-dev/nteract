@@ -8,7 +8,6 @@ import {
   agentRoleOverrideRank,
   isAgentRoleOverride,
   isPeopleRole,
-  peopleRoleAllowsOwnPageEdit,
   peopleRoleRank,
   peopleRoleToLinkRole,
   resolveAgentPolicy,
@@ -175,27 +174,7 @@ export function pageGrant(
         container.relations?.commenter?.length ||
         container.relations?.viewer?.length,
       );
-    const containerPeopleRole: PeopleRole | null = isPeopleRole(container.people_default_role)
-      ? container.people_default_role
-      : typeof container.organizationAccess?.role === "string" &&
-          MEMBER_ROLES.includes(container.organizationAccess.role as LinkRole)
-        ? (container.organizationAccess.role as PeopleRole)
-        : ((["editor", "commenter", "viewer"] as readonly LinkRole[]).find((role) =>
-            container.relations?.[role]?.some((subject) => subject.type === "organization"),
-          ) ?? null);
-    const creatorHasControl =
-      creatorPrincipal !== null &&
-      (Boolean(
-        container.relations?.editor?.some(
-          (subject) => subject.type === "user" && subject.id === creatorPrincipal,
-        ),
-      ) ||
-        peopleRoleAllowsOwnPageEdit(containerPeopleRole));
-    if (
-      principal === metadata.owner &&
-      creatorPrincipal !== null &&
-      (!hasNonOwnerAccess || !creatorHasControl)
-    )
+    if (principal === metadata.owner && creatorPrincipal !== null && !hasNonOwnerAccess)
       return { role: "owner", revision, generation: 0 };
     if (
       !projectRole &&
@@ -270,18 +249,24 @@ export function audienceEditUntil(
 }
 
 /**
- * Whether `identity`'s effective agent policy allows lifecycle actions
- * (trash, restore, purge), independent of the Page's current lifecycle state.
- * Callers check this separately from `pageAccess` so replays and barrier
- * retries on deleted Pages and state-machine refusals on active Pages still run.
+ * Whether `identity` is authorized for a lifecycle action (`trash`, `restore`,
+ * or `purge`), evaluated against the active state so replays and barrier
+ * retries on trashed/deleted Pages and state-machine refusals on active Pages
+ * still run.
  */
 export function agentAllowsLifecycle(
   metadata: PageMetadataRecord | null | undefined,
   identity: Partial<PagesCompactIdentity> | null | undefined,
+  action: "trash" | "restore" | "purge" = "trash",
 ): boolean {
-  const principal = principalOf(identity);
-  const cap = effectiveAgentCap(principal, pageObject(metadata, principal.id));
-  return cap === null || cap.role === "editor";
+  if (!metadata) return false;
+  const capability: Capability =
+    action === "restore" ? "restore" : action === "purge" ? "purge" : "trash";
+  const active =
+    pageState(metadata) === "active"
+      ? metadata
+      : { ...metadata, deleted: false, trash: undefined, purged: undefined };
+  return pageDecision(active, identity).capabilities.includes(capability);
 }
 
 /**
@@ -313,7 +298,8 @@ export function pageAccess(
   const decision = decide(principal, NO_ACTOR_CHAIN, object, options?.now ?? Date.now());
 
   const can = (capability: Capability) => decision.capabilities.includes(capability);
-  let role: PageGrant["role"] = decision.basis.relation ?? "none";
+  let role: PageGrant["role"] =
+    decision.basis.relation === "org_admin" ? "owner" : (decision.basis.relation ?? "none");
   // An agent never acts as the human owner; when an agent policy or per-Page
   // override applies, clamp the reported role to the agent's effective cap so
   // downstream checks (such as comment thread resolution) and listings reflect
