@@ -5633,7 +5633,7 @@ content still has the title the update replaced. A content document that
 refuses the edit leaves the Project renamed, and the receipt carries the
 advisory warning `project_header_title_unchanged`.
 
-`delete_project` permanently deletes a Project its owner no longer needs.
+`delete_project` permanently deletes an empty Project its owner (or a human organization admin on an organization-shared Project) no longer needs.
 Anyone else is refused as for `update_project`: a member with `403`, everyone
 else with `project_not_found`. A Project that still holds a Page, active,
 being created or in Trash, is refused with `project_not_empty`; deleting a

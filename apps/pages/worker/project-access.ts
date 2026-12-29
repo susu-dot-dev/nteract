@@ -52,6 +52,8 @@ export type CatalogLocation = {
 // was; direct grants remain independently effective.
 export const PROJECT_ACCESS_LEASE_MS = 60_000;
 
+export const SPACE_DELETION_HEADER = "x-pages-space-deletion";
+
 export const PROJECT_ACCESS_EMPTY: Readonly<ProjectAccessState> = Object.freeze({
   name: "unavailable",
   snapshot: null,
@@ -133,7 +135,7 @@ export async function resolveInheritedAccess(
   env: ProjectAccessEnv,
   metadata: PageMetadataRecord | null | undefined,
   now: number = Date.now(),
-  options: { includeTrashed?: boolean } = {},
+  options: { includeTrashed?: boolean; spaceDeletionId?: string } = {},
 ): Promise<InheritedAccessSnapshot> {
   if (!metadata?.owner || !env.CATALOGS || !env.PROJECTS) return { project: null };
   const includeTrashed = options.includeTrashed === true;
@@ -152,7 +154,9 @@ export async function resolveInheritedAccess(
         location.page_id === metadata.pageId && { scan: stamp }),
     };
   }
-  const projectPolicy = await readProjectPolicy(env.PROJECTS, owner, spaceId, now);
+  const projectPolicy = await readProjectPolicy(env.PROJECTS, owner, spaceId, now, {
+    spaceDeletionId: location.content === true ? options.spaceDeletionId : undefined,
+  });
   // A move out of a Project can precede a new membership. Never combine an old
   // placement with a newly granted ACL.
   const { location: current, stamp: after } = await placement(env, metadata);
@@ -200,12 +204,17 @@ export async function readProjectPolicy(
   owner: string,
   spaceId: string,
   now = Date.now(),
+  options: { spaceDeletionId?: string } = {},
 ) {
   const policy = await read(() =>
     projects.getByName(spaceId).fetch(
       new Request("https://pages.internal/internal/space/policy", {
         method: "POST",
-        body: JSON.stringify({ space_id: spaceId, owner }),
+        body: JSON.stringify({
+          space_id: spaceId,
+          owner,
+          ...(options.spaceDeletionId ? { deletion_id: options.spaceDeletionId } : {}),
+        }),
       }),
     ),
   );

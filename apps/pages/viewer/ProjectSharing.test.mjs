@@ -559,6 +559,74 @@ test("Project sharing prefers live owner.displayName over stale session identity
     { principal: "user:kilo:owner", displayName: "Stale Owner" },
   );
   assert.equal(clearedRows[0].label, "You");
+
+  const adminRows = projectAccessRows(
+    {
+      revision: 5,
+      owner: { principal: "user:kilo:alice", displayName: null },
+      members: {},
+      invites: [],
+    },
+    { principal: "user:kilo:bob-admin", displayName: "Bob Admin", email: "bob@example.com" },
+  );
+  assert.equal(adminRows[0].label, "Project owner");
+  assert.equal(adminRows[0].detail, "");
+  assert.equal(adminRows[0].imageUrl, null);
+});
+
+test("Project sharing renders management controls for org_admin and can_manage_access", async (t) => {
+  const dom = new JSDOM("<div id='root'></div>", { url: "http://localhost/" });
+  for (const name of [
+    "window",
+    "document",
+    "Node",
+    "HTMLElement",
+    "HTMLButtonElement",
+    "KeyboardEvent",
+    "Event",
+  ])
+    globalThis[name] = dom.window[name];
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  const root = createRoot(document.getElementById("root"));
+  t.after(() => {
+    act(() => root.unmount());
+    dom.window.close();
+  });
+  const calls = [];
+  const tool = async (name, args) => {
+    calls.push({ name, args });
+    return {
+      revision: 1,
+      owner: { principal: "user:kilo:alice" },
+      members: {},
+      invites: [],
+      organizationOptions: [{ id: "org-1", name: "Acme" }],
+      organizationProof: { "org-1": "verified" },
+      organizationAccess: { id: "org-1", name: "Acme", role: "editor" },
+    };
+  };
+  await act(async () => {
+    root.render(
+      createElement(ProjectSharing, {
+        project: {
+          project_id: "prj_org_admin",
+          role: "org_admin",
+          can_manage_access: true,
+          title: "Team Space",
+        },
+        session: {
+          authRequired: false,
+          identity: { principal: "user:kilo:bob-admin", displayName: "Bob Admin" },
+        },
+        tool,
+        open: true,
+        onOpenChange: () => {},
+      }),
+    );
+  });
+  assert.ok(calls.some((call) => call.name === "get_project_access"));
+  assert.doesNotMatch(document.body.textContent, /Only the Project owner/);
+  assert.match(document.body.textContent, /Acme/);
 });
 
 test("Project sharing copies the link with the session title's slug, falling back to project title and address slug", async (t) => {

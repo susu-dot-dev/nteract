@@ -2464,6 +2464,86 @@ test("a Project member sees shared tree rows but no structure controls", async (
   assert.equal(document.querySelector(".sub-pages-create"), null);
 });
 
+test("inherited org_admin hides Move to… and Move to Trash on teammates' Pages while keeping Delete Project… on the Project document", async (t) => {
+  cleanUp(t);
+  globalThis.__editor = editorSurface;
+  history.replaceState(null, "", `/p/${ROADMAP}`);
+  const emptyPresence = () => ({
+    peers: new Map(),
+    agentPresence: new Map(),
+    agentProgress: new Map(),
+    threadActivity: new Map(),
+    commentTypingPeers: new Map(),
+    attestedChanges: new Map(),
+    actorProfiles: new Map(),
+    changeIdentities: new Map(),
+    watchPresence: () => () => {},
+  });
+  globalThis.__openPage = async (id) => ({
+    ...fakeSession(id, "one", "Teammate Page"),
+    ...emptyPresence(),
+    canDelete: true,
+    canWrite: true,
+    access: { role: "owner", source: "project", canRead: true, canWrite: true, canDelete: true },
+  });
+  await boot(signedIn, {
+    ...catalog,
+    list_projects: () => ({
+      projects: [
+        {
+          project_id: PROJECT,
+          document_id: PLAN,
+          title: "Shared Project",
+          role: "org_admin",
+          can_manage_access: true,
+          can_delete: true,
+        },
+      ],
+    }),
+    read_page: () => ({
+      page_id: ROADMAP,
+      project_id: PROJECT,
+      kind: "page",
+      breadcrumbs: [{ kind: "project", project_id: PROJECT, title: "Shared Project" }],
+    }),
+  });
+  assert.ok(await until(() => pageAction("Copy link")));
+  assert.equal(!!pageAction("Move to…"), false, "inherited org_admin cannot move teammate Page");
+  assert.equal(
+    !!pageAction("Move to Trash"),
+    false,
+    "inherited org_admin cannot trash teammate Page",
+  );
+  assert.equal(!!pageAction("Delete Project…"), false);
+
+  // Opening the Project document itself still offers Delete Project….
+  cleanUp(t);
+  globalThis.__editor = editorSurface;
+  history.replaceState(null, "", `/project/${PROJECT}`);
+  globalThis.__openPage = async (id) => ({
+    ...fakeSession(id, "one", "Shared Project"),
+    ...emptyPresence(),
+    canDelete: true,
+    canWrite: true,
+    access: { role: "owner", source: "project", canRead: true, canWrite: true, canDelete: true },
+  });
+  await boot(signedIn, {
+    ...catalog,
+    get_project: () => ({
+      project_id: PROJECT,
+      document_id: PLAN,
+      title: "Shared Project",
+      role: "org_admin",
+      can_manage_access: true,
+      can_delete: true,
+      revision: 1,
+    }),
+    read_page: () => ({ page_id: PLAN, project_id: PROJECT, kind: "project", breadcrumbs: [] }),
+    list_pages: () => ({ principal: "one", pages: [], next_cursor: null }),
+  });
+  assert.ok(await until(() => pageAction("Delete Project…")));
+});
+
 test("a Project tree keeps its rows when a return goes unanswered and drops them for another account", async (t) => {
   cleanUp(t);
   globalThis.__openPage = async (id) => fakeSession(id, "one", "Launch");

@@ -17,7 +17,14 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { CAPABILITIES, OBJECT_CAPABILITIES, decide } from "./authz.ts";
+import {
+  CAPABILITIES,
+  OBJECT_CAPABILITIES,
+  decide,
+  pageObject,
+  principalOf,
+  projectObject,
+} from "./authz.ts";
 
 const authzDirectory = fileURLToPath(new URL("../authz/", import.meta.url));
 const fixtures = JSON.parse(readFileSync(join(authzDirectory, "fixtures.json"), "utf8"));
@@ -52,6 +59,18 @@ function leasedCopy(fixture, { leases = true } = {}) {
     return relations;
   };
   const relations = relationsOf(target.type, target.id);
+  const withOrgAdmin = (rels) => {
+    if (!rels.org?.length) return rels;
+    return {
+      ...rels,
+      org_admin: [
+        ...(rels.org_admin ?? []),
+        ...rels.org
+          .filter((subject) => subject.type === "organization")
+          .map((subject) => ({ type: "organization-admin", id: subject.id })),
+      ],
+    };
+  };
   const project = relations.project?.[0];
   const ancestors = [];
   if (target.type === "page") {
@@ -78,13 +97,13 @@ function leasedCopy(fixture, { leases = true } = {}) {
     id: target.id,
     revision: fixture.revision,
     lifecycle: fixture.lifecycle,
-    relations,
+    relations: target.type === "project" ? withOrgAdmin(relations) : relations,
     container: project
       ? {
           type: "project",
           id: project.id,
           revision: 0,
-          relations: relationsOf("project", project.id),
+          relations: withOrgAdmin(relationsOf("project", project.id)),
           ...(leases &&
             fixture.container_valid_until !== undefined && {
               valid_until: fixture.container_valid_until,
@@ -97,13 +116,13 @@ function leasedCopy(fixture, { leases = true } = {}) {
     tuples
       .filter(
         (entry) =>
-          ["organization", "group"].includes(entry.resource.type) &&
-          entry.relation === "member" &&
-          entry.subject.type === "user" &&
-          entry.subject.id === subject.id,
+          (["organization", "group"].includes(entry.resource.type) &&
+            entry.relation === "member") ||
+          (entry.resource.type === "organization" && entry.relation === "admin"),
       )
+      .filter((entry) => entry.subject.type === "user" && entry.subject.id === subject.id)
       .map((entry) => ({
-        type: entry.resource.type,
+        type: entry.relation === "admin" ? "organization-admin" : entry.resource.type,
         id: entry.resource.id,
         expires_at: fixtures.now + fixtures.membership_lease_ms,
       }));
@@ -274,7 +293,8 @@ test("schema.zed declares the model decide() implements", () => {
   assert.deepEqual(definitions.page.relations.commenter, shared);
   // The proposal's rewrites.
   const { project, page } = definitions;
-  assert.equal(project.permissions.contribute, "owner + editor");
+  assert.equal(project.permissions.administer, "owner + org->admin");
+  assert.equal(project.permissions.contribute, "administer + editor");
   assert.equal(project.permissions.comment_items, "contribute + commenter");
   assert.equal(project.permissions.read_items, "contribute + commenter + viewer");
   assert.equal(page.permissions.inherited_edit, undefined);
@@ -421,3 +441,191 @@ test(
     }
   },
 );
+
+test("human org_admin overrides org-shared Projects and Pages, never private/standalone/agents", () => {
+  const now = 1_000_000;
+  const ns = "user:authsu";
+  const org = { id: "org-acme", name: "Acme", namespace: ns };
+  const adminHuman = {
+    principal: `${ns}:admin`,
+    namespace: ns,
+    canWrite: true,
+    expiresAt: now + 60_000,
+    organizations: [{ ...org, role: "admin", expiresAt: now + 60_000 }],
+  };
+  const adminAgent = {
+    ...adminHuman,
+    actor: { id: "agent:authsu:bot-1" },
+  };
+  const memberHuman = {
+    principal: `${ns}:member`,
+    namespace: ns,
+    canWrite: true,
+    expiresAt: now + 60_000,
+    organizations: [{ ...org, role: "member", expiresAt: now + 60_000 }],
+  };
+  const projectOwner = {
+    principal: `${ns}:owner`,
+    namespace: ns,
+    canWrite: true,
+    expiresAt: now + 60_000,
+    organizations: [{ ...org, role: "member", expiresAt: now + 60_000 }],
+  };
+  const creatorHuman = {
+    principal: `${ns}:creator`,
+    namespace: ns,
+    canWrite: true,
+    expiresAt: now + 60_000,
+    organizations: [{ ...org, role: "member", expiresAt: now + 60_000 }],
+  };
+
+  const orgSharedProject = {
+    space_id: "prj_shared",
+    owner: projectOwner.principal,
+    acl: {
+      revision: 1,
+      members: {},
+      organizationAccess: { ...org, role: "editor" },
+    },
+  };
+  const privateProject = {
+    space_id: "prj_private",
+    owner: projectOwner.principal,
+    acl: { revision: 1, members: {} },
+  };
+
+  // Human org_admin gets full Project capabilities on org-shared Project.
+  const sharedProjDecision = decide(
+    principalOf(adminHuman),
+    [],
+    projectObject(orgSharedProject),
+    now,
+  );
+  assert.equal(sharedProjDecision.basis.relation, "org_admin");
+  for (const cap of ["administer", "share", "edit", "trash", "restore", "purge"])
+    assert.ok(sharedProjDecision.capabilities.includes(cap), `expected ${cap}`);
+
+  // Human org_admin gets nothing on another user's private Project.
+  assert.deepEqual(
+    decide(principalOf(adminHuman), [], projectObject(privateProject), now).capabilities,
+    [],
+  );
+
+  // Human org_admin gets nothing on another user's standalone Page.
+  const standalonePage = {
+    pageId: "page-standalone",
+    owner: projectOwner.principal,
+    deleted: false,
+    acl: { revision: 0, members: {} },
+  };
+  assert.deepEqual(
+    decide(principalOf(adminHuman), [], pageObject(standalonePage, adminHuman.principal), now)
+      .capabilities,
+    [],
+  );
+
+  // Agent acting for org_admin never receives org_admin override.
+  const agentProjDecision = decide(
+    principalOf(adminAgent),
+    [],
+    projectObject(orgSharedProject),
+    now,
+  );
+  assert.equal(agentProjDecision.basis.relation, "editor");
+  for (const cap of ["administer", "share", "edit", "trash"])
+    assert.equal(agentProjDecision.capabilities.includes(cap), false, `agent must not get ${cap}`);
+
+  // Page inside org-shared Project created by a teammate, downgraded to viewer.
+  const sharedContainer = {
+    ...projectObject(orgSharedProject),
+    organizationAccess: orgSharedProject.acl.organizationAccess,
+    members: orgSharedProject.acl.members,
+    valid_until: now + 60_000,
+  };
+  const sharedTeammatePage = {
+    pageId: "page-shared-team",
+    owner: projectOwner.principal,
+    creator: { principal: creatorHuman.principal },
+    deleted: false,
+    acl: { revision: 2, members: {}, peopleRoleOverride: "viewer" },
+    projectAccess: sharedContainer,
+  };
+
+  // Human org_admin retains override even with peopleRoleOverride: "viewer".
+  const adminPageDecision = decide(
+    principalOf(adminHuman),
+    [],
+    pageObject(sharedTeammatePage, adminHuman.principal),
+    now,
+  );
+  assert.equal(adminPageDecision.basis.relation, "org_admin");
+  for (const cap of ["administer", "share", "edit", "trash", "restore", "purge"])
+    assert.ok(adminPageDecision.capabilities.includes(cap), `admin expected ${cap}`);
+
+  // Agent acting for org_admin is downgraded to viewer by peopleRoleOverride.
+  const adminAgentPageDecision = decide(
+    principalOf(adminAgent),
+    [],
+    pageObject(sharedTeammatePage, adminAgent.principal),
+    now,
+  );
+  assert.deepEqual(adminAgentPageDecision.capabilities, ["read"]);
+
+  // Project creator is neutral on teammates' Pages inside org-shared Projects.
+  const ownerOnTeammatePage = decide(
+    principalOf(projectOwner),
+    [],
+    pageObject(sharedTeammatePage, projectOwner.principal),
+    now,
+  );
+  assert.deepEqual(ownerOnTeammatePage.capabilities, ["read"]);
+
+  // Regular org member is also downgraded to viewer.
+  const memberPageDecision = decide(
+    principalOf(memberHuman),
+    [],
+    pageObject(sharedTeammatePage, memberHuman.principal),
+    now,
+  );
+  assert.deepEqual(memberPageDecision.capabilities, ["read"]);
+
+  // Private Project creator keeps full owner rights even with peopleRoleOverride: "viewer".
+  const privateContainer = {
+    ...projectObject(privateProject),
+    members: privateProject.acl.members,
+    valid_until: now + 60_000,
+  };
+  const privateTeammatePage = {
+    ...sharedTeammatePage,
+    projectAccess: privateContainer,
+  };
+  const privateOwnerDecision = decide(
+    principalOf(projectOwner),
+    [],
+    pageObject(privateTeammatePage, projectOwner.principal),
+    now,
+  );
+  assert.equal(privateOwnerDecision.basis.relation, "owner");
+  for (const cap of ["administer", "share", "edit", "trash", "restore", "purge"])
+    assert.ok(privateOwnerDecision.capabilities.includes(cap), `private owner expected ${cap}`);
+
+  // Non-owner Page creator does not receive trash/restore/purge.
+  const creatorOnOwnPage = decide(
+    principalOf(creatorHuman),
+    [],
+    pageObject(
+      { ...sharedTeammatePage, acl: { revision: 2, members: {} } },
+      creatorHuman.principal,
+    ),
+    now,
+  );
+  assert.deepEqual(creatorOnOwnPage.capabilities, [
+    "read",
+    "comment",
+    "edit",
+    "share",
+    "create_items",
+  ]);
+  for (const cap of ["trash", "restore", "purge"])
+    assert.equal(creatorOnOwnPage.capabilities.includes(cap), false, `must not grant ${cap}`);
+});

@@ -1,5 +1,11 @@
 import { LISTING_FENCE, memberListingEnabled } from "./member-listing.ts";
-import { isUnconditionalPageOwner, pageAccess } from "./access.ts";
+import {
+  agentAllowsLifecycle,
+  isUnconditionalPageOwner,
+  pageAccess,
+  type AccessMetadata,
+} from "./access.ts";
+import { projectPolicyUnavailable, type DocumentPolicy } from "./policy.ts";
 import { timingFor, withOpenTiming } from "./server-timing.ts";
 import type { DurableObjectState } from "@cloudflare/workers-types";
 import * as A from "@automerge/automerge";
@@ -63,12 +69,11 @@ import { incompleteHistory } from "./history-admission.ts";
 import { revisionClock } from "./operation-journal.ts";
 import { headsFor, revisionPlan } from "./revisions.ts";
 import type { HOST_SENDER_ID, PlainSync } from "./plain-sync.ts";
-import type { DocumentPolicy } from "./policy.ts";
 import { ADMISSION_ROUTES, admissionErrorResponse } from "./admission-reasons.ts";
 import type { ProjectLease } from "./project-lease.ts";
 import { COMMENTS_DOC, PAGE_DOC, documentMutation, fingerprint } from "./mutations.ts";
 import { proposeSharingMutation, sharingProjection } from "./sharing.ts";
-import { pageRelation, pageState } from "./access.ts";
+import { pageState } from "./access.ts";
 import { memberRow } from "./authz.ts";
 import { PREVIEW_READ, PREVIEW_MANAGE, publicationHost } from "./published-preview.ts";
 import type { ContentActivity } from "./content-activity.ts";
@@ -287,8 +292,14 @@ export interface PageRouterHost {
   cacheTitle(identity?: Partial<CompactIdentity> | null): void;
   projectAccessForCaller(identity?: object | null): ProjectAccessSnapshot | null;
   projectAccessResolutionUnavailable?(identity?: object | null): boolean;
+  enforcedMetadata?(identity?: Partial<CompactIdentity> | null): AccessMetadata;
+  projectUnavailable?(identity?: object | null): boolean;
   inheritedPartial(identity?: object | null): boolean;
-  refreshProjectAccessFor(identity: object, metadata: PageHostRecord): Promise<void>;
+  refreshProjectAccessFor(
+    identity: object,
+    metadata: PageHostRecord,
+    options?: { spaceDeletionId?: string },
+  ): Promise<void>;
   pageTitle(): unknown;
   pageReferences(): PageReferenceStore;
   catalogContentTime(): string | null;
@@ -946,8 +957,14 @@ export async function run(
       // refusal: a record in a format this build doesn't write reports its
       // lifecycle revision only, with null heads and counts, and nothing
       // opens its documents.
-      if (pageRelation(host.metadata, identity.principal) !== "owner")
+      const enforced = host.enforcedMetadata?.(identity) ?? {
+        ...loadedPageValue(host.metadata, "metadata"),
+        projectAccess: host.projectAccessForCaller(identity),
+      };
+      if (!agentAllowsLifecycle(enforced, identity, "trash")) {
+        if (host.projectUnavailable?.(identity)) throw projectPolicyUnavailable();
         throw new HttpError(403, "Document access denied");
+      }
       if (pageState(host.metadata) !== "active")
         throw new HttpError(404, "Page not found", "page_not_found");
       const revision = loadedPageValue(host.metadata, "metadata").lifecycleRevision ?? 0;
@@ -1186,8 +1203,13 @@ export async function run(
       else requireAccessActionScope(identity, args.action);
       const metadata = loadedPageValue(host.metadata, "metadata");
       const creatorPrincipal = metadata.creator?.principal ?? metadata.owner;
+      const hasOrgAdminLease =
+        !("actor" in identity && identity.actor?.id) &&
+        Boolean(identity.organizations?.some((lease) => lease.role === "admin"));
       const mayResolveInherited =
-        identity.principal === metadata.owner || identity.principal === creatorPrincipal;
+        identity.principal === metadata.owner ||
+        identity.principal === creatorPrincipal ||
+        hasOrgAdminLease;
       const inherited = mayResolveInherited
         ? await resolveInheritedAccess(host.env as ProjectAccessEnv, metadata).catch(() => null)
         : null;

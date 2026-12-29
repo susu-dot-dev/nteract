@@ -36,6 +36,7 @@ import { placedCounts, projectHoldsPages } from "./catalog-location.ts";
 import type { locationScanMemo } from "./catalog-scan-memo.ts";
 import { catalogTitle, lifecycleIndexItem, projectLifecycle } from "./catalog.ts";
 import { forwarded } from "./gateway-forward.ts";
+import { SPACE_DELETION_HEADER } from "./project-access.ts";
 import type { CatalogHostEnv } from "./host-env.ts";
 import {
   CONTENT_IMPACT_PATH,
@@ -682,10 +683,15 @@ export async function spaceDeletionRefusal(
 }
 
 /** What the owner's content document holds now: its heads and discussion. */
-export function contentImpact(host: CatalogSpacesHost, request: Request, documentId: string) {
-  return host.env.PAGES.getByName(documentId).fetch(
-    forwarded(request, CONTENT_IMPACT_PATH, { page_id: documentId }),
-  );
+export function contentImpact(
+  host: CatalogSpacesHost,
+  request: Request,
+  documentId: string,
+  spaceDeletionId?: string,
+) {
+  const req = forwarded(request, CONTENT_IMPACT_PATH, { page_id: documentId });
+  if (spaceDeletionId) req.headers.set(SPACE_DELETION_HEADER, spaceDeletionId);
+  return host.env.PAGES.getByName(documentId).fetch(req);
 }
 
 /** delete_project's preview: what the deletion removes, from the Space and
@@ -762,6 +768,11 @@ export async function runDeletionEffect(
   const { request, key, intent } = run;
   const spaceKey = `space/${intent.spaceId}`;
   const page = host.env.PAGES.getByName(intent.documentId);
+  const deletionRequest = (path: string, body: CatalogObject) => {
+    const req = forwarded(request, path, body);
+    req.headers.set(SPACE_DELETION_HEADER, intent.deletionId);
+    return req;
+  };
   const space = (body: CatalogObject) =>
     host.env.PROJECTS.getByName(intent.spaceId).fetch(
       forwarded(request, "/internal/space/delete", {
@@ -775,7 +786,7 @@ export async function runDeletionEffect(
       // Resumed after a crash, the Project may have gained a Page.
       if (await projectHoldsPages(storage, intent.spaceId))
         return { type: "closed", ok: false, refusal: "not_empty" };
-      const content = await contentImpact(host, request, intent.documentId);
+      const content = await contentImpact(host, request, intent.documentId, intent.deletionId);
       if (!content.ok) {
         await requireAnswer(content);
         run.reply = content;
@@ -827,7 +838,7 @@ export async function runDeletionEffect(
       return;
     case "trash_content": {
       const response = await page.fetch(
-        forwarded(request, "/internal/trash", {
+        deletionRequest("/internal/trash", {
           page_id: intent.documentId,
           nonce: intent.trashKey,
           // Null heads: the content's documents weren't opened, and the
@@ -855,7 +866,7 @@ export async function runDeletionEffect(
       for (let previewed = false; ; previewed = true) {
         if (!intent.purge) {
           const preview = await page.fetch(
-            forwarded(request, "/internal/purge", {
+            deletionRequest("/internal/purge", {
               page_id: intent.documentId,
               action: "preview",
             }),
@@ -871,7 +882,7 @@ export async function runDeletionEffect(
           await storage.put(key, intent);
         }
         const confirmed = await page.fetch(
-          forwarded(request, "/internal/purge", {
+          deletionRequest("/internal/purge", {
             page_id: intent.documentId,
             action: "confirm",
             preview_token: intent.purge.token,

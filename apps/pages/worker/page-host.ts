@@ -148,6 +148,7 @@ import {
   listingSnapshot,
   PROJECT_ACCESS_EMPTY,
   PROJECT_ACCESS_LEASE_MS,
+  SPACE_DELETION_HEADER,
   projectAccessStep,
   resolveInheritedAccess,
 } from "./project-access.ts";
@@ -172,6 +173,7 @@ import { titleProjection } from "./title-projection.ts";
 import { noop } from "./gateway.ts";
 import {
   abandonedError,
+  CONTENT_IMPACT_PATH,
   recordNamesSources,
   VIEW_KEY_PREFIX,
   viewKey,
@@ -761,10 +763,19 @@ export class Page {
           snapshot: snapshot.project,
           unavailable: false,
         });
-      } else
+      } else {
+        const spaceDeletionId =
+          path === CONTENT_IMPACT_PATH || path === "/internal/trash" || path === "/internal/purge"
+            ? request.headers.get(SPACE_DELETION_HEADER) || undefined
+            : undefined;
         await timingFor(request).measure("access", () =>
-          this.refreshProjectAccessFor(identity, metadata),
+          this.refreshProjectAccessFor(
+            identity,
+            metadata,
+            spaceDeletionId ? { spaceDeletionId } : undefined,
+          ),
         );
+      }
     }
     if (
       this.supportsHibernation() &&
@@ -873,19 +884,26 @@ export class Page {
   resolveProjectAccessFor(
     identity: object,
     metadata: Parameters<typeof resolveInheritedAccess>[1],
+    options?: { spaceDeletionId?: string },
   ) {
-    return pageHibernation.resolveProjectAccessFor(this, identity, metadata);
+    return pageHibernation.resolveProjectAccessFor(this, identity, metadata, options);
   }
 
   async refreshProjectAccessFor(
     identity: object,
     metadata: Parameters<typeof resolveInheritedAccess>[1],
+    options?: { spaceDeletionId?: string },
   ) {
     const observed = this.projectAccessState ?? PROJECT_ACCESS_EMPTY;
-    const { snapshot, unavailable } = await this.resolveProjectAccessFor(identity, metadata);
-    // An unfinished read is this caller's alone. Only a settled answer
-    // replaces the snapshot every caller is decided against.
+    const { snapshot, unavailable } = await this.resolveProjectAccessFor(
+      identity,
+      metadata,
+      options,
+    );
+    // A deletion-scoped read and an unfinished read are this caller's alone.
+    // Only a settled normal answer replaces the snapshot every caller sees.
     if (
+      !options?.spaceDeletionId &&
       metadata?.owner &&
       !unavailable &&
       metadata.owner === this.metadata?.owner &&

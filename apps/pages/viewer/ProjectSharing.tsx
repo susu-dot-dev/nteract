@@ -104,6 +104,8 @@ export type ProjectSharingProject = {
   project_id: string;
   role: string;
   title?: string | null;
+  can_manage_access?: boolean;
+  can_delete?: boolean;
 };
 export type ProjectSharingSession = {
   pageId?: string | null;
@@ -233,10 +235,14 @@ export function projectAccessRows(
   const members = Object.entries(value.members ?? {}).filter(([, member]) =>
     Object.hasOwn(ROLE_LABELS, member.role),
   );
+  const isSelfOwner =
+    !value.owner?.principal || !identity?.principal || value.owner.principal === identity.principal;
   const hasOwnerDisplayName = Boolean(value.owner && Object.hasOwn(value.owner, "displayName"));
   const ownerDisplayName = hasOwnerDisplayName
     ? value.owner?.displayName?.trim() || null
-    : identity?.displayName?.trim() || null;
+    : isSelfOwner
+      ? identity?.displayName?.trim() || null
+      : null;
   const nameEntries: DirectMemberNameEntry[] = ownerDisplayName
     ? [{ principal: value.owner?.principal ?? identity?.principal, displayName: ownerDisplayName }]
     : [];
@@ -249,9 +255,9 @@ export function projectAccessRows(
     row({
       id: "owner",
       kind: "acl",
-      imageUrl: value.owner?.imageUrl ?? identity?.picture ?? null,
-      label: ownerDisplayName || "You",
-      detail: identity?.email || "",
+      imageUrl: value.owner?.imageUrl ?? (isSelfOwner ? identity?.picture : null) ?? null,
+      label: ownerDisplayName || (isSelfOwner ? "You" : "Project owner"),
+      detail: isSelfOwner ? identity?.email || "" : "",
       badge: "Owner",
     }),
   ];
@@ -317,18 +323,20 @@ export function ProjectSharing({
   const root: import("react").RefObject<HTMLDivElement | null> = useRef(null);
 
   const button: import("react").RefObject<HTMLButtonElement | null> = useRef(null);
-  const owner = project.role === "owner" && !session?.authRequired;
+  const canManage =
+    (project.can_manage_access ?? (project.role === "owner" || project.role === "org_admin")) &&
+    !session?.authRequired;
   useEffect(() => {
     setEditingVisibility(false);
     setShowAgentLevels(false);
   }, [project.project_id, open]);
   useEffect(() => {
-    if (open && owner) dispatch({ type: "load" });
+    if (open && canManage) dispatch({ type: "load" });
     if (open) panel.current?.focus();
-  }, [open, owner]);
+  }, [open, canManage]);
   useEffect(() => {
     if (
-      !owner ||
+      !canManage ||
       (state.name !== "loading" && state.name !== "saving" && state.name !== "refreshing")
     )
       return;
@@ -349,7 +357,7 @@ export function ProjectSharing({
       },
     });
     return () => subscription.unsubscribe();
-  }, [state, owner, project.project_id, tool]);
+  }, [state, canManage, project.project_id, tool]);
   const dismiss = useEffectEvent(() => onOpenChange(false));
   const escape = useEffectEvent(() => close());
   useEffect(() => {
@@ -409,7 +417,7 @@ export function ProjectSharing({
   // Only the owner reads the Project's access, so a loaded value is the
   // owner's: its organization choices are theirs to manage.
   const linkAccess =
-    owner && state.value
+    canManage && state.value
       ? linkAccessProjection({ ...state.value, access: { canManageAccess: true } })
       : null;
   const sharedAudienceName = linkAccess?.organization?.name ?? null;
@@ -450,17 +458,17 @@ export function ProjectSharing({
           picture: session?.identity?.picture ?? viewer?.picture ?? null,
         }
       : session?.identity;
-  const rows = owner ? projectAccessRows(state.value, ownerIdentity) : [];
+  const rows = canManage ? projectAccessRows(state.value, ownerIdentity) : [];
   const hasDirectCollaborators = rows.length > 1;
   const isPrivate = !sharedAudienceName && !hasDirectCollaborators;
   const showVisibilityEditor = Boolean(
     linkAccess && (editingVisibility || linkAccess.expired || linkAccess.unverified),
   );
   const loadingAccess =
-    project.role === "unknown" || (owner && ["idle", "loading"].includes(state.name));
-  const showCurrentAccess = owner && !failed && state.value !== null && rows.length > 1;
+    project.role === "unknown" || (canManage && ["idle", "loading"].includes(state.name));
+  const showCurrentAccess = canManage && !failed && state.value !== null && rows.length > 1;
   const hasAgentPolicy = Boolean(
-    owner && !failed && (state.value?.agentPolicy || state.value?.agentPolicyPreset),
+    canManage && !failed && (state.value?.agentPolicy || state.value?.agentPolicyPreset),
   );
   return (
     <div className="page-sharing" ref={root}>
@@ -494,7 +502,7 @@ export function ProjectSharing({
           }}
         >
           <div className="share-overview">
-            {owner && !failed && state.value ? (
+            {canManage && !failed && state.value ? (
               <header className="project-visibility">
                 <p>
                   {sharedAudienceName ? (
@@ -527,7 +535,9 @@ export function ProjectSharing({
               <header className="share-heading">
                 <div>
                   <h2>Share Project</h2>
-                  <p>{loadingAccess ? "Loading Project access…" : description(project, owner)}</p>
+                  <p>
+                    {loadingAccess ? "Loading Project access…" : description(project, canManage)}
+                  </p>
                 </div>
               </header>
             )}
@@ -641,7 +651,7 @@ export function ProjectSharing({
                   </section>
                 );
               })()}
-            {owner &&
+            {canManage &&
               !failed &&
               state.value &&
               (hasAgentPolicy || Boolean(linkAccess?.role)) &&

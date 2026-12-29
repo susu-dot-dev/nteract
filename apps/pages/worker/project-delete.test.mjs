@@ -157,8 +157,10 @@ test("the owner deletes an empty Project, and every read answers as for one that
   for (const who of ["owner", "member"])
     assert.deepEqual((await w.call(who, "list_projects")).body.projects, [], who);
 
-  // The Space object, the owner's entries and the member's hint are gone.
-  assert.equal(w.projects.get(projectId).ctx.storage.values.size, 0);
+  // The Space retains only the minimal `space/deleted` tombstone so
+  // cross-account org_admin retries still route to the owner's Catalog; the
+  // record, ACL, receipts, owner entries, and member hint are gone.
+  assert.deepEqual([...w.projects.get(projectId).ctx.storage.values.keys()], ["space/deleted"]);
   const owned = w.catalogStorage();
   assert.equal(await owned.get(`space/${projectId}`), undefined);
   assert.equal(await owned.get(`page/${documentId}`), undefined);
@@ -412,7 +414,7 @@ test("a deletion interrupted after the Space closes resumes on retry and replays
   assert.equal(resumed.status, 200, JSON.stringify(resumed.body));
   assert.deepEqual(resumed.body, { project_id: projectId, deleted: true });
   assert.equal(w.page(project.document_id).metadata.purged !== undefined, true);
-  assert.equal(w.projects.get(projectId).ctx.storage.values.size, 0);
+  assert.deepEqual([...w.projects.get(projectId).ctx.storage.values.keys()], ["space/deleted"]);
   assert.deepEqual(await confirm(w, projectId, token, key), resumed);
   // The same key with another payload is a conflict, not a new deletion.
   const conflict = await confirm(w, projectId, `${token}x`, key);

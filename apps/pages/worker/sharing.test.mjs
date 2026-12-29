@@ -276,3 +276,82 @@ test("authsu owners see that email invitations cannot be claimed", async (t) => 
   const projection = await sharingProjection(base, owner, env);
   assert.equal(projection.emailInvitationsClaimable, false);
 });
+
+test("non-owner org_admin cannot switch a Project's organization_id to another org", async (t) => {
+  resetMembershipCache();
+  const env = { DB: sqliteD1(t).open(), PAGES_AUTHSU_URL: "https://auth.example.org" };
+  const otherOrg = { id: "org-other", name: "Other", namespace };
+  const orgAdmin = {
+    principal: `${namespace}:admin`,
+    namespace,
+    expiresAt: now + 60_000,
+    canWrite: true,
+    organizations: [
+      { ...org, role: "admin", expiresAt: now + 60_000 },
+      { ...otherOrg, role: "admin", expiresAt: now + 60_000 },
+    ],
+  };
+  await recordOrganizationMemberships(
+    env,
+    orgAdmin.principal,
+    [
+      { id: org.id, name: org.name },
+      { id: otherOrg.id, name: otherOrg.name },
+    ],
+    now,
+  );
+  const shared = {
+    ...base,
+    acl: {
+      revision: 1,
+      members: {},
+      organizationAccess: { ...org, role: "editor" },
+    },
+  };
+  await assert.rejects(
+    proposeSharingMutation(
+      shared,
+      orgAdmin,
+      {
+        action: "set_organization_access",
+        organization_id: otherOrg.id,
+        role: "viewer",
+        expected_revision: 1,
+        nonce: "switch-org-denied",
+      },
+      now,
+      env,
+      { isProject: true },
+    ),
+    { status: 403, message: "Only the Project owner can change the shared organization" },
+  );
+  const updated = await proposeSharingMutation(
+    shared,
+    orgAdmin,
+    {
+      action: "set_organization_access",
+      organization_id: org.id,
+      role: "viewer",
+      expected_revision: 1,
+      nonce: "same-org-allowed",
+    },
+    now,
+    env,
+    { isProject: true },
+  );
+  assert.equal(updated.metadata.acl.organizationAccess.role, "viewer");
+  const unshared = await proposeSharingMutation(
+    updated.metadata,
+    orgAdmin,
+    {
+      action: "set_organization_access",
+      organization_id: null,
+      expected_revision: 2,
+      nonce: "unshare-allowed",
+    },
+    now,
+    env,
+    { isProject: true },
+  );
+  assert.equal(unshared.metadata.acl.organizationAccess, null);
+});

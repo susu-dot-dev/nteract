@@ -18,6 +18,7 @@ import { tools } from "../mcp.ts";
 import { invokeProjectApi, withBrowserLinks } from "./project-api.ts";
 import { readPageRoute } from "../shared/routes.ts";
 import { ids, locationOf, world } from "./projects-fixture.mjs";
+import { recordOrganizationMemberships } from "./organization-memberships.ts";
 
 /** Object state for direct index calls; the test awaits each one. */
 const testCtx = {};
@@ -34,6 +35,8 @@ test("a Project is created with its content document, then read, listed and upda
   assert.match(project.project_id, /^prj_/);
 
   assert.deepEqual(Object.keys(project).sort(), [
+    "can_delete",
+    "can_manage_access",
     "created_at",
     "description",
     "document_id",
@@ -2619,4 +2622,464 @@ test("list_pages keeps a Project host outage retryable", async (t) => {
   }));
   const result = await w.call("member", "list_pages", { project_id: project.project_id });
   assert.equal(result.status, 503, JSON.stringify(result.body));
+});
+
+test("org_admin manages, updates, and deletes org-shared Projects and cold Pages, never private Projects or via agents", async (t) => {
+  const orgId = "org-acme-admin";
+  const w = await world(t, {
+    organizations: {
+      owner: [{ id: orgId, name: "Acme Admin" }],
+      member: [{ id: orgId, name: "Acme Admin" }],
+    },
+  });
+  const scopes = ["pages:read", "pages:write", "pages:share", "pages:policy"];
+  const now = Date.now();
+  const humanHeaders = async (userId, role = undefined) => {
+    const principal = `user:anaconda-fixture:${userId}`;
+    await recordOrganizationMemberships(
+      w.env,
+      principal,
+      [{ id: orgId, name: "Acme Admin", ...(role ? { role } : {}) }],
+      now,
+    );
+    return {
+      ...(await browserSession(w.env, principal, {
+        origin: "https://pages.invalid",
+        displayName: userId,
+      })),
+      "content-type": "application/json",
+    };
+  };
+  const callers = {
+    alice: await humanHeaders("fixture-user"),
+    adminHuman: await humanHeaders("admin-user", "admin"),
+    regularMember: await humanHeaders("regular-member"),
+    revokedUser: await humanHeaders("revoked-owner"),
+    adminAgent: {
+      authorization: `Bearer ${w.auth.token({
+        userId: "admin-user",
+        orgId,
+        roles: ["org:admin"],
+        agentId: "agent:authsu:bot-admin",
+        scopes,
+      })}`,
+      "content-type": "application/json",
+    },
+  };
+  const callAs = async (headers, operation, args = {}) => {
+    const response = await worker.fetch(
+      new Request("https://pages.invalid/api/tools", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ operation, arguments: args }),
+      }),
+      w.env,
+    );
+    const body = await response.json();
+    return { status: response.status, body };
+  };
+  const flushAll = async () => {
+    for (let i = 0; i < 3; i++) {
+      await Promise.allSettled(w.jobs);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
+
+  // Alice creates one org-shared Project (with one Page inside) and one private Project.
+  const sharedRes = await callAs(callers.alice, "create_project", {
+    title: "Shared Alpha",
+    visibility: "organization",
+    nonce: w.key(),
+  });
+  assert.equal(sharedRes.status, 200, JSON.stringify(sharedRes.body));
+  const shared = sharedRes.body;
+
+  const privateRes = await callAs(callers.alice, "create_project", {
+    title: "Alice Private",
+    visibility: "private",
+    nonce: w.key(),
+  });
+  assert.equal(privateRes.status, 200, JSON.stringify(privateRes.body));
+  const priv = privateRes.body;
+
+  const childRes = await callAs(callers.alice, "create_page", {
+    title: "Child Doc",
+    project_id: shared.project_id,
+    nonce: w.key(),
+  });
+  assert.equal(childRes.status, 200, JSON.stringify(childRes.body));
+  const childPageId = childRes.body.page_id;
+  await flushAll();
+
+  // 1. org_admin gets 404 on another user's private Project across all endpoints.
+  for (const [op, args] of [
+    ["get_project", { project_id: priv.project_id }],
+    [
+      "update_project",
+      { project_id: priv.project_id, title: "Nope", expected_revision: 0, nonce: w.key() },
+    ],
+    ["get_project_access", { project_id: priv.project_id }],
+    [
+      "manage_project_access",
+      {
+        project_id: priv.project_id,
+        action: "set_organization_access",
+        organization_id: null,
+        expected_revision: 0,
+        nonce: w.key(),
+      },
+    ],
+    ["delete_project", { project_id: priv.project_id, action: "preview" }],
+  ]) {
+    const res = await callAs(callers.adminHuman, op, args);
+    assert.equal(res.status, 404, `private ${op}: ${JSON.stringify(res.body)}`);
+  }
+
+  // 2. Regular org member gets 403 on update_project, manage_project_access, delete_project.
+  assert.equal(
+    (
+      await callAs(callers.regularMember, "update_project", {
+        project_id: shared.project_id,
+        title: "Hack",
+        expected_revision: 0,
+        nonce: w.key(),
+      })
+    ).status,
+    403,
+  );
+  assert.equal(
+    (
+      await callAs(callers.regularMember, "manage_project_access", {
+        project_id: shared.project_id,
+        action: "set_agent_policy",
+        preset: "read",
+        expected_revision: 0,
+        nonce: w.key(),
+      })
+    ).status,
+    403,
+  );
+  assert.equal(
+    (
+      await callAs(callers.regularMember, "delete_project", {
+        project_id: shared.project_id,
+        action: "preview",
+      })
+    ).status,
+    403,
+  );
+
+  // 3. Agent acting for org_admin does NOT receive org_admin override.
+  assert.equal(
+    (
+      await callAs(callers.adminAgent, "update_project", {
+        project_id: shared.project_id,
+        title: "Agent Hack",
+        expected_revision: 0,
+        nonce: w.key(),
+      })
+    ).status,
+    403,
+  );
+  assert.equal(
+    (
+      await callAs(callers.adminAgent, "manage_project_access", {
+        project_id: shared.project_id,
+        action: "set_agent_policy",
+        preset: "read",
+        expected_revision: 0,
+        nonce: w.key(),
+      })
+    ).status,
+    403,
+  );
+  assert.equal(
+    (
+      await callAs(callers.adminAgent, "delete_project", {
+        project_id: shared.project_id,
+        action: "preview",
+      })
+    ).status,
+    403,
+  );
+
+  // 4. Human org_admin can inspect/manage access on a cold Page inside the org-shared Project.
+  const childPageObj = w.page(childPageId);
+  childPageObj.projectAccessState = null;
+  const pageAccessBefore = await callAs(callers.adminHuman, "get_page_access", {
+    page_id: childPageId,
+  });
+  assert.equal(pageAccessBefore.status, 200, JSON.stringify(pageAccessBefore.body));
+  assert.equal(pageAccessBefore.body.access.canManageAccess, true);
+  assert.equal(pageAccessBefore.body.canManageProject, true);
+  const pageAccessUpdate = await callAs(callers.adminHuman, "manage_page_access", {
+    page_id: childPageId,
+    action: "set_people_role_override",
+    role: "viewer",
+    expected_revision: pageAccessBefore.body.access.revision,
+    nonce: w.key(),
+  });
+  assert.equal(pageAccessUpdate.status, 200, JSON.stringify(pageAccessUpdate.body));
+
+  // 5. Human org_admin can get_project_access, manage_project_access, and update_project (retitling document_id).
+  const projRead = await callAs(callers.adminHuman, "get_project", {
+    project_id: shared.project_id,
+  });
+  assert.equal(projRead.status, 200, JSON.stringify(projRead.body));
+  assert.equal(projRead.body.role, "org_admin");
+  assert.equal(projRead.body.can_manage_access, true);
+  assert.equal(projRead.body.can_delete, true);
+
+  const projAccess = await callAs(callers.adminHuman, "get_project_access", {
+    project_id: shared.project_id,
+  });
+  assert.equal(projAccess.status, 200, JSON.stringify(projAccess.body));
+  const projPolicy = await callAs(callers.adminHuman, "manage_project_access", {
+    project_id: shared.project_id,
+    action: "set_agent_policy",
+    preset: "comment",
+    expected_revision: projAccess.body.revision,
+    nonce: w.key(),
+  });
+  assert.equal(projPolicy.status, 200, JSON.stringify(projPolicy.body));
+
+  const updated = await callAs(callers.adminHuman, "update_project", {
+    project_id: shared.project_id,
+    title: "Shared Beta",
+    expected_revision: shared.revision,
+    nonce: w.key(),
+  });
+  assert.equal(updated.status, 200, JSON.stringify(updated.body));
+  assert.equal(updated.body.title, "Shared Beta");
+  const headerRead = await callAs(callers.adminHuman, "read_page", {
+    project_id: shared.project_id,
+    include_content: false,
+    comments: "none",
+  });
+  assert.equal(headerRead.status, 200, JSON.stringify(headerRead.body));
+  assert.equal(headerRead.body.title, "Shared Beta");
+
+  // 6. Human org_admin delete_project on a non-empty org-shared Project returns project_not_empty.
+  const nonEmpty = await callAs(callers.adminHuman, "delete_project", {
+    project_id: shared.project_id,
+    action: "preview",
+  });
+  assert.equal(nonEmpty.status, 409, JSON.stringify(nonEmpty.body));
+  assert.equal(nonEmpty.body.code, "project_not_empty");
+
+  // 7. Human org_admin can delete a revoked user's empty org-shared Project AND
+  // org_quota_accounts updates under (orgId, revokedOwner), NOT (orgId, orgAdmin).
+  const revokedProjRes = await callAs(callers.revokedUser, "create_project", {
+    title: "Revoked Empty",
+    visibility: "organization",
+    nonce: w.key(),
+  });
+  assert.equal(revokedProjRes.status, 200, JSON.stringify(revokedProjRes.body));
+  const revokedProj = revokedProjRes.body;
+  await flushAll();
+
+  const revokedPrincipal = "user:anaconda-fixture:revoked-owner";
+  const adminPrincipal = "user:anaconda-fixture:admin-user";
+  const beforeRow = await w.env.DB.prepare(
+    "SELECT active_count FROM org_quota_accounts WHERE org_id = ? AND principal = ?",
+  )
+    .bind(orgId, revokedPrincipal)
+    .first();
+  assert.equal(beforeRow?.active_count, 1);
+
+  // Simulate revocation: revokedUser's token stops working, adminHuman still deletes the Project.
+  const preview = await callAs(callers.adminHuman, "delete_project", {
+    project_id: revokedProj.project_id,
+    action: "preview",
+  });
+  assert.equal(preview.status, 200, JSON.stringify(preview.body));
+  assert.ok(preview.body.preview_token);
+
+  const confirmed = await callAs(callers.adminHuman, "delete_project", {
+    project_id: revokedProj.project_id,
+    action: "confirm",
+    preview_token: preview.body.preview_token,
+    nonce: w.key(),
+  });
+  assert.equal(confirmed.status, 200, JSON.stringify(confirmed.body));
+  assert.equal(confirmed.body.deleted, true);
+  await flushAll();
+
+  const afterRevoked = await w.env.DB.prepare(
+    "SELECT active_count FROM org_quota_accounts WHERE org_id = ? AND principal = ?",
+  )
+    .bind(orgId, revokedPrincipal)
+    .first();
+  assert.equal(afterRevoked?.active_count, 0, "revoked owner's quota row must drop to 0");
+  const afterAdmin = await w.env.DB.prepare(
+    "SELECT active_count FROM org_quota_accounts WHERE org_id = ? AND principal = ?",
+  )
+    .bind(orgId, adminPrincipal)
+    .first();
+  assert.equal(afterAdmin, null, "org_admin must not have a quota row created under its principal");
+  assert.equal(
+    (await callAs(callers.adminHuman, "get_project", { project_id: revokedProj.project_id }))
+      .status,
+    404,
+  );
+  // 8. Human org_admin withdrawing org access immediately loses access.
+  const freshAccess = await callAs(callers.adminHuman, "get_project_access", {
+    project_id: shared.project_id,
+  });
+  assert.equal(freshAccess.status, 200);
+  const withdraw = await callAs(callers.adminHuman, "manage_project_access", {
+    project_id: shared.project_id,
+    action: "set_organization_access",
+    organization_id: null,
+    expected_revision: freshAccess.body.revision,
+    nonce: w.key(),
+  });
+  assert.equal(withdraw.status, 200, JSON.stringify(withdraw.body));
+  assert.equal(
+    (await callAs(callers.adminHuman, "get_project", { project_id: shared.project_id })).status,
+    404,
+  );
+});
+
+test("org_admin delete_project recovers after lost Space close, Page trash, and Page purge responses", async (t) => {
+  const orgId = "org-acme-admin-recover";
+  const w = await world(t, {
+    organizations: {
+      owner: [{ id: orgId, name: "Acme Recover" }],
+      member: [{ id: orgId, name: "Acme Recover" }],
+    },
+  });
+  const now = Date.now();
+  const humanHeaders = async (userId, role = undefined) => {
+    const principal = `user:anaconda-fixture:${userId}`;
+    await recordOrganizationMemberships(
+      w.env,
+      principal,
+      [{ id: orgId, name: "Acme Recover", ...(role ? { role } : {}) }],
+      now,
+    );
+    return {
+      ...(await browserSession(w.env, principal, {
+        origin: "https://pages.invalid",
+        displayName: userId,
+      })),
+      "content-type": "application/json",
+    };
+  };
+  const ownerHeaders = await humanHeaders("fixture-user");
+  const adminHeaders = await humanHeaders("admin-user", "admin");
+  const ownerPrincipal = "user:anaconda-fixture:fixture-user";
+  const adminPrincipal = "user:anaconda-fixture:admin-user";
+  const callAs = async (headers, operation, args = {}) => {
+    const response = await worker.fetch(
+      new Request("https://pages.invalid/api/tools", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ operation, arguments: args }),
+      }),
+      w.env,
+    );
+    return { status: response.status, body: await response.json() };
+  };
+  const flushAll = async () => {
+    for (let i = 0; i < 3; i++) {
+      await Promise.allSettled(w.jobs);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
+
+  for (const faultSpec of [
+    { label: "space close", kind: "space", path: "/internal/space/delete" },
+    { label: "page trash", kind: "page", path: "/internal/trash" },
+    { label: "page purge", kind: "page", path: "/internal/purge" },
+  ]) {
+    const created = await callAs(ownerHeaders, "create_project", {
+      title: `Recover ${faultSpec.label}`,
+      visibility: "organization",
+      nonce: w.key(),
+    });
+    assert.equal(created.status, 200, JSON.stringify(created.body));
+    const project = created.body;
+    await flushAll();
+
+    const preview = await callAs(adminHeaders, "delete_project", {
+      project_id: project.project_id,
+      action: "preview",
+    });
+    assert.equal(preview.status, 200, JSON.stringify(preview.body));
+
+    const confirmNonce = w.key();
+    const targetId = faultSpec.kind === "page" ? project.document_id : project.project_id;
+    w.faults.set(targetId, { mode: "lost", path: faultSpec.path });
+
+    const failed = await callAs(adminHeaders, "delete_project", {
+      project_id: project.project_id,
+      action: "confirm",
+      preview_token: preview.body.preview_token,
+      nonce: confirmNonce,
+    });
+    assert.equal(
+      failed.status,
+      503,
+      `${faultSpec.label} expected retryable 503, got ${failed.status}: ${JSON.stringify(failed.body)}`,
+    );
+
+    // Retry with the same nonce as the non-owner org_admin: must route back to
+    // the owner's Catalog DO even while record.deletion is set (or after
+    // space/record is replaced by space/deleted), pass contentImpact / trash /
+    // purge with SPACE_DELETION_HEADER, and return the receipt.
+    const retried = await callAs(adminHeaders, "delete_project", {
+      project_id: project.project_id,
+      action: "confirm",
+      preview_token: preview.body.preview_token,
+      nonce: confirmNonce,
+    });
+    assert.equal(
+      retried.status,
+      200,
+      `${faultSpec.label} retry failed: ${JSON.stringify(retried.body)}`,
+    );
+    assert.equal(retried.body.deleted, true);
+    await flushAll();
+
+    // After remove_space deletes space/record, replaying the exact
+    // delete_project nonce must route through space/deleted to the owner's
+    // Catalog DO and return the recorded receipt, while non-replay calls see 404.
+    const spaceStorage = w.projects.get(project.project_id).ctx.storage;
+    assert.equal(await spaceStorage.get("space/record"), undefined);
+    const tombstone = await spaceStorage.get("space/deleted");
+    assert.equal(tombstone?.space_id, project.project_id);
+    assert.equal(tombstone?.owner, ownerPrincipal);
+    const replay = await callAs(adminHeaders, "delete_project", {
+      project_id: project.project_id,
+      action: "confirm",
+      preview_token: preview.body.preview_token,
+      nonce: confirmNonce,
+    });
+    assert.equal(replay.status, 200, JSON.stringify(replay.body));
+    assert.equal(replay.body.deleted, true);
+    const freshAttempt = await callAs(adminHeaders, "delete_project", {
+      project_id: project.project_id,
+      action: "preview",
+    });
+    assert.equal(freshAttempt.status, 404);
+
+    assert.equal(
+      (await callAs(adminHeaders, "get_project", { project_id: project.project_id })).status,
+      404,
+    );
+  }
+
+  const ownerQuota = await w.env.DB.prepare(
+    "SELECT active_count FROM org_quota_accounts WHERE org_id = ? AND principal = ?",
+  )
+    .bind(orgId, ownerPrincipal)
+    .first();
+  assert.equal(ownerQuota?.active_count, 0, "owner quota count must return to 0 after all retries");
+  const adminQuota = await w.env.DB.prepare(
+    "SELECT active_count FROM org_quota_accounts WHERE org_id = ? AND principal = ?",
+  )
+    .bind(orgId, adminPrincipal)
+    .first();
+  assert.equal(adminQuota, null, "org_admin must never get a quota row under its own principal");
 });
