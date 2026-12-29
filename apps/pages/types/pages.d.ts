@@ -9,6 +9,7 @@ declare global {
 
 export interface PagesOrganizationLease {
   id: string;
+  name?: string;
   role?: string;
   namespace?: string;
   expiresAt?: number;

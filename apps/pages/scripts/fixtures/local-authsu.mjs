@@ -110,6 +110,18 @@ function parseScope(raw, own) {
   return { names: kept };
 }
 
+const normalizeRoles = (roles) =>
+  Array.isArray(roles)
+    ? [
+        ...new Set(
+          roles
+            .filter((role) => typeof role === "string")
+            .map((role) => role.trim())
+            .filter(Boolean),
+        ),
+      ].sort()
+    : [];
+
 const send = (res, status, value, headers = {}) =>
   res
     .writeHead(status, { "content-type": "application/json", ...headers })
@@ -117,7 +129,7 @@ const send = (res, status, value, headers = {}) =>
 
 export async function startLocalAuthsu({
   port = 0,
-  now = Date.now,
+  now = () => Date.now(),
   accessSeconds = 900,
   appClientSecret = null,
   appOrigin: initialAppOrigin = "",
@@ -151,6 +163,9 @@ export async function startLocalAuthsu({
   let override = null;
   let introspectOverride = null;
   const revoked = new Set();
+  const rolesOverrides = new Map();
+  const rolesFor = (who) =>
+    rolesOverrides.has(who.id) ? rolesOverrides.get(who.id) : normalizeRoles(who.roles);
 
   const grantKey = (grant) => JSON.stringify([grant.account.id, grant.clientId, grant.resource]);
   // The resources this issuer knows, by exact identifier. The app's is whatever
@@ -181,7 +196,7 @@ export async function startLocalAuthsu({
     };
   };
 
-  const issue = (grant, { withIdToken }) => {
+  const issue = (grant, { withIdToken, includeNonce = withIdToken }) => {
     const at = Math.floor(now() / 1000);
     const refresh = `susu_rt_${randomBytes(32).toString("base64url")}`;
     refreshTokens.set(refresh, grant);
@@ -193,7 +208,8 @@ export async function startLocalAuthsu({
       exp: at + 300,
       auth_time: at,
       ...(grant.account.orgId ? { oid: grant.account.orgId } : {}),
-      ...(grant.nonce ? { nonce: grant.nonce } : {}),
+      roles: rolesFor(grant.account),
+      ...(includeNonce && grant.nonce ? { nonce: grant.nonce } : {}),
       ...(grant.account.name ? { name: grant.account.name } : {}),
       ...(grant.account.email ? { email: grant.account.email, email_verified: false } : {}),
     };
@@ -201,7 +217,7 @@ export async function startLocalAuthsu({
     rewriteClaims = null;
     const access = `susu_at_${randomBytes(32).toString("base64url")}`;
     // The app resource's token opens nothing here but a token exchange.
-    if (grant.resource !== origin) appAccessTokens.set(access, grant);
+    if (grant.resource !== origin) appAccessTokens.set(access, { ...grant, issuedAt: now() });
     return {
       access_token: access,
       token_type: "Bearer",
@@ -308,6 +324,19 @@ export async function startLocalAuthsu({
         authorization_endpoint: `${origin}/oauth/authorize`,
         token_endpoint: `${origin}/oauth/token`,
         revocation_endpoint: `${origin}/oauth/revoke`,
+        claims_supported: [
+          "sub",
+          "iss",
+          "aud",
+          "exp",
+          "iat",
+          "nonce",
+          "name",
+          "email",
+          "email_verified",
+          "oid",
+          "roles",
+        ],
         scopes_supported: [...OIDC_SCOPES, ...APP_SCOPES, ...(directoryMembers ? AUTH_SCOPES : [])],
         jwks_uri: `${origin}/.well-known/jwks.json`,
         response_types_supported: ["code"],
@@ -473,7 +502,7 @@ export async function startLocalAuthsu({
           grant.consentOrder !== newestExchanged.get(grantKey(grant))
         )
           return send(res, 400, { error: "invalid_grant" });
-        return send(res, 200, issue(grant, { withIdToken: false }));
+        return send(res, 200, issue(grant, { withIdToken: true, includeNonce: false }));
       }
       return send(res, 400, { error: "unsupported_grant_type" });
     }
@@ -541,6 +570,7 @@ export async function startLocalAuthsu({
         aud: live.resource,
         iss: origin,
         ...(live.account.orgId ? { oid: live.account.orgId } : {}),
+        roles: rolesFor(live.account),
       });
     }
     return send(res, 404, { error: "not_found" });
@@ -556,6 +586,10 @@ export async function startLocalAuthsu({
     /** Ends every grant of an account, as revoking the Pages agent does. */
     revoke(id) {
       revoked.add(id);
+    },
+    /** Updates an account's roles dynamically across ID tokens and introspection. */
+    setRoles(id, roles) {
+      rolesOverrides.set(id, normalizeRoles(roles));
     },
     /** Rewrites the claims of the next ID token. */
     claims(fn) {
@@ -652,6 +686,7 @@ export function createAuthsuFixture({
       status = 200,
       agentId: tokenAgentId = agentId,
       orgId,
+      roles,
       seconds,
       resource = appOrigin,
       clientId = "https://client.example/oauth/client.json",
@@ -677,6 +712,7 @@ export function createAuthsuFixture({
                 aud: resource,
                 iss: issuer,
                 ...(orgId ? { oid: orgId } : {}),
+                roles: normalizeRoles(roles),
               },
       });
       return value;

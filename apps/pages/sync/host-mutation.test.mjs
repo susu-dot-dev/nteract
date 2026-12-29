@@ -257,7 +257,10 @@ test("durable fences queued writes but not later writes, retrying a preceding fa
 });
 
 test("a rejected browser append does not poison host durability even when the browser never resends", async (t) => {
-  const { h, bytes, id, base } = await fixture(t);
+  let admitted = 0;
+  const { h, bytes, id, base } = await fixture(t, {
+    policy: { admitted: () => admitted++ },
+  });
   const changes = recorded(
     base,
     (d) => {
@@ -276,6 +279,7 @@ test("a rejected browser append does not poison host durability even when the br
   await barrier;
   await until(() => peer.frames.some((f) => f.t === "refused"));
   assert.equal(h.doc(id).title, "Before");
+  assert.equal(admitted, 0, "a failed append is not reported as committed");
   await h.mutate(id, (d) => {
     d.future.push("host");
   });
@@ -1378,6 +1382,221 @@ for (const change of ["expiry", "denied", "read", "write", "closed"])
     assert.equal(h.doc(id).title, "Before");
     assert.equal(h.actor("ee".repeat(16)), undefined);
   });
+
+for (const change of ["expiry", "denied", "read", "write", "closed"])
+  test(`browser ${change} during asynchronous admission prevents append without a hook`, async (t) => {
+    let now = 10;
+    let denied = false;
+    let canRead = true;
+    let canWrite = true;
+    const entered = Promise.withResolvers();
+    const gate = Promise.withResolvers();
+    t.after(() => gate.resolve());
+    const refusals = [];
+    let admitted = 0;
+    const { h, id, base } = await fixture(t, {
+      now: () => now,
+      policy: {
+        denied: (conn, at) =>
+          denied ? new Refusal("revoked", "Revoked") : defaultPolicy.denied(conn, at),
+        canRead: () => canRead,
+        canWrite: () => canWrite,
+        admit: async (_conn, _doc, _live, _fresh, preview) => {
+          entered.resolve();
+          await gate.promise;
+          return preview;
+        },
+        refused: (_conn, _doc, refusal) => refusals.push(refusal.code),
+        admitted: () => admitted++,
+      },
+    });
+    const peer = raw(h, { principal: "account:a", role: "editor", expiresAt: 20 });
+    t.after(() => peer.link.client.close());
+    const changes = recorded(
+      base,
+      (d) => {
+        d.title = "Must not persist";
+      },
+      { actor: "ee".repeat(16) },
+    );
+    const seq = h.store.manifest(id).seq;
+    peer.link.client.send({ t: "sync", doc: id, m: syncMessage(changes), r: 1 });
+    await entered.promise;
+    if (change === "expiry") now = 20;
+    if (change === "denied") denied = true;
+    if (change === "read") canRead = false;
+    if (change === "write") canWrite = false;
+    if (change === "closed") {
+      peer.link.host.close();
+      await until(() => peer.conn.closed);
+    }
+    gate.resolve();
+    await until(() => refusals.length);
+    await h.settled(id);
+    assert.equal(
+      refusals[0],
+      change === "expiry"
+        ? "expired"
+        : change === "denied"
+          ? "revoked"
+          : change === "closed"
+            ? "closed"
+            : "access_changed",
+    );
+    assert.equal(h.store.manifest(id).seq, seq);
+    assert.equal(h.doc(id).title, "Before");
+    assert.equal(h.actor("ee".repeat(16)), undefined);
+    assert.equal(admitted, 0, "a rejected write is not reported as committed");
+  });
+
+for (const change of ["read", "denied"])
+  test(`a committed write sends no reply or refusal when ${change} changes during append`, async (t) => {
+    let revoked = false;
+    let syncHost;
+    let admitted = 0;
+    let synced = 0;
+    const { h, bytes, id, base } = await fixture(t, {
+      policy: {
+        canRead: (conn) => conn.principal !== "account:a" || change !== "read" || !revoked,
+        denied: (conn) =>
+          conn.principal === "account:a" && change === "denied" && revoked
+            ? new Refusal("revoked", "Revoked", {
+                fatal: true,
+                close: { code: 4401, reason: "sign_in_required" },
+              })
+            : null,
+        admitted: (_conn, doc) => {
+          admitted++;
+          syncHost.broadcast(doc.id, {
+            messageId: "actors",
+            origin: { kind: "repo", id: "host" },
+            payload: new Uint8Array([1]),
+          });
+        },
+        synced: () => synced++,
+      },
+    });
+    syncHost = h;
+    const peer = raw(h, { principal: "account:a", role: "editor" });
+    const observer = raw(h, { principal: "account:b", role: "viewer" });
+    t.after(() => peer.link.client.close());
+    t.after(() => observer.link.client.close());
+    let closeCalls = 0;
+    const origClose = peer.link.host.close.bind(peer.link.host);
+    peer.link.host.close = (...args) => {
+      closeCalls++;
+      return origClose(...args);
+    };
+    observer.link.client.send({ t: "sync", doc: id, m: null, r: 1 });
+    await until(() => observer.frames.length);
+    const gate = holdWrites(t, bytes);
+    const changes = recorded(
+      base,
+      (d) => {
+        d.title = "Committed";
+      },
+      { actor: "ee".repeat(16) },
+    );
+    peer.link.client.send({ t: "sync", doc: id, m: syncMessage(changes), r: 1 });
+    await gate.entered;
+    revoked = true;
+    gate.release();
+    await h.settled(id);
+    await until(() => peer.link.client.closed);
+    await until(() => observer.frames.some((frame) => frame.t === "eph"));
+    assert.equal(h.doc(id).title, "Committed", "a completed append remains committed");
+    assert.equal(admitted, 1, "the committed write is reported once despite access loss");
+    assert.equal(synced, 0, "an unacknowledged write does not report synced");
+    assert.equal(closeCalls, 1, "transport close is invoked once without duplicate closes");
+    assert.deepEqual(peer.frames, [], "no sync, broadcast, or refusal follows the commit");
+    assert.equal(peer.link.client.closeCode, change === "denied" ? 4401 : 4409);
+    assert.equal(
+      peer.link.client.closeReason,
+      change === "denied" ? "sign_in_required" : "access_changed",
+    );
+    assert.equal(h.register(id).conns.has(peer.conn), false);
+    assert.equal(h.register(id).conns.has(observer.conn), true);
+  });
+
+test("access loss during asynchronous policy.admit skips beforePersist hook", async (t) => {
+  let canWrite = true;
+  let hookCalls = 0;
+  const entered = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  t.after(() => gate.resolve());
+  const refusals = [];
+  const { h, id, base } = await fixture(t, {
+    policy: {
+      canWrite: () => canWrite,
+      admit: async (_conn, _doc, _live, _fresh, preview) => {
+        entered.resolve();
+        await gate.promise;
+        return preview;
+      },
+      refused: (_conn, _doc, refusal) => refusals.push(refusal.code),
+    },
+    beforePersist: async () => {
+      hookCalls++;
+    },
+  });
+  const peer = raw(h, { principal: "account:a", role: "editor" });
+  t.after(() => peer.link.client.close());
+  const changes = recorded(
+    base,
+    (d) => {
+      d.title = "Must not run hook";
+    },
+    { actor: "ef".repeat(16) },
+  );
+  const seq = h.store.manifest(id).seq;
+  peer.link.client.send({ t: "sync", doc: id, m: syncMessage(changes), r: 1 });
+  await entered.promise;
+  canWrite = false;
+  gate.resolve();
+  await until(() => refusals.length);
+  await h.settled(id);
+  assert.deepEqual(refusals, ["access_changed"]);
+  assert.equal(hookCalls, 0, "beforePersist must not run after access changed during admit");
+  assert.equal(h.store.manifest(id).seq, seq);
+  assert.equal(h.actor("ef".repeat(16)), undefined);
+});
+
+test("host broadcasts and ephemeral relays detach readers whose document access was removed", async (t) => {
+  let readable = true;
+  const { h, id } = await fixture(t, {
+    policy: { canRead: (conn) => conn.principal !== "account:reader" || readable },
+  });
+  const hostReader = raw(h, { principal: "account:reader", role: "viewer" });
+  const fanoutReader = raw(h, { principal: "account:reader", role: "viewer" });
+  const relayReader = raw(h, { principal: "account:reader", role: "viewer" });
+  const sender = raw(h, { principal: "account:sender", role: "editor" });
+  for (const peer of [hostReader, fanoutReader, relayReader, sender]) {
+    t.after(() => peer.link.client.close());
+    peer.link.client.send({ t: "sync", doc: id, m: null, r: 1 });
+  }
+  await until(() =>
+    [hostReader, fanoutReader, relayReader, sender].every((peer) => peer.frames.length),
+  );
+  const message = {
+    messageId: "presence",
+    origin: { kind: "repo", id: "sender" },
+    payload: new Uint8Array([1]),
+  };
+  readable = false;
+  h.broadcast(id, message, { to: hostReader.conn });
+  sender.link.client.send({ t: "eph", doc: id, e: message });
+  await until(() => !h.register(id).conns.has(relayReader.conn));
+  h.broadcast(id, message);
+  await until(() => sender.frames.some((frame) => frame.t === "eph"));
+  await tick();
+  assert.equal(hostReader.frames.length, 1);
+  assert.equal(fanoutReader.frames.length, 1);
+  assert.equal(relayReader.frames.length, 1);
+  assert.equal(h.register(id).conns.has(hostReader.conn), false);
+  assert.equal(h.register(id).conns.has(fanoutReader.conn), false);
+  assert.equal(h.register(id).conns.has(relayReader.conn), false);
+  assert.equal(h.register(id).conns.has(sender.conn), true);
+});
 
 test("queued sync frames refuse and fan-out detaches when canRead turns false before #sync runs", async (t) => {
   let readable = true;

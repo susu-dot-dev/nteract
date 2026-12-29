@@ -33,7 +33,7 @@ import {
 import { browserSessionProvider, handleProviderDocument } from "./custom-providers.ts";
 import { storeGrant } from "./authsu-grant.ts";
 import { handleOAuth } from "./oauth.ts";
-import { authenticate } from "./auth.ts";
+import { authenticate, withDomainAccess } from "./auth.ts";
 import { getUserProfile, PROFILES_INITIALIZE_PATH, PROFILES_READ_PATH } from "./profiles-client.ts";
 import {
   createProfilesFixture,
@@ -49,15 +49,18 @@ import {
   organizationDirectory,
   organizationLeases,
   organizationProof,
+  recordOrganizationMemberships,
   resetMembershipCache,
 } from "./organization-memberships.ts";
 import { secretHash } from "@nteract/session";
 
 const LEGACY_BINDING = "__Host-pages_authsu_login";
+const orgId = "0190a0b0-0000-7000-8000-00000000a0a0";
 const person = {
   id: "0190a0b0-c0d0-7e0f-8a0b-0c0d0e0f1011",
   name: "Ada",
   email: "ada@example.test",
+  orgId,
 };
 
 class SqliteD1 {
@@ -610,14 +613,24 @@ test("the issuer must return a positive integer lifetime in seconds", async (t) 
   const f = await fixture(t);
   const provider = authsuSessionProvider(f.env, f.request("/"));
   const bundle = refreshBundle(f);
+  const { token: liveAccessToken } = f.authsu.appToken(person, { seconds: 900 });
+  const at = Math.floor(Date.now() / 1000);
+  const idToken = f.authsu.sign({
+    iss: f.authsu.origin,
+    aud: authsuSignIn(f.env, f.request("/")).clientId,
+    sub: person.id,
+    iat: at,
+    exp: at + 300,
+  });
   for (const expires_in of [1, 1.5, 0, -1, "900", Number.MAX_SAFE_INTEGER + 1]) {
     await storeFakeGrant(f, { access_token: "", expires_in: undefined });
     f.authsu.respond((_request, response) =>
       response.writeHead(200, { "content-type": "application/json" }).end(
         JSON.stringify({
           token_type: "Bearer",
-          access_token: "a",
+          access_token: liveAccessToken,
           refresh_token: "next",
+          id_token: idToken,
           expires_in,
         }),
       ),
@@ -844,10 +857,10 @@ test("a renewal whose ID token names another person ends the session and the gra
   f.authsu.respond(answer(token({ sub: "someone-else" })));
   await assert.rejects(provider.refresh(bundle), ServerSessionGrantRejected);
   assert.deepEqual(grantRows(f.env), []);
-  // A refresh with no ID token names the person the session already holds.
+  // A refresh with no ID token fails as a protocol error.
   await storeFakeGrant(f, { access_token: "", expires_in: undefined });
   f.authsu.respond(answer(undefined));
-  assert.equal((await provider.refresh(bundle)).identity.principal, principal);
+  await assert.rejects(provider.refresh(bundle), { name: "AuthsuProtocolError" });
 });
 
 test("authsu sign-in fails with 500 server_misconfigured unless the deployment names authsu", async (t) => {
@@ -1100,7 +1113,6 @@ test("the client document hook answers only GET on its path, and only for authsu
 
 // --- organization (the `oid` claim) -----------------------------------------
 
-const orgId = "0190a0b0-0000-7000-8000-00000000a0a0";
 const withOrg = { ...person, orgId };
 const principalFor = (account) => `user:authsu:${encodeURIComponent(account.id)}`;
 const leaseNames = (identity) =>
@@ -1490,26 +1502,39 @@ test("a Pages OAuth agent is refused when authsu handles OAuth", async (t) => {
   assert.equal(response.status, 404);
 });
 
-test("an account whose ID token has no oid holds no organization, and still signs in", async (t) => {
+const rowCount = (env, table) =>
+  env.DB.sqlite.prepare("SELECT name FROM sqlite_master WHERE name = ?").get(table)
+    ? env.DB.sqlite.prepare(`SELECT count(*) AS n FROM ${table}`).get().n
+    : 0;
+
+test("an account whose ID token has no oid is rejected at sign-in with no session, grant, or membership", async (t) => {
   const f = await fixture(t);
-  const cookie = await signInWithOrg(f, person);
-  const identity = await authenticate(f.request("/", { cookie }), f.env);
-  assert.equal(identity.principal, principalFor(person));
-  assert.equal(identity.organizations, undefined);
+  const noOrg = { ...person, orgId: undefined };
+  f.authsu.signIn(noOrg);
+  resetMembershipCache();
+  const started = await begin(f);
+  const done = await callback(f, await throughAuthsu(started.authorize), started.cookie);
+  assert.equal(done.status, 403);
+  assert.equal(setCookie(done, SERVER_SESSION_COOKIE), undefined);
+  assert.equal(reasons(f.lines).at(-1)?.reason, "organization_required");
+  assert.equal(rowCount(f.env, "authsu_user_grants"), 0);
+  assert.equal(rowCount(f.env, "pages_organization_memberships"), 0);
+  assert.equal(rowCount(f.env, "oidc_server_sessions"), 0);
+  assert.equal(await getUserProfile(f.env, principalFor(noOrg)), null);
 });
 
-test("a malformed oid claim is ignored, not trusted", async (t) => {
+test("a malformed oid claim is rejected at sign-in with no session, grant, or membership", async (t) => {
   const f = await fixture(t);
   f.authsu.signIn(withOrg);
   f.authsu.claims((claims) => ({ ...claims, oid: { id: orgId } }));
   const started = await begin(f);
   const done = await callback(f, await throughAuthsu(started.authorize), started.cookie);
-  assert.equal(done.status, 303);
-  const identity = await authenticate(
-    f.request("/", { cookie: setCookie(done, SERVER_SESSION_COOKIE) }),
-    f.env,
-  );
-  assert.equal(identity.organizations, undefined);
+  assert.equal(done.status, 403);
+  assert.equal(setCookie(done, SERVER_SESSION_COOKIE), undefined);
+  assert.equal(reasons(f.lines).at(-1)?.reason, "organization_required");
+  assert.equal(rowCount(f.env, "authsu_user_grants"), 0);
+  assert.equal(rowCount(f.env, "pages_organization_memberships"), 0);
+  assert.equal(rowCount(f.env, "oidc_server_sessions"), 0);
 });
 
 test("organization evidence that can't be stored fails the sign-in with no session", async (t) => {
@@ -2832,9 +2857,11 @@ test("authsu sign-in propagates optional pages_page_limit through sessions and r
   assert.equal("entitledPageLimit" in cleared.identity.metadata, false);
   assert.equal("pages_page_limit" in cleared.bundle.profile, false);
 
-  // A legacy session bundle adopted into authsu_user_grants (pageLimit: undefined)
-  // preserves its sealed bundle.profile.pages_page_limit when refresh returns no ID token.
+  // A legacy session bundle adopted into authsu_user_grants receives the latest
+  // pages_page_limit from the refresh ID token (clearing it when absent).
   const fLegacy = await fixture(t);
+  const legacyAt = Math.floor(Date.now() / 1000);
+  const legacyClientId = authsuSignIn(fLegacy.env, fLegacy.request("/api/auth/session")).clientId;
   fLegacy.authsu.respond((_req, res) =>
     res.writeHead(200, { "content-type": "application/json" }).end(
       JSON.stringify({
@@ -2842,6 +2869,14 @@ test("authsu sign-in propagates optional pages_page_limit through sessions and r
         token_type: "Bearer",
         expires_in: 900,
         refresh_token: "susu_rt_legacy_next",
+        id_token: fLegacy.authsu.sign({
+          iss: fLegacy.authsu.origin,
+          aud: legacyClientId,
+          sub: person.id,
+          pages_page_limit: 320,
+          iat: legacyAt,
+          exp: legacyAt + 300,
+        }),
       }),
     ),
   );
@@ -2849,7 +2884,7 @@ test("authsu sign-in propagates optional pages_page_limit through sessions and r
   const legacyRenewed = await legacyProvider.refresh({
     ...refreshBundle(fLegacy),
     refreshToken: "susu_rt_legacy",
-    profile: { name: person.name, pages_page_limit: 320 },
+    profile: { name: person.name, pages_page_limit: 120 },
   });
   assert.equal(legacyRenewed.identity.metadata.entitledPageLimit, 320);
   assert.equal(legacyRenewed.bundle.profile.pages_page_limit, 320);
@@ -2867,4 +2902,171 @@ test("authsu sign-in propagates optional pages_page_limit through sessions and r
     Math.floor(Date.now() / 1000),
   );
   assert.equal("entitledPageLimit" in session2, false);
+});
+
+test("roles ingestion, platform:admin exclusion, and promotion/demotion on refresh ID token", async (t) => {
+  const f = await fixture(t);
+  const adminAccount = { ...withOrg, roles: ["org:admin", "platform:admin", "unknown"] };
+  const cookie = await signInWithOrg(f, adminAccount);
+  const stored = f.env.DB.sqlite
+    .prepare("SELECT organizations FROM pages_organization_memberships WHERE principal = ?")
+    .get(principalFor(adminAccount));
+  assert.deepEqual(JSON.parse(stored.organizations), [
+    { id: orgId, name: AUTHSU_ORGANIZATION_NAME, role: "admin" },
+  ]);
+  const initialIdentity = await authenticate(f.request("/", { cookie }), f.env);
+  assert.equal(initialIdentity.organizations[0].role, "admin");
+  const initialBundle = await sessionBundle(f);
+  assert.deepEqual(initialBundle.profile.roles, ["org:admin", "platform:admin", "unknown"]);
+
+  // Demotion via refresh_token ID token clears role: "admin" from D1 and lease.
+  f.authsu.setRoles(adminAccount.id, ["platform:admin"]);
+  await expireAccessToken(f, principalFor(adminAccount));
+  resetMembershipCache();
+  assert.ok((await renew(f, cookie)).identity);
+  const demotedRow = f.env.DB.sqlite
+    .prepare("SELECT organizations FROM pages_organization_memberships WHERE principal = ?")
+    .get(principalFor(adminAccount));
+  assert.deepEqual(JSON.parse(demotedRow.organizations), [
+    { id: orgId, name: AUTHSU_ORGANIZATION_NAME },
+  ]);
+  const demotedIdentity = await authenticate(f.request("/", { cookie }), f.env);
+  assert.equal("role" in demotedIdentity.organizations[0], false);
+  assert.deepEqual((await sessionBundle(f)).profile.roles, ["platform:admin"]);
+
+  // Promotion back to org:admin via refresh_token ID token.
+  f.authsu.setRoles(adminAccount.id, ["org:admin"]);
+  await expireAccessToken(f, principalFor(adminAccount));
+  resetMembershipCache();
+  assert.ok((await renew(f, cookie)).identity);
+  const promotedIdentity = await authenticate(f.request("/", { cookie }), f.env);
+  assert.equal(promotedIdentity.organizations[0].role, "admin");
+  assert.deepEqual((await sessionBundle(f)).profile.roles, ["org:admin"]);
+
+  // Demotion to [] via refresh_token ID token removes roles from bundle profile and clears role: "admin".
+  f.authsu.setRoles(adminAccount.id, []);
+  await expireAccessToken(f, principalFor(adminAccount));
+  resetMembershipCache();
+  assert.ok((await renew(f, cookie)).identity);
+  assert.equal("roles" in (await sessionBundle(f)).profile, false);
+  const clearedIdentity = await authenticate(f.request("/", { cookie }), f.env);
+  assert.equal("role" in clearedIdentity.organizations[0], false);
+});
+
+test("organization-memberships stays compatible with legacy rows and ignores unknown role strings", async (t) => {
+  const f = await fixture(t);
+  const cookie = await signInWithOrg(f, withOrg);
+  const principal = principalFor(withOrg);
+  // Corrupt stored role with an unknown value; read must ignore it rather than grant admin.
+  f.env.DB.sqlite
+    .prepare("UPDATE pages_organization_memberships SET organizations = ? WHERE principal = ?")
+    .run(
+      JSON.stringify([{ id: orgId, name: AUTHSU_ORGANIZATION_NAME, role: "platform:admin" }]),
+      principal,
+    );
+  resetMembershipCache();
+  const unknownIdentity = await authenticate(f.request("/", { cookie }), f.env);
+  assert.equal(unknownIdentity.organizations[0].id, orgId);
+  assert.equal("role" in unknownIdentity.organizations[0], false);
+
+  // Valid admin role survives round-trip through D1 and frozen organizationLeases.
+  f.env.DB.sqlite
+    .prepare("UPDATE pages_organization_memberships SET organizations = ? WHERE principal = ?")
+    .run(JSON.stringify([{ id: orgId, name: AUTHSU_ORGANIZATION_NAME, role: "admin" }]), principal);
+  resetMembershipCache();
+  const adminIdentity = await authenticate(f.request("/", { cookie }), f.env);
+  assert.equal(adminIdentity.organizations[0].role, "admin");
+  assert.equal(Object.isFrozen(adminIdentity.organizations[0]), true);
+
+  // OAuth bearer leases passed through organizationLeases preserve only role: "admin".
+  const future = Date.now() + 60_000;
+  const oauthLeases = await organizationLeases(f.env, {
+    principal,
+    credentialKind: "oauth",
+    namespace: "user:authsu",
+    expiresAt: future,
+    organizations: [
+      {
+        id: orgId,
+        name: AUTHSU_ORGANIZATION_NAME,
+        namespace: "user:authsu",
+        expiresAt: future,
+        role: "admin",
+      },
+      {
+        id: "org-2",
+        name: "Other",
+        namespace: "user:authsu",
+        expiresAt: future,
+        role: "platform:admin",
+      },
+    ],
+  });
+  assert.equal(oauthLeases[0].role, "admin");
+  assert.equal("role" in oauthLeases[1], false);
+  assert.equal(Object.isFrozen(oauthLeases[0]), true);
+
+  // withDomainAccess normalizes OAuth leases the same way as organizationLeases
+  // and drops expired leases completely instead of leaking them.
+  const enriched = await withDomainAccess(
+    {
+      principal,
+      credentialKind: "oauth",
+      namespace: "user:authsu",
+      expiresAt: future,
+      organizations: [
+        { id: orgId, name: AUTHSU_ORGANIZATION_NAME, expiresAt: future, role: "admin" },
+        { id: "org-2", name: "Other", expiresAt: future, role: "platform:admin" },
+        { id: "org-expired", name: "Expired", expiresAt: Date.now() - 1, role: "admin" },
+      ],
+    },
+    f.env,
+  );
+  assert.equal(enriched.organizations.length, 2);
+  assert.equal(enriched.organizations[0].role, "admin");
+  assert.equal("role" in enriched.organizations[1], false);
+
+  const expiredOnly = await withDomainAccess(
+    {
+      principal,
+      credentialKind: "oauth",
+      namespace: "user:authsu",
+      expiresAt: future,
+      organizations: [
+        { id: "org-expired", name: "Expired", expiresAt: Date.now() - 1, role: "admin" },
+      ],
+    },
+    f.env,
+  );
+  assert.deepEqual(expiredOnly.organizations, []);
+
+  // Ordering and tie-breaking for role: "admin" in recordOrganizationMemberships:
+  // an older admin write cannot undo a newer demotion, and a same-ms tie fails closed.
+  const baseMs = Date.now();
+  await recordOrganizationMemberships(
+    f.env,
+    principal,
+    [{ id: orgId, name: AUTHSU_ORGANIZATION_NAME }],
+    baseMs + 20,
+  );
+  await recordOrganizationMemberships(
+    f.env,
+    principal,
+    [{ id: orgId, name: AUTHSU_ORGANIZATION_NAME, role: "admin" }],
+    baseMs + 10,
+  );
+  resetMembershipCache();
+  const afterStaleAdmin = await authenticate(f.request("/", { cookie }), f.env);
+  assert.equal(afterStaleAdmin.organizations[0].id, orgId);
+  assert.equal("role" in afterStaleAdmin.organizations[0], false);
+
+  await recordOrganizationMemberships(
+    f.env,
+    principal,
+    [{ id: orgId, name: AUTHSU_ORGANIZATION_NAME, role: "admin" }],
+    baseMs + 20,
+  );
+  resetMembershipCache();
+  const afterTie = await authenticate(f.request("/", { cookie }), f.env);
+  assert.equal(afterTie.organizations, undefined);
 });

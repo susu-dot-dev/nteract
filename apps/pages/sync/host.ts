@@ -1064,18 +1064,25 @@ export class SyncHost {
     doc.live = live;
     if (replaced) this.#free(replaced);
 
-    let reply: Uint8Array | null;
-    [state, reply] = A.generateSyncMessage(live, state);
-    doc.conns.set(conn, state);
-    conn.transport.send({
-      t: "sync",
-      doc: doc.id,
-      m: reply ?? null,
-      r: frame.r,
-      heads: A.getHeads(live),
-      has: true,
-    });
-    if (round.changes)
+    // An append may have committed while access changed. Close without a
+    // refusal: the peer must treat the unacknowledged outcome as uncertain.
+    // Skip a duplicate close if #admitPreview already detached this connection.
+    const deliver =
+      doc.conns.has(conn) && this.#deliverable(conn, doc, { closeWithoutRefusal: true });
+    if (deliver) {
+      let reply: Uint8Array | null;
+      [state, reply] = A.generateSyncMessage(live, state);
+      doc.conns.set(conn, state);
+      conn.transport.send({
+        t: "sync",
+        doc: doc.id,
+        m: reply ?? null,
+        r: frame.r,
+        heads: A.getHeads(live),
+        has: true,
+      });
+    }
+    if (round.changes && deliver)
       try {
         const acked = this.now();
         this.policy.synced(conn, doc, {
@@ -1204,6 +1211,9 @@ export class SyncHost {
     this.stats.admitted += fresh.length;
     round.changes = fresh.length;
     round.bytes = fresh.reduce((n, c) => n + c.byteLength, 0);
+    // admitted() can broadcast before the sync reply. If access changed
+    // while append was in flight, do not send a refusal for a committed write.
+    if (!conn.trusted) this.#deliverable(conn, doc, { closeWithoutRefusal: true });
     // Before the reply and fan-out, so a host message it sends (who wrote
     // these changes) reaches each reader ahead of the changes themselves.
     try {
@@ -1228,7 +1238,9 @@ export class SyncHost {
       ? new Set(fresh.map((bytes) => A.decodeChange(bytes).actor))
       : undefined;
     if (!conn.trusted) {
-      if (conn.closed) throw new Refusal("closed", "The connection closed during admission");
+      // Admission itself can await; verify access before reserving actors or
+      // running any pre-persistence side-effect hook.
+      this.#assertAdmissible(conn, doc);
       // policy.admit may await: re-check that no other document claimed
       // these actors meanwhile, before reserving them.
       for (const actor of claims.keys())
@@ -1268,20 +1280,7 @@ export class SyncHost {
           // admitted pending bytes on retry.
           throw new Error("Pre-persistence hook failed", { cause });
         }
-        if (!conn.trusted) {
-          if (conn.closed) throw new Refusal("closed", "The connection closed during admission");
-          const denied = this.policy.denied(conn, this.now());
-          if (denied) throw denied;
-          if (!this.policy.canRead(conn, doc) || !this.policy.canWrite(conn, doc))
-            throw new Refusal(
-              "access_changed",
-              "The connection's access changed during admission",
-              {
-                fatal: true,
-                close: { code: ADMISSION_OUTCOMES.access_changed.close, reason: "access_changed" },
-              },
-            );
-        }
+        if (!conn.trusted) this.#assertAdmissible(conn, doc);
       }
       try {
         const extra: ByteStoreEntry[] = [...claims].map(([actor, claim]) => [
@@ -1380,14 +1379,42 @@ export class SyncHost {
     }
   }
 
-  #deliverable(conn: HostConnection, doc: HostDocument): boolean {
+  #assertAdmissible(conn: HostConnection, doc: HostDocument) {
+    if (conn.closed) throw new Refusal("closed", "The connection closed during admission");
+    const denied = this.policy.denied(conn, this.now());
+    if (denied) throw denied;
+    if (!this.policy.canRead(conn, doc) || !this.policy.canWrite(conn, doc))
+      throw new Refusal("access_changed", "The connection's access changed during admission", {
+        fatal: true,
+        close: { code: ADMISSION_OUTCOMES.access_changed.close, reason: "access_changed" },
+      });
+  }
+
+  #deliverable(
+    conn: HostConnection,
+    doc: HostDocument,
+    { closeWithoutRefusal = false }: { closeWithoutRefusal?: boolean } = {},
+  ): boolean {
     if (conn.closed) return false;
     if (conn.trusted) return true;
     const denied = this.policy.denied(conn, this.now());
-    if (!denied) return true;
-    this.#refuse(conn, doc, {}, denied);
-    doc.conns.delete(conn);
-    return false;
+    if (denied) {
+      if (closeWithoutRefusal)
+        conn.transport.close(
+          denied.close?.code ?? ADMISSION_OUTCOMES.access_changed.close,
+          denied.close?.reason ?? "access_changed",
+        );
+      else this.#refuse(conn, doc, {}, denied);
+      doc.conns.delete(conn);
+      return false;
+    }
+    if (!this.policy.canRead(conn, doc)) {
+      if (closeWithoutRefusal)
+        conn.transport.close(ADMISSION_OUTCOMES.access_changed.close, "access_changed");
+      doc.conns.delete(conn);
+      return false;
+    }
+    return true;
   }
 
   #fanOut(doc: HostDocument, origin?: HostConnection) {
@@ -1395,10 +1422,6 @@ export class SyncHost {
     if (!live) return;
     for (const [conn, state] of doc.conns) {
       if (conn === origin || !this.#deliverable(conn, doc)) continue;
-      if (!conn.trusted && !this.policy.canRead(conn, doc)) {
-        doc.conns.delete(conn);
-        continue;
-      }
       const [next, m] = A.generateSyncMessage(live, state);
       doc.conns.set(conn, next);
       if (m)

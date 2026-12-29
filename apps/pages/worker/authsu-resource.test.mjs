@@ -956,3 +956,64 @@ test("an unusable authsu setting answers a named 500 before any token is read, n
   assert.ok(!logged.mock.calls.at(-1).arguments[1]?.reason.includes("elsewhere.example"));
   assert.equal(f.authsu.introspections().length, 0);
 });
+
+test("introspection parses roles strictly and attaches role: admin only for org:admin with an oid", async (t) => {
+  const f = await fixture(t);
+
+  // Inactive responses omit roles.
+  const inactive = f.authsu.appToken(ada, { agentId: "a", scope: "pages:read" });
+  inactive.revoke();
+  const inactiveRes = await introspectAccessToken(f.config, inactive.token, { env: f.env });
+  assert.deepEqual(inactiveRes, { active: false });
+  assert.equal("roles" in inactiveRes, false);
+
+  // org:admin with oid attaches role: "admin" on the live lease.
+  const orgAdmin = { ...ada, roles: ["org:admin", "platform:admin", "org:admin", "extra"] };
+  const adminTok = f.authsu.appToken(orgAdmin, { agentId: "a", scope: "pages:read" });
+  const adminAnswer = await introspectAccessToken(f.config, adminTok.token, { env: f.env });
+  assert.equal(adminAnswer.active, true);
+  assert.deepEqual(adminAnswer.roles, ["extra", "org:admin", "platform:admin"]);
+  assert.equal(adminAnswer.isOrgAdmin, true);
+  const adminId = await authenticate(mcp(adminTok.token), f.env);
+  assert.equal(adminId.organizations[0].id, ada.orgId);
+  assert.equal(adminId.organizations[0].role, "admin");
+
+  // platform:admin alone never grants org role: "admin".
+  const platformOnly = { ...ada, roles: ["platform:admin", "unknown"] };
+  const platformTok = f.authsu.appToken(platformOnly, { agentId: "a", scope: "pages:read" });
+  const platformAnswer = await introspectAccessToken(f.config, platformTok.token, { env: f.env });
+  assert.deepEqual(platformAnswer.roles, ["platform:admin", "unknown"]);
+  assert.equal(platformAnswer.isOrgAdmin, false);
+  const platformId = await authenticate(mcp(platformTok.token), f.env);
+  assert.equal(platformId.organizations[0].id, ada.orgId);
+  assert.equal("role" in platformId.organizations[0], false);
+
+  // Dynamic role mutation via setRoles reflects immediately on the next introspection.
+  f.authsu.setRoles(orgAdmin.id, []);
+  const demotedId = await authenticate(mcp(adminTok.token), f.env);
+  assert.equal("role" in demotedId.organizations[0], false);
+  f.authsu.setRoles(orgAdmin.id, ["org:admin"]);
+  const promotedId = await authenticate(mcp(adminTok.token), f.env);
+  assert.equal(promotedId.organizations[0].role, "admin");
+
+  // Missing oid never grants role: "admin" even when org:admin is present.
+  const noOrg = { id: "sandbox-admin", name: "Sandbox", roles: ["org:admin"] };
+  const noOrgTok = f.authsu.appToken(noOrg, { agentId: "a", scope: "pages:read" });
+  const noOrgId = await authenticate(mcp(noOrgTok.token), f.env);
+  assert.deepEqual(noOrgId.organizations, []);
+
+  // Sandbox admin with empty roles has roles: [] and no role: "admin".
+  const sandbox = { id: "sandbox-empty", name: "Sandbox", orgId: "org-sandbox", roles: [] };
+  const sandboxTok = f.authsu.appToken(sandbox, { agentId: "a", scope: "pages:read" });
+  const sandboxAnswer = await introspectAccessToken(f.config, sandboxTok.token, { env: f.env });
+  assert.deepEqual(sandboxAnswer.roles, []);
+  assert.equal(sandboxAnswer.isOrgAdmin, false);
+  const sandboxId = await authenticate(mcp(sandboxTok.token), f.env);
+  assert.equal("role" in sandboxId.organizations[0], false);
+
+  // Malformed/absent roles in introspection fail closed to [].
+  answerWith(f, liveAnswer(f, { act: { sub: "a" }, oid: ada.orgId, roles: "org:admin" }));
+  const malformedAnswer = await introspectAccessToken(f.config, adminTok.token, { env: f.env });
+  assert.deepEqual(malformedAnswer.roles, []);
+  assert.equal(malformedAnswer.isOrgAdmin, false);
+});

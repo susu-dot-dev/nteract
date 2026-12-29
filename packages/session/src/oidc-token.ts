@@ -73,6 +73,7 @@ export interface VerifiedOidcIdTokenClaims {
   picture?: string;
   extensionClaims?: Record<string, string>;
   numericExtensionClaims?: Record<string, number>;
+  stringArrayExtensionClaims?: Record<string, string[]>;
 }
 
 export interface OidcIdTokenVerificationOptions {
@@ -88,6 +89,9 @@ export interface OidcIdTokenVerificationOptions {
   /** Names of non-standard safe-integer claims to copy into the result when
    * the token carries them. Returned under `numericExtensionClaims`. */
   numericExtensionClaims?: readonly string[];
+  /** Names of non-standard string-array claims to copy into the result when
+   * the token carries an array for them. Returned under `stringArrayExtensionClaims`. */
+  stringArrayExtensionClaims?: readonly string[];
   nowSeconds?: number;
 }
 
@@ -307,6 +311,20 @@ export async function verifyOidcIdTokenClaims(
           Number.isSafeInteger(value)
           ? [[key, value]]
           : [];
+      }),
+    );
+  }
+  if (options.stringArrayExtensionClaims) {
+    const fields = payload as Record<string, unknown>;
+    claims.stringArrayExtensionClaims = Object.fromEntries(
+      options.stringArrayExtensionClaims.flatMap((key) => {
+        const value = fields[key];
+        if (!Object.hasOwn(fields, key) || !Array.isArray(value)) return [];
+        const entries = value
+          .filter((item): item is string => typeof item === "string")
+          .map((item) => item.trim())
+          .filter((item) => item.length > 0);
+        return [[key, entries]];
       }),
     );
   }

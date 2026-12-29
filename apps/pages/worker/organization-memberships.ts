@@ -3,26 +3,24 @@
  * an identity carries from it. The directory is an adapter
  * (organization-directory.ts); `organizationDirectory` picks it.
  *
- * Every successful browser sign-in and agent token introspection reports the
- * account's organizations through the
- * directory's `memberships`. The host keeps the newest report per principal
- * as one D1 row of `pages_organization_memberships`: the directory's
- * `provider`, the organizations, `verified_at_ms` (when Pages sent the
- * exchange that reported them, in milliseconds by Pages' clock), the
- * historical directory credential and capabilities columns, which Pages no
- * longer reads or updates. Every successful exchange writes, in one statement
- * (`recordOrganizationMemberships`), so the row
- * always holds the newest answer any isolate received, and a slow exchange
- * can't undo a newer one. That costs one D1 write per browser sign-in, and
- * for an agent token at least one per exchange in each isolate: requests that
- * arrive together at the start of a lease each write the same answer.
+ * Every successful browser sign-in and session renewal reports the account's
+ * organizations through the directory's `memberships`. The host keeps the
+ * newest report per principal as one D1 row of `pages_organization_memberships`:
+ * the directory's `provider`, the organizations (including optional
+ * `role: "admin"`), `verified_at_ms` (when Pages sent the exchange that
+ * reported them, in milliseconds by Pages' clock), and the historical
+ * directory credential and capabilities columns, which Pages no longer reads
+ * or updates. Every successful exchange writes, in one statement
+ * (`recordOrganizationMemberships`), so the row always holds the newest answer
+ * any isolate received, and a slow exchange can't undo a newer one. That costs
+ * one D1 write per browser sign-in or renewal.
  *
- * `authenticate` (auth.ts) reads the row by principal for every directory
- * identity, whichever credential it arrived with: a browser cookie, a Pages
- * OAuth access token or an agent token. Nothing is copied into a session, an
- * OAuth grant or a token lease, so an agent connected by OAuth holds its
- * person's organizations while the person's evidence is fresh and loses them
- * the directory's `evidenceSeconds` after the person's last exchange.
+ * `authenticate` (auth.ts) attaches live introspection leases (including
+ * `role: "admin"` when authsu reports `"org:admin"`) directly to bearer OAuth
+ * requests, without reading or writing D1. Browser sessions read the D1 row in
+ * `pages_organization_memberships` by principal. Nothing is copied into a
+ * Pages session row itself; browser evidence lasts the directory's
+ * `evidenceSeconds` after the person's last exchange.
  *
  * Every host a request crosses authenticates it again, so reads go through a
  * small per-isolate cache. An entry answers for at most `CACHE_MS` from its
@@ -52,7 +50,8 @@ export type PagesD1Database = import("../types/pages.d.ts").PagesD1Database;
 export type PagesIdentity = import("../types/pages.d.ts").PagesIdentity;
 export type OrganizationDirectoryAdapter =
   import("./organization-directory.ts").OrganizationDirectoryAdapter;
-export type OrganizationEntry = Readonly<{ id: string; name: string }>;
+export type OrganizationRole = import("./organization-directory.ts").OrganizationRole;
+export type OrganizationEntry = import("./organization-directory.ts").OrganizationEntry;
 export type MembershipRecord = Readonly<{
   organizations: readonly OrganizationEntry[];
   verifiedAtMs: number;
@@ -62,6 +61,7 @@ export type OrganizationLease = Readonly<{
   name: string;
   namespace: string;
   expiresAt: number;
+  role?: OrganizationRole;
 }>;
 export type OrganizationProofState = "verified" | "expired" | "missing";
 export type EvidenceRow = {
@@ -167,6 +167,24 @@ function cached(
   return undefined;
 }
 
+function organizationEntry(id: string, name: string, role?: unknown): OrganizationEntry {
+  return Object.freeze(role === "admin" ? { id, name, role: "admin" as const } : { id, name });
+}
+
+function organizationLease(
+  id: string,
+  name: string,
+  namespace: string,
+  expiresAt: number,
+  role?: unknown,
+): OrganizationLease {
+  return Object.freeze(
+    role === "admin"
+      ? { id, name, namespace, expiresAt, role: "admin" as const }
+      : { id, name, namespace, expiresAt },
+  );
+}
+
 /**
  * A stored row, or null for one that isn't the shape this module writes or
  * that another directory wrote.
@@ -204,8 +222,8 @@ function parseRecord(
     return null;
   return Object.freeze({
     organizations: Object.freeze(
-      (organizations as Array<{ id: string; name: string }>).map(({ id, name }) =>
-        Object.freeze({ id, name }),
+      (organizations as Array<{ id: string; name: string; role?: unknown }>).map(
+        ({ id, name, role }) => organizationEntry(id, name, role),
       ),
     ),
     verifiedAtMs: row.verified_at_ms,
@@ -319,7 +337,7 @@ export async function membershipRecord(
 export async function recordOrganizationMemberships(
   env: PagesEnv,
   principal: string,
-  organizations: readonly { id: string; name: string }[],
+  organizations: readonly OrganizationEntry[],
   sentAt: number,
 ): Promise<void> {
   const directory = organizationDirectory(env);
@@ -338,19 +356,23 @@ export async function recordOrganizationMemberships(
 /**
  * The stored text of an answer's organizations. Invariant: the same answer
  * always yields the same text, because this is the one function that
- * serializes it, and it writes each entry's `id` then `name` and nothing
- * else, in the answer's order. The tie rule compares this text. The same
- * organizations in another order yield other text, which a tie reads as a
- * differing answer: the safe direction.
+ * serializes it, and it writes each entry's `id`, `name`, and optional
+ * `role: "admin"` and nothing else, in the answer's order. The tie rule
+ * compares this text. The same organizations in another order yield other
+ * text, which a tie reads as a differing answer: the safe direction.
  */
-const storedOrganizations = (organizations: readonly { id: string; name: string }[]): string =>
-  JSON.stringify(organizations.map(({ id, name }) => ({ id, name })));
+const storedOrganizations = (organizations: readonly OrganizationEntry[]): string =>
+  JSON.stringify(
+    organizations.map(({ id, name, role }) =>
+      role === "admin" ? { id, name, role: "admin" } : { id, name },
+    ),
+  );
 
 async function write(
   env: PagesEnv,
   principal: string,
   provider: string,
-  organizations: readonly { id: string; name: string }[],
+  organizations: readonly OrganizationEntry[],
   sentAt: number,
 ) {
   const db = env.DB as PagesD1Database;
@@ -398,10 +420,37 @@ function directoryAccount(
     : null;
 }
 
+function liveOAuthLeases(identity: PagesIdentity, now: number): OrganizationLease[] {
+  const raw = identity.organizations ?? [];
+  const result: OrganizationLease[] = [];
+  for (const lease of raw) {
+    if (
+      !lease ||
+      typeof lease !== "object" ||
+      typeof lease.id !== "string" ||
+      !lease.id ||
+      typeof lease.expiresAt !== "number" ||
+      !Number.isFinite(lease.expiresAt) ||
+      lease.expiresAt <= now
+    )
+      continue;
+    result.push(
+      organizationLease(
+        lease.id,
+        typeof lease.name === "string" ? lease.name : "",
+        typeof lease.namespace === "string" ? lease.namespace : (identity.namespace ?? ""),
+        lease.expiresAt,
+        lease.role,
+      ),
+    );
+  }
+  return result;
+}
+
 /**
  * The organization leases `identity` holds now, `[{ id, name, namespace,
- * expiresAt }]`: one per organization the principal's fresh evidence names,
- * each ending when the identity does or the evidence stops counting,
+ * expiresAt, role? }]`: one per organization the principal's fresh evidence
+ * names, each ending when the identity does or the evidence stops counting,
  * whichever is first. Empty for any identity that isn't an account of this
  * deployment's directory.
  */
@@ -412,9 +461,7 @@ export async function organizationLeases(
   early?: Promise<EarlyEvidence | null>,
 ): Promise<OrganizationLease[]> {
   if (identity?.credentialKind === "oauth" && Array.isArray(identity.organizations)) {
-    return identity.organizations.filter(
-      (lease) => typeof lease.expiresAt === "number" && lease.expiresAt > now,
-    );
+    return liveOAuthLeases(identity, now);
   }
   const directory = directoryAccount(env, identity, now);
   if (!directory || !identity || typeof identity.expiresAt !== "number") return [];
@@ -423,8 +470,8 @@ export async function organizationLeases(
   if (!record) return [];
   const expiresAt = Math.min(identity.expiresAt, evidenceEnd(record, directory));
   if (expiresAt <= now) return [];
-  return record.organizations.map(({ id, name }) =>
-    Object.freeze({ id, name, namespace, expiresAt }),
+  return record.organizations.map(({ id, name, role }) =>
+    organizationLease(id, name, namespace, expiresAt, role),
   );
 }
 
@@ -441,11 +488,7 @@ export async function organizationProof(
   now: number = Date.now(),
 ): Promise<Record<string, OrganizationProofState>> {
   if (identity?.credentialKind === "oauth" && Array.isArray(identity.organizations)) {
-    const live = new Set(
-      identity.organizations
-        .filter((lease) => typeof lease.expiresAt === "number" && lease.expiresAt > now)
-        .map((lease) => lease.id),
-    );
+    const live = new Set(liveOAuthLeases(identity, now).map((lease) => lease.id));
     const proof: Record<string, OrganizationProofState> = {};
     for (const id of ids) proof[id] = live.has(id) ? "verified" : "missing";
     return proof;

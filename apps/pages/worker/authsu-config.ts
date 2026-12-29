@@ -31,11 +31,20 @@ export type AuthsuClaims = {
   iat?: number;
   extensionClaims?: Record<string, unknown>;
   numericExtensionClaims?: Record<string, unknown>;
+  stringArrayExtensionClaims?: Record<string, unknown>;
   [key: string]: unknown;
 };
 
 /** Optional numeric ID-token or introspection claim naming an account's Page quota entitlement. */
 export const AUTHSU_PAGE_LIMIT_CLAIM = "pages_page_limit";
+/** Optional string-array ID-token or introspection claim naming an account's roles. */
+export const AUTHSU_ROLES_CLAIM = "roles";
+/** The sole role recognized for organization-level admin overrides. */
+export const AUTHSU_ORG_ADMIN_ROLE = "org:admin";
+
+const MAX_ROLE_ENTRIES = 32;
+const MAX_ROLE_LENGTH = 64;
+const EMPTY_ROLES: readonly string[] = Object.freeze([]);
 
 export function authsuPageLimit(
   claims:
@@ -49,6 +58,59 @@ export function authsuPageLimit(
   const raw =
     claims?.numericExtensionClaims?.[AUTHSU_PAGE_LIMIT_CLAIM] ?? claims?.[AUTHSU_PAGE_LIMIT_CLAIM];
   return validPageLimit(raw) ? (raw as number) : undefined;
+}
+
+/**
+ * Pure parser for the authsu `roles` claim. Returns trimmed, non-empty,
+ * deduplicated, sorted string entries (fail-closed to `[]` when absent or
+ * non-array). Bounded to prevent oversized sealed session profiles.
+ */
+export function authsuRoles(
+  claims:
+    | {
+        stringArrayExtensionClaims?: Record<string, unknown>;
+        [key: string]: unknown;
+      }
+    | null
+    | undefined,
+): readonly string[] {
+  const raw =
+    claims?.stringArrayExtensionClaims?.[AUTHSU_ROLES_CLAIM] ?? claims?.[AUTHSU_ROLES_CLAIM];
+  if (!Array.isArray(raw)) return EMPTY_ROLES;
+  const unique = new Set<string>();
+  for (const entry of raw) {
+    if (typeof entry !== "string") continue;
+    const role = entry.trim();
+    if (!role || role.length > MAX_ROLE_LENGTH) continue;
+    unique.add(role);
+    if (unique.size >= MAX_ROLE_ENTRIES) break;
+  }
+  return unique.size > 0 ? Object.freeze([...unique].sort()) : EMPTY_ROLES;
+}
+
+/**
+ * Whether an already-parsed authsu role list grants organization administrator
+ * authority. Strictly requires `"org:admin"`; `"platform:admin"` and unknown
+ * entries are ignored.
+ */
+export function hasAuthsuOrgAdminRole(roles: readonly string[]): boolean {
+  return roles.includes(AUTHSU_ORG_ADMIN_ROLE);
+}
+
+/**
+ * Whether verified authsu claims grant organization administrator authority.
+ * Strictly requires `"org:admin"`; `"platform:admin"` and unknown entries are ignored.
+ */
+export function authsuIsOrgAdmin(
+  claims:
+    | {
+        stringArrayExtensionClaims?: Record<string, unknown>;
+        [key: string]: unknown;
+      }
+    | null
+    | undefined,
+): boolean {
+  return hasAuthsuOrgAdminRole(authsuRoles(claims));
 }
 
 /**

@@ -451,6 +451,7 @@ async function authenticateAuthsuToken(
           name: AUTHSU_ORGANIZATION_NAME,
           namespace: authsu.namespace,
           expiresAt: answer.expiresAt,
+          ...(answer.isOrgAdmin ? { role: "admin" as const } : {}),
         }),
       ])
     : Object.freeze([]);
@@ -499,16 +500,15 @@ export async function withDomainAccess<T extends DomainIdentity>(
       );
     }
   }
-  const organizations =
-    identity.credentialKind === "oauth" && Array.isArray(identity.organizations)
-      ? identity.organizations.filter(
-          (lease) => typeof lease.expiresAt === "number" && lease.expiresAt > Date.now(),
-        )
-      : await organizationLeases(env, identity as PagesIdentity, undefined, early);
+  const { organizations: rawOrganizations, ...rest } = identity;
+  const organizations = await organizationLeases(env, identity as PagesIdentity, undefined, early);
+  const keepEmptyOAuth = identity.credentialKind === "oauth" && Array.isArray(rawOrganizations);
   return Object.freeze({
-    ...identity,
-    ...(organizations.length && { organizations: Object.freeze(organizations) }),
-  });
+    ...rest,
+    ...((organizations.length || keepEmptyOAuth) && {
+      organizations: Object.freeze(organizations),
+    }),
+  } as T & { organizations?: readonly PagesOrganizationLease[] });
 }
 
 /**
