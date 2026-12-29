@@ -2464,7 +2464,7 @@ test("a Project member sees shared tree rows but no structure controls", async (
   assert.equal(document.querySelector(".sub-pages-create"), null);
 });
 
-test("inherited org_admin hides Move to… and Move to Trash on teammates' Pages while keeping Delete Project… on the Project document", async (t) => {
+test("inherited org_admin keeps Move to… hidden while showing Move to Trash on teammates' Pages and Delete Project… on the Project document", async (t) => {
   cleanUp(t);
   globalThis.__editor = editorSurface;
   history.replaceState(null, "", `/p/${ROADMAP}`);
@@ -2511,10 +2511,34 @@ test("inherited org_admin hides Move to… and Move to Trash on teammates' Pages
   assert.equal(!!pageAction("Move to…"), false, "inherited org_admin cannot move teammate Page");
   assert.equal(
     !!pageAction("Move to Trash"),
-    false,
-    "inherited org_admin cannot trash teammate Page",
+    true,
+    "inherited org_admin and non-owner creator see Move to Trash when canDelete is true",
   );
   assert.equal(!!pageAction("Delete Project…"), false);
+
+  // Non-owner Page creator (basis direct, canMove: false) also hides Move to… while showing Move to Trash.
+  cleanUp(t);
+  globalThis.__editor = editorSurface;
+  history.replaceState(null, "", `/p/${ROADMAP}`);
+  globalThis.__openPage = async (id) => ({
+    ...fakeSession(id, "one", "Created Page"),
+    ...emptyPresence(),
+    canDelete: true,
+    canWrite: true,
+    access: { role: "owner", canRead: true, canWrite: true, canDelete: true, canMove: false },
+  });
+  await boot(signedIn, {
+    ...catalog,
+    read_page: () => ({
+      page_id: ROADMAP,
+      project_id: PROJECT,
+      kind: "page",
+      breadcrumbs: [{ kind: "project", project_id: PROJECT, title: "Shared Project" }],
+    }),
+  });
+  assert.ok(await until(() => pageAction("Copy link")));
+  assert.equal(!!pageAction("Move to…"), false, "non-owner creator cannot move Page");
+  assert.equal(!!pageAction("Move to Trash"), true, "non-owner creator sees Move to Trash");
 
   // Opening the Project document itself still offers Delete Project….
   cleanUp(t);

@@ -143,13 +143,15 @@ export async function world(
         if (replaced instanceof Response) return replaced;
       }
       const pathname = new URL(request.url).pathname;
+      const isOwnerLookup =
+        pathname === "/internal/space/content" || pathname === "/internal/lifecycle-owner";
       const fault = faults.get(id);
-      if (fault === "before") {
+      if (fault === "before" && !isOwnerLookup) {
         faults.delete(id);
         return Response.json({ error: "Injected outage" }, { status: 500 });
       }
       const response = await target().fetch(request);
-      if (fault === "lost" && pathname !== "/internal/space/content") {
+      if (fault === "lost" && !isOwnerLookup) {
         faults.delete(id);
         return Response.json({ error: "Lost response" }, { status: 500 });
       }

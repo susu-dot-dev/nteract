@@ -5126,7 +5126,9 @@ a restart forgets it and a retried restore replays its receipt without
 projecting, so members may not find the Page until its title projects again
 ([#4553](https://github.com/nteract/nteract/issues/4553)).
 
-`purge_page` is a two-step owner operation on a trashed Page. `action:"preview"`
+`purge_page` is a two-step operation on a trashed Page for its owner, its
+creator in an editable Project, or a human org admin on an org-shared Project.
+`action:"preview"`
 returns the title, comment count, collaborators who lose access, pending
 invitations, and an HMAC-signed `preview_token` valid for ten minutes. The token
 binds the owner, current heads, ACL, and lifecycle revision; any change

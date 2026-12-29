@@ -130,6 +130,7 @@ export async function runLifecycle(
     orgQuota,
     orgId = null,
     identity,
+    ownerPrincipal,
   }: {
     key: string;
     digest: string;
@@ -137,10 +138,14 @@ export async function runLifecycle(
     orgQuota: ForwardedOrgQuota | null;
     orgId?: string | null;
     identity: AuthenticatedPagesIdentity;
+    ownerPrincipal?: string;
   },
 ) {
   const storage = host.storage;
   const pageId = args.page_id;
+  // Always attribute quota counts and catalog index rows to the Catalog DO
+  // owner, never to a non-owner caller (creator or org_admin).
+  const catalogOwner = ownerPrincipal ?? identity.principal;
   const run: LifecycleRun = {
     request,
     operation,
@@ -150,7 +155,7 @@ export async function runLifecycle(
     digest,
     orgQuota,
     orgId,
-    principal: identity.principal,
+    principal: catalogOwner,
   };
   run.row = inspected.entry;
   const reply = (response: Response) => {
@@ -179,7 +184,7 @@ export async function runLifecycle(
     ["absent", "reserved", "forwarded"].includes(state.name)
   ) {
     try {
-      await requirePrivateRestore(host, pageId, identity, () => {
+      await requirePrivateRestore(host, pageId, identity, catalogOwner, () => {
         run.countsChanged = true;
       });
     } catch (error) {
@@ -428,6 +433,7 @@ async function requirePrivateRestore(
   host: CatalogLifecycleHost,
   pageId: string,
   identity: AuthenticatedPagesIdentity,
+  catalogOwner: string,
   onSettled?: () => void,
 ): Promise<void> {
   const storage = host.storage;
@@ -446,7 +452,7 @@ async function requirePrivateRestore(
   const { location } = await restoreTarget(storage, pageId);
   const entries = await locationEntries(storage);
   const targetParentId = typeof location.parent_id === "string" ? location.parent_id : null;
-  const audience = await inheritedAudience(host.env as ProjectAccessEnv, identity.principal, {
+  const audience = await inheritedAudience(host.env as ProjectAccessEnv, catalogOwner, {
     spaceId: targetParentId
       ? projectOf(entries, targetParentId)
       : typeof location.space_id === "string"

@@ -497,6 +497,51 @@ export class Catalog {
     if (operation === "delete_project" && space.can_delete !== true)
       throw new HttpError(403, "Only the Project owner can delete it");
   }
+  /** Authorize a cross-account `delete_page`, `restore_page`, or `purge_page`
+   * call routed to the Page owner's Catalog by `gateway.ts`. Allows only
+   * callers authorized by the Page DO (creator in editable Project or human
+   * org_admin on an org-shared Project), or an exact replay of the caller's
+   * own recorded intent in this Catalog. */
+  async authorizeCrossAccountLifecycleOp(
+    request: Request,
+    identity: AuthenticatedPagesIdentity,
+    hostOwner: string,
+    operation: "delete_page" | "restore_page" | "purge_page",
+    pageId: string,
+    args: CatalogObject,
+  ) {
+    if (typeof args.nonce === "string" && args.nonce.length > 0) {
+      const key = await operationKey(args, identity, "catalog");
+      const recorded = await this.storage.get<{ fingerprint?: string }>(key);
+      if (recorded) {
+        const digest = await fingerprint(lifecycleFingerprint[operation], args, identity);
+        if (recorded.fingerprint === digest) return;
+      }
+    }
+    const action =
+      operation === "restore_page" ? "restore" : operation === "purge_page" ? "purge" : "trash";
+    const response = await this.env.PAGES.getByName(pageId).fetch(
+      forwarded(request, "/internal/lifecycle-owner", {
+        page_id: pageId,
+        action,
+        ...(typeof args.nonce === "string" ? { nonce: args.nonce } : {}),
+      }),
+    );
+    if (response.status >= 500) {
+      await response.body?.cancel();
+      throw new HttpError(503, "Page is temporarily unavailable");
+    }
+    if (response.status === 404) {
+      await response.body?.cancel();
+      throw new HttpError(404, "Page not found", "page_not_found");
+    }
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new HttpError(403, "Document access denied", "page_access_denied");
+    }
+    const body = (await response.json()) as { owner?: unknown };
+    if (body.owner !== hostOwner) throw new HttpError(403, "Account access denied");
+  }
 
   /** One of PROJECT_CHANGES, run as its own route runs it. */
   async changeProject(
@@ -926,25 +971,44 @@ export class Catalog {
       if (pathname === PROJECT_CREATE_PATH) return await this.projectCreate(request);
       // The own-account routes, create_page included, write nothing before this.
       const identity = await beforeAnyChange(authenticate(request, this.env));
-      const hostOwner = this.ctx.id.name ?? this.ownerInfo?.principal ?? null;
-      const isCrossAccount = Boolean(hostOwner && hostOwner !== identity.principal);
+      let hostOwner = this.ctx.id.name ?? this.ownerInfo?.principal ?? null;
       let preReadBody: CatalogObject | undefined;
+      if (!hostOwner && pathname === "/internal/catalog" && lane === "queued") {
+        preReadBody = catalogFields(await readJson(request));
+        if (typeof preReadBody.catalog_owner === "string" && preReadBody.catalog_owner)
+          hostOwner = preReadBody.catalog_owner;
+      }
+      const isCrossAccount = Boolean(hostOwner && hostOwner !== identity.principal);
       if (isCrossAccount) {
         if (pathname !== "/internal/catalog" || lane !== "queued")
           throw new HttpError(403, "Account access denied");
-        preReadBody = catalogFields(await readJson(request));
-        if (preReadBody.operation !== "update_space" && preReadBody.operation !== "delete_project")
+        preReadBody ??= catalogFields(await readJson(request));
+        const op = preReadBody.operation;
+        if (op === "update_space" || op === "delete_project") {
+          const crossArgs = catalogFields(preReadBody.arguments ?? {});
+          const spaceId = requireSpaceIdArgument(crossArgs.space_id);
+          await this.authorizeCrossAccountSpaceOp(
+            request,
+            identity,
+            hostOwner!,
+            op,
+            spaceId,
+            crossArgs,
+          );
+        } else if (op === "delete_page" || op === "restore_page" || op === "purge_page") {
+          const crossArgs = catalogFields(preReadBody.arguments ?? {});
+          const pageId = requirePageIdArgument(crossArgs.page_id);
+          await this.authorizeCrossAccountLifecycleOp(
+            request,
+            identity,
+            hostOwner!,
+            op,
+            pageId,
+            crossArgs,
+          );
+        } else {
           throw new HttpError(403, "Account access denied");
-        const crossArgs = catalogFields(preReadBody.arguments ?? {});
-        const spaceId = requireSpaceIdArgument(crossArgs.space_id);
-        await this.authorizeCrossAccountSpaceOp(
-          request,
-          identity,
-          hostOwner!,
-          preReadBody.operation,
-          spaceId,
-          crossArgs,
-        );
+        }
       }
       if (pathname === INBOX_SUBJECT_PROFILES_PATH) {
         if (request.method !== "POST" || identity.credentialKind !== "oidc")
@@ -993,10 +1057,16 @@ export class Catalog {
       }
       if (typeof body.operation !== "string") throw new HttpError(400, "Unknown catalog operation");
       const args = catalogFields(body.arguments ?? {});
+      const catalogOwner = hostOwner ?? identity.principal;
       const orgId = isCrossAccount
-        ? ((await this.ownerOrgId(hostOwner!)) ??
-          (body.operation === "delete_project"
-            ? await lookupMemberOrgId(this.env, hostOwner!)
+        ? ((await this.ownerOrgId(catalogOwner)) ??
+          (body.operation === "delete_project" ||
+          body.operation === "delete_page" ||
+          body.operation === "restore_page" ||
+          body.operation === "purge_page"
+            ? ((await lookupMemberOrgId(this.env, catalogOwner)) ??
+              normalizeOrgId(body.org_id) ??
+              primaryOrgId(identity))
             : null))
         : (normalizeOrgId(body.org_id) ?? primaryOrgId(identity));
       const orgQuota = parseForwardedOrgQuota(body.org_quota);
@@ -1086,7 +1156,7 @@ export class Catalog {
         if (args.action === "preview") {
           if (await this.storage.get(`host/deleted/${args.page_id}`)) {
             await this.storage.delete(`trash/${args.page_id}`);
-            this.syncOrgQuotaCounts(orgId, identity.principal);
+            this.syncOrgQuotaCounts(orgId, catalogOwner);
             await this.notifyTombstone(requirePageIdArgument(args.page_id));
             throw new HttpError(404, "Page not found", "page_not_found");
           }
@@ -1162,6 +1232,7 @@ export class Catalog {
             orgQuota,
             orgId,
             identity,
+            ownerPrincipal: catalogOwner,
           },
         );
       // A placement in a Project another account owns goes to that owner's
@@ -1373,6 +1444,7 @@ export class Catalog {
       orgQuota: ForwardedOrgQuota | null;
       orgId?: string | null;
       identity: AuthenticatedPagesIdentity;
+      ownerPrincipal?: string;
     },
   ) {
     return runLifecycle(this, request, operation, args, options);

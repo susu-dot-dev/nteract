@@ -987,19 +987,27 @@ test("a stalled lifecycle read is bounded and refuses the request as retryable",
   const saved = { ...lifecycleBounds };
   t.after(() => Object.assign(lifecycleBounds, saved));
   Object.assign(lifecycleBounds, { readMs: 50, passMs: 500 });
-  // The stall ends only when the Catalog aborts the read.
+  // The stall ends only when the Catalog aborts the read. Start the clock only
+  // once the stalled read actually enters the hook so extra pre-Catalog hops
+  // under parallel CPU load cannot skew the readMs bound check.
+  const readEntered = Promise.withResolvers();
+  let readStarted = 0;
   w.hooks.lifecycle = async (id, signal) => {
-    if (id === children[0])
+    if (id === children[0]) {
+      readStarted = Date.now();
+      readEntered.resolve();
       await new Promise((_, reject) =>
         signal.addEventListener("abort", () => reject(signal.reason), { once: true }),
       );
+    }
   };
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
-  const started = Date.now();
-  const stalled = await advance(t, trash(parent));
+  const pending = trash(parent);
+  await readEntered.promise;
+  const stalled = await advance(t, pending);
   assert.equal(stalled.status, 409);
   assert.equal(stalled.body.code, "lifecycle_unsettled");
-  assert.ok(Date.now() - started < 400, "the read gave up after its own bound");
+  assert.ok(Date.now() - readStarted < 400, "the read gave up after its own bound");
   assert.equal(pageState(w.page(parent).metadata), "active");
   await turns();
   assert.equal(w.catalog().lifecycleReads.size, 0, "the aborted read freed its slot");
@@ -3082,4 +3090,382 @@ test("org_admin delete_project recovers after lost Space close, Page trash, and 
     .bind(orgId, adminPrincipal)
     .first();
   assert.equal(adminQuota, null, "org_admin must never get a quota row under its own principal");
+});
+
+test("PR 4 cross-owner Page lifecycle: creator, org_admin, revoked owner quota attribution, editor refusal, stranger no-leak, private isolation, agent policy, and post-purge replay", async (t) => {
+  const orgId = "org-acme-pr4";
+  const w = await world(t, {
+    organizations: {
+      owner: [{ id: orgId, name: "Acme PR4" }],
+      member: [{ id: orgId, name: "Acme PR4" }],
+      stranger: [{ id: "org-other", name: "Other Org" }],
+    },
+  });
+  const scopes = ["pages:read", "pages:write", "pages:share", "pages:policy"];
+  const now = Date.now();
+  const humanHeaders = async (userId, targetOrgId = orgId, role = undefined) => {
+    const principal = `user:anaconda-fixture:${userId}`;
+    await recordOrganizationMemberships(
+      w.env,
+      principal,
+      [{ id: targetOrgId, name: "Org", ...(role ? { role } : {}) }],
+      now,
+    );
+    return {
+      ...(await browserSession(w.env, principal, {
+        origin: "https://pages.invalid",
+        displayName: userId,
+      })),
+      "content-type": "application/json",
+    };
+  };
+  const alicePrincipal = "user:anaconda-fixture:fixture-user";
+  const bobPrincipal = "user:anaconda-fixture:member-user";
+  const editorPrincipal = "user:anaconda-fixture:editor-user";
+  const adminPrincipal = "user:anaconda-fixture:admin-user";
+  const revokedPrincipal = "user:anaconda-fixture:revoked-owner";
+  const callers = {
+    alice: await humanHeaders("fixture-user"),
+    bob: await humanHeaders("member-user"),
+    editor: await humanHeaders("editor-user"),
+    stranger: await humanHeaders("stranger-user", "org-other"),
+    adminHuman: await humanHeaders("admin-user", orgId, "admin"),
+    revokedUser: await humanHeaders("revoked-owner"),
+    adminAgent: {
+      authorization: `Bearer ${w.auth.token({
+        userId: "admin-user",
+        orgId,
+        roles: ["org:admin"],
+        agentId: "agent:authsu:bot-admin-pr4",
+        scopes,
+      })}`,
+      "content-type": "application/json",
+    },
+    bobAgent: {
+      authorization: `Bearer ${w.auth.token({
+        userId: "member-user",
+        orgId,
+        agentId: "agent:authsu:bot-bob-pr4",
+        scopes,
+      })}`,
+      "content-type": "application/json",
+    },
+  };
+  const callAs = async (headers, operation, args = {}) => {
+    const response = await worker.fetch(
+      new Request("https://pages.invalid/api/tools", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ operation, arguments: args }),
+      }),
+      w.env,
+    );
+    const body = await response.json();
+    return { status: response.status, body };
+  };
+  const flushAll = async () => {
+    for (let i = 0; i < 3; i++) {
+      await Promise.allSettled(w.jobs);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
+  const quotaRow = async (principal) =>
+    w.env.DB.prepare(
+      "SELECT active_count, trash_count FROM org_quota_accounts WHERE org_id = ? AND principal = ?",
+    )
+      .bind(orgId, principal)
+      .first();
+
+  // Alice creates an org-shared editable Project and a private Project.
+  const sharedRes = await callAs(callers.alice, "create_project", {
+    title: "Shared Editable",
+    visibility: "organization",
+    nonce: w.key(),
+  });
+  assert.equal(sharedRes.status, 200, JSON.stringify(sharedRes.body));
+  const shared = sharedRes.body;
+
+  const access0 = await callAs(callers.alice, "get_project_access", {
+    project_id: shared.project_id,
+  });
+  assert.equal(access0.status, 200);
+  const setEditor = await callAs(callers.alice, "manage_project_access", {
+    project_id: shared.project_id,
+    action: "set_organization_access",
+    organization_id: orgId,
+    role: "editor",
+    expected_revision: access0.body.revision,
+    nonce: w.key(),
+  });
+  assert.equal(setEditor.status, 200, JSON.stringify(setEditor.body));
+
+  const setAgentEdit = await callAs(callers.alice, "manage_project_access", {
+    project_id: shared.project_id,
+    action: "set_agent_policy",
+    preset: "edit",
+    expected_revision: setEditor.body.revision,
+    nonce: w.key(),
+  });
+  assert.equal(setAgentEdit.status, 200, JSON.stringify(setAgentEdit.body));
+
+  const privRes = await callAs(callers.alice, "create_project", {
+    title: "Alice Private PR4",
+    visibility: "private",
+    nonce: w.key(),
+  });
+  assert.equal(privRes.status, 200);
+  const priv = privRes.body;
+  const privPageRes = await callAs(callers.alice, "create_page", {
+    title: "Secret Page",
+    project_id: priv.project_id,
+    nonce: w.key(),
+  });
+  assert.equal(privPageRes.status, 200);
+  const privPageId = privPageRes.body.page_id;
+
+  // Alice creates a parent Page with a child Page in the shared Project.
+  const parentRes = await callAs(callers.alice, "create_page", {
+    title: "Parent With Child",
+    project_id: shared.project_id,
+    nonce: w.key(),
+  });
+  assert.equal(parentRes.status, 200);
+  const parentPageId = parentRes.body.page_id;
+  const childRes = await callAs(callers.alice, "create_page", {
+    title: "Nested Child",
+    parent_id: parentPageId,
+    nonce: w.key(),
+  });
+  assert.equal(childRes.status, 200);
+
+  // Bob creates his own Page inside Alice's org-shared Project.
+  const bobPageRes = await callAs(callers.bob, "create_page", {
+    title: "Bob Page In Shared",
+    project_id: shared.project_id,
+    nonce: w.key(),
+  });
+  assert.equal(bobPageRes.status, 200, JSON.stringify(bobPageRes.body));
+  const bobPageId = bobPageRes.body.page_id;
+  await flushAll();
+
+  const aliceBefore = await quotaRow(alicePrincipal);
+  assert.equal(aliceBefore?.active_count, 6);
+  assert.equal(aliceBefore?.trash_count, 0);
+  assert.equal(await quotaRow(bobPrincipal), null, "Bob's personal quota row stays empty");
+
+  // 1. Stranger gets 404 (NEVER 409 has_children / project_content_protected).
+  const strangerParent = await callAs(callers.stranger, "delete_page", {
+    page_id: parentPageId,
+    nonce: w.key(),
+  });
+  assert.equal(strangerParent.status, 404);
+  assert.equal(strangerParent.body.code, "page_not_found");
+
+  const strangerContent = await callAs(callers.stranger, "delete_page", {
+    page_id: shared.document_id,
+    nonce: w.key(),
+  });
+  assert.equal(strangerContent.status, 404);
+  assert.equal(strangerContent.body.code, "page_not_found");
+
+  // 2. Private Project isolation: org_admin gets 404 on private Project Page.
+  for (const [op, args] of [
+    ["delete_page", { page_id: privPageId, nonce: w.key() }],
+    ["restore_page", { page_id: privPageId, nonce: w.key() }],
+    ["purge_page", { page_id: privPageId, action: "preview" }],
+  ]) {
+    const res = await callAs(callers.adminHuman, op, args);
+    assert.equal(res.status, 404, `org_admin ${op} on private Page must be 404`);
+  }
+
+  // 3. Regular Project editor (non-creator) can edit Bob's Page but gets 403 on delete/restore/purge.
+  const editorRead = await callAs(callers.editor, "read_page", { page_id: bobPageId });
+  assert.equal(editorRead.status, 200);
+  const editorEdit = await callAs(callers.editor, "edit_page", {
+    page_id: bobPageId,
+    revision: editorRead.body.revision,
+    operations: [{ op: "insert_markdown", markdown: "Editor note." }],
+    nonce: w.key(),
+  });
+  assert.equal(editorEdit.status, 200, JSON.stringify(editorEdit.body));
+  for (const [op, args] of [
+    ["delete_page", { page_id: bobPageId, nonce: w.key() }],
+    ["restore_page", { page_id: bobPageId, nonce: w.key() }],
+    ["purge_page", { page_id: bobPageId, action: "preview" }],
+  ]) {
+    const res = await callAs(callers.editor, op, args);
+    assert.equal(res.status, 403, `regular editor ${op} on Bob's Page must be 403`);
+  }
+
+  // Neutral Project owner (non-creator, non-org_admin) also gets 403 (never 404 or 409).
+  for (const [op, args] of [
+    ["delete_page", { page_id: bobPageId, nonce: w.key() }],
+    ["restore_page", { page_id: bobPageId, nonce: w.key() }],
+    ["purge_page", { page_id: bobPageId, action: "preview" }],
+  ]) {
+    const res = await callAs(callers.alice, op, args);
+    assert.equal(res.status, 403, `neutral Project owner ${op} on Bob's Page must be 403`);
+  }
+
+  // 4. Agent acting for org_admin does NOT get org_admin delete override.
+  const adminAgentTrash = await callAs(callers.adminAgent, "delete_page", {
+    page_id: bobPageId,
+    nonce: w.key(),
+  });
+  assert.equal(adminAgentTrash.status, 403);
+
+  // 5. Creator's agent obeys agentPolicy: allowed under "edit" preset.
+  const bobAgentTrash = await callAs(callers.bobAgent, "delete_page", {
+    page_id: bobPageId,
+    nonce: w.key(),
+  });
+  assert.equal(bobAgentTrash.status, 200, JSON.stringify(bobAgentTrash.body));
+  assert.equal(bobAgentTrash.body.trashed, true);
+  await flushAll();
+
+  const aliceAfterTrash = await quotaRow(alicePrincipal);
+  assert.equal(aliceAfterTrash?.active_count, 5, "Alice's active_count decrements on Bob's trash");
+  assert.equal(aliceAfterTrash?.trash_count, 1, "Alice's trash_count increments on Bob's trash");
+  assert.equal(await quotaRow(bobPrincipal), null, "Bob's quota row must stay untouched");
+
+  // Creator restores his own Page (human).
+  const bobRestore = await callAs(callers.bob, "restore_page", {
+    page_id: bobPageId,
+    nonce: w.key(),
+  });
+  assert.equal(bobRestore.status, 200, JSON.stringify(bobRestore.body));
+  assert.equal(bobRestore.body.restored, true);
+  await flushAll();
+  const aliceAfterRestore = await quotaRow(alicePrincipal);
+  assert.equal(aliceAfterRestore?.active_count, 6);
+  assert.equal(aliceAfterRestore?.trash_count, 0);
+
+  // Creator trashes and purges (preview + confirm) his own Page + post-purge nonce replay.
+  const bobTrash2Nonce = w.key();
+  const bobTrash2 = await callAs(callers.bob, "delete_page", {
+    page_id: bobPageId,
+    nonce: bobTrash2Nonce,
+  });
+  assert.equal(bobTrash2.status, 200);
+  const bobPreview = await callAs(callers.bob, "purge_page", {
+    page_id: bobPageId,
+    action: "preview",
+  });
+  assert.equal(bobPreview.status, 200, JSON.stringify(bobPreview.body));
+  const bobPurgeNonce = w.key();
+  const bobPurge = await callAs(callers.bob, "purge_page", {
+    page_id: bobPageId,
+    action: "confirm",
+    preview_token: bobPreview.body.preview_token,
+    nonce: bobPurgeNonce,
+  });
+  assert.equal(bobPurge.status, 200, JSON.stringify(bobPurge.body));
+  assert.equal(bobPurge.body.purged, true);
+  await flushAll();
+  const aliceAfterPurge = await quotaRow(alicePrincipal);
+  assert.equal(aliceAfterPurge?.active_count, 5);
+  assert.equal(aliceAfterPurge?.trash_count, 0);
+  assert.equal(await quotaRow(bobPrincipal), null);
+
+  // Exact post-purge nonce replay returns 200 original receipt (never 404 or 503).
+  const bobPurgeReplay = await callAs(callers.bob, "purge_page", {
+    page_id: bobPageId,
+    action: "confirm",
+    preview_token: bobPreview.body.preview_token,
+    nonce: bobPurgeNonce,
+  });
+  assert.equal(bobPurgeReplay.status, 200, JSON.stringify(bobPurgeReplay.body));
+  assert.equal(bobPurgeReplay.body.purged, true);
+  // Reusing a trash_page nonce on purge_page after deletion is refused with 404.
+  const bobWrongOpNonce = await callAs(callers.bob, "purge_page", {
+    page_id: bobPageId,
+    action: "confirm",
+    preview_token: bobPreview.body.preview_token,
+    nonce: bobTrash2Nonce,
+  });
+  assert.equal(bobWrongOpNonce.status, 404, JSON.stringify(bobWrongOpNonce.body));
+  // Fresh request after purge returns 404.
+  const bobPurgeFresh = await callAs(callers.bob, "purge_page", {
+    page_id: bobPageId,
+    action: "preview",
+  });
+  assert.equal(bobPurgeFresh.status, 404);
+
+  // 6. Revoked owner's org-shared Project Page: human org_admin trashes, restores,
+  //    and purges it; org_quota_accounts updates under revokedPrincipal, never adminPrincipal.
+  const revProjRes = await callAs(callers.revokedUser, "create_project", {
+    title: "Revoked Shared",
+    visibility: "organization",
+    nonce: w.key(),
+  });
+  assert.equal(revProjRes.status, 200);
+  const revPageRes = await callAs(callers.revokedUser, "create_page", {
+    title: "Revoked Page",
+    project_id: revProjRes.body.project_id,
+    nonce: w.key(),
+  });
+  assert.equal(revPageRes.status, 200);
+  const revPageId = revPageRes.body.page_id;
+  await flushAll();
+  assert.equal((await quotaRow(revokedPrincipal))?.active_count, 2);
+
+  // Simulate a pre-PR-2 revoked owner whose Catalog DO has no host/owner stored
+  // and whose pages_organization_memberships row is gone; org_admin must still
+  // free the revoked owner's org_quota_accounts row via the caller orgId fallback.
+  const revCatalog = w.catalog(revokedPrincipal);
+  await revCatalog.storage.delete("host/owner");
+  revCatalog.ownerInfo = undefined;
+  await w.env.DB.prepare("DELETE FROM pages_organization_memberships WHERE principal = ?")
+    .bind(revokedPrincipal)
+    .run();
+
+  assert.equal(
+    (await callAs(callers.adminHuman, "delete_page", { page_id: revPageId, nonce: w.key() }))
+      .status,
+    200,
+  );
+  await flushAll();
+  const revAfterTrash = await quotaRow(revokedPrincipal);
+  assert.equal(revAfterTrash?.active_count, 1);
+  assert.equal(revAfterTrash?.trash_count, 1);
+
+  assert.equal(
+    (await callAs(callers.adminHuman, "restore_page", { page_id: revPageId, nonce: w.key() }))
+      .status,
+    200,
+  );
+  assert.equal(
+    (await callAs(callers.adminHuman, "delete_page", { page_id: revPageId, nonce: w.key() }))
+      .status,
+    200,
+  );
+  const revPreview = await callAs(callers.adminHuman, "purge_page", {
+    page_id: revPageId,
+    action: "preview",
+  });
+  assert.equal(revPreview.status, 200, JSON.stringify(revPreview.body));
+  const revPurgeNonce = w.key();
+  // Simulate lost response after Page DO purged so retry must hit Page DO replay.
+  w.faults.set(revPageId, { mode: "lost", path: "/internal/purge" });
+  const lostPurge = await callAs(callers.adminHuman, "purge_page", {
+    page_id: revPageId,
+    action: "confirm",
+    preview_token: revPreview.body.preview_token,
+    nonce: revPurgeNonce,
+  });
+  assert.equal(lostPurge.status, 500);
+  const revPurgeRetry = await callAs(callers.adminHuman, "purge_page", {
+    page_id: revPageId,
+    action: "confirm",
+    preview_token: revPreview.body.preview_token,
+    nonce: revPurgeNonce,
+  });
+  assert.equal(revPurgeRetry.status, 200, JSON.stringify(revPurgeRetry.body));
+  assert.equal(revPurgeRetry.body.purged, true);
+  await flushAll();
+  const revAfterPurge = await quotaRow(revokedPrincipal);
+  assert.equal(revAfterPurge?.active_count, 1, "revoked owner's active_count freed");
+  assert.equal(revAfterPurge?.trash_count, 0, "revoked owner's trash_count cleared");
+  assert.equal(await quotaRow(adminPrincipal), null, "org_admin never gets a quota row");
+  assert.equal(editorPrincipal === bobPrincipal, false);
 });

@@ -665,7 +665,7 @@ export const tools: McpToolDescriptor[] = [
   ),
   tool(
     "delete_page",
-    "Trash owned Page (restore_page reverses; trash sub-pages first; Project content protected).",
+    "Trash Page (owner, creator, or org admin; restore_page reverses; sub-pages first; Project content protected).",
     {
       ...guard,
       revision: { ...string, description: "Optional revision guard." },
@@ -675,7 +675,7 @@ export const tools: McpToolDescriptor[] = [
   ),
   tool(
     "restore_page",
-    "Restore owned Page from Trash.",
+    "Restore trashed Page (owner, creator, or org admin).",
     { page_id: page, nonce },
     ["page_id", "nonce"],
     WRITE,
@@ -697,7 +697,7 @@ export const tools: McpToolDescriptor[] = [
   ),
   tool(
     "purge_page",
-    "Permanently delete owned trashed Page. Call 'preview' first, show user, only after they agree call 'confirm' + preview_token + nonce.",
+    "Permanently delete trashed Page (owner, creator, or org admin). Call 'preview' first, then 'confirm' + preview_token + nonce.",
     {
       page_id: page,
       action: choice("preview", "confirm"),

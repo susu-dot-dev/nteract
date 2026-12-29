@@ -190,6 +190,18 @@ const PAGE_CAPABILITIES: readonly Capability[] = [
   "move_out",
 ];
 
+// Non-owner Page creators in editable Projects may manage their own Page's
+// lifecycle (trash/restore/purge) without gaining cross-owner move rights.
+const NON_OWNER_CREATOR_CAPABILITIES: readonly Capability[] = Object.freeze([
+  "read",
+  "comment",
+  "edit",
+  "share",
+  "trash",
+  "restore",
+  "purge",
+]);
+
 const PROJECT_CAPABILITIES: readonly Capability[] = [
   "read",
   "edit",
@@ -462,25 +474,29 @@ function effectivePagePaths(
   object: AuthzObject,
   principal: AuthzPrincipal,
 ): { paths: readonly RelationPath[]; creatorCapabilities: readonly Capability[] | null } {
-  if (object.type !== "page" || object.lifecycle !== "active" || paths.length === 0)
+  if (
+    object.type !== "page" ||
+    (object.lifecycle !== "active" && object.lifecycle !== "trashed") ||
+    paths.length === 0
+  )
     return { paths, creatorCapabilities: null };
   const container = object.container;
   if (!container) return { paths, creatorCapabilities: null };
   const creatorPrincipal = object.creator_principal ?? null;
   if (creatorPrincipal !== null && principal.id === creatorPrincipal) {
     if (principal.id === object.owner) return { paths, creatorCapabilities: PAGE_CAPABILITIES };
-    // Non-owner creator gets own-Page edit + share rights only while their
-    // Project path grants own-Page editing (direct editor, org editor, or org
-    // contractor). Under Reader/Reviewer Projects, creators follow the Project
-    // role (and any Page peopleRoleOverride) unless they are a human org_admin.
+    // Non-owner creator gets own-Page edit, share, and lifecycle rights only
+    // while their Project path grants own-Page editing (direct editor, org
+    // editor, or org contractor). Under Reader/Reviewer Projects, creators
+    // follow the Project role (and any Page peopleRoleOverride) unless they
+    // are a human org_admin.
     const creatorCanEditOwn = paths.some(
       (path) =>
         path.via === "project" &&
         (path.relation === "editor" ||
           (path.projectVia === "organization" && container.people_default_role === "contractor")),
     );
-    if (creatorCanEditOwn)
-      return { paths, creatorCapabilities: ["read", "comment", "edit", "share"] };
+    if (creatorCanEditOwn) return { paths, creatorCapabilities: NON_OWNER_CREATOR_CAPABILITIES };
   }
   // On private Projects, the Project owner keeps full authority over Pages in
   // the Project. On org-shared Projects, the Project creator is neutral on

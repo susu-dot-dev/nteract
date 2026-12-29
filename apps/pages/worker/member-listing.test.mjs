@@ -222,10 +222,11 @@ test("pure reads and unauthorized callers never withdraw delegation or leak exis
     ).status,
     403,
   );
+  // Strangers receive 404 on delete_page (no existence leak via /internal/lifecycle-owner).
   assert.equal(
     (await w.call("stranger", "delete_page", { page_id: children[0], nonce: "stranger-d1" }))
       .status,
-    403,
+    404,
   );
   assert.equal((await w.call("stranger", "get_page_access", { page_id: children[0] })).status, 403);
   assert.equal(calls.filter(([, , path]) => path === LISTING_PATH).length, 0);
@@ -254,7 +255,7 @@ test("pure reads and unauthorized callers never withdraw delegation or leak exis
   assert.equal(
     (await w.call("stranger", "delete_page", { page_id: children[0], nonce: "stranger-d2" }))
       .status,
-    403,
+    404,
   );
 });
 

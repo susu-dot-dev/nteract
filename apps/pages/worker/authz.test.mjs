@@ -609,7 +609,8 @@ test("human org_admin overrides org-shared Projects and Pages, never private/sta
   for (const cap of ["administer", "share", "edit", "trash", "restore", "purge"])
     assert.ok(privateOwnerDecision.capabilities.includes(cap), `private owner expected ${cap}`);
 
-  // Non-owner Page creator does not receive trash/restore/purge.
+  // Non-owner Page creator in an editor Project receives trash/restore/purge
+  // without move_within/move_out (cross-owner move_page is out of scope).
   const creatorOnOwnPage = decide(
     principalOf(creatorHuman),
     [],
@@ -624,8 +625,281 @@ test("human org_admin overrides org-shared Projects and Pages, never private/sta
     "comment",
     "edit",
     "share",
+    "trash",
+    "restore",
+    "purge",
     "create_items",
   ]);
-  for (const cap of ["trash", "restore", "purge"])
+  for (const cap of ["move_within", "move_out", "administer"])
     assert.equal(creatorOnOwnPage.capabilities.includes(cap), false, `must not grant ${cap}`);
+});
+
+test("separate Page delete ACL: creators, org admins, editors, and agents on active and trashed Pages", () => {
+  const now = 1_000_000;
+  const ns = "authsu";
+  const org = { id: "org-1", namespace: ns, expiresAt: now + 60_000, role: "member" };
+  const adminOrg = { ...org, role: "admin" };
+  const projectOwner = {
+    principal: `${ns}:owner`,
+    namespace: ns,
+    canWrite: true,
+    expiresAt: now + 60_000,
+    organizations: [org],
+  };
+  const creatorHuman = {
+    principal: `${ns}:creator`,
+    namespace: ns,
+    canWrite: true,
+    expiresAt: now + 60_000,
+    organizations: [org],
+  };
+  const otherEditor = {
+    principal: `${ns}:editor`,
+    namespace: ns,
+    canWrite: true,
+    expiresAt: now + 60_000,
+    organizations: [org],
+  };
+  const orgAdminHuman = {
+    principal: `${ns}:admin`,
+    namespace: ns,
+    canWrite: true,
+    expiresAt: now + 60_000,
+    organizations: [adminOrg],
+  };
+  const orgAdminAgent = { ...orgAdminHuman, actor: { id: "agent:authsu:admin-bot" } };
+  const creatorEditorAgent = { ...creatorHuman, actor: { id: "agent:authsu:creator-bot" } };
+
+  const makeContainer = (peopleRole, agentPolicy = null) =>
+    projectObject({
+      space_id: "prj-1",
+      owner: projectOwner.principal,
+      acl: {
+        revision: 1,
+        organizationAccess: {
+          namespace: ns,
+          id: "org-1",
+          role: peopleRole === "contractor" ? "commenter" : peopleRole,
+        },
+        peopleDefaultRole: peopleRole,
+        ...(agentPolicy ? { agentPolicy } : {}),
+        members: {
+          [otherEditor.principal]: { role: "editor", generation: 1 },
+        },
+      },
+    });
+
+  const makePage = (lifecycle, container, extra = {}) => ({
+    pageId: "11111111-1111-4111-8111-111111111111",
+    owner: projectOwner.principal,
+    creator: { principal: creatorHuman.principal },
+    deleted: lifecycle === "trashed",
+    ...(lifecycle === "trashed" ? { trash: { trashedAt: "2026-12-29T00:00:00Z" } } : {}),
+    acl: { revision: 2, members: {}, ...extra.acl },
+    projectAccess: { ...container, valid_until: now + 60_000 },
+  });
+
+  // 1. Non-owner creator in editor and contractor Projects gets trash/restore/purge
+  //    on active Pages and read/restore/purge on trashed Pages (never move_within/move_out).
+  for (const role of ["editor", "contractor"]) {
+    const container = makeContainer(role);
+    const active = decide(
+      principalOf(creatorHuman),
+      [],
+      pageObject(makePage("active", container), creatorHuman.principal),
+      now,
+    );
+    for (const cap of ["read", "comment", "edit", "share", "trash", "restore", "purge"])
+      assert.ok(active.capabilities.includes(cap), `${role} active creator expected ${cap}`);
+    for (const cap of ["move_within", "move_out"])
+      assert.equal(
+        active.capabilities.includes(cap),
+        false,
+        `${role} active creator must not get ${cap}`,
+      );
+
+    const trashed = decide(
+      principalOf(creatorHuman),
+      [],
+      pageObject(makePage("trashed", container), creatorHuman.principal),
+      now,
+    );
+    assert.deepEqual(trashed.capabilities, ["read", "restore", "purge"], `${role} trashed creator`);
+  }
+
+  // 2. Non-owner creator in viewer/commenter Projects does NOT get trash/restore/purge.
+  for (const role of ["viewer", "commenter"]) {
+    const container = makeContainer(role);
+    const active = decide(
+      principalOf(creatorHuman),
+      [],
+      pageObject(makePage("active", container), creatorHuman.principal),
+      now,
+    );
+    for (const cap of ["trash", "restore", "purge", "move_within", "move_out"])
+      assert.equal(
+        active.capabilities.includes(cap),
+        false,
+        `${role} active creator must not get ${cap}`,
+      );
+
+    const trashed = decide(
+      principalOf(creatorHuman),
+      [],
+      pageObject(makePage("trashed", container), creatorHuman.principal),
+      now,
+    );
+    assert.deepEqual(trashed.capabilities, [], `${role} trashed creator cannot restore or purge`);
+  }
+
+  // 3. Non-creator Project editor can edit, cannot trash/restore/purge.
+  {
+    const container = makeContainer("viewer");
+    const active = decide(
+      principalOf(otherEditor),
+      [],
+      pageObject(makePage("active", container), otherEditor.principal),
+      now,
+    );
+    assert.ok(active.capabilities.includes("edit"));
+    for (const cap of ["trash", "restore", "purge"])
+      assert.equal(
+        active.capabilities.includes(cap),
+        false,
+        `non-creator editor must not get ${cap}`,
+      );
+    const trashed = decide(
+      principalOf(otherEditor),
+      [],
+      pageObject(makePage("trashed", container), otherEditor.principal),
+      now,
+    );
+    assert.deepEqual(
+      trashed.capabilities,
+      [],
+      "non-creator editor cannot see/restore trashed Page",
+    );
+  }
+
+  // 4. Human org_admin on org-shared Project gets trash/restore/purge on active
+  //    and trashed Pages even with peopleRoleOverride: "viewer".
+  {
+    const container = makeContainer("viewer");
+    const extra = { acl: { revision: 3, members: {}, peopleRoleOverride: "viewer" } };
+    const active = decide(
+      principalOf(orgAdminHuman),
+      [],
+      pageObject(makePage("active", container, extra), orgAdminHuman.principal),
+      now,
+    );
+    for (const cap of ["trash", "restore", "purge"])
+      assert.ok(active.capabilities.includes(cap), `org_admin active expected ${cap}`);
+    const trashed = decide(
+      principalOf(orgAdminHuman),
+      [],
+      pageObject(makePage("trashed", container, extra), orgAdminHuman.principal),
+      now,
+    );
+    assert.deepEqual(trashed.capabilities, ["read", "administer", "restore", "purge"]);
+
+    // Agent acting for org_admin does NOT receive org_admin delete override.
+    const agentActive = decide(
+      principalOf(orgAdminAgent),
+      [],
+      pageObject(makePage("active", container, extra), orgAdminAgent.principal),
+      now,
+    );
+    for (const cap of ["trash", "restore", "purge"])
+      assert.equal(
+        agentActive.capabilities.includes(cap),
+        false,
+        `org_admin agent must not get ${cap}`,
+      );
+    const agentTrashed = decide(
+      principalOf(orgAdminAgent),
+      [],
+      pageObject(makePage("trashed", container, extra), orgAdminAgent.principal),
+      now,
+    );
+    assert.deepEqual(agentTrashed.capabilities, [], "org_admin agent cannot restore/purge");
+  }
+
+  // 5. Creator's agent obeys agentPolicy and agentRoleOverride.
+  {
+    const editPolicy = {
+      create: true,
+      self: "editor",
+      own_user: "editor",
+      other_agent: "viewer",
+      other_user: "viewer",
+    };
+    const containerEdit = makeContainer("editor", editPolicy);
+    const activeAllowed = decide(
+      principalOf(creatorEditorAgent),
+      [],
+      pageObject(makePage("active", containerEdit), creatorEditorAgent.principal),
+      now,
+    );
+    for (const cap of ["trash", "restore", "purge"])
+      assert.ok(
+        activeAllowed.capabilities.includes(cap),
+        `creator agent with editor policy expected ${cap}`,
+      );
+
+    const activeCapped = decide(
+      principalOf(creatorEditorAgent),
+      [],
+      pageObject(
+        makePage("active", containerEdit, {
+          acl: { revision: 3, members: {}, agentRoleOverride: "commenter" },
+        }),
+        creatorEditorAgent.principal,
+      ),
+      now,
+    );
+    for (const cap of ["trash", "restore", "purge"])
+      assert.equal(
+        activeCapped.capabilities.includes(cap),
+        false,
+        `capped creator agent must not get ${cap}`,
+      );
+
+    const trashedCapped = decide(
+      principalOf(creatorEditorAgent),
+      [],
+      pageObject(
+        makePage("trashed", containerEdit, {
+          acl: { revision: 3, members: {}, agentRoleOverride: "viewer" },
+        }),
+        creatorEditorAgent.principal,
+      ),
+      now,
+    );
+    assert.deepEqual(
+      trashedCapped.capabilities,
+      ["read"],
+      "viewer-capped creator agent keeps read only and cannot restore/purge",
+    );
+
+    const viewPolicy = {
+      create: false,
+      self: "viewer",
+      own_user: "viewer",
+      other_agent: "viewer",
+      other_user: "viewer",
+    };
+    const containerView = makeContainer("editor", viewPolicy);
+    const activeViewPolicy = decide(
+      principalOf(creatorEditorAgent),
+      [],
+      pageObject(makePage("active", containerView), creatorEditorAgent.principal),
+      now,
+    );
+    for (const cap of ["trash", "restore", "purge"])
+      assert.equal(
+        activeViewPolicy.capabilities.includes(cap),
+        false,
+        `view-policy creator agent must not get ${cap}`,
+      );
+  }
 });
