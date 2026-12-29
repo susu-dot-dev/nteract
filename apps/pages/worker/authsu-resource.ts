@@ -46,7 +46,9 @@
 import {
   AUTHSU_PAGE_LIMIT_CLAIM,
   authsuPrincipalNamespace,
+  authsuRoles,
   authsuSignIn,
+  hasAuthsuOrgAdminRole,
 } from "./authsu-config.ts";
 import { authsuOrganizationId } from "./authsu-directory.ts";
 import { authsuClientSecret, basicAuthorization } from "./authsu-http.ts";
@@ -70,6 +72,8 @@ export type AuthsuIntrospectionResult =
       subject: string;
       actorId: string | null;
       organizationId: string | null;
+      roles: readonly string[];
+      isOrgAdmin: boolean;
       clientId: string | null;
       scopes: Set<string>;
       expiresAt: number;
@@ -339,11 +343,15 @@ export async function introspectAccessToken(
   const pageLimit = validPageLimit(answer[AUTHSU_PAGE_LIMIT_CLAIM])
     ? (answer[AUTHSU_PAGE_LIMIT_CLAIM] as number)
     : undefined;
+  const roles = authsuRoles(answer);
+  const isOrgAdmin = hasAuthsuOrgAdminRole(roles);
   return {
     active: true,
     subject,
     actorId,
     organizationId: authsuOrganizationId(answer) ?? null,
+    roles,
+    isOrgAdmin,
     clientId: text(answer.client_id, 2048),
     scopes: appScopes(answer.scope),
     expiresAt,

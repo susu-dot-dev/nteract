@@ -693,4 +693,55 @@ describe("OIDC signing algorithm policy", () => {
     assert.equal(serverSessionContext(overlap, origin), serverSessionContext(base, origin));
     assert.equal(serverSessionContext(retired, origin), serverSessionContext(base, origin));
   });
+
+  it("copies stringArrayExtensionClaims entries, preserves empty arrays, and omits non-arrays", async () => {
+    const rsa = await crypto.subtle.generateKey(
+      {
+        name: "RSASSA-PKCS1-v1_5",
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: "SHA-256",
+      },
+      true,
+      ["sign", "verify"],
+    );
+    const rsaJwk = { ...(await crypto.subtle.exportKey("jwk", rsa.publicKey)), kid: "rsa-1" };
+    const token = await signJwt(
+      { alg: "RS256", kid: "rsa-1", typ: "JWT" },
+      idTokenClaims({
+        roles: [" org:admin ", "", "   ", 42, null, "platform:admin"],
+        empty: [],
+        only_invalid: ["", "  ", 42, null],
+        not_array: "org:admin",
+        bool_claim: true,
+      }),
+      rsa.privateKey,
+      "RSASSA-PKCS1-v1_5",
+    );
+
+    const verified = await verifyOidcIdToken(envWith([rsaJwk]), token, {
+      nonce: NONCE,
+      nowSeconds: NOW,
+      stringArrayExtensionClaims: [
+        "roles",
+        "empty",
+        "only_invalid",
+        "not_array",
+        "bool_claim",
+        "missing",
+        "toString",
+      ],
+    });
+    assert.deepEqual(verified.stringArrayExtensionClaims, {
+      roles: ["org:admin", "platform:admin"],
+      empty: [],
+      only_invalid: [],
+    });
+
+    const withoutOption = await verifyOidcIdToken(envWith([rsaJwk]), token, {
+      nonce: NONCE,
+      nowSeconds: NOW,
+    });
+    assert.equal(withoutOption.stringArrayExtensionClaims, undefined);
+  });
 });

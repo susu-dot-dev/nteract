@@ -130,7 +130,11 @@ test("the host admits, refuses, accounts and gates a third type by asking its mo
     const admitted = await writer.write(id, seed, (d) => (d.lines.a = "one"));
     assert.equal(admitted.t, "sync");
     assert.equal((await f.plain.host.document(treeOf(id))).lines.a, "one");
-    assert.deepEqual(f.accounted, ["notes-write"], "the module's write access is accounted");
+    assert.deepEqual(
+      f.accounted,
+      ["notes-write", "notes-write"],
+      "the module's write access is checked and rechecked before append",
+    );
     assert.deepEqual(f.writes, ["notes"]);
     assert.equal(notes.asked.admit, 1);
 

@@ -631,14 +631,24 @@ test("grant preserves pages_page_limit across refreshes and updates it when refr
   );
   assert.equal((await w.access()).pageLimit, 25);
 
-  // Refresh without an ID token preserves the stored limit.
+  // Refresh without an ID token fails loudly as a protocol error.
   w.clock.ms += minutes(20);
-  const renewed = await w.access();
-  assert.equal(renewed.pageLimit, 25);
+  w.authsu.respond((_req, res) =>
+    res.writeHead(200, { "content-type": "application/json" }).end(
+      JSON.stringify({
+        access_token: "susu_at_no_id_token",
+        token_type: "Bearer",
+        expires_in: 900,
+        refresh_token: "susu_rt_no_id_token",
+      }),
+    ),
+  );
+  await assert.rejects(w.access(), { name: "AuthsuProtocolError" });
+  assert.equal((await w.stored()).pageLimit, 25);
 
   // Refresh with an ID token carrying a new pages_page_limit updates the grant.
   w.clock.ms += minutes(20);
-  const at = Math.floor(Date.now() / 1000);
+  const at = Math.floor(w.clock.ms / 1000);
   w.authsu.respond((_req, res) =>
     res.writeHead(200, { "content-type": "application/json" }).end(
       JSON.stringify({
@@ -663,7 +673,7 @@ test("grant preserves pages_page_limit across refreshes and updates it when refr
 
   // Refresh with an ID token omitting pages_page_limit clears it to null.
   w.clock.ms += minutes(20);
-  const later = Math.floor(Date.now() / 1000);
+  const later = Math.floor(w.clock.ms / 1000);
   w.authsu.respond((_req, res) =>
     res.writeHead(200, { "content-type": "application/json" }).end(
       JSON.stringify({
@@ -684,4 +694,48 @@ test("grant preserves pages_page_limit across refreshes and updates it when refr
   const cleared = await w.access();
   assert.equal(cleared.pageLimit, null);
   assert.equal((await w.stored()).pageLimit, null);
+});
+
+test("refresh updates roles from id_token and rejects missing id_token", async (t) => {
+  const w = await world(t);
+  const tokens = await w.signIn();
+  await storeGrant(
+    w.env,
+    w.config,
+    w.principal,
+    person.id,
+    { ...tokens, roles: ["platform:admin", " org:admin ", "org:admin"] },
+    w.clock.ms,
+  );
+  assert.deepEqual((await w.stored()).roles, ["org:admin", "platform:admin"]);
+
+  // Refresh returning an ID token updates roles canonically.
+  w.authsu.setRoles(person.id, ["org:admin"]);
+  w.clock.ms += minutes(20);
+  const promoted = await w.access();
+  assert.deepEqual(promoted.roles, ["org:admin"]);
+
+  // Refresh returning an ID token that omits `roles` fails closed to [].
+  w.authsu.claims((claims) => {
+    const next = { ...claims };
+    delete next.roles;
+    return next;
+  });
+  w.clock.ms += minutes(20);
+  const clearedRoles = await w.access();
+  assert.deepEqual(clearedRoles.roles, []);
+
+  // Refresh without an ID token fails loudly as a protocol error.
+  w.clock.ms += minutes(20);
+  w.authsu.respond((_req, res) =>
+    res.writeHead(200, { "content-type": "application/json" }).end(
+      JSON.stringify({
+        access_token: "susu_at_no_id",
+        token_type: "Bearer",
+        expires_in: 900,
+        refresh_token: "susu_rt_no_id",
+      }),
+    ),
+  );
+  await assert.rejects(w.access(), { name: "AuthsuProtocolError" });
 });

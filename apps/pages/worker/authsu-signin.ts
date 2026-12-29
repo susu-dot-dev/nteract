@@ -53,12 +53,16 @@ import { isolateSetup } from "./isolate-setup.ts";
 import {
   AUTHSU_CLIENT_PATH,
   AUTHSU_PAGE_LIMIT_CLAIM,
+  AUTHSU_ROLES_CLAIM,
   AUTHSU_SCOPE,
   authsuClientDocument,
   authsuIdentity,
+  authsuIsOrgAdmin,
   authsuPageLimit,
   authsuPrincipal,
+  authsuRoles,
   authsuSignIn,
+  hasAuthsuOrgAdminRole,
 } from "./authsu-config.ts";
 import {
   authsuEndpoints,
@@ -319,7 +323,8 @@ const MAX_PROFILE_LENGTH = 512;
 function profileOf(
   config: Pick<AuthsuSignInConfig, "issuer">,
   claims: Record<string, unknown>,
-): Record<string, string | number> {
+  parsedRoles?: readonly string[],
+): Record<string, string | number | string[]> {
   const picture = issuerProfilePicture(config.issuer, claims.picture);
 
   const keep = (value: unknown) =>
@@ -328,6 +333,7 @@ function profileOf(
       : undefined;
   const organizationId = authsuOrganizationId(claims);
   const pageLimit = authsuPageLimit(claims);
+  const roles = parsedRoles ?? authsuRoles(claims);
   const keptName = keep(claims.name);
   const keptEmail = keep(claims.email);
   return {
@@ -335,6 +341,7 @@ function profileOf(
     // life, so the copy kept at sign-in stays right across renewals.
     ...(organizationId && { [AUTHSU_ORGANIZATION_CLAIM]: organizationId }),
     ...(pageLimit !== undefined && { [AUTHSU_PAGE_LIMIT_CLAIM]: pageLimit }),
+    ...(roles.length > 0 && { [AUTHSU_ROLES_CLAIM]: [...roles] }),
     ...(picture && { picture }),
     ...(keptName && { name: keptName }),
     ...(keptEmail && { email: keptEmail }),
@@ -354,15 +361,20 @@ async function grantFrom(
   const claims = await verifyOidcIdTokenClaims(config, tokens.id_token, {
     extensionClaims: [AUTHSU_ORGANIZATION_CLAIM],
     numericExtensionClaims: [AUTHSU_PAGE_LIMIT_CLAIM],
+    stringArrayExtensionClaims: [AUTHSU_ROLES_CLAIM],
     nonce,
   });
   const now = Math.floor(Date.now() / 1000);
   const claimRecord = claims as unknown as AuthsuClaims;
+  const roles = authsuRoles(claimRecord);
+  const isOrgAdmin = hasAuthsuOrgAdminRole(roles);
   return {
     identity: authsuIdentity(config, claimRecord),
     subject: claims.sub,
-    profile: profileOf(config, claimRecord),
+    profile: profileOf(config, claimRecord, roles),
     organizationId: authsuOrganizationId(claimRecord),
+    roles,
+    isOrgAdmin,
     expiresAt: now + Math.min(tokens.expires_in, expiresInCap),
   };
 }
@@ -376,26 +388,36 @@ export async function recordAuthsuOrganization(
   principal: string,
   organizationId: string | null | undefined,
   sentAt: number,
+  options?: { isOrgAdmin?: boolean; roles?: readonly string[] },
 ): Promise<void> {
-  await recordMemberships(env, principal, organizationId ?? undefined, sentAt);
+  await recordMemberships(
+    env,
+    principal,
+    {
+      organizationId: organizationId ?? undefined,
+      ...(options?.isOrgAdmin !== undefined ? { isOrgAdmin: options.isOrgAdmin } : {}),
+      ...(options?.roles !== undefined ? { roles: options.roles } : {}),
+    },
+    sentAt,
+  );
 }
 
 /**
- * Records the organization authsu named for an account as membership
- * evidence, so the person and any Pages agent they connect hold a lease for
- * it (organization-memberships.ts). An account authsu named no organization
- * for records none. A failed write is the caller's to handle: a session over
- * a missing record would read an older listing.
+ * Records the organization and role flags authsu named for an account as
+ * membership evidence, so the person holds a lease for it
+ * (organization-memberships.ts). An account authsu named no organization for
+ * records none. A failed write is the caller's to handle: a session over a
+ * missing record would read an older listing.
  */
 async function recordMemberships(
   env: PagesEnv,
   principal: string,
-  organizationId: string | undefined,
+  account: { organizationId?: string; isOrgAdmin?: boolean; roles?: readonly string[] },
   sentAt: number,
 ): Promise<void> {
   const directory = organizationDirectory(env);
   if (!directory) return;
-  const { organizations } = directory.memberships({ organizationId });
+  const { organizations } = directory.memberships(account);
   await recordOrganizationMemberships(env, principal, organizations, sentAt);
 }
 
@@ -571,9 +593,18 @@ async function completeLogin(
         return finish(signInFailed(403, "id_token_invalid", returnTo));
       throw error;
     }
+    // Every sign-in must carry a valid organization id (`oid`).
+    if (!grant.organizationId) {
+      return finish(signInFailed(403, "organization_required", returnTo));
+    }
     // A session is created only over a stored answer, as for Kilo.
     try {
-      await recordMemberships(env, grant.identity.principal, grant.organizationId, sentAt);
+      await recordMemberships(
+        env,
+        grant.identity.principal,
+        { organizationId: grant.organizationId, isOrgAdmin: grant.isOrgAdmin },
+        sentAt,
+      );
     } catch {
       return finish(signInFailed(503, "membership_unrecorded", returnTo));
     }
@@ -588,6 +619,7 @@ async function completeLogin(
         {
           ...tokens,
           pageLimit: grant.identity.metadata.entitledPageLimit ?? null,
+          roles: grant.roles,
         },
         sentAt,
       );
@@ -620,8 +652,8 @@ async function completeLogin(
             client: clientBinding(config),
             subject: grant.subject,
             nonce: transaction.nonce,
-            // authsu issues an ID token only at the code exchange, so a renewal has
-            // no name or address of its own: it reuses these.
+            // Keep the sign-in profile so cached grant reads still carry name,
+            // email, picture, and oid; refresh ID tokens update roles and pageLimit.
             profile: grant.profile,
           },
         },
@@ -684,17 +716,20 @@ export function authsuSessionProvider(
           throw new ServerSessionGrantRejected();
         throw error;
       }
-      // authsu issues an ID token only at the code exchange today, so a renewal
-      // reuses the session profile while applying any updated `pages_page_limit`
-      // recorded on the person's grant (from a newer sign-in or refresh ID token).
+      // Renewals reuse the session profile while applying any updated
+      // `pages_page_limit` or `roles` returned from the grant / refresh ID token.
       const bundleProfile =
-        bundle.profile && typeof bundle.profile === "object"
+        bundle.profile && typeof bundle.profile === "object" && !Array.isArray(bundle.profile)
           ? (bundle.profile as Record<string, unknown>)
           : {};
       const mergedProfile: Record<string, unknown> = { ...profileOf(config, bundleProfile) };
       if (access.pageLimit !== undefined) {
         if (access.pageLimit === null) delete mergedProfile[AUTHSU_PAGE_LIMIT_CLAIM];
         else mergedProfile[AUTHSU_PAGE_LIMIT_CLAIM] = access.pageLimit;
+      }
+      if (access.roles !== undefined) {
+        if (access.roles.length === 0) delete mergedProfile[AUTHSU_ROLES_CLAIM];
+        else mergedProfile[AUTHSU_ROLES_CLAIM] = [...access.roles];
       }
       const identity = authsuIdentity(config, {
         ...mergedProfile,
@@ -704,8 +739,9 @@ export function authsuSessionProvider(
       // place. The organization is the one fixed at sign-in, so the session
       // survives it and the next renewal writes fresh evidence.
       const organizationId = authsuOrganizationId(bundleProfile);
+      const isOrgAdmin = authsuIsOrgAdmin(mergedProfile);
       try {
-        await recordMemberships(env, identity.principal, organizationId, sentAt);
+        await recordMemberships(env, identity.principal, { organizationId, isOrgAdmin }, sentAt);
       } catch {}
 
       const { refreshToken: _dropped, ...kept } = bundle;

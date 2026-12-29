@@ -30,9 +30,15 @@ import {
 } from "@nteract/session";
 import { migrateSchema } from "./d1-schema.ts";
 import { isolateSetup } from "./isolate-setup.ts";
-import { AUTHSU_PAGE_LIMIT_CLAIM, authsuPageLimit } from "./authsu-config.ts";
+import {
+  AUTHSU_PAGE_LIMIT_CLAIM,
+  AUTHSU_ROLES_CLAIM,
+  authsuPageLimit,
+  authsuRoles,
+} from "./authsu-config.ts";
 import {
   AuthsuGrantRefused,
+  AuthsuProtocolError,
   AuthsuUnavailable,
   authsuEndpoints,
   tokenExchange,
@@ -45,13 +51,16 @@ export type AuthsuSignInConfig = import("./authsu-config.ts").AuthsuSignInConfig
 export type ClientBinding = { clientId: string; resource: string; namespace: string };
 /** The person's tokens as sealed in the row. `pageLimit` is `undefined` on
  * legacy rows predating entitlement storage, `null` when the latest ID token
- * explicitly carried no `pages_page_limit`, or the verified non-negative integer. */
+ * explicitly carried no `pages_page_limit`, or the verified non-negative
+ * integer. `roles` is `undefined` on legacy rows predating role storage, or
+ * the canonical sorted role list from the latest verified ID token. */
 export type SealedGrant = {
   refreshToken: string;
   accessToken: string;
   accessExpiresAtMs: number;
   subject: string;
   pageLimit?: number | null;
+  roles?: readonly string[];
 };
 /** A row as D1 returns it. */
 export type GrantRow = {
@@ -282,7 +291,14 @@ async function openGrant(
       !grant.subject
     )
       return null;
-    return grant as SealedGrant;
+    return {
+      refreshToken: grant.refreshToken,
+      accessToken: grant.accessToken,
+      accessExpiresAtMs: grant.accessExpiresAtMs,
+      subject: grant.subject,
+      ...(grant.pageLimit !== undefined && { pageLimit: grant.pageLimit }),
+      ...(grant.roles !== undefined && { roles: authsuRoles({ roles: grant.roles }) }),
+    };
   } catch {
     return null;
   }
@@ -316,6 +332,7 @@ export async function storeGrant(
     access_token?: string;
     expires_in?: number;
     pageLimit?: number | null;
+    roles?: readonly string[];
   },
   now: number = Date.now(),
 ): Promise<void> {
@@ -328,6 +345,7 @@ export async function storeGrant(
     accessExpiresAtMs: known ? now + (tokens.expires_in as number) * 1000 : 0,
     subject,
     ...(tokens.pageLimit !== undefined && { pageLimit: tokens.pageLimit }),
+    ...(tokens.roles !== undefined && { roles: [...authsuRoles({ roles: tokens.roles })] }),
   });
   await db
     .prepare(
@@ -426,7 +444,13 @@ async function spendRefreshToken(
   held: SealedGrant,
   fetcher: typeof fetch,
   nonce?: string,
-): Promise<import("./authsu-http.ts").AuthsuTokenResponse & { pageLimit?: number | null }> {
+  nowMs?: number,
+): Promise<
+  import("./authsu-http.ts").AuthsuTokenResponse & {
+    pageLimit: number | null;
+    roles: readonly string[];
+  }
+> {
   await assertOidcSigningAlgorithmsSupported(parseOidcSigningAlgorithms(config.signingAlgorithms));
   const endpoints = await authsuEndpoints(config, fetcher);
   let tokens;
@@ -445,38 +469,41 @@ async function spendRefreshToken(
     if (error instanceof AuthsuGrantRefused) throw new AuthsuRefreshRefused();
     throw error;
   }
-  let refreshedPageLimit: number | null | undefined;
-  if (tokens.id_token) {
-    try {
-      const claims = await verifyOidcIdTokenClaims(config, tokens.id_token, {
-        subject: held.subject,
-        nonce,
-        allowMissingNonce: true,
-        numericExtensionClaims: [AUTHSU_PAGE_LIMIT_CLAIM],
-      });
-      refreshedPageLimit = authsuPageLimit(claims as unknown as Record<string, unknown>) ?? null;
-    } catch (error) {
-      // Only a token that fails identity or claim checks names someone else.
-      // A signing-policy mismatch is retryable, not a verdict on the grant.
-      const failure =
-        error && typeof error === "object"
-          ? (error as { name?: unknown; status?: unknown; message?: unknown })
-          : null;
-      const policyRollout =
-        failure?.message === "OIDC token signing algorithm is not allowed" ||
-        failure?.message === "OIDC signing key identifier is required" ||
-        failure?.message === "OIDC token exceeds maximum length";
-      if (
-        failure?.name === "AuthError" &&
-        typeof failure.status === "number" &&
-        failure.status < 500 &&
-        !policyRollout
-      )
-        throw new AuthsuRefreshRefused();
-      throw new AuthsuUnavailable();
-    }
+  if (!tokens.id_token) throw new AuthsuProtocolError("missing ID token");
+  let refreshedPageLimit: number | null;
+  let refreshedRoles: readonly string[];
+  try {
+    const claims = await verifyOidcIdTokenClaims(config, tokens.id_token, {
+      subject: held.subject,
+      nonce,
+      allowMissingNonce: true,
+      numericExtensionClaims: [AUTHSU_PAGE_LIMIT_CLAIM],
+      stringArrayExtensionClaims: [AUTHSU_ROLES_CLAIM],
+      ...(nowMs !== undefined && { nowSeconds: Math.floor(nowMs / 1000) }),
+    });
+    refreshedPageLimit = authsuPageLimit(claims as unknown as Record<string, unknown>) ?? null;
+    refreshedRoles = authsuRoles(claims as unknown as Record<string, unknown>);
+  } catch (error) {
+    // Only a token that fails identity or claim checks names someone else.
+    // A signing-policy mismatch is retryable, not a verdict on the grant.
+    const failure =
+      error && typeof error === "object"
+        ? (error as { name?: unknown; status?: unknown; message?: unknown })
+        : null;
+    const policyRollout =
+      failure?.message === "OIDC token signing algorithm is not allowed" ||
+      failure?.message === "OIDC signing key identifier is required" ||
+      failure?.message === "OIDC token exceeds maximum length";
+    if (
+      failure?.name === "AuthError" &&
+      typeof failure.status === "number" &&
+      failure.status < 500 &&
+      !policyRollout
+    )
+      throw new AuthsuRefreshRefused();
+    throw new AuthsuUnavailable();
   }
-  return { ...tokens, pageLimit: refreshedPageLimit };
+  return { ...tokens, pageLimit: refreshedPageLimit, roles: refreshedRoles };
 }
 
 /** Internal: authsu ended the grant. The driver turns it into `AuthsuGrantRevoked`. */
@@ -518,6 +545,7 @@ export async function grantAccessToken(
   subject: string;
   generation: number;
   pageLimit?: number | null;
+  roles?: readonly string[];
 }> {
   const db = database(env);
   await ready(db);
@@ -570,14 +598,14 @@ export async function grantAccessToken(
         // `held` is the one this lease owns.
         const { generation, grant: held } = current;
         try {
-          const answer = await spendRefreshToken(config, held, fetcher, nonce);
-          const pageLimit = answer.pageLimit !== undefined ? answer.pageLimit : held.pageLimit;
+          const answer = await spendRefreshToken(config, held, fetcher, nonce, runtime.now());
           const next: SealedGrant = {
             refreshToken: answer.refresh_token,
             accessToken: answer.access_token,
             accessExpiresAtMs: runtime.now() + answer.expires_in * 1000,
             subject: held.subject,
-            ...(pageLimit !== undefined && { pageLimit }),
+            pageLimit: answer.pageLimit,
+            roles: [...answer.roles],
           };
           const result = await db
             .prepare(
@@ -621,6 +649,7 @@ export async function grantAccessToken(
           subject: current.grant.subject,
           generation: current.generation,
           ...(current.grant.pageLimit !== undefined && { pageLimit: current.grant.pageLimit }),
+          ...(current.grant.roles !== undefined && { roles: current.grant.roles }),
         };
       case "missing":
         throw new AuthsuGrantMissing();

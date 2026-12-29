@@ -1,5 +1,5 @@
 /** authsu organization membership evidence, reported in the sign-in ID token. */
-import { authsuPrincipalNamespace } from "./authsu-config.ts";
+import { authsuIsOrgAdmin, authsuPrincipalNamespace } from "./authsu-config.ts";
 
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
 export type OrganizationDirectoryAdapter =
@@ -25,7 +25,7 @@ export function authsuOrganizationId(
   return id && id.length <= MAX_ORGANIZATION_ID_LENGTH ? id : undefined;
 }
 
-/** Reads the organization id authsu-signin.ts copied from the session. */
+/** Reads the organization id and role flags authsu-signin.ts copied from the session. */
 export function authsuDirectory(env: PagesEnv): Readonly<OrganizationDirectoryAdapter> {
   return Object.freeze({
     provider: "authsu",
@@ -33,10 +33,24 @@ export function authsuDirectory(env: PagesEnv): Readonly<OrganizationDirectoryAd
     evidenceSeconds: AUTHSU_MEMBERSHIP_SECONDS,
     memberships(account) {
       const record =
-        account && typeof account === "object" ? (account as { organizationId?: unknown }) : null;
+        account && typeof account === "object"
+          ? (account as { organizationId?: unknown; isOrgAdmin?: unknown; roles?: unknown })
+          : null;
       const id = authsuOrganizationId({ [AUTHSU_ORGANIZATION_CLAIM]: record?.organizationId });
+      const isOrgAdmin =
+        typeof record?.isOrgAdmin === "boolean"
+          ? record.isOrgAdmin
+          : authsuIsOrgAdmin({ roles: record?.roles });
       return {
-        organizations: id ? [{ id, name: AUTHSU_ORGANIZATION_NAME }] : [],
+        organizations: id
+          ? [
+              {
+                id,
+                name: AUTHSU_ORGANIZATION_NAME,
+                ...(isOrgAdmin ? { role: "admin" as const } : {}),
+              },
+            ]
+          : [],
       };
     },
   });
