@@ -187,6 +187,7 @@ export function pageGrant(
       : principal === metadata.owner && creatorPrincipal !== null && !hasNonOwnerAccess;
     if (isPrivateProjectOwner) return { role: "owner", revision, generation: 0 };
     if (
+      !isOrgHosted &&
       !projectRole &&
       creatorPrincipal &&
       container.relations?.owner?.some((subject) => subject.id === principal)

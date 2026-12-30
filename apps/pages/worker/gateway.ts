@@ -176,7 +176,10 @@ import {
   takeAssetHints,
 } from "./dataset-copies.ts";
 import { MAX_DEPTH } from "../model/location.ts";
-import { requirePageIdArgument, requireSpaceIdArgument } from "./spaces.ts";
+import { requirePageIdArgument, requireSpaceIdArgument, spaceNotFound } from "./spaces.ts";
+import { PROJECT_HOME_HEADER } from "./org-catalog-projects.ts";
+import { lookupOrgProjectRoute } from "./org-project-routes.ts";
+import { orgProjectsEnabled } from "./org-projects-gate.ts";
 import { handleFileImport } from "./import-file.ts";
 import {
   PROJECT_CONTENT_OPERATIONS,
@@ -363,6 +366,80 @@ async function resolveSpaceCatalogOwner(
   }
   const body = (await response.json()) as { owner?: unknown };
   return typeof body.owner === "string" && body.owner ? body.owner : fallbackPrincipal;
+}
+
+type OrgProjectHostTarget =
+  | { state: "legacy" }
+  | { state: "tombstoned"; orgId: string }
+  | { state: "org"; orgId: string; authoritative: boolean };
+
+async function resolveOrgProjectHost(
+  env: GatewayEnv,
+  identity: Identity,
+  spaceId: string,
+  signal?: AbortSignal,
+): Promise<OrgProjectHostTarget> {
+  if (!env.ORG_CATALOGS) return { state: "legacy" };
+  if (env.DB) {
+    const route = signal
+      ? await untilAborted(lookupOrgProjectRoute(env.DB, spaceId), signal)
+      : await lookupOrgProjectRoute(env.DB, spaceId);
+    if (route) {
+      return route.deleted_at !== null
+        ? { state: "tombstoned", orgId: route.org_id }
+        : { state: "org", orgId: route.org_id, authoritative: true };
+    }
+  }
+  const orgId = primaryOrgId(identity);
+  if (orgId) return { state: "org", orgId, authoritative: false };
+  return { state: "legacy" };
+}
+
+async function callOrgCatalog(
+  request: Request,
+  env: GatewayEnv,
+  orgId: string,
+  body: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<{ hit: boolean; response: Response }> {
+  const response = await (signal
+    ? untilAborted(
+        env
+          .ORG_CATALOGS!.getByName(orgId)
+          .fetch(forwarded(request, "/internal/catalog", { org_id: orgId, ...body }), { signal }),
+        signal,
+      )
+    : env
+        .ORG_CATALOGS!.getByName(orgId)
+        .fetch(forwarded(request, "/internal/catalog", { org_id: orgId, ...body })));
+  return { hit: response.headers.get(PROJECT_HOME_HEADER) === "hit", response };
+}
+
+function stripLegacyArg(body: Record<string, unknown>): Record<string, unknown> {
+  const args = isMap(body.arguments) ? body.arguments : {};
+  if (!Object.hasOwn(args, "legacy")) return body;
+  const { legacy: _legacy, ...rest } = args;
+  return { ...body, arguments: rest };
+}
+
+async function tagLegacySpaces(response: Response): Promise<Response> {
+  if (!response.ok) return response;
+  const body = responseRecord(await response.json());
+  if (!Array.isArray(body.spaces)) return json(body, response.status);
+  const headers = new Headers(response.headers);
+  headers.delete("content-length");
+  headers.set("content-type", "application/json");
+  return new Response(
+    JSON.stringify({
+      ...body,
+      spaces: body.spaces.map((item) =>
+        isMap(item)
+          ? { ...item, legacy: typeof item.legacy === "boolean" ? item.legacy : true }
+          : item,
+      ),
+    }),
+    { status: response.status, headers },
+  );
 }
 
 /** Resolve the Catalog DO that owns `args.page_id` for `delete_page`,
@@ -564,7 +641,19 @@ async function invoke(
     }
     if (call) checkArguments(call, identity);
     if (operation.endsWith("project_access")) {
-      requireSpaceIdArgument(args.space_id);
+      const spaceId = requireSpaceIdArgument(args.space_id);
+      const target = await resolveOrgProjectHost(env, identity, spaceId);
+      if (target.state === "tombstoned") return errorResponse(spaceNotFound(), "gateway");
+      if (target.state === "org") {
+        const orgCall = await callOrgCatalog(request, env, target.orgId, {
+          operation,
+          arguments: { ...args, read },
+        });
+        if (orgCall.hit || target.authoritative) {
+          return read ? enrichAccessProfiles(env, orgCall.response) : orgCall.response;
+        }
+        await orgCall.response.body?.cancel();
+      }
       const response = await env.CATALOGS.getByName(identity.principal).fetch(
         forwarded(request, "/internal/catalog", { operation, arguments: { ...args, read } }),
       );
@@ -618,6 +707,139 @@ async function invoke(
     const response = await timing.measure("catalog", () =>
       withinToolDeadline(
         async (signal) => {
+          const callerOrgId = primaryOrgId(identity);
+          if (
+            operation === "create_space" &&
+            env.ORG_CATALOGS &&
+            callerOrgId &&
+            orgProjectsEnabled(env, callerOrgId)
+          ) {
+            const { response: orgResponse } = await callOrgCatalog(
+              request,
+              env,
+              callerOrgId,
+              body,
+              signal,
+            );
+            return await bufferedResponse(
+              await withRepeatSafety(orgResponse, safe, signal),
+              signal,
+            );
+          }
+          if (operation === "list_spaces") {
+            if (catalogArgs.legacy !== undefined && typeof catalogArgs.legacy !== "boolean") {
+              throw new HttpError(400, "legacy must be a boolean", "invalid_list_arguments");
+            }
+            const orgEnabled = Boolean(
+              env.ORG_CATALOGS && callerOrgId && orgProjectsEnabled(env, callerOrgId),
+            );
+            const strippedBody = stripLegacyArg(body);
+            if (catalogArgs.legacy === false) {
+              if (!orgEnabled) {
+                const rawLimit = catalogArgs.limit;
+                const limit = rawLimit === undefined || rawLimit === null ? 50 : rawLimit;
+                if (
+                  typeof limit !== "number" ||
+                  !Number.isSafeInteger(limit) ||
+                  limit < 1 ||
+                  limit > 100
+                ) {
+                  throw new HttpError(
+                    400,
+                    "limit must be an integer from 1 to 100",
+                    "invalid_list_arguments",
+                  );
+                }
+                if (catalogArgs.cursor !== undefined && catalogArgs.cursor !== null) {
+                  throw new HttpError(
+                    400,
+                    "Invalid cursor; restart from the first page",
+                    "invalid_cursor",
+                  );
+                }
+                return json({
+                  spaces: [],
+                  limit,
+                  next_cursor: null,
+                  principal: identity.principal,
+                });
+              }
+              const { response: orgResponse } = await callOrgCatalog(
+                request,
+                env,
+                callerOrgId!,
+                strippedBody,
+                signal,
+              );
+              return await bufferedResponse(
+                await withRepeatSafety(orgResponse, safe, signal),
+                signal,
+              );
+            }
+            if (catalogArgs.legacy === true) {
+              const legacyRes = await untilAborted(
+                env.CATALOGS.getByName(identity.principal).fetch(
+                  askCatalogPhases(forwarded(request, "/internal/catalog", strippedBody), timing),
+                  { signal },
+                ),
+                signal,
+              );
+              const safeRes = await withRepeatSafety(legacyRes, safe, signal);
+              return takeCatalogPhases(
+                await bufferedResponse(await tagLegacySpaces(safeRes), signal),
+                timing,
+              );
+            }
+            // catalogArgs.legacy === undefined: route to a single source only.
+            if (orgEnabled) {
+              const { response: orgResponse } = await callOrgCatalog(
+                request,
+                env,
+                callerOrgId!,
+                strippedBody,
+                signal,
+              );
+              return await bufferedResponse(
+                await withRepeatSafety(orgResponse, safe, signal),
+                signal,
+              );
+            }
+            const legacyRes = await untilAborted(
+              env.CATALOGS.getByName(identity.principal).fetch(
+                askCatalogPhases(forwarded(request, "/internal/catalog", strippedBody), timing),
+                { signal },
+              ),
+              signal,
+            );
+            return takeCatalogPhases(
+              await bufferedResponse(await withRepeatSafety(legacyRes, safe, signal), signal),
+              timing,
+            );
+          }
+          if (
+            (operation === "get_space" ||
+              operation === "update_space" ||
+              operation === "delete_project") &&
+            env.ORG_CATALOGS
+          ) {
+            const spaceId = catalogArgs.space_id as string;
+            const target = await resolveOrgProjectHost(env, identity, spaceId, signal);
+            const isDeleteConfirm =
+              operation === "delete_project" && catalogArgs.action === "confirm";
+            if (target.state === "tombstoned" && !isDeleteConfirm) {
+              return errorResponse(spaceNotFound(), "gateway");
+            }
+            if (target.state === "org" || (target.state === "tombstoned" && isDeleteConfirm)) {
+              const orgCall = await callOrgCatalog(request, env, target.orgId, body, signal);
+              if (orgCall.hit || target.state === "tombstoned" || target.authoritative) {
+                return await bufferedResponse(
+                  await withRepeatSafety(orgCall.response, safe, signal),
+                  signal,
+                );
+              }
+              await orgCall.response.body?.cancel();
+            }
+          }
           let catalogOwner = identity.principal;
           if (routeBySpaceOwner) {
             catalogOwner = await untilAborted(
@@ -699,11 +921,18 @@ async function invoke(
   return withinToolDeadline(
     async (signal) => {
       if (projectId) {
-        await untilAborted(
-          requireProjectReader(request, env, projectId, { opened: operation === "read_page" }),
+        const callerOrgId = primaryOrgId(identity);
+        const resolvedOrgProject = await untilAborted(
+          requireProjectReader(request, env, projectId, {
+            opened: operation === "read_page",
+            orgId: callerOrgId,
+          }),
           signal,
         );
-        args = await resolveProjectContent(env, { ...args, project_id: projectId }, signal);
+        args = await resolveProjectContent(env, { ...args, project_id: projectId }, signal, {
+          orgId: callerOrgId,
+          resolvedOrgProject,
+        });
       }
       const pageId = directPageId ?? requirePageIdArgument(args.page_id);
       if (operation === "read_asset") {

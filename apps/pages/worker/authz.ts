@@ -89,6 +89,7 @@ export type AuthzContainer = {
   id: string | null | undefined;
   org_id?: string | null;
   org_namespace?: string | null;
+  content?: boolean;
   revision?: number;
   relations?: AuthzRelations;
   valid_until?: number;
@@ -368,8 +369,32 @@ function relationPaths(
     for (const path of found) paths.push({ relation, grants, ...path });
   };
   if (object.type === "project") {
-    for (const relation of ["owner", "org_admin", "editor", "commenter", "viewer"] as const)
+    const orgId = normalizeOrgId(object.org_id);
+    const orgNs =
+      typeof object.org_namespace === "string" && object.org_namespace.length > 0
+        ? object.org_namespace
+        : null;
+    const ownerOrgKey = orgId && orgNs ? accountOrganization(orgNs, orgId) : null;
+    const ownerOrgUntil = orgId
+      ? ownerOrgKey
+        ? membershipUntil(principal, { type: "organization", id: ownerOrgKey }, now)
+        : null
+      : Infinity;
+    for (const relation of ["owner", "org_admin", "editor", "commenter", "viewer"] as const) {
+      if (relation === "owner" && orgId) {
+        if (ownerOrgUntil === null) continue;
+        add(
+          relation,
+          GRANTS.project[relation],
+          reach(principal, relations[relation], now).map((path) => ({
+            ...path,
+            until: Math.min(path.until, ownerOrgUntil),
+          })),
+        );
+        continue;
+      }
       add(relation, GRANTS.project[relation], reach(principal, relations[relation], now));
+    }
     return paths;
   }
   // An item has a project or an owner, never both. Fail closed on both.
@@ -392,15 +417,34 @@ function relationPaths(
   const container = placed ? containerFor(object, now) : null;
   if (container) {
     const until = container.valid_until ?? Infinity;
-    for (const relation of ["owner", "org_admin", "editor", "commenter", "viewer"] as const)
+    const pageOrgId = normalizeOrgId(object.org_id) ?? normalizeOrgId(container.org_id);
+    const containerOrgNs =
+      typeof container.org_namespace === "string" && container.org_namespace.length > 0
+        ? container.org_namespace
+        : typeof object.org_namespace === "string" && object.org_namespace.length > 0
+          ? object.org_namespace
+          : null;
+    const ownerOrgKey =
+      pageOrgId && containerOrgNs ? accountOrganization(containerOrgNs, pageOrgId) : null;
+    const ownerOrgUntil = pageOrgId
+      ? ownerOrgKey
+        ? membershipUntil(principal, { type: "organization", id: ownerOrgKey }, now)
+        : null
+      : Infinity;
+    for (const relation of ["owner", "org_admin", "editor", "commenter", "viewer"] as const) {
+      if (relation === "owner" && pageOrgId && ownerOrgUntil === null) continue;
       for (const path of reach(principal, container.relations?.[relation], now))
         paths.push({
           relation,
           grants: INHERITED[relation],
           via: "project",
           projectVia: path.via,
-          until: Math.min(until, path.until),
+          until:
+            relation === "owner" && pageOrgId
+              ? Math.min(until, path.until, ownerOrgUntil as number)
+              : Math.min(until, path.until),
         });
+    }
   }
   return paths;
 }
@@ -501,7 +545,14 @@ function effectivePagePaths(
       isOrgHosted &&
       paths.some(
         (path) =>
-          path.via === "project" && (path.relation === "owner" || path.relation === "org_admin"),
+          path.via === "project" &&
+          (path.relation === "org_admin" ||
+            (path.relation === "owner" &&
+              (!projectHasNonOwnerAccess(container) ||
+                (container.content === true &&
+                  paths.some(
+                    (other) => other.via === "project" && other.projectVia === "organization",
+                  ))))),
       )
     )
       return { paths, creatorCapabilities: PAGE_CAPABILITIES };
@@ -523,13 +574,22 @@ function effectivePagePaths(
   // On private Projects, the Project owner keeps full authority over Pages in
   // the Project. On org-shared Projects, the Project creator is neutral on
   // individual Pages created by teammates (unless they hold a human org_admin
-  // membership).
+  // membership), while keeping ownership of the Project's own content document
+  // while still in the org.
   const projectOwnerKeepsAdmin =
     creatorPrincipal !== null &&
-    !projectHasNonOwnerAccess(container) &&
     (isOrgHosted
-      ? paths.some((path) => path.via === "project" && path.relation === "owner")
-      : principal.id === object.owner);
+      ? paths.some(
+          (path) =>
+            path.via === "project" &&
+            path.relation === "owner" &&
+            (!projectHasNonOwnerAccess(container) ||
+              (container.content === true &&
+                paths.some(
+                  (other) => other.via === "project" && other.projectVia === "organization",
+                ))),
+        )
+      : principal.id === object.owner && !projectHasNonOwnerAccess(container));
   if (projectOwnerKeepsAdmin) return { paths, creatorCapabilities: PAGE_CAPABILITIES };
 
   const hasOtherProjectPath = paths.some(
@@ -547,7 +607,7 @@ function effectivePagePaths(
     // Project ownership grants Project visibility only, not Page ownership,
     // on individual Pages created by teammates in a shared Project. Never
     // promote above the Project's org role if the owner's org lease expired.
-    if (hasOtherProjectPath) return [];
+    if (hasOtherProjectPath || isOrgHosted) return [];
     const fallbackRole = orgFallbackRole ?? "editor";
     return [{ ...path, relation: fallbackRole, grants: INHERITED[fallbackRole] }];
   });
@@ -977,10 +1037,16 @@ export function projectObject(
     Boolean(orgNamespace && shared && shared.id === orgId && shared.namespace === orgNamespace);
   const organization =
     sharedRole && sharedMatchesOrg && accountOrganization(shared?.namespace, shared?.id);
-  // Shared OrgCatalog Projects (and any org Project claiming shared visibility,
-  // even if `organizationAccess` is corrupt or missing) keep their creator
-  // neutral (no `relations.owner`) so corruption can never escalate to owner.
-  const isSharedOrgProject = Boolean(orgId && (shared || record?.visibility === "organization"));
+  // OrgCatalog Projects claiming shared visibility with a missing or corrupt
+  // `organizationAccess` grant fail closed (no `relations.owner` or `org_admin`)
+  // so corruption can never escalate to owner. Valid org-shared OrgCatalog
+  // Projects keep Project-level `relations.owner` for the creator (while
+  // `effectivePagePaths` keeps the creator neutral on individual Pages).
+  const isCorruptSharedOrgProject = Boolean(
+    orgId &&
+    ((shared !== undefined && shared !== null && !(organization && sharedRole)) ||
+      (record?.visibility === "organization" && !(organization && sharedRole))),
+  );
   const relations: {
     owner: Subject[];
     org_admin: Subject[];
@@ -988,7 +1054,7 @@ export function projectObject(
     commenter: Subject[];
     viewer: Subject[];
   } = {
-    owner: record && !isSharedOrgProject ? [user(record.owner)] : [],
+    owner: record && !isCorruptSharedOrgProject ? [user(record.owner)] : [],
     org_admin: [],
     editor: [],
     commenter: [],

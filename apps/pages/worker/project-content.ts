@@ -1,11 +1,17 @@
 import { HttpError } from "./auth.ts";
+import { lookupOrgProjectRoute } from "./org-project-routes.ts";
+import { PROJECT_HOME_HEADER } from "./org-catalog-projects.ts";
+import { normalizeOrgId } from "./quota-rule-match.ts";
 import { requirePageIdArgument, requireSpaceIdArgument } from "./spaces.ts";
 import { validPageId } from "./registration.ts";
 import { readResponseJson, untilAborted } from "./tool-deadline.ts";
 
+export type PagesD1Database = import("../types/pages.d.ts").PagesD1Database;
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
 export type NamedDurableObjectNamespace = import("./project-access.ts").NamedDurableObjectNamespace;
 export type ProjectContentEnv = PagesEnv & {
+  DB?: PagesD1Database;
+  ORG_CATALOGS?: NamedDurableObjectNamespace;
   PROJECTS: NamedDurableObjectNamespace;
   CATALOGS: NamedDurableObjectNamespace;
   PAGES: NamedDurableObjectNamespace;
@@ -50,6 +56,10 @@ export async function resolveProjectContent(
   env: ProjectContentEnv,
   args: Record<string, unknown> & { project_id: string },
   signal: AbortSignal,
+  options: {
+    orgId?: string | null;
+    resolvedOrgProject?: { orgId: string; documentId: string; owner?: string | null } | null;
+  } = {},
 ): Promise<Record<string, unknown>> {
   const projectId = args.project_id;
 
@@ -80,6 +90,92 @@ export async function resolveProjectContent(
       ? (parsed as Record<string, unknown>)
       : {};
   };
+
+  const replaceSelector = (pageId: string) =>
+    // Fingerprints serialize argument order. Replace the selector in place so
+    // switching aliases preserves the exact physical Page request and receipt.
+    Object.fromEntries(
+      Object.entries(args).map(([key, value]) =>
+        key === "project_id" ? ["page_id", pageId] : [key, value],
+      ),
+    );
+
+  // When `requireProjectReader` already resolved the OrgCatalog Project, skip
+  // the redundant D1 route + OrgCatalog lookup and verify content-target directly.
+  const preResolved = options.resolvedOrgProject;
+  if (preResolved && normalizeOrgId(preResolved.orgId) && validPageId(preResolved.documentId)) {
+    await read(env.PAGES, preResolved.documentId, "/internal/content-target", {
+      page_id: preResolved.documentId,
+      ...(typeof preResolved.owner === "string" && preResolved.owner
+        ? { owner: preResolved.owner }
+        : {}),
+    });
+    return replaceSelector(preResolved.documentId);
+  }
+
+  // Org-hosted Projects resolve in 2 DO hops via D1 route -> OrgCatalog -> Page DO.
+  if (env.ORG_CATALOGS) {
+    const route = env.DB
+      ? await untilAborted(lookupOrgProjectRoute(env.DB, projectId), signal)
+      : null;
+    if (route) {
+      if (route.deleted_at !== null) {
+        throw new HttpError(404, "Project content unavailable", "project_not_found");
+      }
+      const mapping = await read(env.ORG_CATALOGS, route.org_id, "/internal/project-content", {
+        org_id: route.org_id,
+        project_id: projectId,
+      });
+      if (typeof mapping.owner !== "string" || !mapping.owner || !validPageId(mapping.document_id))
+        throw new HttpError(404, "Project content unavailable", "project_not_found");
+      await read(env.PAGES, mapping.document_id, "/internal/content-target", {
+        page_id: mapping.document_id,
+        owner: mapping.owner,
+      });
+      return replaceSelector(mapping.document_id);
+    }
+    const hintOrgId = normalizeOrgId(options.orgId);
+    if (hintOrgId) {
+      const response = await untilAborted(
+        env.ORG_CATALOGS.getByName(hintOrgId).fetch(
+          new Request("https://pages.internal/internal/project-content", {
+            method: "POST",
+            body: JSON.stringify({ org_id: hintOrgId, project_id: projectId }),
+          }),
+          { signal },
+        ),
+        signal,
+      );
+      if (response.headers.get(PROJECT_HOME_HEADER) === "hit") {
+        if (!response.ok) {
+          await response.body?.cancel();
+          throw new HttpError(
+            response.status >= 500 ? 503 : 404,
+            "Project content unavailable",
+            response.status >= 500 ? "shared_page_unavailable" : "project_not_found",
+          );
+        }
+        const parsed = await readResponseJson(response, signal);
+        const mapping =
+          parsed && typeof parsed === "object" && !Array.isArray(parsed)
+            ? (parsed as Record<string, unknown>)
+            : {};
+        if (
+          typeof mapping.owner !== "string" ||
+          !mapping.owner ||
+          !validPageId(mapping.document_id)
+        )
+          throw new HttpError(404, "Project content unavailable", "project_not_found");
+        await read(env.PAGES, mapping.document_id, "/internal/content-target", {
+          page_id: mapping.document_id,
+          owner: mapping.owner,
+        });
+        return replaceSelector(mapping.document_id);
+      }
+      await response.body?.cancel();
+    }
+  }
+
   const mapping = await read(env.PROJECTS, projectId, "/internal/space/content", {
     space_id: projectId,
   });
@@ -93,11 +189,5 @@ export async function resolveProjectContent(
     page_id: mapping.page_id,
     owner: mapping.owner,
   });
-  // Fingerprints serialize argument order. Replace the selector in place so
-  // switching aliases preserves the exact physical Page request and receipt.
-  return Object.fromEntries(
-    Object.entries(args).map(([key, value]) =>
-      key === "project_id" ? ["page_id", mapping.page_id] : [key, value],
-    ),
-  );
+  return replaceSelector(mapping.page_id);
 }

@@ -7,33 +7,43 @@ import { upstreamSourceNotReadable, type UpstreamContainer } from "./source-copi
 import type { ResolvedSourceCopy, SourceFromRef } from "../model/sources-doc.ts";
 import { BodyTooLargeError, readBoundedText } from "./http-safety.ts";
 import type { handleFileImport } from "./import-file.ts";
+import { PROJECT_HOME_HEADER } from "./org-catalog-projects.ts";
+import { lookupOrgProjectRoute } from "./org-project-routes.ts";
 import { resolveProjectContent, type ProjectContentEnv } from "./project-content.ts";
+import { normalizeOrgId } from "./quota-rule-match.ts";
+import { validPageId } from "./registration.ts";
 import { requirePageIdArgument, requireSpaceIdArgument, spaceNotFound } from "./spaces.ts";
+
+export type ResolvedOrgProject = {
+  orgId: string;
+  documentId: string;
+  owner: string | null;
+};
 
 type OriginEnv = { NOTEBOOK_CLOUD_PUBLIC_ORIGIN?: string };
 type AssetEnv = Pick<ProjectContentEnv, "PAGES"> & OriginEnv;
 type ImportCompletion = Parameters<Parameters<typeof handleFileImport>[2]["authorize"]>[1];
 
-/** Refuse unless the caller can read Project `spaceId`, with the caller's
- * own credentials, as every Project read is. A project_id content address
- * never widens access: a direct grant on the document alone is not a
- * Project reader and gets not-found. */
-export async function requireProjectReader(
-  request: Request,
-  env: ProjectContentEnv,
-  spaceId: string,
-  { opened = false } = {},
-) {
-  requireSpaceIdArgument(spaceId);
-  const response = await env.PROJECTS.getByName(spaceId).fetch(
-    forwarded(request, "/internal/space/read", {
-      space_id: spaceId,
-      claim: false,
-      ...(opened && { opened }),
-    }),
-  );
-  if (response.ok) return void (await response.body?.cancel());
-  if (response.status === 404 || response.status === 403) throw spaceNotFound();
+async function readResolvedOrgProject(
+  response: Response,
+  orgId: string,
+): Promise<ResolvedOrgProject | null> {
+  const body: unknown = await response.json().catch(() => undefined);
+  if (isMap(body) && validPageId(body.document_id)) {
+    return {
+      orgId,
+      documentId: body.document_id,
+      owner: typeof body.owner === "string" && body.owner ? body.owner : null,
+    };
+  }
+  return null;
+}
+
+async function throwProjectReadFailure(response: Response): Promise<never> {
+  if (response.status === 404 || response.status === 403) {
+    await response.body?.cancel();
+    throw spaceNotFound();
+  }
   const body: unknown = await response.json().catch(() => undefined);
   throw new HttpError(
     response.status,
@@ -42,6 +52,65 @@ export async function requireProjectReader(
       : "Project is temporarily unavailable",
     isMap(body) && typeof body.code === "string" ? body.code : undefined,
   );
+}
+
+/** Refuse unless the caller can read Project `spaceId`, with the caller's
+ * own credentials, as every Project read is. A project_id content address
+ * never widens access: a direct grant on the document alone is not a
+ * Project reader and gets not-found.
+ *
+ * Returns `{ orgId, documentId, owner }` for `OrgCatalog`-hosted Projects so
+ * `resolveProjectContent` can skip the redundant D1 + `OrgCatalog` lookup,
+ * or `null` for legacy `Space`-hosted Projects. */
+export async function requireProjectReader(
+  request: Request,
+  env: ProjectContentEnv,
+  spaceId: string,
+  { opened = false, orgId = null }: { opened?: boolean; orgId?: string | null } = {},
+): Promise<ResolvedOrgProject | null> {
+  requireSpaceIdArgument(spaceId);
+  if (env.ORG_CATALOGS) {
+    const route = env.DB ? await lookupOrgProjectRoute(env.DB, spaceId) : null;
+    if (route) {
+      if (route.deleted_at !== null) throw spaceNotFound();
+      const orgResponse = await env.ORG_CATALOGS.getByName(route.org_id).fetch(
+        forwarded(request, "/internal/catalog", {
+          org_id: route.org_id,
+          operation: "get_space",
+          arguments: { space_id: spaceId },
+        }),
+      );
+      if (orgResponse.ok) return readResolvedOrgProject(orgResponse, route.org_id);
+      return await throwProjectReadFailure(orgResponse);
+    }
+    const hintOrgId = normalizeOrgId(orgId);
+    if (hintOrgId) {
+      const orgResponse = await env.ORG_CATALOGS.getByName(hintOrgId).fetch(
+        forwarded(request, "/internal/catalog", {
+          org_id: hintOrgId,
+          operation: "get_space",
+          arguments: { space_id: spaceId },
+        }),
+      );
+      if (orgResponse.headers.get(PROJECT_HOME_HEADER) === "hit") {
+        if (orgResponse.ok) return readResolvedOrgProject(orgResponse, hintOrgId);
+        return await throwProjectReadFailure(orgResponse);
+      }
+      await orgResponse.body?.cancel();
+    }
+  }
+  const response = await env.PROJECTS.getByName(spaceId).fetch(
+    forwarded(request, "/internal/space/read", {
+      space_id: spaceId,
+      claim: false,
+      ...(opened && { opened }),
+    }),
+  );
+  if (response.ok) {
+    await response.body?.cancel();
+    return null;
+  }
+  return await throwProjectReadFailure(response);
 }
 /** A gateway or Catalog request to a host route. It carries only the
  * caller's headers named below, plus headers this code sets: a client can't

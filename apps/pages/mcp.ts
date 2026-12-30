@@ -632,6 +632,7 @@ export const tools: McpToolDescriptor[] = [
       project_id: project,
       cursor: string,
       limit: integer,
+      legacy: { type: "boolean" },
     },
     [],
     READ,
@@ -1135,9 +1136,13 @@ function translateMcpToolCall(
   }
   if (name === "list_projects") {
     if (args["project_id"] !== undefined) {
-      if (args["cursor"] !== undefined || args["limit"] !== undefined) {
+      if (
+        args["cursor"] !== undefined ||
+        args["limit"] !== undefined ||
+        args["legacy"] !== undefined
+      ) {
         throw Object.assign(
-          new Error("list_projects with project_id does not take cursor or limit"),
+          new Error("list_projects with project_id does not take cursor, limit or legacy"),
           { code: "invalid_arguments" },
         );
       }

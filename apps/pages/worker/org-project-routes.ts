@@ -1,21 +1,23 @@
 /**
- * Derived D1 route projection for organization-hosted Projects:
+ * Permanent D1-backed routing table for organization-hosted Projects:
  * `project_id -> org_id`.
  *
- * Normative home: each organization's `OrgCatalog` Durable Object
- * (`projects` table). `pages_catalog_org_project_routes` is a derived
- * projection table with its own migration table
- * (`pages_catalog_org_project_routes_schema`) so it never collides with
- * upstream `CATALOG_MIGRATIONS`.
+ * Ownership & durability:
+ * - Written synchronously on `create_project` and tombstoned (`deleted_at`) on
+ *   `delete_project`.
+ * - Isolated on its own schema table (`pages_catalog_org_project_routes_schema`)
+ *   so `catalog-index.ts` projection rebuilds never touch or clear it.
+ * - Must NOT be cleared or wiped: there is no automated rebuild path from D1
+ *   alone; durability relies on normal D1 backups/PITR.
+ * - Retains the `pages_catalog_` table name solely for compatibility with PR 1
+ *   on `main`.
  *
  * Invariants:
  * - Inserts are immutable (`ON CONFLICT(project_id) DO NOTHING`), followed by
  *   verification that `org_id` matches and `deleted_at IS NULL`.
  * - Deletions set a `deleted_at` tombstone fenced by `(project_id, org_id)`,
  *   preventing cross-org tampering and stopping stale lookups from falling
- *   back to a legacy `Space` DO after an org Project is deleted. Any rebuild
- *   of this table must preserve `deleted_at` tombstones (a canonical org
- *   registry for full rebuilds arrives in PR 2/3).
+ *   back to a legacy `Space` DO after an org Project is deleted.
  * - Lookups read from the nearest D1 replica and fall back to the primary on a
  *   read-after-write miss (or replica failure) so newly created Projects never
  *   misroute to legacy `Space` DOs.

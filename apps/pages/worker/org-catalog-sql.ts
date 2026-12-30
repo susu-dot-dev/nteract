@@ -47,6 +47,7 @@ export type OrgProjectRow = {
   updated_at: string;
   content_updated_at: string | null;
   deleted_at: string | null;
+  deletion_id: string | null;
 };
 
 export type OrgPageRow = {
@@ -97,6 +98,16 @@ export type ProjectionApplyResult =
   | { status: "missing"; updated: false }
   | { status: "ignored"; updated: false }
   | { status: "active"; kind: "page" | "project_content"; updated: boolean };
+
+export type OrgOperationRow = {
+  op_key: string;
+  op_type: string;
+  fingerprint: string;
+  state: OrgOperationState;
+  result_json: string | null;
+  created_at: string;
+  updated_at: string;
+};
 
 export const ORG_CATALOG_SCHEMA_TABLE = "org_catalog_schema";
 
@@ -289,6 +300,39 @@ export const ORG_CATALOG_MIGRATIONS: readonly ObjectSchemaMigration[] = Object.f
                 count_seq = count_seq + 1
           WHERE id = 1;
         END`,
+    ]),
+  }),
+  Object.freeze({
+    version: 2,
+    name: "org_catalog_project_deletion_and_secrets",
+    statements: Object.freeze([
+      // Deletion fence for the crash-safe 2-DO `delete_project` state machine
+      // (`operations.result_json` is the single source of truth for DeleteIntent).
+      // SQLite `ALTER TABLE` cannot add multi-column table CHECK constraints, so
+      // the symmetric `(state = 'deleting') <=> (deletion_id IS NOT NULL AND length(deletion_id) > 0)`
+      // invariant is enforced by `BEFORE INSERT` and `BEFORE UPDATE` triggers
+      // without dropping `projects` or breaking existing `pages` FKs.
+      `ALTER TABLE projects ADD COLUMN deletion_id TEXT CHECK (deletion_id IS NULL OR length(deletion_id) > 0)`,
+      `CREATE TRIGGER IF NOT EXISTS trg_projects_deletion_state_insert
+        BEFORE INSERT ON projects
+        WHEN (NEW.state = 'deleting' AND (NEW.deletion_id IS NULL OR length(NEW.deletion_id) = 0))
+          OR (NEW.state != 'deleting' AND NEW.deletion_id IS NOT NULL)
+        BEGIN
+          SELECT RAISE(ABORT, 'projects deletion state must match deletion_id');
+        END`,
+      `CREATE TRIGGER IF NOT EXISTS trg_projects_deletion_state_update
+        BEFORE UPDATE OF state, deletion_id ON projects
+        WHEN (NEW.state = 'deleting' AND (NEW.deletion_id IS NULL OR length(NEW.deletion_id) = 0))
+          OR (NEW.state != 'deleting' AND NEW.deletion_id IS NOT NULL)
+        BEGIN
+          SELECT RAISE(ABORT, 'projects deletion state must match deletion_id');
+        END`,
+      // Internal HMAC secret storage (e.g. `host/purge-preview-secret`) so
+      // preview tokens run purely on SQLite DO storage without legacy KV.
+      `CREATE TABLE IF NOT EXISTS org_catalog_secrets (
+        name TEXT PRIMARY KEY,
+        value BLOB NOT NULL
+      )`,
     ]),
   }),
 ]);
@@ -516,7 +560,10 @@ export function lookupLocation(
   if (
     project.state === "deleting" &&
     typeof options.spaceDeletionId === "string" &&
-    options.spaceDeletionId.length > 0
+    options.spaceDeletionId.length > 0 &&
+    typeof project.deletion_id === "string" &&
+    project.deletion_id.length > 0 &&
+    options.spaceDeletionId === project.deletion_id
   ) {
     return {
       found: true,
@@ -527,6 +574,159 @@ export function lookupLocation(
     };
   }
   return { found: false };
+}
+
+/** Return true if `projectId` exists in `projects` in any state (including pending, deleting, deleted). */
+export function hasProjectRow(storage: OrgCatalogStorage, projectId: string): boolean {
+  return (
+    firstRow<{ found: number }>(
+      storage,
+      "SELECT 1 AS found FROM projects WHERE project_id = ? LIMIT 1",
+      projectId,
+    ) !== null
+  );
+}
+
+/** Read one Project row by `project_id`, regardless of state. */
+export function readProjectRow(
+  storage: OrgCatalogStorage,
+  projectId: string,
+): OrgProjectRow | null {
+  return firstRow<OrgProjectRow>(storage, "SELECT * FROM projects WHERE project_id = ?", projectId);
+}
+
+/** List all active Projects ordered newest-updated first. */
+export function listActiveProjects(storage: OrgCatalogStorage): OrgProjectRow[] {
+  return storage.sql
+    .exec<OrgProjectRow>(
+      "SELECT * FROM projects WHERE state = 'active' ORDER BY updated_at DESC, project_id DESC",
+    )
+    .toArray();
+}
+
+/** Exact count of active Pages per `project_id`. */
+export function readProjectPageCounts(storage: OrgCatalogStorage): Map<string, number> {
+  const rows = storage.sql
+    .exec<{ project_id: string; page_count: number }>(
+      "SELECT project_id, COUNT(*) AS page_count FROM pages WHERE state = 'active' GROUP BY project_id",
+    )
+    .toArray();
+  const counts = new Map<string, number>();
+  for (const row of rows) counts.set(row.project_id, Number(row.page_count));
+  return counts;
+}
+
+/** Exact count of active Pages for one Project. */
+export function readProjectPageCount(storage: OrgCatalogStorage, projectId: string): number {
+  const row = firstRow<{ page_count: number }>(
+    storage,
+    "SELECT COUNT(*) AS page_count FROM pages WHERE project_id = ? AND state = 'active'",
+    projectId,
+  );
+  return row ? Number(row.page_count) : 0;
+}
+
+/** Return true if any Page row (pending, active, or trashed) references `projectId`. */
+export function projectHasPages(storage: OrgCatalogStorage, projectId: string): boolean {
+  return (
+    firstRow<{ found: number }>(
+      storage,
+      "SELECT 1 AS found FROM pages WHERE project_id = ? LIMIT 1",
+      projectId,
+    ) !== null
+  );
+}
+
+/** List all Page IDs referencing `projectId` (all rows in `pages` are non-deleted). */
+export function listProjectPageIds(storage: OrgCatalogStorage, projectId: string): string[] {
+  return storage.sql
+    .exec<{ page_id: string }>("SELECT page_id FROM pages WHERE project_id = ?", projectId)
+    .toArray()
+    .map((row) => row.page_id);
+}
+
+/** Read a durable operation intent/receipt by key. */
+export function readOperation(storage: OrgCatalogStorage, opKey: string): OrgOperationRow | null {
+  return firstRow<OrgOperationRow>(storage, "SELECT * FROM operations WHERE op_key = ?", opKey);
+}
+
+export const ORG_CATALOG_OPERATION_TTL_MS = 24 * 60 * 60 * 1000;
+export const ORG_CATALOG_MAX_COMPLETED_OPERATIONS = 4096;
+
+/**
+ * Bound `operations` growth on both axes:
+ * 1. Delete `completed` / `superseded` rows older than `ttlMs` (default 24h).
+ * 2. Delete any remaining oldest `completed` / `superseded` rows beyond
+ *    `maxRows` (default 4,096) ordered by `updated_at DESC, op_key DESC`.
+ * Never deletes `reserved` or `forwarded` in-flight operation intents.
+ */
+export function pruneCompletedOperations(
+  storage: OrgCatalogStorage,
+  options: { nowMs?: number; ttlMs?: number; maxRows?: number } = {},
+): void {
+  const nowMs =
+    typeof options.nowMs === "number" && Number.isFinite(options.nowMs)
+      ? options.nowMs
+      : Date.now();
+  const ttlMs =
+    typeof options.ttlMs === "number" && Number.isFinite(options.ttlMs) && options.ttlMs >= 0
+      ? options.ttlMs
+      : ORG_CATALOG_OPERATION_TTL_MS;
+  const maxRows =
+    typeof options.maxRows === "number" && Number.isFinite(options.maxRows)
+      ? Math.max(0, Math.floor(options.maxRows))
+      : ORG_CATALOG_MAX_COMPLETED_OPERATIONS;
+  const cutoffIso = new Date(nowMs - ttlMs).toISOString();
+  storage.sql.exec(
+    `DELETE FROM operations
+     WHERE state IN ('completed', 'superseded')
+       AND updated_at < ?`,
+    cutoffIso,
+  );
+  storage.sql.exec(
+    `DELETE FROM operations
+     WHERE state IN ('completed', 'superseded')
+       AND op_key NOT IN (
+         SELECT op_key FROM operations
+         WHERE state IN ('completed', 'superseded')
+         ORDER BY updated_at DESC, op_key DESC
+         LIMIT ?
+       )`,
+    maxRows,
+  );
+}
+
+/** Insert or replace a durable operation intent/receipt. */
+export function writeOperation(storage: OrgCatalogStorage, row: OrgOperationRow): void {
+  storage.sql.exec(
+    `INSERT INTO operations
+       (op_key, op_type, fingerprint, state, result_json, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(op_key) DO UPDATE SET
+       op_type = excluded.op_type,
+       fingerprint = excluded.fingerprint,
+       state = excluded.state,
+       result_json = excluded.result_json,
+       updated_at = excluded.updated_at`,
+    row.op_key,
+    row.op_type,
+    row.fingerprint,
+    row.state,
+    row.result_json,
+    row.created_at,
+    row.updated_at,
+  );
+  if (row.state === "completed" || row.state === "superseded") {
+    const parsed = Date.parse(row.updated_at);
+    pruneCompletedOperations(storage, {
+      nowMs: Number.isFinite(parsed) ? parsed : Date.now(),
+    });
+  }
+}
+
+/** Release (delete) an uncommitted operation intent. */
+export function deleteOperation(storage: OrgCatalogStorage, opKey: string): void {
+  storage.sql.exec("DELETE FROM operations WHERE op_key = ?", opKey);
 }
 
 /**

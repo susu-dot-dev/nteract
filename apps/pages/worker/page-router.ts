@@ -6,7 +6,7 @@ import {
   type AccessMetadata,
 } from "./access.ts";
 import { normalizeOrgId } from "./quota-rule-match.ts";
-import { projectPolicyUnavailable, type DocumentPolicy } from "./policy.ts";
+import { PermissionDenied, projectPolicyUnavailable, type DocumentPolicy } from "./policy.ts";
 import { timingFor, withOpenTiming } from "./server-timing.ts";
 import type { DurableObjectState } from "@cloudflare/workers-types";
 import * as A from "@automerge/automerge";
@@ -887,10 +887,35 @@ export async function run(
               throw new HttpError(403, "Document access denied");
             await host.requireOrgCreation(orgId, host.metadata.pageId, identity);
           } else {
-            // Finished creation replay: always enforce live access policy so
-            // revocation or org departure is never bypassed even when org_id
-            // and owner match.
-            loadedPageValue(host.policy, "access policy").account(identity);
+            // Finished creation replay: always enforce live access policy first so
+            // revocation or org departure is never bypassed after activation.
+            try {
+              loadedPageValue(host.policy, "access policy").account(identity);
+            } catch (error) {
+              const is403 =
+                error instanceof PermissionDenied ||
+                (error instanceof HttpError && error.status === 403);
+              if (!is403) throw error;
+              const now = Date.now();
+              const hasLiveLease =
+                Array.isArray(identity.organizations) &&
+                identity.organizations.some(
+                  (lease) =>
+                    lease?.namespace === identity.namespace &&
+                    normalizeOrgId(lease.id) === orgId &&
+                    typeof lease.expiresAt === "number" &&
+                    Number.isFinite(lease.expiresAt) &&
+                    lease.expiresAt > now,
+                );
+              const sameCreator =
+                host.metadata.owner === identity.principal &&
+                (host.metadata.agentId ?? null) === (creationReference(identity).agentId ?? null);
+              if (!sameCreator || !hasLiveLease) throw error;
+              // Only succeeds while OrgCatalog's projects/pages row is still
+              // `pending`. Once activated, `/internal/creation-check` returns
+              // 404 -> 403, preserving post-activation revocation.
+              await host.requireOrgCreation(orgId, host.metadata.pageId, identity);
+            }
           }
         } else if (delegated) {
           if (host.metadata.owner !== args.owner)
