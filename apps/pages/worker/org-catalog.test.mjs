@@ -4,14 +4,18 @@ import { SqliteObjectStorage } from "../test/sqlite-object.mjs";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import { OrgCatalog, orgQuotaAccountKey, syncOrgCatalogQuotaToD1 } from "./org-catalog-host.ts";
 import {
+  ORG_CATALOG_MAX_COMPLETED_OPERATIONS,
   ORG_CATALOG_MIGRATIONS,
+  ORG_CATALOG_OPERATION_TTL_MS,
   ORG_CATALOG_SCHEMA_TABLE,
   applyContentActivity,
   applyTitleProjection,
   ensureOrgCatalogSchema,
   lookupCreationCheck,
   lookupLocation,
+  pruneCompletedOperations,
   readQuotaState,
+  writeOperation,
 } from "./org-catalog-sql.ts";
 import { orgProjectsEnabled } from "./org-projects-gate.ts";
 import { migrateOrgQuota, readOrgQuotaUsage, upsertOrgQuotaAccount } from "./org-quota.ts";
@@ -157,17 +161,27 @@ async function internalCall(catalog, path, body, headers = {}) {
   return { status: response.status, body: await response.json() };
 }
 
-test("PAGES_ORG_PROJECTS feature gate defaults to off and accepts only explicit truthy values", () => {
+test("PAGES_ORG_PROJECTS feature gate defaults to off and accepts truthy flags, v1, and org-ID allowlists", () => {
   assert.equal(orgProjectsEnabled(undefined), false);
   assert.equal(orgProjectsEnabled({}), false);
   assert.equal(orgProjectsEnabled({ PAGES_ORG_PROJECTS: "" }), false);
   assert.equal(orgProjectsEnabled({ PAGES_ORG_PROJECTS: "false" }), false);
   assert.equal(orgProjectsEnabled({ PAGES_ORG_PROJECTS: "0" }), false);
   assert.equal(orgProjectsEnabled({ PAGES_ORG_PROJECTS: "off" }), false);
+  assert.equal(orgProjectsEnabled({ PAGES_ORG_PROJECTS: "no" }), false);
   assert.equal(orgProjectsEnabled({ PAGES_ORG_PROJECTS: "true" }), true);
   assert.equal(orgProjectsEnabled({ PAGES_ORG_PROJECTS: " 1 " }), true);
   assert.equal(orgProjectsEnabled({ PAGES_ORG_PROJECTS: "ON" }), true);
   assert.equal(orgProjectsEnabled({ PAGES_ORG_PROJECTS: "Yes" }), true);
+  assert.equal(orgProjectsEnabled({ PAGES_ORG_PROJECTS: "v1" }), true);
+  assert.equal(orgProjectsEnabled({ PAGES_ORG_PROJECTS: " V1 " }, ORG_ID), true);
+
+  // Comma-separated org-ID allowlist (trimmed & validated via normalizeOrgId)
+  const allow = { PAGES_ORG_PROJECTS: ` ${ORG_ID} , org-beta ` };
+  assert.equal(orgProjectsEnabled(allow), false);
+  assert.equal(orgProjectsEnabled(allow, ORG_ID), true);
+  assert.equal(orgProjectsEnabled(allow, "org-beta"), true);
+  assert.equal(orgProjectsEnabled(allow, "org-gamma"), false);
 });
 
 test("OrgCatalog SQLite schema enforces foreign keys, tree integrity, mutual exclusivity, symmetric timestamps, and operation states", (t) => {
@@ -178,9 +192,12 @@ test("OrgCatalog SQLite schema enforces foreign keys, tree integrity, mutual exc
     ORG_CATALOG_MIGRATIONS.length,
   );
   const schemaRows = storage.sql
-    .exec(`SELECT version, name FROM ${ORG_CATALOG_SCHEMA_TABLE}`)
+    .exec(`SELECT version, name FROM ${ORG_CATALOG_SCHEMA_TABLE} ORDER BY version`)
     .toArray();
-  assert.deepEqual(schemaRows, [{ version: 1, name: "org_catalog_foundation" }]);
+  assert.deepEqual(schemaRows, [
+    { version: 1, name: "org_catalog_foundation" },
+    { version: 2, name: "org_catalog_project_deletion_and_secrets" },
+  ]);
 
   // PRAGMA foreign_keys = ON
   const fk = storage.sql.exec("PRAGMA foreign_keys").one();
@@ -443,14 +460,154 @@ test("OrgCatalog SQLite triggers maintain quota_state across every project/page 
   storage.sql.exec("DELETE FROM pages WHERE page_id = ?", PAGE_1);
   storage.sql.exec("DELETE FROM pages WHERE page_id = ?", PAGE_2);
   assert.deepEqual(readQuotaState(storage), { active_count: 1, trash_count: 0, count_seq: 7 });
-  storage.sql.exec("UPDATE projects SET state = 'deleting' WHERE project_id = ?", PROJECT_1);
-  assert.deepEqual(readQuotaState(storage), { active_count: 1, trash_count: 0, count_seq: 7 });
+  // Schema v2 enforces symmetric deletion_id when state = 'deleting' (no deletion_json column)
+  const projectCols = storage.sql
+    .exec("PRAGMA table_info(projects)")
+    .toArray()
+    .map((c) => c.name);
+  assert.equal(projectCols.includes("deletion_id"), true);
+  assert.equal(projectCols.includes("deletion_json"), false);
+  assert.throws(
+    () =>
+      storage.sql.exec("UPDATE projects SET state = 'deleting' WHERE project_id = ?", PROJECT_1),
+    /deletion state/,
+  );
+  assert.throws(
+    () =>
+      storage.sql.exec(
+        "UPDATE projects SET deletion_id = 'del-stray' WHERE project_id = ?",
+        PROJECT_1,
+      ),
+    /deletion state/,
+  );
   storage.sql.exec(
-    "UPDATE projects SET state = 'deleted', deleted_at = ? WHERE project_id = ?",
+    "UPDATE projects SET state = 'deleting', deletion_id = 'del-1' WHERE project_id = ?",
+    PROJECT_1,
+  );
+  assert.deepEqual(readQuotaState(storage), { active_count: 1, trash_count: 0, count_seq: 7 });
+  // Exact deletion_id match required in lookupLocation
+  assert.deepEqual(lookupLocation(storage, DOC_1, { spaceDeletionId: "del-wrong" }), {
+    found: false,
+  });
+  const exactDeleting = lookupLocation(storage, DOC_1, { spaceDeletionId: "del-1" });
+  assert.equal(exactDeleting.found, true);
+  assert.equal(exactDeleting.state, "deleting");
+  storage.sql.exec(
+    "UPDATE projects SET state = 'deleted', deleted_at = ?, deletion_id = NULL WHERE project_id = ?",
     T2,
     PROJECT_1,
   );
   assert.deepEqual(readQuotaState(storage), { active_count: 0, trash_count: 0, count_seq: 8 });
+});
+
+test("operations table prunes completed/superseded rows by both 24h TTL and 4,096 cap while preserving reserved/forwarded", (t) => {
+  const storage = new SqliteObjectStorage();
+  t.after(() => storage.close());
+  ensureOrgCatalogSchema(storage, () => T0);
+
+  assert.equal(ORG_CATALOG_OPERATION_TTL_MS, 24 * 60 * 60 * 1000);
+  assert.equal(ORG_CATALOG_MAX_COMPLETED_OPERATIONS, 4096);
+
+  // Insert one reserved and one forwarded row with very old timestamps.
+  writeOperation(storage, {
+    op_key: "op-reserved-old",
+    op_type: "create_space",
+    fingerprint: "fp-r",
+    state: "reserved",
+    result_json: "{}",
+    created_at: "2020-01-01T00:00:00.000Z",
+    updated_at: "2020-01-01T00:00:00.000Z",
+  });
+  writeOperation(storage, {
+    op_key: "op-forwarded-old",
+    op_type: "delete_project",
+    fingerprint: "fp-f",
+    state: "forwarded",
+    result_json: "{}",
+    created_at: "2020-01-01T00:00:01.000Z",
+    updated_at: "2020-01-01T00:00:01.000Z",
+  });
+
+  // 1) 24h TTL bound: completed/superseded rows strictly older than 24h are deleted
+  // even when total count is far below 4,096.
+  const baseMs = Date.parse(T0);
+  const expiredStamp = new Date(baseMs - ORG_CATALOG_OPERATION_TTL_MS - 60_000).toISOString();
+  const freshStamp = new Date(baseMs - 1_000).toISOString();
+  writeOperation(storage, {
+    op_key: "op-expired-completed",
+    op_type: "update_space",
+    fingerprint: "fp-exp-c",
+    state: "completed",
+    result_json: "{}",
+    created_at: expiredStamp,
+    updated_at: expiredStamp,
+  });
+  writeOperation(storage, {
+    op_key: "op-expired-superseded",
+    op_type: "update_space",
+    fingerprint: "fp-exp-s",
+    state: "superseded",
+    result_json: "{}",
+    created_at: expiredStamp,
+    updated_at: expiredStamp,
+  });
+  // Writing a fresh completed row triggers pruneCompletedOperations using its updated_at.
+  writeOperation(storage, {
+    op_key: "op-fresh-completed",
+    op_type: "update_space",
+    fingerprint: "fp-fresh",
+    state: "completed",
+    result_json: "{}",
+    created_at: freshStamp,
+    updated_at: freshStamp,
+  });
+  const afterTtl = storage.sql
+    .exec(
+      "SELECT op_key FROM operations WHERE state IN ('completed', 'superseded') ORDER BY op_key ASC",
+    )
+    .toArray()
+    .map((r) => r.op_key);
+  assert.deepEqual(afterTtl, ["op-fresh-completed"]);
+
+  // 2) Hard 4,096-row cap: insert 4,105 fresh rows (all within 24h via direct SQL + single prune)
+  storage.sql.exec("DELETE FROM operations WHERE state IN ('completed', 'superseded')");
+  const capCount = ORG_CATALOG_MAX_COMPLETED_OPERATIONS + 9;
+  storage.transactionSync(() => {
+    for (let i = 0; i < capCount; i++) {
+      const stamp = new Date(baseMs + i * 1000).toISOString();
+      storage.sql.exec(
+        `INSERT INTO operations
+           (op_key, op_type, fingerprint, state, result_json, created_at, updated_at)
+         VALUES (?, 'update_space', ?, ?, '{}', ?, ?)`,
+        `op-done-${String(i).padStart(4, "0")}`,
+        `fp-${i}`,
+        i % 5 === 0 ? "superseded" : "completed",
+        stamp,
+        stamp,
+      );
+    }
+  });
+  pruneCompletedOperations(storage, { nowMs: baseMs + capCount * 1000 });
+
+  const finished = storage.sql
+    .exec(
+      "SELECT op_key FROM operations WHERE state IN ('completed', 'superseded') ORDER BY updated_at ASC",
+    )
+    .toArray();
+  assert.equal(finished.length, ORG_CATALOG_MAX_COMPLETED_OPERATIONS);
+  assert.equal(finished[0].op_key, "op-done-0009");
+  assert.equal(
+    finished[finished.length - 1].op_key,
+    `op-done-${String(capCount - 1).padStart(4, "0")}`,
+  );
+
+  const inflight = storage.sql
+    .exec(
+      "SELECT op_key FROM operations WHERE state IN ('reserved', 'forwarded') ORDER BY op_key ASC",
+    )
+    .toArray()
+    .map((r) => r.op_key);
+  assert.deepEqual(inflight, ["op-forwarded-old", "op-reserved-old"]);
 });
 
 test("OrgCatalog /internal/creation-check and /internal/location enforce host-only, org match, pending pins, and trashed resolution", async (t) => {

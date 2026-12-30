@@ -1800,7 +1800,12 @@ test("consolidated access and project tools route cleanly and retired names retu
       { action: "set_agent_policy", expected_revision: 1, nonce: "n" },
       /requires page_id or project_id$/,
     ],
-    ["list_projects", { project_id: "prj_1", limit: 5 }, /does not take cursor or limit/],
+    ["list_projects", { project_id: "prj_1", limit: 5 }, /does not take cursor, limit or legacy/],
+    [
+      "list_projects",
+      { project_id: "prj_1", legacy: true },
+      /does not take cursor, limit or legacy/,
+    ],
     ["manage_project", { action: "delete", nonce: "n" }, /requires action 'create' or 'update'/],
     [
       "manage_project",

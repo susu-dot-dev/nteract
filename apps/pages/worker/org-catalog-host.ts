@@ -4,14 +4,25 @@
  * intents, and trigger-maintained quota counters.
  *
  * Keyed by canonical `normalizeOrgId(orgId)` via `env.ORG_CATALOGS.getByName(orgId)`.
- * PR 1 establishes the DO foundation, schema, triggers, quota-sync helper, and
- * internal seams consumed by `Page` DOs (`/internal/creation-check`,
- * `/internal/location`, `/internal/projection`, `/internal/content-activity`,
- * `/internal/quota-sync`). External CRUD and listing routes arrive in PR 2/3.
+ * Read-only seams and queries bypass the write queue so reads (including
+ * `/internal/creation-check` callbacks from `Page` DOs during `create_space`)
+ * never stall behind multi-DO mutations.
  */
 import type { PagesD1Database } from "../types/pages.d.ts";
-import { HttpError, errorResponse, json, logFailure, readJson } from "./auth.ts";
+import { HttpError, authenticate, errorResponse, json, logFailure, readJson } from "./auth.ts";
 import { validTime } from "./content-activity.ts";
+import {
+  type OrgProjectsHostContext,
+  handleOrgCreateSpace,
+  handleOrgDeleteSpace,
+  handleOrgGetProjectAccess,
+  handleOrgGetSpace,
+  handleOrgListSpaces,
+  handleOrgManageProjectAccess,
+  handleOrgUpdateSpace,
+  handleProjectContent,
+  orgProjectHomeError,
+} from "./org-catalog-projects.ts";
 import {
   type OrgCatalogStorage,
   type OrgQuotaState,
@@ -27,9 +38,12 @@ import {
 import { upsertOrgQuotaAccount } from "./org-quota.ts";
 import { normalizeOrgId } from "./quota-rule-match.ts";
 import { validPageId } from "./registration.ts";
+import { serialQueue } from "./serial-queue.ts";
+import type { NamedNamespace } from "./spaces.ts";
 
 export type OrgCatalogHostEnv = {
   DB?: PagesD1Database;
+  PAGES?: NamedNamespace;
   PAGES_ORG_PROJECTS?: string;
   [key: string]: unknown;
 };
@@ -39,6 +53,7 @@ export type OrgCatalogState = {
   storage: OrgCatalogStorage & { sync?(): Promise<void> };
   blockConcurrencyWhile<T>(fn: () => Promise<T>): Promise<T>;
   waitUntil?(promise: Promise<unknown>): void;
+  abort?(reason?: string): void;
 };
 
 /**
@@ -90,19 +105,46 @@ function asObject(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+const PROJECT_TARGETED_OPS = new Set([
+  "get_space",
+  "update_space",
+  "delete_project",
+  "get_project_access",
+  "manage_project_access",
+]);
+
+const READ_CATALOG_OPS = new Set(["get_space", "list_spaces", "get_project_access"]);
+
 export class OrgCatalog {
   ctx: OrgCatalogState;
   env: OrgCatalogHostEnv;
   now: () => number;
   ready: Promise<void>;
+  queue: ReturnType<typeof serialQueue>;
 
   constructor(ctx: OrgCatalogState, env: OrgCatalogHostEnv, options: { now?: () => number } = {}) {
     this.ctx = ctx;
     this.env = env;
     this.now = options.now ?? (() => Date.now());
+    this.queue = serialQueue(this.ctx, "org-catalog");
     this.ready = this.ctx.blockConcurrencyWhile(async () => {
       ensureOrgCatalogSchema(this.ctx.storage, () => new Date(this.now()).toISOString());
     });
+  }
+
+  /** Host context passed to modular Project operation handlers. */
+  private projectsHost(orgId: string): OrgProjectsHostContext {
+    return {
+      env: this.env,
+      storage: this.ctx.storage,
+      orgId,
+      now: this.now,
+      waitUntil: (promise) => {
+        if (typeof this.ctx.waitUntil === "function") this.ctx.waitUntil(promise);
+        else void promise;
+      },
+      scheduleQuotaSync: (id) => this.scheduleQuotaSync(id),
+    };
   }
 
   /** Canonical org ID pinned to this Durable Object's name. */
@@ -134,11 +176,16 @@ export class OrgCatalog {
       const url = new URL(request.url);
       const path = url.pathname;
       if (!path.startsWith("/internal/")) throw new HttpError(404, "Not found");
-      if (request.headers.has("authorization") || request.headers.has("cookie"))
-        throw new HttpError(403, "Host only");
       if (request.method !== "POST") throw new HttpError(405, "Method not allowed");
 
       const doOrgId = this.orgId();
+      if (path === "/internal/catalog") {
+        return await this.handleCatalog(request, doOrgId);
+      }
+
+      if (request.headers.has("authorization") || request.headers.has("cookie"))
+        throw new HttpError(403, "Host only");
+
       const body = asObject(await readJson(request));
       if (body.org_id !== undefined && body.org_id !== null) {
         const requestedOrgId = normalizeOrgId(body.org_id);
@@ -147,15 +194,60 @@ export class OrgCatalog {
           throw new HttpError(403, "Organization mismatch", "org_mismatch");
       }
 
+      // Read lane (never stalls behind multi-DO write sagas)
       if (path === "/internal/creation-check") return this.handleCreationCheck(doOrgId, body);
       if (path === "/internal/location") return this.handleLocation(doOrgId, body);
-      if (path === "/internal/projection") return this.handleProjection(body);
-      if (path === "/internal/content-activity") return this.handleContentActivity(body);
+      if (path === "/internal/project-content")
+        return handleProjectContent(this.projectsHost(doOrgId), body);
       if (path === "/internal/quota-sync") return await this.handleQuotaSync(doOrgId);
+
+      // Write lane (serialized per OrgCatalog DO)
+      if (path === "/internal/projection")
+        return await this.queue(() => this.handleProjection(body));
+      if (path === "/internal/content-activity")
+        return await this.queue(() => this.handleContentActivity(body));
 
       throw new HttpError(404, "Not found");
     } catch (error) {
       return errorResponse(error, "org-catalog");
+    }
+  }
+
+  private async handleCatalog(request: Request, doOrgId: string): Promise<Response> {
+    const identity = await authenticate(request, this.env);
+    const body = asObject(await readJson(request));
+    if (body.org_id !== undefined && body.org_id !== null) {
+      const requestedOrgId = normalizeOrgId(body.org_id);
+      if (!requestedOrgId) throw new HttpError(400, "Invalid org_id", "invalid_org_id");
+      if (requestedOrgId !== doOrgId)
+        throw new HttpError(403, "Organization mismatch", "org_mismatch");
+    }
+    const operation = typeof body.operation === "string" ? body.operation : "";
+    const args = asObject(body.arguments);
+    const host = this.projectsHost(doOrgId);
+    const run = async (): Promise<Response> => {
+      if (operation === "get_space") return handleOrgGetSpace(host, identity, args);
+      if (operation === "list_spaces") return await handleOrgListSpaces(host, identity, args);
+      if (operation === "get_project_access")
+        return await handleOrgGetProjectAccess(host, identity, args);
+      if (operation === "create_space")
+        return await handleOrgCreateSpace(host, request, identity, args, body.org_quota);
+      if (operation === "update_space")
+        return await handleOrgUpdateSpace(host, request, identity, args);
+      if (operation === "manage_project_access")
+        return await handleOrgManageProjectAccess(host, identity, args);
+      if (operation === "delete_project")
+        return await handleOrgDeleteSpace(host, request, identity, args);
+      throw new HttpError(404, "Unknown catalog operation");
+    };
+    try {
+      // Read-only catalog operations bypass the serialized write queue.
+      return READ_CATALOG_OPS.has(operation) ? await run() : await this.queue(run);
+    } catch (error) {
+      if (PROJECT_TARGETED_OPS.has(operation)) {
+        return orgProjectHomeError(this.ctx.storage, args.space_id, error);
+      }
+      throw error;
     }
   }
 

@@ -70,16 +70,22 @@
 // record, so it can move out of the queue.
 import { HttpError, authenticate, errorResponse } from "./auth.ts";
 import { catalogIndexTimeouts, withTimeout } from "./catalog-index.ts";
+import { PROJECT_HOME_HEADER } from "./org-catalog-projects.ts";
+import { lookupOrgProjectRoute } from "./org-project-routes.ts";
+import { normalizeOrgId } from "./quota-rule-match.ts";
 import { validPageId } from "./registration.ts";
 import { validSpaceId } from "./spaces.ts";
 import { readPageCards } from "./page-cards.ts";
 import { cardObjectReaders } from "./card-images.ts";
 
+export type PagesD1Database = import("../types/pages.d.ts").PagesD1Database;
 export type PagesEnv = import("../types/pages.d.ts").PagesEnv;
 export type PagesDurableObjectStub = import("../types/pages.d.ts").PagesDurableObjectStub;
 export type CardR2Bucket = import("./card-images.ts").CardR2Bucket;
 export type NamedNamespace = { getByName(name: string): PagesDurableObjectStub };
 export type LinkPreviewEnv = PagesEnv & {
+  DB?: PagesD1Database;
+  ORG_CATALOGS?: NamedNamespace;
   PAGES: NamedNamespace;
   PROJECTS: NamedNamespace;
   PAGES_ASSETS?: CardR2Bucket;
@@ -314,21 +320,10 @@ export async function checkLinkPreview(
  * content document, is null too. The caller has already authenticated
  * `request`.
  */
-export async function checkProjectPreview(
-  request: Request,
-  env: LinkPreviewEnv,
+function validProjectPreviewTarget(
   projectId: string,
-  { logFailure = () => {} }: { logFailure?: PreviewFailureLogger } = {},
-): Promise<ProjectPreviewTarget | null> {
-  if (!validSpaceId(projectId)) return null;
-  const project = await askHost(
-    () =>
-      env.PROJECTS.getByName(projectId).fetch(
-        hostRequest(request, env, PROJECT_READ_PATH, { space_id: projectId, claim: false }),
-      ),
-    "project-link-preview",
-    logFailure,
-  );
+  project: Record<string, unknown> | null,
+): ProjectPreviewTarget | null {
   if (
     project?.space_id !== projectId ||
     typeof project.title !== "string" ||
@@ -337,6 +332,76 @@ export async function checkProjectPreview(
   )
     return null;
   return project as ProjectPreviewTarget;
+}
+
+export async function checkProjectPreview(
+  request: Request,
+  env: LinkPreviewEnv,
+  projectId: string,
+  {
+    logFailure = () => {},
+    orgId = null,
+  }: { logFailure?: PreviewFailureLogger; orgId?: string | null } = {},
+): Promise<ProjectPreviewTarget | null> {
+  if (!validSpaceId(projectId)) return null;
+  if (env.ORG_CATALOGS) {
+    let route: { org_id: string; deleted_at: string | null } | null = null;
+    if (env.DB) {
+      try {
+        route = await withTimeout(
+          lookupOrgProjectRoute(env.DB, projectId),
+          linkPreviewBounds.hostMs,
+        );
+      } catch (error) {
+        logFailure(error, "project-link-preview-route");
+        return null;
+      }
+    }
+    if (route?.deleted_at !== null && route !== null) return null;
+    const targetOrgId = route?.org_id ?? normalizeOrgId(orgId);
+    if (targetOrgId) {
+      let response: Response;
+      try {
+        response = await withTimeout(
+          env.ORG_CATALOGS.getByName(targetOrgId).fetch(
+            hostRequest(request, env, "/internal/catalog", {
+              org_id: targetOrgId,
+              operation: "get_space",
+              arguments: { space_id: projectId },
+            }),
+          ),
+          linkPreviewBounds.hostMs,
+        );
+      } catch (error) {
+        logFailure(error, "project-link-preview");
+        return null;
+      }
+      if (response.headers.get(PROJECT_HOME_HEADER) === "hit") {
+        if (!response.ok) {
+          await response.body?.cancel();
+          return null;
+        }
+        try {
+          const parsed = (await response.json()) as Record<string, unknown> | null;
+          return validProjectPreviewTarget(projectId, parsed);
+        } catch (error) {
+          logFailure(error, "project-link-preview");
+          return null;
+        }
+      }
+      await response.body?.cancel();
+      if (route) return null;
+    }
+  }
+  const project = await askHost(
+    () =>
+      env.PROJECTS.getByName(projectId).fetch(
+        hostRequest(request, env, PROJECT_READ_PATH, { space_id: projectId, claim: false }),
+      ),
+    "project-link-preview",
+    logFailure,
+  );
+  return validProjectPreviewTarget(projectId, project);
 }
 
 /**

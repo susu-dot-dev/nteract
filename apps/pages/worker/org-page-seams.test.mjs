@@ -114,7 +114,7 @@ test("isUnconditionalPageOwner is disabled for org-hosted Pages and missing proj
   assert.equal(pageGrant(orgHosted, ALICE, NOW).role, "none");
 });
 
-test("shared OrgCatalog Projects keep creators neutral while private OrgCatalog Projects keep owner + human org_admin", () => {
+test("shared OrgCatalog Projects keep creator Project-level rights while staying neutral on Pages, and private OrgCatalog Projects keep owner + human org_admin", () => {
   const sharedRecord = {
     space_id: PROJECT_1,
     org_id: ORG_ID,
@@ -129,12 +129,104 @@ test("shared OrgCatalog Projects keep creators neutral while private OrgCatalog 
     },
   };
   const sharedObj = projectObject(sharedRecord);
-  assert.deepEqual(sharedObj.relations.owner, [], "shared OrgCatalog Project creator is neutral");
+  assert.deepEqual(
+    sharedObj.relations.owner,
+    [{ type: "user", id: ALICE }],
+    "shared OrgCatalog Project creator keeps Project-level owner relation",
+  );
 
   const creatorDecision = decide(principalOf(makeIdentity(ALICE)), [], sharedObj, NOW);
-  assert.equal(creatorDecision.capabilities.includes("administer"), false);
-  assert.equal(creatorDecision.capabilities.includes("edit"), false);
+  assert.equal(creatorDecision.capabilities.includes("administer"), true);
+  assert.equal(creatorDecision.capabilities.includes("edit"), true);
+  assert.equal(creatorDecision.capabilities.includes("share"), true);
+  assert.equal(creatorDecision.capabilities.includes("trash"), true);
   assert.equal(creatorDecision.capabilities.includes("read"), true);
+  assert.equal(creatorDecision.basis.relation, "owner");
+
+  // On regular Pages in that shared Reader/Reviewer OrgCatalog Project,
+  // the Project creator stays neutral (both on own Page and teammate's Page).
+  const sharedSnapshot = makeOrgProjectSnapshot({
+    role: "commenter",
+    peopleDefaultRole: "commenter",
+  });
+  const creatorOwnPage = pageAccess(
+    {
+      pageId: PAGE_1,
+      owner: ALICE,
+      orgId: ORG_ID,
+      acl: { revision: 0, members: {} },
+      projectAccess: sharedSnapshot,
+    },
+    makeIdentity(ALICE),
+    { now: NOW },
+  );
+  assert.equal(creatorOwnPage.canRead, true);
+  assert.equal(creatorOwnPage.canComment, true);
+  assert.equal(creatorOwnPage.canWrite, false);
+  assert.equal(creatorOwnPage.canManageAccess, false);
+  assert.equal(creatorOwnPage.canDelete, false);
+
+  const teammatePage = pageAccess(
+    {
+      pageId: PAGE_2,
+      owner: BOB,
+      orgId: ORG_ID,
+      acl: { revision: 0, members: {} },
+      projectAccess: sharedSnapshot,
+    },
+    makeIdentity(ALICE),
+    { now: NOW },
+  );
+  assert.equal(teammatePage.canRead, true);
+  assert.equal(teammatePage.canComment, true);
+  assert.equal(teammatePage.canWrite, false);
+  assert.equal(teammatePage.canManageAccess, false);
+  assert.equal(teammatePage.canDelete, false);
+
+  // On the Project's own content document (`content: true`), the creator keeps
+  // edit/trash/purge while still in the org; ex-org creator gets nothing.
+  const sharedContentSnapshot = { ...sharedSnapshot, content: true };
+  const creatorContent = pageAccess(
+    {
+      pageId: DOC_1,
+      owner: ALICE,
+      orgId: ORG_ID,
+      acl: { revision: 0, members: {} },
+      projectAccess: sharedContentSnapshot,
+    },
+    makeIdentity(ALICE),
+    { now: NOW },
+  );
+  assert.equal(creatorContent.canWrite, true);
+  assert.equal(creatorContent.canDelete, true);
+  const bobContent = pageAccess(
+    {
+      pageId: DOC_1,
+      owner: ALICE,
+      orgId: ORG_ID,
+      acl: { revision: 0, members: {} },
+      projectAccess: sharedContentSnapshot,
+    },
+    makeIdentity(BOB),
+    { now: NOW },
+  );
+  assert.equal(bobContent.canRead, true);
+  assert.equal(bobContent.canComment, true);
+  assert.equal(bobContent.canWrite, false);
+  const exCreatorContent = pageAccess(
+    {
+      pageId: DOC_1,
+      owner: ALICE,
+      orgId: ORG_ID,
+      acl: { revision: 0, members: {} },
+      projectAccess: sharedContentSnapshot,
+    },
+    makeIdentity(ALICE, { inOrg: false }),
+    { now: NOW },
+  );
+  assert.equal(exCreatorContent.canRead, false);
+  assert.equal(exCreatorContent.canWrite, false);
+  assert.equal(exCreatorContent.canDelete, false);
 
   const adminDecision = decide(
     principalOf(makeIdentity(CAROL_ADMIN, { orgRole: "admin" }), NOW),
@@ -146,6 +238,7 @@ test("shared OrgCatalog Projects keep creators neutral while private OrgCatalog 
   assert.equal(adminDecision.capabilities.includes("share"), true);
 
   // Private OrgCatalog Project keeps owner AND grants org_admin to human org_admin
+  // while both are live members of the org.
   const privateRecord = {
     space_id: PROJECT_1,
     org_id: ORG_ID,
@@ -154,12 +247,9 @@ test("shared OrgCatalog Projects keep creators neutral while private OrgCatalog 
     acl: { revision: 0, members: {}, invites: {}, organizationAccess: null },
   };
   const privateObj = projectObject(privateRecord);
-  assert.equal(
-    decide(principalOf(makeIdentity(ALICE), NOW), [], privateObj, NOW).capabilities.includes(
-      "administer",
-    ),
-    true,
-  );
+  const alicePrivDecision = decide(principalOf(makeIdentity(ALICE), NOW), [], privateObj, NOW);
+  assert.equal(alicePrivDecision.capabilities.includes("administer"), true);
+  assert.equal(alicePrivDecision.valid_until, LEASE_EXP);
   assert.equal(
     decide(
       principalOf(makeIdentity(CAROL_ADMIN, { orgRole: "admin" }), NOW),
@@ -173,6 +263,62 @@ test("shared OrgCatalog Projects keep creators neutral while private OrgCatalog 
     decide(principalOf(makeIdentity(BOB), NOW), [], privateObj, NOW).capabilities,
     [],
   );
+
+  // Former org member (no org lease, expired lease, or different org) loses ALL access
+  // to their private OrgCatalog Project AND its Pages (including content document_id).
+  const exAliceId = makeIdentity(ALICE, { inOrg: false });
+  assert.deepEqual(decide(principalOf(exAliceId, NOW), [], privateObj, NOW).capabilities, []);
+  const expiredAliceId = {
+    ...exAliceId,
+    organizations: [
+      { id: ORG_ID, name: "Acme", namespace: "user:authsu", role: "member", expiresAt: NOW - 1 },
+    ],
+  };
+  assert.deepEqual(decide(principalOf(expiredAliceId, NOW), [], privateObj, NOW).capabilities, []);
+  const otherOrgAliceId = {
+    ...exAliceId,
+    organizations: [
+      {
+        id: "019c0000-0000-7000-8000-00000000f999",
+        name: "Other",
+        namespace: "user:authsu",
+        role: "member",
+        expiresAt: LEASE_EXP,
+      },
+    ],
+  };
+  assert.deepEqual(decide(principalOf(otherOrgAliceId, NOW), [], privateObj, NOW).capabilities, []);
+
+  const privatePageSnapshot = makeOrgProjectSnapshot({
+    visibility: "private",
+    role: null,
+    peopleDefaultRole: null,
+    owner: ALICE,
+  });
+  const privPageMeta = {
+    pageId: DOC_1,
+    owner: ALICE,
+    orgId: ORG_ID,
+    acl: { revision: 0, members: {} },
+    projectAccess: { ...privatePageSnapshot, content: true },
+  };
+  const livePrivPage = pageAccess(privPageMeta, makeIdentity(ALICE), { now: NOW });
+  assert.equal(livePrivPage.canRead, true);
+  assert.equal(livePrivPage.canWrite, true);
+  assert.equal(livePrivPage.canManageAccess, true);
+  assert.equal(livePrivPage.canDelete, true);
+  assert.equal(
+    decide(principalOf(makeIdentity(ALICE), NOW), [], pageObject(privPageMeta, ALICE), NOW)
+      .valid_until,
+    LEASE_EXP,
+  );
+  for (const droppedId of [exAliceId, expiredAliceId, otherOrgAliceId]) {
+    const denied = pageAccess(privPageMeta, droppedId, { now: NOW });
+    assert.equal(denied.canRead, false);
+    assert.equal(denied.canWrite, false);
+    assert.equal(denied.canManageAccess, false);
+    assert.equal(denied.canDelete, false);
+  }
 
   // Shared OrgCatalog Project claiming visibility: "organization" with missing/corrupt
   // organizationAccess MUST fail closed (never fall back to relations.owner).

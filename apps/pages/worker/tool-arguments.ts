@@ -58,7 +58,7 @@ const SCHEMA_ARGUMENTS: Map<string, string[]> = new Map([
   ],
   ["create_project", ["title", "description", "visibility", "nonce"]],
   ["get_project", ["project_id"]],
-  ["list_projects", ["cursor", "limit"]],
+  ["list_projects", ["cursor", "limit", "legacy"]],
   ["update_project", ["project_id", "title", "description", "expected_revision", "nonce"]],
 ]);
 
