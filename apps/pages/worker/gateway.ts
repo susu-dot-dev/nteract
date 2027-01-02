@@ -177,6 +177,7 @@ import {
 } from "./dataset-copies.ts";
 import { MAX_DEPTH } from "../model/location.ts";
 import { requirePageIdArgument, requireSpaceIdArgument } from "./spaces.ts";
+import { PAGE_HOME_HEADER } from "./org-catalog-pages.ts";
 import { PROJECT_HOME_HEADER } from "./org-catalog-projects.ts";
 import { orgProjectsEnabled } from "./org-projects-gate.ts";
 import { handleFileImport } from "./import-file.ts";
@@ -406,7 +407,10 @@ async function callOrgCatalog(
       )
     : env.ORG_CATALOGS!.getByName(orgId).fetch(forwarded(request, "/internal/catalog", payload)));
   return {
-    hit: response.status !== 404 || response.headers.get(PROJECT_HOME_HEADER) !== "miss",
+    hit:
+      response.status !== 404 ||
+      (response.headers.get(PROJECT_HOME_HEADER) !== "miss" &&
+        response.headers.get(PAGE_HOME_HEADER) !== "miss"),
     response,
   };
 }
@@ -1289,6 +1293,17 @@ async function invoke(
               catalogArgs.expected_principal !== identity.principal
             )
               throw new HttpError(403, "Sign in with this Page's original account to change it");
+            const target = resolveOrgProjectHost(env, identity);
+            if (target.state === "org") {
+              const orgCall = await callOrgCatalog(request, env, target.orgId, body, signal);
+              if (orgCall.hit) {
+                return await bufferedResponse(
+                  await withRepeatSafety(orgCall.response, safe, signal),
+                  signal,
+                );
+              }
+              await orgCall.response.body?.cancel();
+            }
             const resolved = await untilAborted(
               resolveLifecycleCatalogOwner(request, env, identity, operation, catalogArgs, signal),
               signal,

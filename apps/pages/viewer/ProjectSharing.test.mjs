@@ -990,12 +990,10 @@ test("ProjectSharing hides visibility Change? toggle when can_make_private is fa
     );
     await new Promise((resolve) => setTimeout(resolve, 20));
   });
-  assert.match(
-    document.querySelector(".project-visibility")?.textContent ?? "",
-    /This project is shared with Acme\./,
-  );
-  assert.equal(document.querySelector(".project-visibility-change"), null);
-  assert.equal(document.querySelector(".project-visibility-editor"), null);
+  const visibility = document.querySelector(".project-visibility");
+  assert.match(visibility?.textContent ?? "", /This project is shared with Acme\./);
+  assert.equal(visibility?.querySelector(".project-visibility-change")?.textContent ?? null, null);
+  assert.equal(Boolean(document.querySelector(".project-visibility-editor")), false);
   // People role dropdown is still editable even though visibility cannot be made private.
   assert.ok(document.querySelector(".page-organization-role"));
 });

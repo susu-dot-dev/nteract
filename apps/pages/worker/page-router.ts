@@ -132,7 +132,11 @@ import {
 import { LINK_PREVIEW_PATH } from "./link-previews.ts";
 import type { TitleProjectionState } from "./title-projection.ts";
 import { publicIdentity } from "./gateway.ts";
-import { settleRecordedPurge, type PageLifecycleHost } from "./page-lifecycle-host.ts";
+import {
+  readLifecycleReceiptOrDeletion,
+  settleRecordedPurge,
+  type PageLifecycleHost,
+} from "./page-lifecycle-host.ts";
 import {
   ASSET_CHECKS,
   CONTENT_IMPACT_PATH,
@@ -141,13 +145,11 @@ import {
   catalogAnswer,
   firstBlockAddresses,
   formatsReported,
-  lifecycleReceiptKey,
   searchSyncBody,
 } from "./host-support.ts";
 import {
   type HostHandle,
   type LifecycleContext,
-  type LifecycleJournalEntry,
   type PageCreationIntent,
   type PageHostRecord,
   type PageIdentity,
@@ -789,20 +791,21 @@ export async function run(
         throw new HttpError(400, "Invalid lifecycle receipt request");
       if (host.pendingLifecycle) await host.settleLifecycle();
       await host.ctx.storage.sync();
-      const recorded = await host.ctx.storage.get<LifecycleJournalEntry>(
-        lifecycleReceiptKey(args.key),
-      );
-      if (
-        !recorded ||
-        recorded.operation !== args.operation ||
-        recorded.fingerprint !== args.fingerprint
-      )
-        return json({ found: false });
-      if (recorded.operation === "purge_page")
-        await settleRecordedPurge(host as unknown as PageLifecycleHost, recorded);
+      const matched = await readLifecycleReceiptOrDeletion(host as unknown as PageLifecycleHost, {
+        key: args.key,
+        operation: String(args.operation),
+        fingerprint: args.fingerprint,
+      });
+      if (!matched) {
+        if (host.lifecycleState().name === "deleting")
+          throw new HttpError(503, "Page deletion barriers are still pending");
+        return json({ found: false, current: host.lifecycleCurrent() });
+      }
+      if (matched.entry.operation === "purge_page")
+        await settleRecordedPurge(host as unknown as PageLifecycleHost, matched.entry);
       if (host.lifecycleState().name === "deleting")
         throw new HttpError(503, "Page deletion barriers are still pending");
-      return json({ found: true, record: recorded, current: host.lifecycleCurrent() });
+      return json({ found: true, record: matched.entry, current: host.lifecycleCurrent() });
     }
     if (url.pathname === "/internal/lifecycle-state") {
       // Report only settled state: a pending transition completes first, or
@@ -859,17 +862,11 @@ export async function run(
       const hasMatchingReceipt = async () => {
         if (!validNonce(args.nonce)) return false;
         const key = await operationKey(args, identity, "lifecycle");
-        const recorded = await host.ctx.storage.get<{ operation?: unknown }>(
-          lifecycleReceiptKey(key),
-        );
-        if (recorded?.operation === expectedOperation) return true;
-        const deletion = host.metadata?.deletion;
-        return (
-          expectedOperation === "purge_page" &&
-          typeof deletion === "object" &&
-          deletion !== null &&
-          deletion.key === key &&
-          deletion.receipt?.purged === true
+        return Boolean(
+          await readLifecycleReceiptOrDeletion(host as unknown as PageLifecycleHost, {
+            key,
+            operation: expectedOperation,
+          }),
         );
       };
       const ownerAnswer = () =>
@@ -1103,13 +1100,20 @@ export async function run(
       host.cardDueWanted = true;
       return json(await host.createdReply(intent.metadata.createdReceipt), 201);
     }
+    const lifecycle = LIFECYCLE_ROUTES[url.pathname];
     const hidden = host.hiddenRefusal(identity, admissionRoute);
-    if (hidden) throw hidden;
+    if (hidden) {
+      if (lifecycle && host.metadata && pageState(host.metadata) === "trashed") {
+        const response = errorResponse(hidden, "page-lifecycle");
+        response.headers.set("x-pages-lifecycle-rejected", "before-change");
+        return response;
+      }
+      throw hidden;
+    }
     if (pageState(host.metadata) === "trashed" && !host.handle && !host.formatRefusal()) {
       await host.loadDocument();
       if (!host.handle) throw new HttpError(503, "Page is temporarily unavailable");
     }
-    const lifecycle = LIFECYCLE_ROUTES[url.pathname];
     if (lifecycle) {
       try {
         return await host.lifecycle(request, identity, lifecycle);

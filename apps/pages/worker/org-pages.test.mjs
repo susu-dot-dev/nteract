@@ -252,8 +252,11 @@ test("creation sweep releases missing reservations and nonces atomically", async
   storage.setAlarm = async (value) => {
     alarmAt = value;
   };
+  storage.deleteAlarm = async () => {
+    alarmAt = null;
+  };
   const args = { project_id: project.body.project_id, title: "Retry", nonce: "recovery-page" };
-  const expectedAlarm = clock + 5 * 60 * 1000;
+  const expectedAlarm = clock + 60 * 1000;
   h.setPageInterceptor(async (_id, path) => {
     if (path === "/internal/create") {
       assert.equal(alarmAt, expectedAlarm, "forwarding does not postpone the recovery alarm");
@@ -270,7 +273,7 @@ test("creation sweep releases missing reservations and nonces atomically", async
     "forwarded",
   );
   h.setPageInterceptor(null);
-  clock += 5 * 60 * 1000 + 1;
+  clock += 60 * 1000 + 1;
   alarmAt = null;
 
   // A failed cleanup cannot commit only the reservation deletion.
@@ -289,11 +292,13 @@ test("creation sweep releases missing reservations and nonces atomically", async
   await org.alarm();
   assert.deepEqual(storage.rows("SELECT * FROM pages WHERE page_id = ?", pageId), []);
   assert.deepEqual(storage.rows("SELECT * FROM operations WHERE op_type = 'create_page'"), []);
-  clock -= 5 * 60 * 1000 + 1;
+  assert.equal(alarmAt, null, "alarm disarms once all unsettled rows are cleared");
+  clock -= 60 * 1000 + 1;
   alice = await h.token();
   const retried = await h.callTool(alice, "create_page", args);
   assert.equal(retried.status, 200, JSON.stringify(retried.body));
   assert.notEqual(retried.body.page_id, pageId);
+  assert.equal(alarmAt, null, "clean writes disarm the pre-armed sweep alarm");
 
   const projectArgs = { title: "Retry Project", nonce: "recovery-project-2" };
   h.setPageInterceptor(async (_id, path) =>
@@ -1752,7 +1757,7 @@ for (const action of ["delete_page", "restore_page", "purge_page"]) {
   });
 }
 
-test("missing Page receipt remains pending and cannot be probed through the gateway", async (t) => {
+test("unapplied Page lifecycle intent blocks while unreachable, releases once proven unapplied, and cannot be probed through the gateway", async (t) => {
   let clock = Date.now();
   const h = await createHarness(t, { now: () => clock });
   const alice = await h.token();
@@ -1770,23 +1775,18 @@ test("missing Page receipt remains pending and cannot be probed through the gate
   const pageId = page.body.page_id;
   const args = { page_id: pageId, nonce: "missing-receipt-trash" };
   h.setPageInterceptor(async (_name, path) =>
-    path === "/internal/trash" ? Response.json({ error: "not forwarded" }, { status: 503 }) : null,
+    path === "/internal/trash" || path === "/internal/lifecycle-receipt"
+      ? Response.json({ error: "not forwarded" }, { status: 503 })
+      : null,
   );
   assert.equal((await h.callTool(alice, "delete_page", args)).status, 503);
-  h.setPageInterceptor(null);
   const store = h.orgStorages.get(ORG_ID);
   const op = store.rows(
     "SELECT * FROM operations WHERE op_type = 'delete_page' AND state = 'forwarded'",
   )[0];
   const intent = JSON.parse(op.result_json);
-  clock += 5 * 60 * 1000 + 1;
-  await h.orgCatalogs.get(ORG_ID).alarm();
-  assert.equal(
-    store.rows("SELECT state FROM operations WHERE op_key = ?", op.op_key)[0].state,
-    "forwarded",
-  );
-  assert.equal(store.rows("SELECT state FROM pages WHERE page_id = ?", pageId)[0].state, "active");
-  clock -= 5 * 60 * 1000 + 1;
+  // While the Page DO cannot be reached to settle the intent, it stays forwarded
+  // and blocks competing lifecycle writes without leaking existence to Bob.
   const direct = await h.orgCatalogs.get(ORG_ID).fetch(
     new Request("https://pages.internal/internal/catalog", {
       method: "POST",
@@ -1811,6 +1811,10 @@ test("missing Page receipt remains pending and cannot be probed through the gate
     }),
   );
   assert.equal(blocked.status, 409);
+
+  // Restore Page reachability: /internal/lifecycle-receipt reports found:false
+  // with the settled pre-op revision, and remains host-only.
+  h.setPageInterceptor(null);
   const probeBody = {
     org_id: ORG_ID,
     page_id: pageId,
@@ -1826,7 +1830,10 @@ test("missing Page receipt remains pending and cannot be probed through the gate
       body: JSON.stringify(probeBody),
     }),
   );
-  assert.deepEqual(await missing.json(), { found: false });
+  const missingBody = await missing.json();
+  assert.equal(missingBody.found, false);
+  assert.equal(missingBody.current.state, "active");
+  assert.equal(missingBody.current.revision, 0);
   const unauthorized = await pageHost.fetch(
     new Request("https://pages.internal/internal/lifecycle-receipt", {
       method: "POST",
@@ -1845,6 +1852,14 @@ test("missing Page receipt remains pending and cannot be probed through the gate
     { waitUntil() {} },
   );
   assert.equal(publicProbe.status, 404);
+
+  // Alarm releases the proven-unapplied intent instead of looping forever.
+  clock += 5 * 60 * 1000 + 1;
+  await h.orgCatalogs.get(ORG_ID).alarm();
+  assert.deepEqual(store.rows("SELECT state FROM operations WHERE op_key = ?", op.op_key), []);
+  assert.equal(store.rows("SELECT state FROM pages WHERE page_id = ?", pageId)[0].state, "active");
+  clock -= 5 * 60 * 1000 + 1;
+
   const retry = await h.callTool(alice, "delete_page", args);
   assert.equal(retry.status, 200, JSON.stringify(retry.body));
   for (const wrong of [{ operation: "restore_page" }, { fingerprint: "wrong" }]) {
@@ -1855,7 +1870,9 @@ test("missing Page receipt remains pending and cannot be probed through the gate
         body: JSON.stringify({ ...probeBody, ...wrong }),
       }),
     );
-    assert.deepEqual(await response.json(), { found: false });
+    const wrongBody = await response.json();
+    assert.equal(wrongBody.found, false);
+    assert.equal(wrongBody.current.state, "trashed");
   }
 });
 
@@ -2079,7 +2096,8 @@ test("a descendant's pending lifecycle only blocks moves that change its placeme
     nonce: "guard-child",
   });
   h.setPageInterceptor(async (name, path) =>
-    name === child.body.page_id && path === "/internal/trash"
+    name === child.body.page_id &&
+    (path === "/internal/trash" || path === "/internal/lifecycle-receipt")
       ? Response.json({ error: "unavailable" }, { status: 503 })
       : null,
   );
@@ -2088,7 +2106,6 @@ test("a descendant's pending lifecycle only blocks moves that change its placeme
     nonce: "guard-child-trash",
   });
   assert.equal(pending.status, 503);
-  h.setPageInterceptor(null);
 
   const within = await h.callTool(alice, "move_page", {
     page_id: parent.body.page_id,
@@ -2103,9 +2120,19 @@ test("a descendant's pending lifecycle only blocks moves that change its placeme
   });
   assert.equal(across.status, 409, JSON.stringify(across.body));
   assert.equal(across.body.code, "lifecycle_unsettled");
+
+  // Once the child Page is reachable and confirms the trash never applied,
+  // the cross-Project move settles the unapplied intent and succeeds.
+  h.setPageInterceptor(null);
+  const unblocked = await h.callTool(alice, "move_page", {
+    page_id: parent.body.page_id,
+    project_id: destination.body.project_id,
+    nonce: "guard-move-across-after-recovery",
+  });
+  assert.equal(unblocked.status, 200, JSON.stringify(unblocked.body));
 });
 
-test("a pruned Page receipt never becomes a fabricated catalog success", async (t) => {
+test("a pruned Page receipt never becomes a fabricated catalog success and still converges the Page", async (t) => {
   let clock = Date.now();
   const h = await createHarness(t, { now: () => clock });
   const alice = await h.token();
@@ -2141,7 +2168,237 @@ test("a pruned Page receipt never becomes a fabricated catalog success", async (
   await h.orgCatalogs.get(ORG_ID).alarm();
   assert.equal(
     store.rows("SELECT state FROM operations WHERE op_key = ?", op.op_key)[0].state,
-    "forwarded",
+    "superseded",
   );
+  const convergedRow = store.rows(
+    "SELECT state, lifecycle_revision FROM pages WHERE page_id = ?",
+    pageId,
+  )[0];
+  assert.equal(convergedRow.state, "trashed");
+  assert.equal(convergedRow.lifecycle_revision, 1);
+
+  clock -= 5 * 60 * 1000 + 1;
+  const replayed = await h.callTool(alice, "delete_page", {
+    page_id: pageId,
+    nonce: "pruned-trash",
+  });
+  assert.equal(replayed.status, 200, JSON.stringify(replayed.body));
+  assert.equal(replayed.body.superseded, true);
+  assert.equal(replayed.body.applied, false);
+
+  // Subsequent operations are not permanently blocked by lifecycle_unsettled.
+  const restored = await h.callTool(alice, "restore_page", {
+    page_id: pageId,
+    nonce: "pruned-restore-after",
+  });
+  assert.equal(restored.status, 200, JSON.stringify(restored.body));
   assert.equal(store.rows("SELECT state FROM pages WHERE page_id = ?", pageId)[0].state, "active");
+});
+
+test("alarm recovers an interrupted purge_page via metadata.deletion even after receipt pruning", async (t) => {
+  let clock = Date.now();
+  const h = await createHarness(t, { now: () => clock });
+  const alice = await h.token();
+  const project = await h.callTool(alice, "create_project", {
+    title: "Pruned Purge",
+    visibility: "private",
+    nonce: "pruned-purge-project",
+  });
+  const page = await h.callTool(alice, "create_page", {
+    project_id: project.body.project_id,
+    title: "Doomed",
+    nonce: "pruned-purge-page",
+  });
+  const pageId = page.body.page_id;
+  assert.equal(
+    (await h.callTool(alice, "delete_page", { page_id: pageId, nonce: "pruned-purge-trash" }))
+      .status,
+    200,
+  );
+  const preview = await h.callTool(alice, "purge_page", { page_id: pageId, action: "preview" });
+  assert.equal(preview.status, 200, JSON.stringify(preview.body));
+  const args = {
+    page_id: pageId,
+    action: "confirm",
+    preview_token: preview.body.preview_token,
+    nonce: "pruned-purge-confirm",
+  };
+  let hostReceipt;
+  h.setPageInterceptor(async (_name, path, request, entry) => {
+    if (path !== "/internal/purge") return null;
+    const response = await entry.fetch(request.clone());
+    assert.equal(response.status, 200, await response.clone().text());
+    hostReceipt = (await response.json()).receipt;
+    return Response.json({ error: "lost purge reply" }, { status: 503 });
+  });
+  assert.equal((await h.callTool(alice, "purge_page", args)).status, 503);
+  h.setPageInterceptor(null);
+
+  const store = h.orgStorages.get(ORG_ID);
+  const op = store.rows(
+    "SELECT * FROM operations WHERE op_type = 'purge_page' AND state = 'forwarded'",
+  )[0];
+  const intent = JSON.parse(op.result_json);
+  // Prune the bounded receipt journal BEFORE alarm() runs; metadata.deletion remains durable.
+  await h.pages.get(pageId).ctx.storage.delete(lifecycleReceiptKey(intent.pageKey));
+
+  clock += 5 * 60 * 1000 + 1;
+  await h.orgCatalogs.get(ORG_ID).alarm();
+  assert.equal(
+    store.rows("SELECT state FROM operations WHERE op_key = ?", op.op_key)[0].state,
+    "completed",
+  );
+  assert.deepEqual(store.rows("SELECT 1 FROM pages WHERE page_id = ?", pageId), []);
+
+  clock -= 5 * 60 * 1000 + 1;
+  const replay = await h.callTool(alice, "purge_page", args);
+  assert.equal(replay.status, 200, JSON.stringify(replay.body));
+  assert.deepEqual(replay.body, hostReceipt);
+
+  // Direct Page DO /internal/purge replay also succeeds after journal pruning via metadata.deletion.
+  const directPageReplay = await h.pages.get(pageId).fetch(
+    new Request("https://pages.internal/internal/purge", {
+      method: "POST",
+      headers: { ...alice, "content-type": "application/json" },
+      body: JSON.stringify({
+        page_id: pageId,
+        action: "confirm",
+        preview_token: intent.pageToken,
+        nonce: args.nonce,
+        replay_only: true,
+      }),
+    }),
+  );
+  assert.equal(directPageReplay.status, 200, await directPageReplay.clone().text());
+  assert.deepEqual((await directPageReplay.json()).receipt, hostReceipt);
+});
+
+test("OrgCatalog-first lifecycle routing skips /internal/lifecycle-owner for org Pages, replays with zero Page RPCs, and falls back to legacy on miss", async (t) => {
+  const h = await createHarness(t);
+  const alice = await h.token({ subject: ALICE_SUB, orgId: ORG_ID });
+  const bob = await h.token({ subject: BOB_SUB, orgId: ORG_ID });
+
+  const project = await h.callTool(alice, "create_project", {
+    title: "Direct Routing",
+    visibility: "private",
+    nonce: "direct-route-project",
+  });
+  assert.equal(project.status, 200, JSON.stringify(project.body));
+  const orgPage = await h.callTool(alice, "create_page", {
+    project_id: project.body.project_id,
+    title: "Org Owned",
+    nonce: "direct-route-org-page",
+  });
+  assert.equal(orgPage.status, 200, JSON.stringify(orgPage.body));
+  const legacyPage = await h.callTool(alice, "create_page", {
+    title: "Legacy Personal",
+    nonce: "direct-route-legacy-page",
+  });
+  assert.equal(legacyPage.status, 200, JSON.stringify(legacyPage.body));
+
+  const seenPaths = [];
+  h.setPageInterceptor(async (_name, path) => {
+    seenPaths.push(path);
+    return null;
+  });
+
+  // Unreadable private org Page returns 404 with x-pages-page-home: hit and zero Page RPCs.
+  seenPaths.length = 0;
+  const bobHidden = await h.callTool(bob, "delete_page", {
+    page_id: orgPage.body.page_id,
+    nonce: "direct-route-bob-hidden",
+  });
+  assert.equal(bobHidden.status, 404);
+  assert.deepEqual(seenPaths, []);
+
+  // Happy-path delete_page -> 1 Page RPC (/internal/trash), no /internal/lifecycle-owner.
+  seenPaths.length = 0;
+  const trashed = await h.callTool(alice, "delete_page", {
+    page_id: orgPage.body.page_id,
+    nonce: "direct-route-trash",
+  });
+  assert.equal(trashed.status, 200, JSON.stringify(trashed.body));
+  assert.deepEqual(seenPaths, ["/internal/trash"]);
+
+  // Replay of completed delete_page -> 0 Page RPCs.
+  seenPaths.length = 0;
+  const trashedReplay = await h.callTool(alice, "delete_page", {
+    page_id: orgPage.body.page_id,
+    nonce: "direct-route-trash",
+  });
+  assert.equal(trashedReplay.status, 200, JSON.stringify(trashedReplay.body));
+  assert.deepEqual(trashedReplay.body, trashed.body);
+  assert.deepEqual(seenPaths, []);
+
+  // Restore -> 1 Page RPC (/internal/restore), then trash again, preview & purge -> no /internal/lifecycle-owner.
+  seenPaths.length = 0;
+  assert.equal(
+    (
+      await h.callTool(alice, "restore_page", {
+        page_id: orgPage.body.page_id,
+        nonce: "direct-route-restore",
+      })
+    ).status,
+    200,
+  );
+  assert.deepEqual(seenPaths, ["/internal/restore"]);
+
+  assert.equal(
+    (
+      await h.callTool(alice, "delete_page", {
+        page_id: orgPage.body.page_id,
+        nonce: "direct-route-trash-2",
+      })
+    ).status,
+    200,
+  );
+  seenPaths.length = 0;
+  const preview = await h.callTool(alice, "purge_page", {
+    page_id: orgPage.body.page_id,
+    action: "preview",
+  });
+  assert.equal(preview.status, 200, JSON.stringify(preview.body));
+  assert.deepEqual(seenPaths, ["/internal/purge"]);
+
+  seenPaths.length = 0;
+  const purgeArgs = {
+    page_id: orgPage.body.page_id,
+    action: "confirm",
+    preview_token: preview.body.preview_token,
+    nonce: "direct-route-purge",
+  };
+  const purged = await h.callTool(alice, "purge_page", purgeArgs);
+  assert.equal(purged.status, 200, JSON.stringify(purged.body));
+  assert.deepEqual(seenPaths, ["/internal/purge"]);
+
+  // Post-purge replay hits OrgCatalog.operations directly -> 0 Page RPCs.
+  seenPaths.length = 0;
+  const purgedReplay = await h.callTool(alice, "purge_page", purgeArgs);
+  assert.equal(purgedReplay.status, 200, JSON.stringify(purgedReplay.body));
+  assert.deepEqual(purgedReplay.body, purged.body);
+  assert.deepEqual(seenPaths, []);
+
+  // Legacy personal Page misses OrgCatalog (x-pages-page-home: miss) and falls back cleanly.
+  const directMiss = await h.orgCatalogs.get(ORG_ID).fetch(
+    new Request("https://pages.internal/internal/catalog", {
+      method: "POST",
+      headers: { ...alice, "content-type": "application/json" },
+      body: JSON.stringify({
+        org_id: ORG_ID,
+        operation: "delete_page",
+        arguments: { page_id: legacyPage.body.page_id, nonce: "direct-route-miss-probe" },
+      }),
+    }),
+  );
+  assert.equal(directMiss.status, 404);
+  assert.equal(directMiss.headers.get("x-pages-page-home"), "miss");
+
+  seenPaths.length = 0;
+  const legacyTrash = await h.callTool(alice, "delete_page", {
+    page_id: legacyPage.body.page_id,
+    nonce: "direct-route-legacy-trash",
+  });
+  assert.equal(legacyTrash.status, 200, JSON.stringify(legacyTrash.body));
+  assert.ok(seenPaths.includes("/internal/lifecycle-owner"));
+  assert.ok(seenPaths.includes("/internal/trash"));
 });

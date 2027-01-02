@@ -18,6 +18,7 @@ import {
   handleOrgListPages,
   handleOrgMovePage,
   handlePageBreadcrumbs,
+  orgPageHomeError,
   recoverOrgPageLifecycle,
 } from "./org-catalog-pages.ts";
 import {
@@ -125,10 +126,11 @@ const PROJECT_TARGETED_OPS = new Set([
   "manage_project_access",
 ]);
 
+const PAGE_LIFECYCLE_OPS = new Set(["delete_page", "restore_page", "purge_page"]);
+
 const READ_CATALOG_OPS = new Set(["get_space", "list_spaces", "get_project_access", "list_pages"]);
 
-export const ORG_CATALOG_SWEEP_GRACE_MS = 5 * 60 * 1000;
-const ORG_CATALOG_SWEEP_RETRY_MS = 60 * 1000;
+export const ORG_CATALOG_SWEEP_RETRY_MS = 60 * 1000;
 
 export class OrgCatalog {
   ctx: OrgCatalogState;
@@ -167,12 +169,24 @@ export class OrgCatalog {
     return projUnsettled.length > 0;
   }
 
-  private async scheduleSweepIfNeeded(delayMs = ORG_CATALOG_SWEEP_GRACE_MS): Promise<void> {
-    if (!this.hasUnsettledRows()) return;
+  private async scheduleSweepIfNeeded(delayMs = ORG_CATALOG_SWEEP_RETRY_MS): Promise<void> {
+    if (!this.hasUnsettledRows()) {
+      const storage = this.ctx.storage as OrgCatalogStorage & {
+        deleteAlarm?: () => Promise<void>;
+        getAlarm?: () => Promise<number | null>;
+      };
+      if (typeof storage.deleteAlarm === "function") {
+        const scheduled = await storage.getAlarm?.();
+        if (scheduled != null || storage.getAlarm === undefined) {
+          await storage.deleteAlarm();
+        }
+      }
+      return;
+    }
     await this.armSweep(delayMs);
   }
 
-  private async armSweep(delayMs = ORG_CATALOG_SWEEP_GRACE_MS): Promise<void> {
+  private async armSweep(delayMs = ORG_CATALOG_SWEEP_RETRY_MS): Promise<void> {
     const storage = this.ctx.storage as OrgCatalogStorage & {
       setAlarm?: (at: number) => Promise<void>;
       getAlarm?: () => Promise<number | null>;
@@ -241,7 +255,6 @@ export class OrgCatalog {
       }
       const nowMs = this.now();
       const nowIso = new Date(nowMs).toISOString();
-      const cutoffIso = new Date(nowMs - ORG_CATALOG_SWEEP_GRACE_MS).toISOString();
       let quotaChanged = false;
 
       const probeLifecycle = async (
@@ -271,92 +284,112 @@ export class OrgCatalog {
         }
       };
 
-      // 1. Stale pending Pages
+      // 1. Unsettled pending Pages
       const pendingPages = this.ctx.storage.sql
         .exec(
-          "SELECT page_id FROM pages WHERE state = 'pending' AND updated_at <= ? LIMIT 50",
-          cutoffIso,
+          "SELECT page_id, updated_at FROM pages WHERE state = 'pending' ORDER BY updated_at, page_id LIMIT 50",
         )
-        .toArray() as Array<{ page_id: string }>;
+        .toArray() as Array<{ page_id: string; updated_at: string }>;
       for (const row of pendingPages) {
-        const settled = await probeLifecycle(row.page_id);
-        if (!settled) continue;
-        if (settled.state === "missing") {
-          quotaChanged = this.releaseMissingCreation("page", row.page_id) || quotaChanged;
-        } else if (settled.state === "active") {
+        try {
+          const settled = await probeLifecycle(row.page_id);
+          if (!settled) continue;
+          if (settled.state === "missing") {
+            quotaChanged = this.releaseMissingCreation("page", row.page_id) || quotaChanged;
+          } else if (settled.state === "active") {
+            this.ctx.storage.sql.exec(
+              "UPDATE pages SET state = 'active', updated_at = ? WHERE page_id = ? AND state = 'pending'",
+              nowIso,
+              row.page_id,
+            );
+          } else if (settled.state === "trashed") {
+            const nextRev =
+              typeof settled.revision === "number" && Number.isSafeInteger(settled.revision)
+                ? settled.revision
+                : 1;
+            this.ctx.storage.sql.exec(
+              `UPDATE pages
+               SET state = 'trashed',
+                   parent_id = NULL,
+                   trashed_at = ?,
+                   lifecycle_revision = MAX(lifecycle_revision, ?),
+                   updated_at = ?
+               WHERE page_id = ? AND state = 'pending'`,
+              settled.trashed_at ?? nowIso,
+              nextRev,
+              nowIso,
+              row.page_id,
+            );
+            quotaChanged = true;
+          }
+        } finally {
           this.ctx.storage.sql.exec(
-            "UPDATE pages SET state = 'active', updated_at = ? WHERE page_id = ? AND state = 'pending'",
+            "UPDATE pages SET updated_at = ? WHERE page_id = ? AND state = 'pending' AND updated_at = ?",
             nowIso,
             row.page_id,
+            row.updated_at,
           );
-        } else if (settled.state === "trashed") {
-          const nextRev =
-            typeof settled.revision === "number" && Number.isSafeInteger(settled.revision)
-              ? settled.revision
-              : 1;
-          this.ctx.storage.sql.exec(
-            `UPDATE pages
-             SET state = 'trashed',
-                 parent_id = NULL,
-                 trashed_at = ?,
-                 lifecycle_revision = MAX(lifecycle_revision, ?),
-                 updated_at = ?
-             WHERE page_id = ? AND state = 'pending'`,
-            settled.trashed_at ?? nowIso,
-            nextRev,
-            nowIso,
-            row.page_id,
-          );
-          quotaChanged = true;
         }
       }
 
-      // 2. Stale pending Projects
+      // 2. Unsettled pending Projects
       const pendingProjects = this.ctx.storage.sql
         .exec(
-          "SELECT project_id, document_id, created_at FROM projects WHERE state = 'pending' AND updated_at <= ? LIMIT 50",
-          cutoffIso,
+          "SELECT project_id, document_id, created_at, updated_at FROM projects WHERE state = 'pending' ORDER BY updated_at, project_id LIMIT 50",
         )
-        .toArray() as Array<{ project_id: string; document_id: string; created_at: string }>;
+        .toArray() as Array<{
+        project_id: string;
+        document_id: string;
+        created_at: string;
+        updated_at: string;
+      }>;
       for (const row of pendingProjects) {
-        const settled = await probeLifecycle(row.document_id);
-        if (!settled) continue;
-        if (settled.state === "missing") {
-          const hasChild = this.ctx.storage.sql
-            .exec("SELECT 1 FROM pages WHERE project_id = ? LIMIT 1", row.project_id)
-            .toArray();
-          if (hasChild.length === 0) {
-            quotaChanged = this.releaseMissingCreation("project", row.project_id) || quotaChanged;
+        try {
+          const settled = await probeLifecycle(row.document_id);
+          if (!settled) continue;
+          if (settled.state === "missing") {
+            const hasChild = this.ctx.storage.sql
+              .exec("SELECT 1 FROM pages WHERE project_id = ? LIMIT 1", row.project_id)
+              .toArray();
+            if (hasChild.length === 0) {
+              quotaChanged = this.releaseMissingCreation("project", row.project_id) || quotaChanged;
+            }
+          } else if (settled.state === "active") {
+            if (!this.env.DB) continue;
+            try {
+              await registerOrgProjectRoute(this.env.DB, {
+                projectId: row.project_id,
+                orgId: doOrgId,
+                createdAt: row.created_at,
+              });
+            } catch (error) {
+              logFailure(error, "org-catalog-alarm-route");
+              continue;
+            }
+            this.ctx.storage.sql.exec(
+              "UPDATE projects SET state = 'active', updated_at = ? WHERE project_id = ? AND state = 'pending'",
+              nowIso,
+              row.project_id,
+            );
           }
-        } else if (settled.state === "active") {
-          if (!this.env.DB) continue;
-          try {
-            await registerOrgProjectRoute(this.env.DB, {
-              projectId: row.project_id,
-              orgId: doOrgId,
-              createdAt: row.created_at,
-            });
-          } catch (error) {
-            logFailure(error, "org-catalog-alarm-route");
-            continue;
-          }
+        } finally {
           this.ctx.storage.sql.exec(
-            "UPDATE projects SET state = 'active', updated_at = ? WHERE project_id = ? AND state = 'pending'",
+            "UPDATE projects SET updated_at = ? WHERE project_id = ? AND state = 'pending' AND updated_at = ?",
             nowIso,
             row.project_id,
+            row.updated_at,
           );
         }
       }
 
-      // 3. Stale deleting Projects
+      // 3. Unsettled deleting Projects
       const deletingProjects = this.ctx.storage.sql
         .exec(
           `SELECT p.project_id, p.document_id, p.deletion_id, o.op_key, o.updated_at AS op_updated_at
            FROM projects p JOIN operations o ON o.op_type = 'delete_project'
              AND o.state IN ('reserved', 'forwarded')
              AND CASE WHEN json_valid(o.result_json) THEN json_extract(o.result_json, '$.deletionId') END = p.deletion_id
-           WHERE p.state = 'deleting' AND o.updated_at <= ? ORDER BY o.updated_at, o.op_key LIMIT 50`,
-          cutoffIso,
+           WHERE p.state = 'deleting' ORDER BY o.updated_at, o.op_key LIMIT 50`,
         )
         .toArray() as Array<{
         project_id: string;
@@ -401,12 +434,11 @@ export class OrgCatalog {
         }
       }
 
-      // A Page state alone is not evidence that this particular request landed.
+      // 4. Unsettled Page lifecycle intents (delete_page, restore_page, purge_page)
       const lifecycleOps = this.ctx.storage.sql
         .exec<OrgOperationRow>(
           `SELECT * FROM operations WHERE op_type IN ('delete_page', 'restore_page', 'purge_page')
-         AND state IN ('reserved', 'forwarded') AND updated_at <= ? ORDER BY updated_at, op_key LIMIT 10`,
-          cutoffIso,
+           AND state IN ('reserved', 'forwarded') ORDER BY updated_at, op_key LIMIT 10`,
         )
         .toArray();
       for (const operation of lifecycleOps) {
@@ -415,7 +447,7 @@ export class OrgCatalog {
         } catch (error) {
           logFailure(error, "org-catalog-page-recovery");
         }
-        // Rotate unresolved intents behind other work and back off before probing again.
+        // Rotate unresolved intents behind other work on the next alarm tick.
         this.ctx.storage.sql.exec(
           "UPDATE operations SET updated_at = ? WHERE op_key = ? AND state IN ('reserved', 'forwarded') AND updated_at = ?",
           nowIso,
@@ -565,9 +597,9 @@ export class OrgCatalog {
               "create_space",
               "delete_page",
               "restore_page",
-              "purge_page",
               "delete_project",
-            ].includes(operation)
+            ].includes(operation) ||
+            (operation === "purge_page" && args.action !== "preview")
           )
             await this.armSweep();
           return await run();
@@ -578,6 +610,9 @@ export class OrgCatalog {
     } catch (error) {
       if (PROJECT_TARGETED_OPS.has(operation)) {
         return orgProjectHomeError(this.ctx.storage, args.space_id, error);
+      }
+      if (PAGE_LIFECYCLE_OPS.has(operation)) {
+        return orgPageHomeError(this.ctx.storage, args.page_id, error);
       }
       throw error;
     }

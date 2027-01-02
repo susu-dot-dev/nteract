@@ -22,6 +22,7 @@ import {
   HttpError,
   errorResponse,
   json,
+  logFailure,
   requireWrite,
 } from "./auth.ts";
 import {
@@ -147,27 +148,19 @@ function asObject(value: unknown): Record<string, unknown> {
     : {};
 }
 
-function sameJson(a: unknown, b: unknown): boolean {
-  if (a === b) return true;
-  if (Array.isArray(a) || Array.isArray(b))
-    return (
-      Array.isArray(a) &&
-      Array.isArray(b) &&
-      a.length === b.length &&
-      a.every((v, i) => sameJson(v, b[i]))
-    );
-  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
-  const left = a as Record<string, unknown>;
-  const right = b as Record<string, unknown>;
-  const keys = Object.keys(left);
-  return (
-    keys.length === Object.keys(right).length &&
-    keys.every((key) => Object.hasOwn(right, key) && sameJson(left[key], right[key]))
-  );
-}
-
 function spaceArgOf(args: Record<string, unknown>): unknown {
   return Object.hasOwn(args, "space_id") ? args.space_id : args.project_id;
+}
+
+function stripInternalLifecycleHeader(response: Response): Response {
+  if (!response.headers.has("x-pages-lifecycle-rejected")) return response;
+  const headers = new Headers(response.headers);
+  headers.delete("x-pages-lifecycle-rejected");
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
 }
 
 function replayedJson(body: unknown, status = 200): Response {
@@ -1307,6 +1300,41 @@ export async function handleOrgListPages(
   );
 }
 
+/** Internal response header marking whether a `page_id` belongs to `OrgCatalog`. */
+export const PAGE_HOME_HEADER = "x-pages-page-home";
+
+/** Attach `x-pages-page-home: hit | miss` without touching status or body. */
+export function withPageHome(response: Response, hit: boolean): Response {
+  const headers = new Headers(response.headers);
+  headers.set(PAGE_HOME_HEADER, hit ? "hit" : "miss");
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+function hasPageHome(storage: OrgCatalogStorage, pageId: string): boolean {
+  return Boolean(readPageRow(storage, pageId) || readProjectByDocumentId(storage, pageId));
+}
+
+/** Attach `x-pages-page-home` when an error is caught inside a Page-targeted call. */
+export function orgPageHomeError(
+  storage: OrgCatalogStorage,
+  pageId: unknown,
+  error: unknown,
+): Response {
+  const response = errorResponse(error, "org-catalog");
+  if (typeof pageId === "string" && pageId) {
+    try {
+      return withPageHome(response, hasPageHome(storage, pageId));
+    } catch {
+      logFailure(error, "org-catalog-page-home");
+    }
+  }
+  return response;
+}
+
 const PAGE_LIFECYCLE_ROUTES = Object.freeze({
   delete_page: "/internal/trash",
   restore_page: "/internal/restore",
@@ -1641,9 +1669,87 @@ export async function recoverOrgPageLifecycle(
     return false;
   }
   const body = asObject(await response.json());
+  if (body.found !== true) {
+    const current = asObject(body.current);
+    const currentState =
+      current.state === "active" || current.state === "trashed" || current.state === "deleted"
+        ? current.state
+        : null;
+    const currentRevision =
+      typeof current.revision === "number" &&
+      Number.isSafeInteger(current.revision) &&
+      current.revision >= 0
+        ? current.revision
+        : null;
+    const expectedRevision =
+      typeof intent.expectedRevision === "number" &&
+      Number.isSafeInteger(intent.expectedRevision) &&
+      intent.expectedRevision >= 0
+        ? intent.expectedRevision
+        : null;
+    if (
+      !currentState ||
+      currentRevision === null ||
+      expectedRevision === null ||
+      current.page_id !== intent.pageId ||
+      (currentState === "trashed" && typeof current.trashed_at !== "string")
+    )
+      return false;
+
+    // Page settled at the pre-op revision without a receipt: this intent never applied.
+    if (currentState !== "deleted" && currentRevision === expectedRevision) {
+      return host.storage.transactionSync(() => {
+        const op = readOperation(host.storage, operation.op_key);
+        if (
+          !op ||
+          op.op_type !== operation.op_type ||
+          op.fingerprint !== operation.fingerprint ||
+          op.result_json !== operation.result_json ||
+          !["reserved", "forwarded"].includes(op.state)
+        )
+          return false;
+        const row = readPageRow(host.storage, intent.pageId);
+        if (
+          !row ||
+          row.project_id !== intent.projectId ||
+          row.lifecycle_revision > expectedRevision
+        )
+          return false;
+        deleteOperation(host.storage, op.op_key);
+        return true;
+      });
+    }
+
+    // Page moved past expectedRevision (or is deleted) with no matching receipt
+    // (overtaken or journal-pruned): converge the catalog row and mark superseded
+    // rather than fabricating a `completed` receipt or deadlocking the Page.
+    if (currentRevision > expectedRevision || currentState === "deleted") {
+      try {
+        reconcileSupersededPageState(host, {
+          pageId: intent.pageId,
+          projectId: intent.projectId,
+          current,
+          receipt: {
+            page_id: intent.pageId,
+            state: currentState,
+            superseded: true,
+            applied: false,
+          },
+          opKey: operation.op_key,
+          opType: operation.op_type,
+          digest: operation.fingerprint,
+          createdAt: operation.created_at,
+        });
+        return true;
+      } catch (error) {
+        if (error instanceof HttpError && error.status === 409) return false;
+        throw error;
+      }
+    }
+    return false;
+  }
   const record = asObject(body.record);
   if (
-    body.found !== true ||
     record.operation !== pageOperation ||
     record.fingerprint !== intent.pageFingerprint ||
     !Number.isSafeInteger(record.revision) ||
@@ -1696,95 +1802,17 @@ async function settlePageIntents(
   return changed;
 }
 
-async function replayOrgPageLifecycle(
+function replayStoredOrgPageLifecycle(
   host: OrgProjectsHostContext,
-  request: Request,
   identity: AuthenticatedPagesIdentity,
-  operation: keyof typeof PAGE_LIFECYCLE_ROUTES,
-  args: Record<string, unknown>,
   stored: OrgOperationRow,
-): Promise<Response> {
-  const pages = host.env.PAGES;
-  if (!pages) throw new HttpError(503, "Page service is unavailable");
+): Response {
+  if (!hasLiveOrgLease(identity, host.orgId, host.now())) {
+    return withPageHome(errorResponse(pageNotFoundError(), "org-catalog"), true);
+  }
   const envelope = asObject(JSON.parse(stored.result_json!));
   const receipt = envelope.lifecycleReceipt ? asObject(envelope.lifecycleReceipt) : envelope;
-  const replayArgs = {
-    ...callerLifecycleArguments(args),
-    page_id: args.page_id,
-    replay_only: true,
-  };
-  if (operation === "purge_page") {
-    let pageToken = envelope.pageToken;
-    if (typeof pageToken !== "string") {
-      // Older completed receipts kept only the caller's signed token. Verify it
-      // again, without imposing its preview expiry on an already admitted retry.
-      const encoded =
-        typeof args.preview_token === "string" ? args.preview_token.split(".")[1] : "";
-      const bytes = fromBase64url(encoded ?? "");
-      let payload: Record<string, unknown> = {};
-      try {
-        if (bytes) payload = asObject(JSON.parse(decoder.decode(bytes)));
-      } catch {
-        /* invalid */
-      }
-      if (typeof payload.project_id !== "string" || typeof payload.lifecycle_revision !== "number")
-        throw new HttpError(503, "Page lifecycle replay is unavailable");
-      const opened = await openOrgPurgeToken(
-        host.storage,
-        args.preview_token,
-        {
-          org_id: host.orgId,
-          page_id: String(args.page_id),
-          project_id: payload.project_id,
-          principal: identity.principal,
-          lifecycle_revision: payload.lifecycle_revision,
-        },
-        0,
-      );
-      if (!opened.ok) throw new HttpError(503, "Page lifecycle replay is unavailable");
-      pageToken = opened.pageToken;
-    }
-    Object.assign(replayArgs, { action: "confirm", preview_token: pageToken });
-  }
-  const response = await pages
-    .getByName(String(args.page_id))
-    .fetch(forwarded(request, PAGE_LIFECYCLE_ROUTES[operation], replayArgs));
-  if (!response.ok) return response;
-  const pageReply = asObject(await response.json());
-  const pageReceipt = asObject(pageReply.receipt);
-  const { space_id: _space, parent_id: _parent, ...pagePart } = receipt;
-  if (
-    stored.state === "completed" &&
-    pageReceipt.superseded === true &&
-    pageReceipt.applied === false
-  ) {
-    // The catalog already has the exact committed receipt. The Page journal
-    // may have pruned its copy, so authorize again without a nonce; that
-    // prevents the owner lookup's matching-receipt shortcut from widening it.
-    const authorization = await pages.getByName(String(args.page_id)).fetch(
-      forwarded(request, "/internal/lifecycle-owner", {
-        page_id: args.page_id,
-        action:
-          operation === "delete_page"
-            ? "trash"
-            : operation === "restore_page"
-              ? "restore"
-              : "purge",
-      }),
-    );
-    if (!authorization.ok) return authorization;
-    const owner = asObject(await authorization.json());
-    if (owner.org_id !== host.orgId)
-      throw new HttpError(503, "Page lifecycle replay is unavailable");
-    return replayedJson(receipt);
-  }
-  if (
-    stored.state === "superseded"
-      ? pageReceipt.superseded !== true || pageReceipt.applied !== false
-      : !sameJson(pageReceipt, pagePart)
-  )
-    throw new HttpError(503, "Page lifecycle receipt is unavailable; retry");
-  return replayedJson(receipt);
+  return withPageHome(replayedJson(receipt), true);
 }
 
 /** Write-queued `delete_page` (Trash), `restore_page`, and `purge_page`. */
@@ -1825,22 +1853,21 @@ export async function handleOrgLifecyclePage(
       throw new HttpError(409, "This nonce was used for a different request", "nonce_conflict");
     }
     if (existingOp.state === "completed" || existingOp.state === "superseded") {
-      return replayOrgPageLifecycle(host, request, identity, operation, args, existingOp);
+      return replayStoredOrgPageLifecycle(host, identity, existingOp);
     }
     if (existingOp.state === "forwarded" && (await recoverOrgPageLifecycle(host, existingOp))) {
-      return replayOrgPageLifecycle(
-        host,
-        request,
-        identity,
-        operation,
-        args,
-        readOperation(host.storage, key)!,
-      );
+      const settled = readOperation(host.storage, key);
+      if (settled && (settled.state === "completed" || settled.state === "superseded")) {
+        return replayStoredOrgPageLifecycle(host, identity, settled);
+      }
+      return handleOrgLifecyclePage(host, request, identity, operation, args, rawOrgQuota);
     }
   }
 
   const pageRow = readPageRow(host.storage, pageId);
-  if (!pageRow || pageRow.state === "pending") throw pageNotFoundError();
+  if (!pageRow) return withPageHome(errorResponse(pageNotFoundError(), "org-catalog"), false);
+  if (pageRow.state === "pending")
+    return withPageHome(errorResponse(pageNotFoundError(), "org-catalog"), true);
   const projectRow = readProjectRow(host.storage, pageRow.project_id);
   if (!projectRow || projectRow.state !== "active") throw pageNotFoundError();
 
@@ -1950,7 +1977,7 @@ export async function handleOrgLifecyclePage(
         updated_at: new Date(host.now()).toISOString(),
       });
     }
-    return pageRes;
+    return stripInternalLifecycleHeader(pageRes);
   }
 
   const body = asObject(await pageRes.json());
@@ -1970,12 +1997,25 @@ export async function handleOrgLifecyclePage(
     return json(receipt);
   }
 
+  const recordRevision =
+    typeof body.record_revision === "number" && Number.isSafeInteger(body.record_revision)
+      ? body.record_revision
+      : typeof current.revision === "number" && Number.isSafeInteger(current.revision)
+        ? current.revision
+        : -1;
   const op = readOperation(host.storage, key);
-  if (!op || !(await recoverOrgPageLifecycle(host, op)))
-    throw new HttpError(503, "Page lifecycle receipt is unavailable; retry");
-  return json(
-    asObject(JSON.parse(readOperation(host.storage, key)!.result_json!)).lifecycleReceipt,
-  );
+  const reconciled =
+    op && recordRevision >= 0
+      ? reconcileRecordedPageLifecycle(
+          host,
+          op,
+          intent,
+          { revision: recordRevision, receipt },
+          current,
+        )
+      : null;
+  if (!reconciled) throw new HttpError(503, "Page lifecycle receipt is unavailable; retry");
+  return json(reconciled);
 }
 
 async function handleOrgPurgePage(
@@ -1994,7 +2034,7 @@ async function handleOrgPurgePage(
 
   if (action === "preview") {
     const pageRow = readPageRow(host.storage, pageId);
-    if (!pageRow) throw pageNotFoundError();
+    if (!pageRow) return withPageHome(errorResponse(pageNotFoundError(), "org-catalog"), false);
     const projectRow = readProjectRow(host.storage, pageRow.project_id);
     if (!projectRow || projectRow.state !== "active") throw pageNotFoundError();
     const now = host.now();
@@ -2029,7 +2069,7 @@ async function handleOrgPurgePage(
         host.storage.sql.exec("DELETE FROM pages WHERE page_id = ?", pageId);
         host.scheduleQuotaSync(host.orgId);
       }
-      throw pageNotFoundError();
+      return withPageHome(errorResponse(pageNotFoundError(), "org-catalog"), true);
     }
     if (!previewRes.ok) return previewRes;
     const previewBody = asObject(await previewRes.json());
@@ -2071,22 +2111,19 @@ async function handleOrgPurgePage(
       throw new HttpError(409, "This nonce was used for a different request", "nonce_conflict");
     }
     if (existingOp.state === "completed" || existingOp.state === "superseded") {
-      return replayOrgPageLifecycle(host, request, identity, "purge_page", args, existingOp);
+      return replayStoredOrgPageLifecycle(host, identity, existingOp);
     }
     if (existingOp.state === "forwarded" && (await recoverOrgPageLifecycle(host, existingOp))) {
-      return replayOrgPageLifecycle(
-        host,
-        request,
-        identity,
-        "purge_page",
-        args,
-        readOperation(host.storage, key)!,
-      );
+      const settled = readOperation(host.storage, key);
+      if (settled && (settled.state === "completed" || settled.state === "superseded")) {
+        return replayStoredOrgPageLifecycle(host, identity, settled);
+      }
+      return handleOrgPurgePage(host, request, identity, pageId, args);
     }
   }
 
   const pageRow = readPageRow(host.storage, pageId);
-  if (!pageRow) throw pageNotFoundError();
+  if (!pageRow) return withPageHome(errorResponse(pageNotFoundError(), "org-catalog"), false);
   const projectRow = readProjectRow(host.storage, pageRow.project_id);
   if (!projectRow || projectRow.state !== "active") throw pageNotFoundError();
   const now = host.now();
@@ -2209,7 +2246,32 @@ async function handleOrgPurgePage(
   );
 
   if (purgeRes.status === 404) {
-    return purgeRes;
+    if (purgeRes.headers.get("x-pages-lifecycle-rejected") === "before-change") {
+      if (existingOp?.state !== "forwarded") {
+        deleteOperation(host.storage, key);
+      }
+      return stripInternalLifecycleHeader(purgeRes);
+    }
+    let deleted: boolean;
+    try {
+      deleted = await isContentPageDeleted(page);
+    } catch (error) {
+      await purgeRes.body?.cancel();
+      throw error;
+    }
+    if (deleted) {
+      if (existingOp?.state !== "forwarded") {
+        host.storage.transactionSync(() => {
+          host.storage.sql.exec("DELETE FROM pages WHERE page_id = ?", pageId);
+          deleteOperation(host.storage, key);
+        });
+        host.scheduleQuotaSync(host.orgId);
+      }
+      return stripInternalLifecycleHeader(purgeRes);
+    }
+    // `deleted` is terminal, so a non-deleted Page proves no purge with this nonce committed.
+    deleteOperation(host.storage, key);
+    return stripInternalLifecycleHeader(purgeRes);
   }
 
   if (!purgeRes.ok) {
@@ -2219,7 +2281,7 @@ async function handleOrgPurgePage(
     ) {
       deleteOperation(host.storage, key);
     }
-    return purgeRes;
+    return stripInternalLifecycleHeader(purgeRes);
   }
 
   const body = asObject(await purgeRes.json());
@@ -2240,12 +2302,25 @@ async function handleOrgPurgePage(
     return json(receipt);
   }
 
+  const recordRevision =
+    typeof body.record_revision === "number" && Number.isSafeInteger(body.record_revision)
+      ? body.record_revision
+      : typeof current.revision === "number" && Number.isSafeInteger(current.revision)
+        ? current.revision
+        : -1;
   const op = readOperation(host.storage, key);
-  if (!op || !(await recoverOrgPageLifecycle(host, op)))
-    throw new HttpError(503, "Page lifecycle receipt is unavailable; retry");
-  return json(
-    asObject(JSON.parse(readOperation(host.storage, key)!.result_json!)).lifecycleReceipt,
-  );
+  const reconciled =
+    op && recordRevision >= 0
+      ? reconcileRecordedPageLifecycle(
+          host,
+          op,
+          intent,
+          { revision: recordRevision, receipt },
+          current,
+        )
+      : null;
+  if (!reconciled) throw new HttpError(503, "Page lifecycle receipt is unavailable; retry");
+  return json(reconciled);
 }
 
 function parseOrgMovePosition(args: Record<string, unknown>): LocationPosition {
