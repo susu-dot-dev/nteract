@@ -11,6 +11,8 @@ export type LocalAccessRecord = {
   role?: string;
   canRead?: boolean;
   canMove?: boolean;
+  canPurge?: boolean;
+  orgHosted?: boolean;
   revision?: number;
   generation?: unknown;
   trashed?: boolean;

@@ -763,6 +763,21 @@ export async function settleLifecycle(host: PageLifecycleHost) {
   await applyLifecycle(host, effects);
 }
 
+/** Complete only barriers belonging to an already recorded purge. */
+export async function settleRecordedPurge(
+  host: PageLifecycleHost,
+  recorded: LifecycleJournalEntry,
+) {
+  if (lifecycleState(host).name !== "deleting") return;
+  const result = pageLifecycle.step(lifecycleState(host), {
+    type: "purgeConfirm",
+    actor: "owner",
+    key: "recorded",
+    recorded: summarizeReceipt(recorded.receipt),
+  });
+  await applyLifecycle(host, result.effects);
+}
+
 /** The HTTP reply a page-lifecycle response describes. */
 export async function lifecycleReply(
   host: PageLifecycleHost,

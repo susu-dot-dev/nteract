@@ -149,7 +149,11 @@ export function PageNotices({
             </>
           }
         >
-          <p>This Page is in Trash. It is read-only and hidden from collaborators.</p>
+          <p>
+            {session.access?.orgHosted || (session.canRestore && session.canPurge === false)
+              ? "This Page is in Trash. Organization members with access can view or restore it."
+              : "This Page is in Trash. It is read-only and hidden from collaborators."}
+          </p>
         </Notice>
       )}
       {/* Edits the host refuses can only wait in this browser's checkpoint;

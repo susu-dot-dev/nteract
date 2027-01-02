@@ -158,18 +158,22 @@ function shell() {
 }
 
 const ALICES = { projects: [{ project_id: "launch" }], next_cursor: null, principal: "alice" };
+const resolvePair = (calls, start, answer) => {
+  calls[start].resolve(answer);
+  calls[start + 1].resolve(answer);
+};
 
 test("a 401 during recovery still ends with the account's Projects shown", async () => {
   const { recovery, calls, sessions, shown, forgets, dones } = shell();
   recovery.refused();
   sessions[0].resolve();
   await settle();
-  assert.equal(calls.length, 1, "recovery asked for the Projects");
+  assert.equal(calls.length, 2, "recovery asked for both Project halves");
   // Another 401 lands while that request is in flight: it resets the list,
   // so the answer below belongs to a request the list no longer waits for.
   recovery.refused();
   assert.equal(forgets(), 2);
-  calls[0].resolve(ALICES);
+  resolvePair(calls, 0, ALICES);
   await settle();
   assert.equal(shown().status, "idle", "the reset dropped it");
   assert.equal(dones(), 0, "a rerun is still to come");
@@ -177,10 +181,16 @@ test("a 401 during recovery still ends with the account's Projects shown", async
   assert.equal(sessions.length, 2);
   sessions[1].resolve();
   await settle();
-  assert.equal(calls.length, 2);
-  calls[1].resolve(ALICES);
+  assert.equal(calls.length, 4);
+  resolvePair(calls, 2, ALICES);
   await settle();
-  assert.deepEqual(shown(), { principal: "alice", projects: ALICES.projects, status: "ready" });
+  assert.deepEqual(shown(), {
+    principal: "alice",
+    projects: ALICES.projects,
+    orgProjects: ALICES.projects,
+    legacyProjects: [],
+    status: "ready",
+  });
   assert.equal(recovery.state.name, "idle");
   assert.equal(dones(), 1, "done once, after the last check");
 });
@@ -196,17 +206,20 @@ test("one check at a time, and a server that keeps refusing stops after the cap"
     const session = sessions.at(-1);
     session.resolve();
     await settle();
-    const call = calls.at(-1);
-    if (call && !call.answered) {
-      call.answered = true;
+    const pair = calls.slice(-2);
+    if (pair.length === 2 && !pair[0].answered) {
+      pair[0].answered = true;
+      pair[1].answered = true;
       recovery.refused();
-      call.reject(Object.assign(Error("Sign in required"), { status: 401 }));
+      const err = Object.assign(Error("Sign in required"), { status: 401 });
+      pair[0].reject(err);
+      pair[1].reject(err);
     }
     await settle();
   }
   assert.equal(mostInFlight(), 1);
   assert.equal(sessions.length, 1 + RECOVERY_RERUNS, "bounded by the cap");
-  assert.equal(calls.length, 1 + RECOVERY_RERUNS);
+  assert.equal(calls.length, 2 * (1 + RECOVERY_RERUNS));
   assert.equal(recovery.state.name, "idle");
   // A later refusal starts a new recovery.
   recovery.refused();
@@ -236,11 +249,13 @@ test("answers for another account recheck the session through the same bounded r
   for (let round = 0; round < 10; round++) {
     sessions.at(-1).resolve();
     await settle();
-    const call = calls.at(-1);
-    if (call && !call.answered) {
-      call.answered = true;
+    const pair = calls.slice(-2);
+    if (pair.length === 2 && !pair[0].answered) {
+      pair[0].answered = true;
+      pair[1].answered = true;
       recovery.otherAccount();
-      call.resolve({ projects: [], next_cursor: null, principal: "bob" });
+      pair[0].resolve({ projects: [], next_cursor: null, principal: "bob" });
+      pair[1].resolve({ projects: [], next_cursor: null, principal: "bob" });
     }
     await settle();
   }

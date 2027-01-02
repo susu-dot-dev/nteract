@@ -59,6 +59,7 @@ export type ProjectAccessValue = {
   organizationProof?: Record<string, unknown> | null;
   organizationAccess?: { id: string; name: string; role: string } | null;
   organizationAccessOwnerVerified?: boolean;
+  can_make_private?: boolean;
 };
 export type ProjectSharingRequest = {
   action: string;
@@ -461,8 +462,16 @@ export function ProjectSharing({
   const rows = canManage ? projectAccessRows(state.value, ownerIdentity) : [];
   const hasDirectCollaborators = rows.length > 1;
   const isPrivate = !sharedAudienceName && !hasDirectCollaborators;
+  const canMakePrivate = state.value?.can_make_private !== false;
+  const visibilityOptions = linkAccess
+    ? linkAccess.options.filter((option) => option.kind || canMakePrivate)
+    : [];
+  const canChangeVisibility = Boolean(
+    linkAccess && (canMakePrivate || !sharedAudienceName || visibilityOptions.length > 1),
+  );
   const showVisibilityEditor = Boolean(
-    linkAccess && (editingVisibility || linkAccess.expired || linkAccess.unverified),
+    linkAccess &&
+    ((canChangeVisibility && editingVisibility) || linkAccess.expired || linkAccess.unverified),
   );
   const loadingAccess =
     project.role === "unknown" || (canManage && ["idle", "loading"].includes(state.name));
@@ -518,7 +527,7 @@ export function ProjectSharing({
                       This project is <strong>private</strong>.
                     </>
                   )}{" "}
-                  {linkAccess && !showVisibilityEditor && (
+                  {canChangeVisibility && !showVisibilityEditor && (
                     <button
                       type="button"
                       className="project-visibility-change"
@@ -564,7 +573,7 @@ export function ProjectSharing({
                       role="radiogroup"
                       aria-label="Project visibility"
                     >
-                      {linkAccess.options.map((option) => {
+                      {visibilityOptions.map((option) => {
                         const checked = linkAccess.selected === option.value;
                         const label = !option.kind
                           ? "Private"

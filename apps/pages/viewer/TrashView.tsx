@@ -10,6 +10,8 @@ import type { EmptyTrashPage } from "./empty-trash-machine.ts";
 import { ListSkeleton } from "./ListSkeleton.tsx";
 import { ListHeader } from "./IndexViews.tsx";
 import {
+  canPurgeTrashedPage,
+  canRestoreTrashedPage,
   confirmPurge,
   listTrash,
   previewPurge,
@@ -25,6 +27,10 @@ export type TrashedPage = {
   page_id: string;
   title?: string;
   trashed_at?: string | null;
+  can_restore?: boolean;
+  can_purge?: boolean;
+  project_id?: string | null;
+  project_title?: string | null;
   [key: string]: unknown;
 };
 export type TrashPurgePreview = import("./trash.ts").PurgePreview & { title?: string };
@@ -180,17 +186,18 @@ export function TrashView({
       }
     })();
   };
+  const purgeablePages = (pages ?? []).filter(canPurgeTrashedPage);
   const openEmptyTrash = (trigger: HTMLElement) => {
-    if (!pages?.length) return;
+    if (!purgeablePages.length) return;
     emptyReturnFocus.current = trigger;
     emptyReportedIds.current = new Set();
     setError("");
     setEmptyPages(
-      pages.map((page) => ({ page_id: page.page_id, title: page.title || "Untitled" })),
+      purgeablePages.map((page) => ({ page_id: page.page_id, title: page.title || "Untitled" })),
     );
   };
   const emptyTrashButton =
-    pages && pages.length > 0 ? (
+    pages && purgeablePages.length > 0 ? (
       <Button
         type="button"
         variant="outline"
@@ -242,36 +249,43 @@ export function TrashView({
                 <span id={`trash-page-${page.page_id}`} className="trash-row-title">
                   {page.title || "Untitled"}
                 </span>
-                <span className="trash-row-meta">Trashed {trashedDate(page.trashed_at ?? "")}</span>
+                <span className="trash-row-meta">
+                  Trashed {trashedDate(page.trashed_at ?? "")}
+                  {page.project_title ? ` · ${page.project_title}` : ""}
+                </span>
               </span>
             </a>
             <div className="trash-row-actions">
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                className="trash-restore"
-                aria-describedby={`trash-page-${page.page_id}`}
-                disabled={busy === page.page_id || emptyPages !== null}
-                onClick={() => restore(page)}
-              >
-                <RotateCcw size={15} aria-hidden="true" /> Restore
-              </Button>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                className="trash-delete text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-                title="Delete permanently"
-                aria-describedby={`trash-page-${page.page_id}`}
-                disabled={busy === page.page_id || emptyPages !== null}
-                onClick={(event) => review(page, event.currentTarget)}
-              >
-                <Trash2 size={15} aria-hidden="true" />{" "}
-                <span className="trash-delete-label">
-                  Delete<span className="sr-only"> permanently</span>
-                </span>
-              </Button>
+              {canRestoreTrashedPage(page) && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="trash-restore"
+                  aria-describedby={`trash-page-${page.page_id}`}
+                  disabled={busy === page.page_id || emptyPages !== null}
+                  onClick={() => restore(page)}
+                >
+                  <RotateCcw size={15} aria-hidden="true" /> Restore
+                </Button>
+              )}
+              {canPurgeTrashedPage(page) && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="trash-delete text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                  title="Delete permanently"
+                  aria-describedby={`trash-page-${page.page_id}`}
+                  disabled={busy === page.page_id || emptyPages !== null}
+                  onClick={(event) => review(page, event.currentTarget)}
+                >
+                  <Trash2 size={15} aria-hidden="true" />{" "}
+                  <span className="trash-delete-label">
+                    Delete<span className="sr-only"> permanently</span>
+                  </span>
+                </Button>
+              )}
             </div>
           </li>
         ))}

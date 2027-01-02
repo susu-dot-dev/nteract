@@ -634,6 +634,7 @@ export class PageSession {
   declare canManageAccess?: boolean;
   declare canDelete?: boolean;
   declare canRestore?: boolean;
+  declare canPurge?: boolean;
   declare localCopyDiscarded?: boolean;
   declare retireProblem?: string | undefined;
   declare openNotice?: string;
@@ -1775,6 +1776,7 @@ export class PageSession {
     this.canManageAccess = enabled && !!this.credentialCanWrite && !!this.access?.canManageAccess;
     this.canDelete = enabled && !!this.credentialCanWrite && !!this.access?.canDelete;
     this.canRestore = enabled && !!this.credentialCanWrite && !!this.access?.canRestore;
+    this.canPurge = enabled && !!this.credentialCanWrite && !!this.access?.canPurge;
   }
   get recoveryPending() {
     // A reader replica cannot author changes the host accepts, so it has no
@@ -1982,6 +1984,7 @@ export class PageSession {
           canComment: false,
           canManageAccess: false,
           canDelete: false,
+          canPurge: false,
         };
       this.updateCapabilities();
       this.cancelReceiptRetry();

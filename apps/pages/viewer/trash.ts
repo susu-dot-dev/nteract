@@ -195,6 +195,13 @@ export async function purgeOneTrashedPage(
   return { status: "deleted", archiveFailed };
 }
 
+export const canRestoreTrashedPage = (
+  page: { can_restore?: boolean } | null | undefined,
+): boolean => page?.can_restore !== false;
+
+export const canPurgeTrashedPage = (page: { can_purge?: boolean } | null | undefined): boolean =>
+  page?.can_purge !== false;
+
 export function trashedDate(value: string, locale?: Intl.LocalesArgument): string {
   const time = Date.parse(value);
   if (!Number.isFinite(time)) return "";

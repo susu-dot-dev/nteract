@@ -100,7 +100,9 @@ browser E2E runs in `pages-browser-e2e.yml`.
   - **Normative in D1.** The D1 table is the only copy, with no Durable Object
     behind it (Page tags in `page_tags`, quota rules, organization memberships,
     browser sessions, authsu user grants, and backfill checkpoints). Never name it `pages_catalog_*`,
-    and no reconcile pass, repair or migration may clear or rewrite its rows.
+    except for the existing `pages_catalog_org_project_routes` routing table,
+    whose name is retained for compatibility. No reconcile pass, repair or migration
+    may clear or rewrite its rows.
     The exception is a quota schema migration, which may copy existing rules into a replacement
     table in one transaction. Test that limits and operator notes survive.
     Add a Durable Object only for state with a real-time or single-writer

@@ -4,7 +4,7 @@
  *
  * Zero dual-writing to legacy personal `Catalog` or `Space` Durable Objects:
  * every Project lives solely in `OrgCatalog(org_id)` SQLite storage plus its
- * content `Page` Durable Object and the derived D1 route projection
+ * content `Page` Durable Object and normative D1 routing
  * (`pages_catalog_org_project_routes`).
  */
 import { identityProvider } from "../identity-provider.ts";
@@ -40,6 +40,7 @@ import { CONTENT_IMPACT_PATH, refusalOf } from "./host-support.ts";
 import { fingerprint, operationKey } from "./mutations.ts";
 import {
   type OrgCatalogStorage,
+  type OrgOperationRow,
   type OrgProjectRow,
   deleteOperation,
   hasProjectRow,
@@ -52,6 +53,7 @@ import {
   readProjectPageCount,
   readProjectPageCounts,
   readProjectRow,
+  readQuotaState,
   writeOperation,
 } from "./org-catalog-sql.ts";
 import { registerOrgProjectRoute, tombstoneOrgProjectRoute } from "./org-project-routes.ts";
@@ -99,10 +101,11 @@ export type OrgProjectsHostContext = {
   orgId: string;
   now: () => number;
   waitUntil(promise: Promise<unknown>): void;
+  scheduleSweep(): Promise<void>;
   scheduleQuotaSync(orgId: string): void;
 };
 
-type OrgProjectRecord = {
+export type OrgProjectRecord = {
   space_id: string;
   org_id: string;
   org_namespace: string;
@@ -173,7 +176,7 @@ function asObject(value: unknown): Record<string, unknown> {
     : {};
 }
 
-function orgLeaseFor(identity: AuthenticatedPagesIdentity, orgId: string, now: number) {
+export function orgLeaseFor(identity: AuthenticatedPagesIdentity, orgId: string, now: number) {
   const leases = identity.organizations;
   if (!Array.isArray(leases)) return null;
   for (const lease of leases) {
@@ -190,7 +193,7 @@ function orgLeaseFor(identity: AuthenticatedPagesIdentity, orgId: string, now: n
   return null;
 }
 
-function hasLiveOrgLease(
+export function hasLiveOrgLease(
   identity: AuthenticatedPagesIdentity,
   orgId: string,
   now: number,
@@ -198,7 +201,7 @@ function hasLiveOrgLease(
   return orgLeaseFor(identity, orgId, now) !== null;
 }
 
-function sqlPreviewStorage(storage: OrgCatalogStorage): PagesDurableObjectStorage {
+export function sqlPreviewStorage(storage: OrgCatalogStorage): PagesDurableObjectStorage {
   return {
     async get<T>(key: string): Promise<T | undefined> {
       const rows = storage.sql
@@ -226,11 +229,11 @@ function sqlPreviewStorage(storage: OrgCatalogStorage): PagesDurableObjectStorag
   } as PagesDurableObjectStorage;
 }
 
-function rawProjectAcl(row: OrgProjectRow, orgId: string): PageAcl {
+export function rawProjectAcl(row: OrgProjectRow, orgId: string): PageAcl {
   return parseOrgProjectAcl(row.acl_json, orgId, row.org_namespace) as PageAcl;
 }
 
-function orgProjectRecord(
+export function orgProjectRecord(
   row: OrgProjectRow,
   orgId: string,
   env: OrgProjectsHostContext["env"],
@@ -261,7 +264,7 @@ function orgProjectRecord(
   };
 }
 
-function projectDecision(
+export function projectDecision(
   record: OrgProjectRecord,
   identity: AuthenticatedPagesIdentity,
   now: number,
@@ -269,7 +272,7 @@ function projectDecision(
   return decide(principalOf(identity), NO_ACTOR_CHAIN, projectObject(record), now);
 }
 
-function projectCan(
+export function projectCan(
   record: OrgProjectRecord,
   identity: AuthenticatedPagesIdentity,
   capability: Capability,
@@ -278,7 +281,7 @@ function projectCan(
   return projectDecision(record, identity, now).capabilities.includes(capability);
 }
 
-function publicOrgProject(
+export function publicOrgProject(
   record: OrgProjectRecord,
   identity: AuthenticatedPagesIdentity,
   pageCount: number,
@@ -291,6 +294,7 @@ function publicOrgProject(
     role: decision.basis.relation ?? "none",
     can_manage_access: decision.capabilities.includes("share"),
     can_delete: decision.capabilities.includes("trash"),
+    can_create_pages: decision.capabilities.includes("create_items"),
     visibility: record.visibility,
     content_updated_at: record.content_updated_at ?? null,
     page_count: pageCount,
@@ -298,10 +302,14 @@ function publicOrgProject(
   };
 }
 
-function requireOrgQuotaRoom(orgQuota: ForwardedOrgQuota | null): void {
+export function requireOrgQuotaRoom(
+  orgQuota: ForwardedOrgQuota | null,
+  localActiveCount = 0,
+): void {
   if (!orgQuota || orgQuota.unavailable) throw quotaUnavailableError();
-  if (orgQuota.active_count >= orgQuota.limit) {
-    throw quotaError("page/", { limit: orgQuota.limit, count: orgQuota.active_count });
+  const effectiveCount = Math.max(orgQuota.active_count, localActiveCount);
+  if (effectiveCount >= orgQuota.limit) {
+    throw quotaError("page/", { limit: orgQuota.limit, count: effectiveCount });
   }
 }
 
@@ -503,6 +511,7 @@ export async function handleOrgGetProjectAccess(
       ...roster,
       ...sharing,
       organizationAccess: roster.organizationAccess,
+      can_make_private: record.visibility !== "organization",
     }),
     true,
   );
@@ -570,7 +579,7 @@ export async function handleOrgCreateSpace(
       );
     }
     const orgQuota = parseForwardedOrgQuota(rawOrgQuota);
-    requireOrgQuotaRoom(orgQuota);
+    requireOrgQuotaRoom(orgQuota, readQuotaState(host.storage).active_count);
 
     const shareWithOrg =
       rawVisibility === "organization" ||
@@ -981,26 +990,38 @@ export async function handleOrgManageProjectAccess(
     );
   }
   let normalizedArgs = args;
-  if (
-    args.action === "set_organization_access" &&
-    args.organization_id !== null &&
-    args.organization_id !== undefined
-  ) {
-    const requestedOrgId = normalizeOrgId(args.organization_id);
-    if (!requestedOrgId || requestedOrgId !== host.orgId) {
-      return withProjectHome(
-        errorResponse(
-          new HttpError(
-            403,
-            "Organization-hosted Projects can only be shared with their own organization",
-            "org_mismatch",
+  if (args.action === "set_organization_access") {
+    if (args.organization_id === null || args.organization_id === undefined) {
+      if (record.visibility === "organization") {
+        return withProjectHome(
+          errorResponse(
+            new HttpError(
+              409,
+              "Once an organization Project is shared with the organization, it cannot be made private",
+              "project_visibility_irreversible",
+            ),
+            "org-catalog",
           ),
-          "org-catalog",
-        ),
-        true,
-      );
+          true,
+        );
+      }
+    } else {
+      const requestedOrgId = normalizeOrgId(args.organization_id);
+      if (!requestedOrgId || requestedOrgId !== host.orgId) {
+        return withProjectHome(
+          errorResponse(
+            new HttpError(
+              403,
+              "Organization-hosted Projects can only be shared with their own organization",
+              "org_mismatch",
+            ),
+            "org-catalog",
+          ),
+          true,
+        );
+      }
+      normalizedArgs = { ...args, organization_id: requestedOrgId };
     }
-    normalizedArgs = { ...args, organization_id: requestedOrgId };
   }
 
   const key = await operationKey(normalizedArgs, identity, "org-project-access");
@@ -1305,9 +1326,101 @@ function reopenDeletingProject(
   });
 }
 
+/** Complete a swept deletion only when the original intent and fence still agree.
+ * The caller must first verify the content Page state and tombstone the D1 route;
+ * deletedAt is the route's recorded tombstone time, including on retries. */
+export function recoverOrgProjectDeletion(
+  host: OrgProjectsHostContext,
+  input: {
+    projectId: string;
+    documentId: string;
+    deletionId: string;
+    contentState: string;
+    deletedAt: string;
+  },
+): "completed" | "absent" | "ambiguous" | "stale" {
+  return host.storage.transactionSync(() => {
+    const row = readProjectRow(host.storage, input.projectId);
+    if (
+      input.contentState !== "deleted" ||
+      !input.deletionId ||
+      !Number.isFinite(Date.parse(input.deletedAt)) ||
+      !row ||
+      row.state !== "deleting" ||
+      row.document_id !== input.documentId ||
+      row.deletion_id !== input.deletionId
+    ) {
+      return "stale";
+    }
+
+    const operations = host.storage.sql
+      .exec<OrgOperationRow>(
+        "SELECT * FROM operations WHERE op_type = 'delete_project' AND state IN ('reserved', 'forwarded')",
+      )
+      .toArray();
+    const matches: OrgOperationRow[] = [];
+    for (const operation of operations) {
+      let intent: Record<string, unknown>;
+      try {
+        intent = asObject(JSON.parse(operation.result_json ?? ""));
+      } catch {
+        // An unreadable in-flight intent might be another match.
+        return "ambiguous";
+      }
+      if (
+        typeof intent.spaceId !== "string" ||
+        typeof intent.documentId !== "string" ||
+        typeof intent.deletionId !== "string"
+      ) {
+        return "ambiguous";
+      }
+      if (
+        intent.spaceId === input.projectId &&
+        intent.documentId === input.documentId &&
+        intent.deletionId === input.deletionId
+      ) {
+        const purge = asObject(intent.purge);
+        if (
+          operation.state !== "forwarded" ||
+          (intent.phase !== "content_purged" &&
+            (intent.phase !== "content_trashed" ||
+              typeof purge.key !== "string" ||
+              purge.key.length === 0 ||
+              typeof purge.token !== "string" ||
+              purge.token.length === 0))
+        ) {
+          return "stale";
+        }
+        matches.push(operation);
+      }
+    }
+    if (matches.length === 0) return "absent";
+    if (matches.length !== 1) return "ambiguous";
+
+    host.storage.sql.exec(
+      `UPDATE projects
+       SET state = 'deleted', deleted_at = ?, deletion_id = NULL, updated_at = ?
+       WHERE project_id = ? AND document_id = ? AND state = 'deleting' AND deletion_id = ?`,
+      input.deletedAt,
+      input.deletedAt,
+      input.projectId,
+      input.documentId,
+      input.deletionId,
+    );
+    host.storage.sql.exec(
+      `UPDATE operations SET state = 'completed', result_json = ?, updated_at = ?
+       WHERE op_key = ?`,
+      JSON.stringify({ space_id: input.projectId, deleted: true }),
+      new Date(host.now()).toISOString(),
+      matches[0].op_key,
+    );
+    return "completed";
+  });
+}
+
 /** Host-only lifecycle probe so a 404 from user-authenticated trash/purge is
  * never mistaken for an already-deleted content Page. */
-async function isContentPageDeleted(page: {
+export async function isContentPageDeleted(page: {
   fetch(req: Request): Promise<Response>;
 }): Promise<boolean> {
   const res = await page.fetch(
@@ -1322,7 +1435,7 @@ async function isContentPageDeleted(page: {
     throw new HttpError(503, "Unable to verify Project content state; retry");
   }
   const body = asObject(await res.json());
-  return body.state === "deleted" || body.state === "missing";
+  return body.state === "deleted";
 }
 
 async function runOrgDeletion(
@@ -1344,6 +1457,8 @@ async function runOrgDeletion(
   };
 
   for (;;) {
+    // Persist a recovery wakeup before every interruptible Page mutation.
+    if (intent.phase !== "reserved") await host.scheduleSweep();
     if (intent.phase === "reserved") {
       if (projectHasPages(host.storage, intent.spaceId)) {
         deleteOperation(host.storage, key);
@@ -1392,6 +1507,9 @@ async function runOrgDeletion(
         ? (impact.comment_heads as string[])
         : null;
       intent.phase = "deleting";
+      // Arm before reserving too: a crash immediately after the transaction
+      // must not leave a deleting Project without a recovery wakeup.
+      await host.scheduleSweep();
       host.storage.transactionSync(() => {
         host.storage.sql.exec(
           `UPDATE projects
@@ -1497,27 +1615,36 @@ async function runOrgDeletion(
     }
 
     // intent.phase === "content_purged"
-    const deletedAt = intent.deletedAt ?? new Date(host.now()).toISOString();
+    const proposedDeletedAt = intent.deletedAt ?? new Date(host.now()).toISOString();
     const receipt = { space_id: intent.spaceId, deleted: true };
-    if (!host.env.DB) {
-      throw new HttpError(503, "Project routing database is unavailable");
-    }
-    await tombstoneOrgProjectRoute(host.env.DB, {
+    if (!host.env.DB) throw new HttpError(503, "Project routing database is unavailable");
+    const route = await tombstoneOrgProjectRoute(host.env.DB, {
       projectId: intent.spaceId,
       orgId: host.orgId,
-      deletedAt,
+      deletedAt: proposedDeletedAt,
     });
+    if (!route.tombstoned || !route.row?.deleted_at)
+      throw new HttpError(503, "Project route is unavailable");
+    const deletedAt = route.row.deleted_at;
     host.storage.transactionSync(() => {
       const current = readProjectRow(host.storage, intent.spaceId);
-      if (current && current.state !== "deleted") {
-        host.storage.sql.exec(
-          `UPDATE projects
-           SET state = 'deleted', deleted_at = ?, deletion_id = NULL
-           WHERE project_id = ?`,
-          deletedAt,
-          intent.spaceId,
-        );
+      if (
+        !current ||
+        current.state !== "deleting" ||
+        current.document_id !== intent.documentId ||
+        current.deletion_id !== intent.deletionId
+      ) {
+        throw new HttpError(409, "Project deletion is no longer current", "project_deletion_stale");
       }
+      host.storage.sql.exec(
+        `UPDATE projects
+         SET state = 'deleted', deleted_at = ?, deletion_id = NULL
+         WHERE project_id = ? AND document_id = ? AND state = 'deleting' AND deletion_id = ?`,
+        deletedAt,
+        intent.spaceId,
+        intent.documentId,
+        intent.deletionId,
+      );
       writeOperation(host.storage, {
         op_key: key,
         op_type: "delete_project",

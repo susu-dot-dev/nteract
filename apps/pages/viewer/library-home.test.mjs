@@ -182,10 +182,56 @@ test("no rows and no Projects leave every section empty", () => {
     recent: [],
     projects: [],
     projectTotal: 0,
+    legacyProjects: [],
+    legacyProjectTotal: 0,
     projectsKnown: true,
     loose: null,
     also: [],
   });
+});
+
+test("legacy Projects split into their own section and stay hidden when empty", () => {
+  const orgProject = {
+    project_id: prj(1),
+    title: "Org Project",
+    role: "owner",
+    legacy: false,
+    updated_at: at(10),
+  };
+  const legacyProject = {
+    project_id: prj(2),
+    title: "Old Project",
+    role: "owner",
+    legacy: true,
+    updated_at: at(20),
+  };
+  const listed = rows([1, 1], [2, 2]);
+  const both = homeSections(listed, [orgProject, legacyProject]);
+  assert.deepEqual(
+    both.projects.map((p) => p.id),
+    [prj(1)],
+  );
+  assert.equal(both.projectTotal, 1);
+  assert.deepEqual(
+    both.legacyProjects.map((p) => p.id),
+    [prj(2)],
+  );
+  assert.equal(both.legacyProjectTotal, 1);
+  assert.deepEqual(ids(homePreviewRows(both)), [id(1), id(2)]);
+
+  const orgOnly = homeSections(rows([1, 1]), [orgProject]);
+  assert.equal(orgOnly.projectTotal, 1);
+  assert.equal(orgOnly.legacyProjectTotal, 0);
+  assert.deepEqual(orgOnly.legacyProjects, []);
+
+  const legacyOnly = homeSections(rows([2, 2]), [legacyProject]);
+  assert.equal(legacyOnly.projectTotal, 0);
+  assert.equal(legacyOnly.legacyProjectTotal, 1);
+  assert.equal(
+    legacyOnly.loose,
+    null,
+    "legacy Projects still prevent Loose Pages from becoming the main list",
+  );
 });
 
 test("an account with no Projects gets Loose Pages as its list, and Also changed keeps the rest", () => {

@@ -12,7 +12,14 @@ import {
   movePage,
 } from "./container-actions.ts";
 
-export type ProjectSummary = { project_id: string; title?: string };
+export type ProjectSummary = {
+  project_id: string;
+  title?: string;
+  legacy?: boolean;
+  visibility?: string;
+  role?: string;
+  can_create_pages?: boolean;
+};
 export type ParentChoiceRow = { page_id: string; title: string; depth: number };
 export type MoveDialogProps = {
   tool: (name: string, args?: Record<string, unknown>) => Promise<unknown>;
@@ -21,6 +28,7 @@ export type MoveDialogProps = {
   origin?: import("./container-dialog-machine.ts").MovePageForm | null;
   currentProject?: ProjectSummary | null;
   projects: readonly ProjectSummary[];
+  orgHosted?: boolean;
   returnFocus?: () => HTMLElement | null | undefined;
   onClose: () => void;
   onMoved: (result: unknown) => void;
@@ -41,16 +49,22 @@ export function MoveDialog({
   origin,
   currentProject,
   projects,
+  orgHosted = false,
   returnFocus,
   onClose,
   onMoved,
 }: MoveDialogProps) {
+  const destinations = moveDestinations(projects, currentProject, { orgHosted });
+  const startOrigin =
+    orgHosted && !origin?.target && destinations[0]?.target
+      ? { target: destinations[0].target, parent_id: origin?.parent_id ?? null }
+      : (origin ?? null);
   const [state, dispatch] = useContainerDialog<
     dialogMachine.MoveDialogState,
     dialogMachine.ContainerDialogEvent,
     dialogMachine.ContainerDialogEffect<dialogMachine.MoveDialogState["form"]>
   >(
-    initialMove(origin ?? null),
+    initialMove(startOrigin),
     (effect, send) => {
       if (effect.type === "loadParents")
         loadParentChoices(tool, effect.target, pageId).then(
@@ -81,7 +95,7 @@ export function MoveDialog({
     dialogMachine,
   );
   const submitting = state.name !== "editing";
-  const destinations = moveDestinations(projects, currentProject);
+  const noDestinations = orgHosted && destinations.length === 0;
   const { parents } = state;
   const parentRows = parents.rows as ParentChoiceRow[];
   // Where the Page is now. The menu's row says only "Move to…".
@@ -117,8 +131,8 @@ export function MoveDialog({
         <label className="container-field">
           <span>Move to</span>
           <select
-            value={state.form.target ?? YOUR_ITEMS}
-            disabled={submitting}
+            value={state.form.target ?? destinations[0]?.target ?? YOUR_ITEMS}
+            disabled={submitting || noDestinations}
             onChange={(event) =>
               dispatch({
                 type: "edit",
@@ -136,6 +150,11 @@ export function MoveDialog({
             ))}
           </select>
         </label>
+        {noDestinations && (
+          <p className="muted" role="status">
+            No eligible Projects are available for this Page.
+          </p>
+        )}
         <label className="container-field">
           <span>
             Under <span className="muted">(optional)</span>
@@ -193,7 +212,7 @@ export function MoveDialog({
           </Button>
           <Button
             type="submit"
-            disabled={submitting || !formReady("move", state.form, state.origin)}
+            disabled={submitting || noDestinations || !formReady("move", state.form, state.origin)}
           >
             {submitting ? "Moving…" : "Move"}
           </Button>

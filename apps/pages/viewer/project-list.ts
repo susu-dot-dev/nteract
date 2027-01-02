@@ -61,9 +61,18 @@ export type ProjectListEffect =
   | { type: "fetch"; key: string }
   | { type: "show"; key: string }
   | { type: "clear" };
+export type ProjectListItem = import("./Library.tsx").LibraryProject & {
+  role?: string;
+  legacy?: boolean;
+  can_create_pages?: boolean;
+  can_manage_access?: boolean;
+  can_delete?: boolean;
+};
 export type ProjectListAnswer = {
   principal?: string;
-  projects?: readonly (import("./Library.tsx").LibraryProject & { role?: string })[];
+  projects?: readonly ProjectListItem[];
+  org_projects?: readonly ProjectListItem[];
+  legacy_projects?: readonly ProjectListItem[];
   [key: string]: unknown;
 };
 /** What a screen can say about the Projects of the snapshot's `principal`:
@@ -71,7 +80,9 @@ export type ProjectListAnswer = {
 export type ProjectListStatus = "idle" | "loading" | "ready" | "failed";
 export type ProjectListSnapshot = Readonly<{
   principal: string | null;
-  projects: readonly (import("./Library.tsx").LibraryProject & { role?: string })[];
+  projects: readonly ProjectListItem[];
+  orgProjects: readonly ProjectListItem[];
+  legacyProjects: readonly ProjectListItem[];
   status: ProjectListStatus;
 }>;
 const STATUS: Readonly<Record<ProjectListState["name"], ProjectListStatus>> = Object.freeze({
@@ -205,14 +216,85 @@ export const projectListMachine = defineMachine({
 const EMPTY: ProjectListSnapshot = Object.freeze({
   principal: null,
   projects: Object.freeze([]),
+  orgProjects: Object.freeze([]),
+  legacyProjects: Object.freeze([]),
   status: "idle",
 });
 
+/**
+ * Partition the two `list_projects` responses (`legacy: false` and
+ * `legacy: true`) into OrgCatalog Projects and legacy Projects without
+ * duplicate `project_id` entries. Explicit `legacy` flags always win; an
+ * untagged item returned identically by both calls (for example, by a test
+ * double that ignores `args.legacy`) is kept once in `orgProjects` with its
+ * `legacy` flag left unset so callers can tell it was not tagged by the host.
+ */
+export function partitionProjects(
+  orgRaw: readonly ProjectListItem[] = [],
+  legacyRaw: readonly ProjectListItem[] = [],
+): {
+  projects: ProjectListItem[];
+  orgProjects: ProjectListItem[];
+  legacyProjects: ProjectListItem[];
+} {
+  const untaggedLegacyIds = new Set(
+    legacyRaw
+      .filter((item) => item && typeof item.project_id === "string" && item.legacy === undefined)
+      .map((item) => item.project_id),
+  );
+  const orgProjects: ProjectListItem[] = [];
+  const legacyProjects: ProjectListItem[] = [];
+  const orgIds = new Set<string>();
+  const legacyIds = new Set<string>();
+  const explicitLegacyFromOrg: ProjectListItem[] = [];
+
+  for (const item of orgRaw) {
+    if (!item || typeof item.project_id !== "string") continue;
+    if (item.legacy === true) {
+      explicitLegacyFromOrg.push(item);
+      continue;
+    }
+    if (orgIds.has(item.project_id)) continue;
+    orgIds.add(item.project_id);
+    if (item.legacy === false) orgProjects.push(item);
+    else if (untaggedLegacyIds.has(item.project_id)) orgProjects.push(item);
+    else orgProjects.push({ ...item, legacy: false });
+  }
+
+  for (const item of legacyRaw) {
+    if (!item || typeof item.project_id !== "string") continue;
+    if (item.legacy === false) {
+      if (!orgIds.has(item.project_id)) {
+        orgIds.add(item.project_id);
+        orgProjects.push(item);
+      }
+      continue;
+    }
+    if (item.legacy === undefined && orgIds.has(item.project_id)) continue;
+    if (legacyIds.has(item.project_id)) continue;
+    legacyIds.add(item.project_id);
+    legacyProjects.push(item.legacy === true ? item : { ...item, legacy: true });
+  }
+
+  for (const item of explicitLegacyFromOrg) {
+    if (legacyIds.has(item.project_id)) continue;
+    legacyIds.add(item.project_id);
+    legacyProjects.push(item);
+  }
+
+  return {
+    projects: [...orgProjects, ...legacyProjects],
+    orgProjects,
+    legacyProjects,
+  };
+}
+
 /** Runs the machine against `call` (request.ts `tool`). The store holds
- * `{ principal, projects, status }`; `status` follows the machine's state,
- * and `principal` is the account a `ready` or `failed` one is about.
- * `onOtherAccount()` hears the current request answered for another account;
- * a superseded one's answer says nothing. */
+ * `{ principal, projects, orgProjects, legacyProjects, status }`; `status`
+ * follows the machine's state, and `principal` is the account a `ready` or
+ * `failed` one is about. `onOtherAccount()` hears when either parallel
+ * request answers for another account; a superseded one's answer says
+ * nothing. */
 export class ProjectList {
   store: Store<ProjectListSnapshot> = new Store(EMPTY);
 
@@ -226,11 +308,20 @@ export class ProjectList {
   #newKey: () => string;
 
   #onOtherAccount: () => void;
-  // The request the machine's state names: { key, promise }.
+  // The request pair the machine's state names: { key, promise, orgPromise, legacyPromise }.
 
-  #flight: { key: string; promise: Promise<ProjectListAnswer> } | null = null;
+  #flight: {
+    key: string;
+    promise: Promise<ProjectListAnswer>;
+    orgPromise: Promise<ProjectListAnswer>;
+    legacyPromise: Promise<ProjectListAnswer>;
+  } | null = null;
 
-  #answer: ProjectListAnswer | null = null;
+  #answer: {
+    orgProjects: ProjectListItem[];
+    legacyProjects: ProjectListItem[];
+    projects: ProjectListItem[];
+  } | null = null;
 
   constructor({
     call,
@@ -252,8 +343,20 @@ export class ProjectList {
   get state(): ProjectListState {
     return this.#state;
   }
+  /** True only for a Project explicitly known to belong to OrgCatalog (`legacy === false`). */
+  isOrgProject(projectId: string | null | undefined): boolean {
+    if (!projectId) return false;
+    return this.store
+      .snapshot()
+      .orgProjects.some((project) => project.project_id === projectId && project.legacy === false);
+  }
+  /** True only for a Project in the legacy list. */
+  isLegacyProject(projectId: string | null | undefined): boolean {
+    if (!projectId) return false;
+    return this.store.snapshot().legacyProjects.some((project) => project.project_id === projectId);
+  }
   /**
-   * `principal`'s list_projects answer: the request in flight for that
+   * `principal`'s merged list_projects answer: the request in flight for that
    *  account, or a new one. `fresh` asks again even when one is in flight.
    */
   request(
@@ -265,20 +368,39 @@ export class ProjectList {
     if (!this.#flight) return Promise.reject(new Error("No request is in flight"));
     return this.#flight.promise;
   }
+  /**
+   * One half of `principal`'s shared first-page `list_projects` pair (`legacy: false`
+   * for OrgCatalog Projects, `legacy: true` for legacy Projects). Calling both halves
+   * on the same turn shares a single dual fetch.
+   */
+  requestPart(
+    principal: string | null | undefined,
+    legacy: boolean,
+    { fresh = false }: { fresh?: boolean } = {},
+  ): Promise<ProjectListAnswer> {
+    if (!principal) return Promise.reject(new Error("Sign in to list Projects"));
+    this.#dispatch({ type: "request", principal, key: this.#newKey(), fresh });
+    if (!this.#flight) return Promise.reject(new Error("No request is in flight"));
+    return legacy ? this.#flight.legacyPromise : this.#flight.orgPromise;
+  }
   /** Patch a remembered Project's title in place so returning to the dashboard
    * shows a rename typed in this tab before the refreshed list arrives.
    * Returns true when a remembered Project's title actually changed. */
   retitle(projectId: string, title: unknown): boolean {
     if (!projectId || typeof title !== "string") return false;
     let changed = false;
-    this.store.update((snapshot) => {
-      if (snapshot.status !== "ready") return snapshot;
-      const projects = snapshot.projects.map((project) => {
+    const patch = (list: readonly ProjectListItem[]) =>
+      list.map((project) => {
         if (project.project_id !== projectId || project.title === title) return project;
         changed = true;
         return { ...project, title };
       });
-      return changed ? { ...snapshot, projects } : snapshot;
+    this.store.update((snapshot) => {
+      if (snapshot.status !== "ready") return snapshot;
+      const orgProjects = patch(snapshot.orgProjects);
+      const legacyProjects = patch(snapshot.legacyProjects);
+      const projects = patch(snapshot.projects);
+      return changed ? { ...snapshot, projects, orgProjects, legacyProjects } : snapshot;
     });
     return changed;
   }
@@ -308,6 +430,14 @@ export class ProjectList {
     return true;
   }
 
+  #callSafe(args: Record<string, unknown>): Promise<ProjectListAnswer> {
+    try {
+      return Promise.resolve(this.#call("list_projects", args));
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
   #run(effect: ProjectListEffect) {
     switch (effect.type) {
       case "clear":
@@ -315,34 +445,83 @@ export class ProjectList {
         this.store.update(() => EMPTY);
         return;
       case "show": {
-        const projects = Array.isArray(this.#answer?.projects) ? this.#answer.projects : [];
+        const answered = this.#answer ?? { projects: [], orgProjects: [], legacyProjects: [] };
         this.#answer = null;
         const principal = this.#state.name === "idle" ? null : this.#state.principal;
-        this.store.update(() => ({ principal, projects, status: "ready" }));
+        this.store.update(() => ({
+          principal,
+          projects: answered.projects,
+          orgProjects: answered.orgProjects,
+          legacyProjects: answered.legacyProjects,
+          status: "ready",
+        }));
         return;
       }
       case "fetch": {
         const { key } = effect;
-
-        let promise: Promise<ProjectListAnswer>;
-        try {
-          promise = Promise.resolve(this.#call("list_projects", { limit: PROJECTS_PER_REQUEST }));
-        } catch (error) {
-          promise = Promise.reject(error);
-        }
-        this.#flight = { key, promise };
-        promise.then(
-          (answer) => {
-            const currentPrincipal = this.#state.name === "idle" ? null : this.#state.principal;
-            if (answer?.principal && answer.principal !== currentPrincipal) {
-              if (this.#dispatch({ type: "failed", key })) this.#onOtherAccount();
+        const orgPromise = this.#callSafe({ limit: PROJECTS_PER_REQUEST, legacy: false });
+        const legacyPromise = this.#callSafe({ limit: PROJECTS_PER_REQUEST, legacy: true });
+        const promise = Promise.all([orgPromise, legacyPromise]).then(
+          ([orgAnswer, legacyAnswer]) => {
+            const orgRaw = Array.isArray(orgAnswer?.projects) ? orgAnswer.projects : [];
+            const legacyRaw = Array.isArray(legacyAnswer?.projects) ? legacyAnswer.projects : [];
+            const partitioned = partitionProjects(orgRaw, legacyRaw);
+            const principal =
+              typeof orgAnswer?.principal === "string"
+                ? orgAnswer.principal
+                : typeof legacyAnswer?.principal === "string"
+                  ? legacyAnswer.principal
+                  : undefined;
+            return {
+              ...orgAnswer,
+              projects: partitioned.projects,
+              org_projects: partitioned.orgProjects,
+              legacy_projects: partitioned.legacyProjects,
+              ...(principal !== undefined ? { principal } : {}),
+            };
+          },
+        );
+        this.#flight = { key, promise, orgPromise, legacyPromise };
+        // Attach handlers to both halves as well so a rejection in one while the
+        // other is still pending never becomes an unhandled rejection.
+        const handleOtherAccount = () => {
+          if (this.#dispatch({ type: "failed", key })) this.#onOtherAccount();
+        };
+        const currentPrincipal = () => (this.#state.name === "idle" ? null : this.#state.principal);
+        Promise.all([orgPromise, legacyPromise]).then(
+          ([orgAnswer, legacyAnswer]) => {
+            const expected = currentPrincipal();
+            if (
+              (orgAnswer?.principal && orgAnswer.principal !== expected) ||
+              (legacyAnswer?.principal && legacyAnswer.principal !== expected)
+            ) {
+              handleOtherAccount();
               return;
             }
-            this.#answer = answer;
-            const verified = answer?.principal === currentPrincipal;
+            const orgRaw = Array.isArray(orgAnswer?.projects) ? orgAnswer.projects : [];
+            const legacyRaw = Array.isArray(legacyAnswer?.projects) ? legacyAnswer.projects : [];
+            this.#answer = partitionProjects(orgRaw, legacyRaw);
+            const verified =
+              orgAnswer?.principal === expected && legacyAnswer?.principal === expected;
             if (!this.#dispatch({ type: "loaded", key, verified })) this.#answer = null;
           },
           () => this.#dispatch({ type: "failed", key }),
+        );
+        // If either half resolves early for another account while the other is
+        // still pending, fail right away and recheck the session once.
+        orgPromise.then(
+          (answer) => {
+            const expected = currentPrincipal();
+            if (answer?.principal && answer.principal !== expected) handleOtherAccount();
+          },
+          () => {},
+        );
+        legacyPromise.then(
+          (answer) => {
+            const expected = currentPrincipal();
+            if (answer?.principal && answer.principal !== expected) handleOtherAccount();
+          },
+          () => {},
         );
         return;
       }

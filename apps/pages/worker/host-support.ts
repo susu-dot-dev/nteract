@@ -455,6 +455,7 @@ export function catalogAnswer(
     title: catalogTitle(title),
     shared: true,
     owner: metadata.owner,
+    ...(metadata.orgId ? { org_id: metadata.orgId } : {}),
     role: access.role,
     ...(rolePartial && { role_partial: true }),
     source: audience ? "domain_opened" : "member",

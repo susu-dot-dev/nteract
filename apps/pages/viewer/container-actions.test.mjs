@@ -131,6 +131,55 @@ test("destinations list Your items first, then each Project", () => {
   assert.equal(moveDestinations([], { project_id: null }).length, 1);
 });
 
+test("moveDestinations enforces Boundary A between org-hosted and legacy/Your items Pages", () => {
+  const mixed = [
+    {
+      project_id: "prj_org_edit",
+      title: "Org Edit",
+      legacy: false,
+      role: "editor",
+      can_create_pages: true,
+    },
+    {
+      project_id: "prj_org_view",
+      title: "Org View",
+      legacy: false,
+      role: "viewer",
+      can_create_pages: false,
+    },
+    {
+      project_id: "prj_org_admin",
+      title: "Org Admin",
+      legacy: false,
+      role: "org_admin",
+      can_create_pages: true,
+    },
+    { project_id: "prj_leg_own", title: "Legacy Owned", legacy: true, role: "owner" },
+    { project_id: "prj_leg_member", title: "Legacy Member", legacy: true, role: "editor" },
+  ];
+  assert.deepEqual(
+    moveDestinations(mixed, { project_id: "prj_org_view", title: "Org View" }, { orgHosted: true }),
+    [
+      { target: "prj_org_edit", title: "Org Edit" },
+      { target: "prj_org_view", title: "Org View" },
+      { target: "prj_org_admin", title: "Org Admin" },
+    ],
+    "org-hosted Page omits Your items and legacy Projects, keeps eligible org Projects plus current",
+  );
+  assert.deepEqual(
+    moveDestinations(
+      mixed,
+      { project_id: "prj_leg_own", title: "Legacy Owned" },
+      { orgHosted: false },
+    ),
+    [
+      { target: null, title: "Your items" },
+      { target: "prj_leg_own", title: "Legacy Owned" },
+    ],
+    "legacy Page keeps Your items and owned legacy Projects, excludes org Projects and non-owned legacy Projects",
+  );
+});
+
 test("parent choices skip shared Pages and the moved Page's subtree", () => {
   const pages = [
     { page_id: "b", title: "B", parent_id: null, position: "a1" },
@@ -266,4 +315,53 @@ test("the Move dialog opens with where the Page is now", async (t) => {
     await now({ target: PROJECT, parent_id: "0b0e6c7e-3f2b-4a55-9d0c-2f6f8f1f7a11" }),
     "Now in Search beta, under another Page.",
   );
+
+  // Org-hosted MoveDialog omits "Your items", legacy Projects, and private OrgProjects when moving from an org-shared Project.
+  const orgHost = document.body.appendChild(document.createElement("div"));
+  const orgRoot = createRoot(orgHost);
+  roots.push(orgRoot);
+  await act(async () => {
+    orgRoot.render(
+      createElement(MoveDialog, {
+        tool: async () => ({ pages: [] }),
+        pageId: "32a5706d-9a23-40b3-846e-c63798eac825",
+        title: "Org Doc",
+        origin: { target: PROJECT, parent_id: null },
+        currentProject: { project_id: PROJECT, title: "Org Home", visibility: "organization" },
+        orgHosted: true,
+        projects: [
+          {
+            project_id: PROJECT,
+            title: "Org Home",
+            legacy: false,
+            visibility: "organization",
+            role: "owner",
+            can_create_pages: true,
+          },
+          {
+            project_id: "prj_11111111-1111-4111-8111-111111111111",
+            title: "My Private Org Project",
+            legacy: false,
+            visibility: "private",
+            role: "owner",
+            can_create_pages: true,
+          },
+          {
+            project_id: "prj_22222222-31bc-46f3-876c-1f67991e9f51",
+            title: "Legacy Only",
+            legacy: true,
+            role: "owner",
+          },
+        ],
+        onClose() {},
+        onMoved() {},
+      }),
+    );
+  });
+  for (let i = 0; i < 20 && !document.querySelectorAll(".move-dialog")[3]; i++)
+    await act(() => new Promise((resolve) => setTimeout(resolve, 5)));
+  const orgOptions = [
+    ...[...document.querySelectorAll(".move-dialog")].at(-1).querySelectorAll("select")[0].options,
+  ].map((option) => option.textContent);
+  assert.deepEqual(orgOptions, ["Org Home"]);
 });

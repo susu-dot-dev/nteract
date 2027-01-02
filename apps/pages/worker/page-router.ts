@@ -132,6 +132,7 @@ import {
 import { LINK_PREVIEW_PATH } from "./link-previews.ts";
 import type { TitleProjectionState } from "./title-projection.ts";
 import { publicIdentity } from "./gateway.ts";
+import { settleRecordedPurge, type PageLifecycleHost } from "./page-lifecycle-host.ts";
 import {
   ASSET_CHECKS,
   CONTENT_IMPACT_PATH,
@@ -146,6 +147,7 @@ import {
 import {
   type HostHandle,
   type LifecycleContext,
+  type LifecycleJournalEntry,
   type PageCreationIntent,
   type PageHostRecord,
   type PageIdentity,
@@ -769,6 +771,39 @@ export async function run(
     }
     // Host-only routes for the owner's Catalog. The gateway never forwards
     // /internal/* paths, so only the host namespace reaches them.
+    if (url.pathname === "/internal/lifecycle-receipt") {
+      if (request.headers.has("authorization") || request.headers.has("cookie"))
+        throw new HttpError(403, "Host only");
+      if (request.method !== "POST") throw new HttpError(405, "Method not allowed");
+      const args = await pageArguments(request);
+      if (
+        typeof args.key !== "string" ||
+        !args.key.startsWith("host/operation/") ||
+        typeof args.fingerprint !== "string" ||
+        !["trash_page", "restore_page", "purge_page"].includes(String(args.operation)) ||
+        !host.metadata ||
+        args.page_id !== host.metadata.pageId ||
+        normalizeOrgId(args.org_id) !== normalizeOrgId(host.metadata.orgId) ||
+        !normalizeOrgId(host.metadata.orgId)
+      )
+        throw new HttpError(400, "Invalid lifecycle receipt request");
+      if (host.pendingLifecycle) await host.settleLifecycle();
+      await host.ctx.storage.sync();
+      const recorded = await host.ctx.storage.get<LifecycleJournalEntry>(
+        lifecycleReceiptKey(args.key),
+      );
+      if (
+        !recorded ||
+        recorded.operation !== args.operation ||
+        recorded.fingerprint !== args.fingerprint
+      )
+        return json({ found: false });
+      if (recorded.operation === "purge_page")
+        await settleRecordedPurge(host as unknown as PageLifecycleHost, recorded);
+      if (host.lifecycleState().name === "deleting")
+        throw new HttpError(503, "Page deletion barriers are still pending");
+      return json({ found: true, record: recorded, current: host.lifecycleCurrent() });
+    }
     if (url.pathname === "/internal/lifecycle-state") {
       // Report only settled state: a pending transition completes first, or
       // the Catalog keeps counting the slot while this answers 503.
@@ -827,10 +862,23 @@ export async function run(
         const recorded = await host.ctx.storage.get<{ operation?: unknown }>(
           lifecycleReceiptKey(key),
         );
-        return recorded?.operation === expectedOperation;
+        if (recorded?.operation === expectedOperation) return true;
+        const deletion = host.metadata?.deletion;
+        return (
+          expectedOperation === "purge_page" &&
+          typeof deletion === "object" &&
+          deletion !== null &&
+          deletion.key === key &&
+          deletion.receipt?.purged === true
+        );
       };
+      const ownerAnswer = () =>
+        json({
+          owner: host.metadata!.owner,
+          ...(host.metadata!.orgId ? { org_id: host.metadata!.orgId } : {}),
+        });
       if (pageState(host.metadata) === "deleted") {
-        if (await hasMatchingReceipt()) return json({ owner: host.metadata.owner });
+        if (await hasMatchingReceipt()) return ownerAnswer();
         throw new HttpError(404, "Page not found", "page_not_found");
       }
       const enforced = host.enforcedMetadata?.(identity) ?? {
@@ -839,13 +887,12 @@ export async function run(
       };
       if (host.projectUnavailable?.(identity)) {
         if (host.metadata.owner === identity.principal && (await hasMatchingReceipt()))
-          return json({ owner: host.metadata.owner });
+          return ownerAnswer();
         throw projectPolicyUnavailable();
       }
-      if (agentAllowsLifecycle(enforced, identity, args.action))
-        return json({ owner: host.metadata.owner });
+      if (agentAllowsLifecycle(enforced, identity, args.action)) return ownerAnswer();
       if (host.metadata.owner === identity.principal && (await hasMatchingReceipt()))
-        return json({ owner: host.metadata.owner });
+        return ownerAnswer();
       const hidden = host.hiddenRefusal(identity, false);
       if (hidden) throw hidden;
       const active =
@@ -1613,8 +1660,11 @@ export async function run(
           result.body.trash = publicTrash(trashedMetadata(host.metadata));
         // The gateway asks the owner's Catalog where this Page is and shows
         // the caller what they may see of it.
-        if (body.operation === "read_page" && result.status === 200 && result.body)
-          result.body._owner = loadedPageValue(host.metadata, "metadata").owner;
+        if (body.operation === "read_page" && result.status === 200 && result.body) {
+          const meta = loadedPageValue(host.metadata, "metadata");
+          result.body._owner = meta.owner;
+          if (meta.orgId) result.body._org_id = meta.orgId;
+        }
         return json(result.body, result.status);
       }
       if (["manage_page_comment", "reply_page_comment"].includes(body.operation))

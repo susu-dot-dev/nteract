@@ -454,7 +454,14 @@ async function projectContentPage(
   const controller = new AbortController();
   try {
     const target = await withTimeout(
-      resolveProjectContent(env as ProjectContentEnv, { project_id: projectId }, controller.signal),
+      resolveProjectContent(
+        env as ProjectContentEnv,
+        { project_id: projectId },
+        controller.signal,
+        {
+          publicRoute: true,
+        },
+      ),
       timeoutMs,
       "Project preview check timed out",
     );

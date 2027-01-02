@@ -80,8 +80,8 @@ const browserSession = (identity: Partial<PagesCompactIdentity> | null | undefin
  */
 export const API_ARGUMENTS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   // The library grid's first-screen cards, inlined on list_pages or fetched in
-  // batches. No MCP tool describes either.
-  list_pages: ["include_cards"],
+  // batches, plus browser-only legacy listing opt-in. No MCP tool describes them.
+  list_pages: ["include_cards", "legacy"],
   page_cards: ["page_ids"],
   create_page: ["starter"],
   // The comment inbox's read marks (comment-inbox-read.ts). No MCP tool

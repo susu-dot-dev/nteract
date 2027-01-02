@@ -9,8 +9,12 @@ import { requireProjectReader } from "./gateway-forward.ts";
 import gateway, { Catalog, Page, Space } from "./index.ts";
 import { checkProjectPreview } from "./link-previews.ts";
 import { OrgCatalog, orgQuotaAccountKey } from "./org-catalog-host.ts";
-import { PROJECT_HOME_HEADER } from "./org-catalog-projects.ts";
-import { lookupOrgProjectRoute, migrateOrgProjectRoutes } from "./org-project-routes.ts";
+import { PROJECT_HOME_HEADER, recoverOrgProjectDeletion } from "./org-catalog-projects.ts";
+import {
+  lookupOrgProjectRoute,
+  migrateOrgProjectRoutes,
+  tombstoneOrgProjectRoute,
+} from "./org-project-routes.ts";
 import { migrateOrgQuota, readOrgQuotaUsage, upsertOrgQuotaAccount } from "./org-quota.ts";
 import { recordOrganizationMemberships } from "./organization-memberships.ts";
 import { resolveProjectContent } from "./project-content.ts";
@@ -211,7 +215,7 @@ async function createHarness(t, { flag = "true", quotaLimit = 50, now = () => Da
   };
 }
 
-test("Org-hosted Project full lifecycle: create (shared & private), zero legacy DO calls, update fences, private<->shared toggle, direct fanout, and delete state machine with D1 tombstone", async (t) => {
+test("Org-hosted Project full lifecycle: create, authorization, update fences, fanout, and delete with a tombstoned route", async (t) => {
   let clock = Date.now();
   const h = await createHarness(t, { flag: "v1", quotaLimit: 5, now: () => clock });
   const alice = await h.token({ subject: ALICE_SUB, orgId: ORG_ID, orgRole: "member" });
@@ -355,8 +359,9 @@ test("Org-hosted Project full lifecycle: create (shared & private), zero legacy 
   const access1 = await h.callTool(alice, "get_project_access", { project_id: projectId });
   assert.equal(access1.status, 200);
   assert.equal(access1.body.revision, 1);
+  assert.equal(access1.body.can_make_private, false);
 
-  // 4. Toggle shared -> private -> shared in place (zero migration!)
+  // 4. One-way visibility: once org-shared, cannot be made private.
   const toPrivate = await h.callTool(alice, "manage_project_access", {
     project_id: projectId,
     action: "set_organization_access",
@@ -364,11 +369,25 @@ test("Org-hosted Project full lifecycle: create (shared & private), zero legacy 
     expected_revision: 1,
     nonce: "toggle-private-1",
   });
-  assert.equal(toPrivate.status, 200, JSON.stringify(toPrivate.body));
-  assert.equal(toPrivate.body.revision, 2);
+  assert.equal(toPrivate.status, 409, JSON.stringify(toPrivate.body));
+  assert.equal(toPrivate.body.code, "project_visibility_irreversible");
 
-  // Regular member Bob now gets 404 (and x-pages-project-home: hit prevents legacy fallback)
-  const bobDenied = await h.callTool(bob, "get_project", { project_id: projectId });
+  // Private OrgProject starts private (Bob gets 404, org_admin sees it, admin agent gets 404),
+  // can promote private -> org-shared, and cannot be made private again.
+  const privCreated = await h.callTool(alice, "create_project", {
+    title: "Private Scratch",
+    visibility: "private",
+    nonce: "create-priv-org-1",
+  });
+  assert.equal(privCreated.status, 200, JSON.stringify(privCreated.body));
+  const privProjectId = privCreated.body.project_id;
+  assert.equal(privCreated.body.visibility, "private");
+  const privAccess0 = await h.callTool(alice, "get_project_access", { project_id: privProjectId });
+  assert.equal(privAccess0.status, 200);
+  assert.equal(privAccess0.body.can_make_private, true);
+
+  // Regular member Bob gets 404 (and x-pages-project-home: hit prevents legacy fallback)
+  const bobDenied = await h.callTool(bob, "get_project", { project_id: privProjectId });
   assert.equal(bobDenied.status, 404);
   const directCheck = await h.env.ORG_CATALOGS.getByName(ORG_ID).fetch(
     new Request("https://pages.test/internal/catalog", {
@@ -377,7 +396,7 @@ test("Org-hosted Project full lifecycle: create (shared & private), zero legacy 
       body: JSON.stringify({
         org_id: ORG_ID,
         operation: "get_space",
-        arguments: { space_id: projectId },
+        arguments: { space_id: privProjectId },
       }),
     }),
   );
@@ -385,7 +404,7 @@ test("Org-hosted Project full lifecycle: create (shared & private), zero legacy 
   assert.equal(directCheck.headers.get(PROJECT_HOME_HEADER), "hit");
 
   // Human org_admin STILL sees & manages private org Project (Q1 Option A)
-  const adminPriv = await h.callTool(admin, "get_project", { project_id: projectId });
+  const adminPriv = await h.callTool(admin, "get_project", { project_id: privProjectId });
   assert.equal(adminPriv.status, 200);
   assert.equal(adminPriv.body.visibility, "private");
   assert.equal(adminPriv.body.role, "org_admin");
@@ -398,8 +417,49 @@ test("Org-hosted Project full lifecycle: create (shared & private), zero legacy 
     orgRole: "admin",
     agentId: "019c0000-0000-7000-8000-00000000e099",
   });
-  const adminAgentPriv = await h.callTool(adminAgent, "get_project", { project_id: projectId });
+  const adminAgentPriv = await h.callTool(adminAgent, "get_project", { project_id: privProjectId });
   assert.equal(adminAgentPriv.status, 404);
+
+  // Promote private -> org-shared succeeds, then reverting to private is refused.
+  const promoteShared = await h.callTool(alice, "manage_project_access", {
+    project_id: privProjectId,
+    action: "set_organization_access",
+    organization_id: ORG_ID,
+    role: "editor",
+    expected_revision: 0,
+    nonce: "promote-shared-1",
+  });
+  assert.equal(promoteShared.status, 200, JSON.stringify(promoteShared.body));
+  assert.equal(promoteShared.body.revision, 1);
+  const bobNowSees = await h.callTool(bob, "get_project", { project_id: privProjectId });
+  assert.equal(bobNowSees.status, 200);
+  assert.equal(bobNowSees.body.visibility, "organization");
+  const privAccess1 = await h.callTool(alice, "get_project_access", { project_id: privProjectId });
+  assert.equal(privAccess1.status, 200);
+  assert.equal(privAccess1.body.can_make_private, false);
+  const revertDenied = await h.callTool(alice, "manage_project_access", {
+    project_id: privProjectId,
+    action: "set_organization_access",
+    organization_id: null,
+    expected_revision: 1,
+    nonce: "revert-private-denied-1",
+  });
+  assert.equal(revertDenied.status, 409, JSON.stringify(revertDenied.body));
+  assert.equal(revertDenied.body.code, "project_visibility_irreversible");
+
+  // Clean up extra Project so downstream quota count assertions remain at 1 active Project
+  const privDelPreview = await h.callTool(alice, "delete_project", {
+    project_id: privProjectId,
+    action: "preview",
+  });
+  assert.equal(privDelPreview.status, 200);
+  const privDelConfirm = await h.callTool(alice, "delete_project", {
+    project_id: privProjectId,
+    action: "confirm",
+    preview_token: privDelPreview.body.preview_token,
+    nonce: "del-priv-cleanup-1",
+  });
+  assert.equal(privDelConfirm.status, 200);
 
   // 5. Empty-first delete refusal when any row exists in `pages` (active, trashed, or pending)
   const orgSql = h.orgStorages.get(ORG_ID);
@@ -472,7 +532,25 @@ test("Org-hosted Project full lifecycle: create (shared & private), zero legacy 
   assert.equal(midRow.state, "deleting");
   assert.ok(midRow.deletion_id);
 
-  // Retry resumes cleanly and completes deletion + tombstones D1 route
+  // The Project remains recoverable if tombstoning the route fails.
+  const originalPrepare = h.db.prepare.bind(h.db);
+  h.db.prepare = (sql) => {
+    if (sql.includes("org_project_routes")) throw new Error("routing database unavailable");
+    return originalPrepare(sql);
+  };
+  const routeUnavailable = await h.callTool(admin, "delete_project", {
+    project_id: projectId,
+    action: "confirm",
+    preview_token: preview.body.preview_token,
+    nonce: "del-confirm-1",
+  });
+  h.db.prepare = originalPrepare;
+  assert.ok(routeUnavailable.status >= 500, JSON.stringify(routeUnavailable.body));
+  assert.equal(
+    orgSql.rows("SELECT state FROM projects WHERE project_id = ?", projectId)[0].state,
+    "deleting",
+  );
+
   const retried = await h.callTool(admin, "delete_project", {
     project_id: projectId,
     action: "confirm",
@@ -492,10 +570,8 @@ test("Org-hosted Project full lifecycle: create (shared & private), zero legacy 
   assert.equal(postReplay.status, 200);
   assert.equal(postReplay.body.deleted, true);
 
-  // D1 route tombstoned; quota decremented back to 0; zero legacy Space calls ever happened
-  const tombstoned = await lookupOrgProjectRoute(h.db, projectId);
-  assert.ok(tombstoned);
-  assert.ok(tombstoned.deleted_at);
+  // D1 records a tombstone; OrgCatalog owns deletion state.
+  assert.ok((await lookupOrgProjectRoute(h.db, projectId))?.deleted_at);
   assert.deepEqual(await readOrgQuotaUsage(h.env, ORG_ID), {
     ok: true,
     activeCount: 0,
@@ -508,9 +584,12 @@ test("Org-hosted Project full lifecycle: create (shared & private), zero legacy 
     "org-hosted Project lifecycle ops must never touch legacy Catalog",
   );
 
-  // Tombstoned route fails closed on resolveProjectContent, requireProjectReader, and checkProjectPreview
+  // OrgCatalog refuses the deleted Project despite its retained route.
   await assert.rejects(
-    () => resolveProjectContent(h.env, { project_id: projectId }, AbortSignal.timeout(5_000)),
+    () =>
+      resolveProjectContent(h.env, { project_id: projectId }, AbortSignal.timeout(5_000), {
+        orgId: ORG_ID,
+      }),
     (err) => err?.status === 404,
   );
   assert.equal(
@@ -520,6 +599,7 @@ test("Org-hosted Project full lifecycle: create (shared & private), zero legacy 
       }),
       h.env,
       projectId,
+      { orgId: ORG_ID },
     ),
     null,
   );
@@ -709,27 +789,32 @@ test("Coexistence: flag off creates legacy Projects and skips OrgCatalog, flag o
     authReq(bob, `/project/${orgId}/meta.json`),
     h.env,
     orgId,
+    { orgId: ORG_ID },
   );
   assert.equal(orgPreview?.space_id, orgId);
   assert.equal(orgPreview?.title, "OrgCatalog Shared Project");
   assert.equal(
-    await checkProjectPreview(authReq(bob, `/project/${privId}/meta.json`), h.env, privId),
+    await checkProjectPreview(authReq(bob, `/project/${privId}/meta.json`), h.env, privId, {
+      orgId: ORG_ID,
+    }),
     null,
   );
   const legacyPreview = await checkProjectPreview(
     authReq(bob, `/project/${legacyId}/meta.json`),
     h.env,
     legacyId,
+    { orgId: ORG_ID },
   );
   assert.equal(legacyPreview?.space_id, legacyId);
 
-  // resolveProjectContent resolves org-hosted project_id via 2 DO hops (D1 route -> OrgCatalog -> Page DO)
+  // resolveProjectContent resolves org-hosted project_id using the authenticated org.
   const spacesBefore = h.counters.spaces;
   const catalogsBefore = h.counters.catalogs;
   const resolved = await resolveProjectContent(
     h.env,
     { project_id: orgId },
     AbortSignal.timeout(5_000),
+    { orgId: ORG_ID },
   );
   assert.equal(resolved.page_id, orgCreated.body.document_id);
   assert.equal(h.counters.spaces, spacesBefore, "resolveProjectContent must skip legacy Space");
@@ -739,7 +824,7 @@ test("Coexistence: flag off creates legacy Projects and skips OrgCatalog, flag o
     "resolveProjectContent must skip legacy Catalog",
   );
 
-  // Unauthenticated public edit/read path on OrgCatalog project_id still routes via D1 route
+  // Authenticated Project content operations use the verified organization.
   const bobRead = await h.callTool(bob, "read_page", { project_id: orgId });
   assert.equal(bobRead.status, 200);
   const bobEdit = await h.callTool(bob, "edit_page", {
@@ -1072,6 +1157,264 @@ test("Fix #1 end-to-end: former org member loses direct Page DO access on privat
   assert.equal(exEdit.status === 403 || exEdit.status === 404, true, JSON.stringify(exEdit.body));
 });
 
+test("Project deletion sweep waits for and tombstones the route", async (t) => {
+  let clock = Date.now();
+  const h = await createHarness(t, { now: () => clock });
+  const alice = await h.token();
+  const created = await h.callTool(alice, "create_project", {
+    title: "Deletion sweep",
+    nonce: "create-sweep",
+  });
+  assert.equal(created.status, 200);
+  const projectId = created.body.project_id;
+  const preview = await h.callTool(alice, "delete_project", {
+    project_id: projectId,
+    action: "preview",
+  });
+  assert.equal(preview.status, 200);
+  const originalPrepare = h.db.prepare.bind(h.db);
+  h.db.prepare = (sql) => {
+    if (sql.includes("org_project_routes")) throw new Error("routing database unavailable");
+    return originalPrepare(sql);
+  };
+  try {
+    const result = await h.callTool(alice, "delete_project", {
+      project_id: projectId,
+      action: "confirm",
+      preview_token: preview.body.preview_token,
+      nonce: "delete-sweep",
+    });
+    assert.ok(result.status >= 500);
+    clock += 10 * 60_000;
+    await h.orgCatalogs.get(ORG_ID).alarm();
+    assert.equal(
+      h.orgStorages
+        .get(ORG_ID)
+        .rows("SELECT state FROM projects WHERE project_id = ?", projectId)[0].state,
+      "deleting",
+    );
+  } finally {
+    h.db.prepare = originalPrepare;
+  }
+  await h.orgCatalogs.get(ORG_ID).alarm();
+  assert.equal(
+    h.orgStorages.get(ORG_ID).rows("SELECT state FROM projects WHERE project_id = ?", projectId)[0]
+      .state,
+    "deleted",
+  );
+  assert.ok((await lookupOrgProjectRoute(h.db, projectId))?.deleted_at);
+  const replay = await h.callTool(alice, "delete_project", {
+    project_id: projectId,
+    action: "confirm",
+    preview_token: preview.body.preview_token,
+    nonce: "delete-sweep",
+  });
+  assert.equal(replay.status, 200);
+  assert.equal(replay.body.deleted, true);
+});
+
+test("Project deletion sweep recovers the original receipt after Page purge commits", async (t) => {
+  let clock = Date.now();
+  const h = await createHarness(t, { now: () => clock });
+  const alice = await h.token();
+  const created = await h.callTool(alice, "create_project", {
+    title: "Interrupted purge",
+    nonce: "create-interrupted-purge",
+  });
+  assert.equal(created.status, 200);
+  const projectId = created.body.project_id;
+  const documentId = created.body.document_id;
+  const preview = await h.callTool(alice, "delete_project", {
+    project_id: projectId,
+    action: "preview",
+  });
+  assert.equal(preview.status, 200);
+  const args = {
+    project_id: projectId,
+    action: "confirm",
+    preview_token: preview.body.preview_token,
+    nonce: "delete-interrupted-purge",
+  };
+  const page = h.pages.get(documentId);
+  const originalFetch = page.fetch.bind(page);
+  let interrupted = false;
+  page.fetch = async (request) => {
+    const response = await originalFetch(request);
+    if (
+      new URL(request.url).pathname === "/internal/purge" &&
+      response.ok &&
+      (await response.clone().json()).current?.state === "deleted"
+    ) {
+      interrupted = true;
+      throw new Error("interrupted after content purge committed");
+    }
+    return response;
+  };
+  try {
+    const failed = await h.callTool(alice, "delete_project", args);
+    assert.ok(failed.status >= 500);
+  } finally {
+    page.fetch = originalFetch;
+  }
+  assert.equal(interrupted, true);
+  const storage = h.orgStorages.get(ORG_ID);
+  const project = storage.rows("SELECT * FROM projects WHERE project_id = ?", projectId)[0];
+  assert.equal(project.state, "deleting");
+  const operation = storage.rows(
+    "SELECT * FROM operations WHERE op_type = 'delete_project' AND state = 'forwarded'",
+  )[0];
+  assert.equal(JSON.parse(operation.result_json).phase, "content_trashed");
+  const recordedTime = new Date(clock - 1_000).toISOString();
+  const route = await tombstoneOrgProjectRoute(h.db, {
+    projectId,
+    orgId: ORG_ID,
+    deletedAt: recordedTime,
+  });
+  assert.equal(route.row.deleted_at, recordedTime);
+  const host = {
+    storage,
+    env: h.env,
+    orgId: ORG_ID,
+    now: () => clock,
+    waitUntil() {},
+    async scheduleSweep() {},
+    scheduleQuotaSync() {},
+  };
+  const recovery = {
+    projectId,
+    documentId,
+    deletionId: project.deletion_id,
+    contentState: "deleted",
+    deletedAt: recordedTime,
+  };
+  const state = () => ({
+    project: storage.rows("SELECT * FROM projects WHERE project_id = ?", projectId)[0],
+    operation: storage.rows("SELECT * FROM operations WHERE op_key = ?", operation.op_key)[0],
+  });
+  const initial = state();
+  assert.equal(recoverOrgProjectDeletion(host, { ...recovery, contentState: "missing" }), "stale");
+  assert.equal(recoverOrgProjectDeletion(host, { ...recovery, deletionId: "wrong" }), "stale");
+  assert.equal(recoverOrgProjectDeletion(host, { ...recovery, documentId: "wrong" }), "stale");
+  assert.deepEqual(state(), initial);
+
+  const intent = JSON.parse(operation.result_json);
+  for (const incomplete of [
+    { ...intent, phase: "deleting" },
+    { ...intent, phase: "content_trashed", purge: undefined },
+  ]) {
+    storage.sql.exec(
+      "UPDATE operations SET result_json = ? WHERE op_key = ?",
+      JSON.stringify(incomplete),
+      operation.op_key,
+    );
+    assert.equal(recoverOrgProjectDeletion(host, recovery), "stale");
+  }
+  storage.sql.exec(
+    "UPDATE operations SET result_json = ? WHERE op_key = ?",
+    JSON.stringify({ ...intent, documentId: "wrong" }),
+    operation.op_key,
+  );
+  assert.equal(recoverOrgProjectDeletion(host, recovery), "absent");
+  storage.sql.exec(
+    "UPDATE operations SET result_json = ? WHERE op_key = ?",
+    operation.result_json,
+    operation.op_key,
+  );
+  storage.sql.exec(
+    `INSERT INTO operations (op_key, op_type, fingerprint, state, result_json, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    `${operation.op_key}-duplicate`,
+    operation.op_type,
+    operation.fingerprint,
+    operation.state,
+    operation.result_json,
+    operation.created_at,
+    operation.updated_at,
+  );
+  assert.equal(recoverOrgProjectDeletion(host, recovery), "ambiguous");
+  assert.deepEqual(state(), initial);
+  storage.sql.exec("DELETE FROM operations WHERE op_key = ?", `${operation.op_key}-duplicate`);
+
+  const originalExec = storage.sql.exec;
+  storage.sql.exec = (sql, ...bindings) => {
+    if (sql.startsWith("UPDATE operations SET state = 'completed'")) {
+      throw new Error("injected receipt write failure");
+    }
+    return originalExec(sql, ...bindings);
+  };
+  try {
+    assert.throws(() => recoverOrgProjectDeletion(host, recovery), /receipt write failure/);
+  } finally {
+    storage.sql.exec = originalExec;
+  }
+  assert.deepEqual(state(), initial);
+
+  clock += 10 * 60_000;
+  await h.orgCatalogs.get(ORG_ID).alarm();
+  const recovered = state();
+  assert.equal(recovered.project.state, "deleted");
+  assert.equal(recovered.project.deleted_at, recordedTime);
+  assert.equal(recovered.operation.state, "completed");
+  assert.equal(recovered.operation.fingerprint, operation.fingerprint);
+  assert.equal(recovered.operation.created_at, operation.created_at);
+  assert.deepEqual(JSON.parse(recovered.operation.result_json), {
+    space_id: projectId,
+    deleted: true,
+  });
+  const replay = await h.callTool(alice, "delete_project", args);
+  assert.equal(replay.status, 200, JSON.stringify(replay.body));
+  assert.equal(replay.body.project_id, projectId);
+  assert.equal(replay.body.deleted, true);
+});
+
+test("Project deletion arms recovery before mutating the content Page", async (t) => {
+  const h = await createHarness(t);
+  const alice = await h.token();
+  const created = await h.callTool(alice, "create_project", {
+    title: "Alarm before purge",
+    nonce: "create-alarm-before-purge",
+  });
+  const projectId = created.body.project_id;
+  const preview = await h.callTool(alice, "delete_project", {
+    project_id: projectId,
+    action: "preview",
+  });
+  const args = {
+    project_id: projectId,
+    action: "confirm",
+    preview_token: preview.body.preview_token,
+    nonce: "delete-alarm-before-purge",
+  };
+  const page = h.pages.get(created.body.document_id);
+  const originalFetch = page.fetch.bind(page);
+  let mutations = 0;
+  page.fetch = (request) => {
+    if (["/internal/trash", "/internal/purge"].includes(new URL(request.url).pathname)) mutations++;
+    return originalFetch(request);
+  };
+  const storage = h.orgStorages.get(ORG_ID);
+  storage.getAlarm = async () => null;
+  storage.setAlarm = async () => {
+    throw new Error("injected alarm failure");
+  };
+  try {
+    const failed = await h.callTool(alice, "delete_project", args).catch(() => null);
+    assert.ok(failed === null || failed.status >= 500);
+    assert.equal(mutations, 0);
+    assert.equal(
+      storage.rows("SELECT state FROM projects WHERE project_id = ?", projectId)[0].state,
+      "active",
+    );
+  } finally {
+    delete storage.getAlarm;
+    delete storage.setAlarm;
+    page.fetch = originalFetch;
+  }
+  const retried = await h.callTool(alice, "delete_project", args);
+  assert.equal(retried.status, 200, JSON.stringify(retried.body));
+  assert.equal(retried.body.deleted, true);
+});
+
 test("Fix #2 end-to-end: delete_project resume re-checks authz and verifies 404 via /internal/lifecycle-state", async (t) => {
   const h = await createHarness(t, { flag: "v1", quotaLimit: 5 });
   const alice = await h.token({ subject: ALICE_SUB, orgId: ORG_ID, orgRole: "member" });
@@ -1131,7 +1474,7 @@ test("Fix #2 end-to-end: delete_project resume re-checks authz and verifies 404 
   );
   assert.equal((await lookupOrgProjectRoute(h.db, projectId))?.deleted_at, null);
 
-  // Demote admin to regular member -> retry MUST fail with 403 and NOT tombstone Project/route!
+  // Demote admin to regular member -> retry MUST fail with 403 and not delete the Project.
   const demoted = await h.token({ subject: ADMIN_SUB, orgId: ORG_ID, orgRole: "member" });
   const demotedRetry = await h.callTool(demoted, "delete_project", {
     project_id: projectId,
@@ -1146,7 +1489,7 @@ test("Fix #2 end-to-end: delete_project resume re-checks authz and verifies 404 
   );
   assert.equal((await lookupOrgProjectRoute(h.db, projectId))?.deleted_at, null);
 
-  // Remove admin from org -> retry MUST fail with 404 and NOT tombstone Project/route!
+  // Remove admin from org -> retry MUST fail with 404 and not delete the Project.
   await recordOrganizationMemberships(h.env, `user:authsu:${ADMIN_SUB}`, [], Date.now());
   const exAdmin = await h.token({ subject: ADMIN_SUB, orgId: null });
   const exRetry = await h.callTool(exAdmin, "delete_project", {

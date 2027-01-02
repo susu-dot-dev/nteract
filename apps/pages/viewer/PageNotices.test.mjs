@@ -82,6 +82,38 @@ test("PageNotices renders all five page-level banners as full-bleed chrome strip
   assert.match(notices[4].textContent, /Reload/);
 });
 
+test("PageNotices uses org-aware Trash copy for org-hosted or non-purgeable trashed Pages", () => {
+  const personal = renderNotices({
+    trash: { trashed_at: "2026-12-03T00:00:00Z" },
+    canRestore: true,
+  });
+  assert.match(
+    personal.querySelector(".trash-notice").textContent,
+    /read-only and hidden from collaborators/,
+  );
+
+  const orgHosted = renderNotices({
+    trash: { trashed_at: "2026-12-03T00:00:00Z" },
+    canRestore: true,
+    canPurge: true,
+    access: { orgHosted: true },
+  });
+  assert.match(
+    orgHosted.querySelector(".trash-notice").textContent,
+    /Organization members with access can view or restore it/,
+  );
+
+  const teammate = renderNotices({
+    trash: { trashed_at: "2026-12-03T00:00:00Z" },
+    canRestore: true,
+    canPurge: false,
+  });
+  assert.match(
+    teammate.querySelector(".trash-notice").textContent,
+    /Organization members with access can view or restore it/,
+  );
+});
+
 // Which notice states offer Save recovery copy. The page menu has no such
 // entry, so these are the only places it shows.
 const recoveryButtons = (frag) =>

@@ -39,6 +39,7 @@ export type HomeProjectInput = {
   role?: unknown;
   updated_at?: unknown;
   page_count?: unknown;
+  legacy?: boolean;
   [key: string]: unknown;
 };
 /** How many Pages a place holds, as far as the loaded rows tell. */
@@ -52,6 +53,8 @@ export type HomeProject<T> = HomeCount & {
   activityAt: string | null;
   /** Someone else owns the Project: it is shared with this account. */
   shared: boolean;
+  /** Legacy Space/Catalog Project (shown under Legacy Projects). */
+  legacy?: boolean;
   /** Its newest loaded Pages, for the cover. */
   previews: T[];
   /** The Project's description, where a cover shows it (/projects). */
@@ -61,6 +64,8 @@ export type HomeSections<T> = {
   recent: T[];
   projects: HomeProject<T>[];
   projectTotal: number;
+  legacyProjects: HomeProject<T>[];
+  legacyProjectTotal: number;
   /** Whether list_projects has answered: the Projects section shows. */
   projectsKnown: boolean;
   /**
@@ -145,6 +150,7 @@ export function projectCovers<T extends HomeRow>(
         accent: groupAccent({ key: `project:${project.project_id}` }).accent,
         activityAt: laterActivity(newest, own),
         shared,
+        ...(project.legacy === true ? { legacy: true } : {}),
         count: count ?? 0,
         exact: count !== null,
         previews: pages.slice(0, HOME_COVER_PREVIEWS),
@@ -174,6 +180,8 @@ export function homeSections<T extends HomeRow>(
 ): HomeSections<T> {
   const shown = rows.filter((row) => !row.held);
   const covers = projectCovers(shown, projects, complete);
+  const orgCovers = covers.filter((project) => !project.legacy);
+  const legacyCovers = covers.filter((project) => project.legacy);
   const loose = shown.filter(isLoose);
   // A Page made on this device and not yet listed is loose and uncounted.
   const count = Math.max(looseTotal ?? 0, loose.length);
@@ -182,8 +190,10 @@ export function homeSections<T extends HomeRow>(
   const rest = shown.slice(HOME_RECENT);
   return {
     recent: shown.slice(0, HOME_RECENT),
-    projects: covers.slice(0, HOME_PROJECTS),
-    projectTotal: covers.length,
+    projects: orgCovers.slice(0, HOME_PROJECTS),
+    projectTotal: orgCovers.length,
+    legacyProjects: legacyCovers.slice(0, HOME_PROJECTS),
+    legacyProjectTotal: legacyCovers.length,
     projectsKnown,
     loose:
       projectsKnown && count > 0
@@ -221,6 +231,7 @@ export function homePreviewRows<T extends HomeRow>(sections: HomeSections<T>): T
   return [
     ...sections.recent,
     ...sections.projects.flatMap((project) => project.previews),
+    ...sections.legacyProjects.flatMap((project) => project.previews),
     // The list draws no previews; the card does.
     ...(sections.loose && !sections.loose.main ? sections.loose.rows : []),
   ].filter((row) => (seen.has(row.id) ? false : (seen.add(row.id), true)));
