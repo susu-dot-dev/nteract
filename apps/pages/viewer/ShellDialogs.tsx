@@ -11,7 +11,7 @@ export type ContainerDialog =
   | { kind: "create" }
   | ({ kind: "move" } & Pick<
       React.ComponentProps<typeof import("./MoveDialog.tsx").MoveDialog>,
-      "pageId" | "title" | "origin" | "currentProject"
+      "pageId" | "title" | "origin" | "currentProject" | "orgHosted"
     >)
   | { kind: "delete-project"; projectId: string; documentId: string; title: string };
 
@@ -113,6 +113,7 @@ export function ShellDialogs({
             title={dialog.title}
             origin={dialog.origin}
             currentProject={dialog.currentProject}
+            orgHosted={dialog.orgHosted}
             returnFocus={returnFocus}
             projects={picker.projects ?? []}
             onClose={onCloseDialog}

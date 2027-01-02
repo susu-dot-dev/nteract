@@ -5,11 +5,13 @@
  *
  * Normative home: each `OrgCatalog` Durable Object owns its organization's
  * Projects, Page tree/placement, Trash metadata, durable operation intents,
- * and exact quota counters (`quota_state`). D1 tables
- * (`pages_catalog_org_project_routes` and `org_quota_accounts` for `org:`
- * principals) are derived projections kept in sync with this DO.
+ * and exact quota counters (`quota_state`). D1 `org_quota_accounts` (for
+ * `org:` principals) is a derived projection kept in sync with this DO;
+ * D1 `org_project_routes` is normative routing state mapping
+ * `project_id -> org_id` (not a clearable projection).
  */
 import type { SqlStorageValue } from "@cloudflare/workers-types";
+import { MAX_DEPTH } from "../model/location.ts";
 import { HttpError } from "./auth.ts";
 import type { AclRecord } from "./authz.ts";
 import { catalogTitle } from "./catalog.ts";
@@ -111,21 +113,20 @@ export type OrgOperationRow = {
 
 export const ORG_CATALOG_SCHEMA_TABLE = "org_catalog_schema";
 
-export const ORG_CATALOG_MIGRATIONS: readonly ObjectSchemaMigration[] = Object.freeze([
-  Object.freeze({
-    version: 1,
-    name: "org_catalog_foundation",
-    statements: Object.freeze([
-      // Normative per-organization Projects table.
-      // `revision` tracks metadata edits only (starts at 0).
-      // `acl_json` holds JSON of `AclRecord` and is the single source of truth
-      // for both ACL revision (`acl_json.revision`, starts at 0) and visibility
-      // (`acl_json.organizationAccess !== null`).
-      // `org_namespace` is NOT NULL so private org Projects always retain
-      // `org_admin` matching and shared Projects verify `(id, namespace)`.
-      // `content_updated_at` tracks Project content doc activity separately
-      // from metadata `updated_at`.
-      `CREATE TABLE IF NOT EXISTS projects (
+const ORG_CATALOG_FOUNDATION: ObjectSchemaMigration = Object.freeze({
+  version: 1,
+  name: "org_catalog_foundation",
+  statements: Object.freeze([
+    // Normative per-organization Projects table.
+    // `revision` tracks metadata edits only (starts at 0).
+    // `acl_json` holds JSON of `AclRecord` and is the single source of truth
+    // for both ACL revision (`acl_json.revision`, starts at 0) and visibility
+    // (`acl_json.organizationAccess !== null`).
+    // `org_namespace` is NOT NULL so private org Projects always retain
+    // `org_admin` matching and shared Projects verify `(id, namespace)`.
+    // `content_updated_at` tracks Project content doc activity separately
+    // from metadata `updated_at`.
+    `CREATE TABLE IF NOT EXISTS projects (
         project_id TEXT PRIMARY KEY,
         document_id TEXT NOT NULL UNIQUE,
         title TEXT NOT NULL,
@@ -142,12 +143,12 @@ export const ORG_CATALOG_MIGRATIONS: readonly ObjectSchemaMigration[] = Object.f
         deleted_at TEXT,
         CHECK ((state = 'deleted' AND deleted_at IS NOT NULL) OR (state != 'deleted' AND deleted_at IS NULL))
       )`,
-      // Normative per-organization Pages tree & Trash metadata.
-      // `project_id` remains NOT NULL across all states (`pending`, `active`,
-      // `trashed`); there is no separate `restore_project_id` column.
-      // Multi-hop parent cycles and active-under-trashed/pending parent rules
-      // are enforced by PR 2 write paths inside `transactionSync`.
-      `CREATE TABLE IF NOT EXISTS pages (
+    // Normative per-organization Pages tree & Trash metadata.
+    // `project_id` remains NOT NULL across all states (`pending`, `active`,
+    // `trashed`); there is no separate `restore_project_id` column.
+    // Multi-hop parent cycles and active-under-trashed/pending parent rules
+    // are enforced by PR 2 write paths inside `transactionSync`.
+    `CREATE TABLE IF NOT EXISTS pages (
         page_id TEXT PRIMARY KEY,
         project_id TEXT NOT NULL REFERENCES projects(project_id),
         parent_id TEXT,
@@ -168,10 +169,10 @@ export const ORG_CATALOG_MIGRATIONS: readonly ObjectSchemaMigration[] = Object.f
         CHECK ((state = 'trashed' AND trashed_at IS NOT NULL) OR (state != 'trashed' AND trashed_at IS NULL)),
         CHECK (state = 'trashed' OR trash_receipt_json IS NULL)
       )`,
-      // Durable idempotency / operation intents aligned to `worker/operation-intent.ts`.
-      // `released` intents are deleted rather than stored; both `completed` and
-      // `superseded` hold a receipt in `result_json`.
-      `CREATE TABLE IF NOT EXISTS operations (
+    // Durable idempotency / operation intents aligned to `worker/operation-intent.ts`.
+    // `released` intents are deleted rather than stored; both `completed` and
+    // `superseded` hold a receipt in `result_json`.
+    `CREATE TABLE IF NOT EXISTS operations (
         op_key TEXT PRIMARY KEY,
         op_type TEXT NOT NULL,
         fingerprint TEXT NOT NULL,
@@ -181,69 +182,69 @@ export const ORG_CATALOG_MIGRATIONS: readonly ObjectSchemaMigration[] = Object.f
         updated_at TEXT NOT NULL,
         CHECK (state NOT IN ('completed', 'superseded') OR result_json IS NOT NULL)
       )`,
-      // Exact organization quota counters maintained automatically by triggers
-      // on `projects` and `pages` inside every write transaction.
-      `CREATE TABLE IF NOT EXISTS quota_state (
+    // Exact organization quota counters maintained automatically by triggers
+    // on `projects` and `pages` inside every write transaction.
+    `CREATE TABLE IF NOT EXISTS quota_state (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         active_count INTEGER NOT NULL DEFAULT 0 CHECK (active_count >= 0),
         trash_count INTEGER NOT NULL DEFAULT 0 CHECK (trash_count >= 0),
         count_seq INTEGER NOT NULL DEFAULT 0 CHECK (count_seq >= 0)
       )`,
-      `INSERT OR IGNORE INTO quota_state (id, active_count, trash_count, count_seq) VALUES (1, 0, 0, 0)`,
-      // Indexes for listing, tree traversal, Trash, and operation sweeping.
-      `CREATE INDEX IF NOT EXISTS idx_projects_state_updated
+    `INSERT OR IGNORE INTO quota_state (id, active_count, trash_count, count_seq) VALUES (1, 0, 0, 0)`,
+    // Indexes for listing, tree traversal, Trash, and operation sweeping.
+    `CREATE INDEX IF NOT EXISTS idx_projects_state_updated
         ON projects (state, updated_at DESC, project_id DESC)`,
-      `CREATE INDEX IF NOT EXISTS idx_pages_project_parent_pos
+    `CREATE INDEX IF NOT EXISTS idx_pages_project_parent_pos
         ON pages (project_id, state, parent_id, position, page_id)`,
-      `CREATE INDEX IF NOT EXISTS idx_pages_project_parent
+    `CREATE INDEX IF NOT EXISTS idx_pages_project_parent
         ON pages (project_id, parent_id)`,
-      `CREATE INDEX IF NOT EXISTS idx_pages_state_activity
+    `CREATE INDEX IF NOT EXISTS idx_pages_state_activity
         ON pages (state, COALESCE(content_updated_at, updated_at) DESC, page_id DESC)`,
-      `CREATE INDEX IF NOT EXISTS idx_pages_state_updated
+    `CREATE INDEX IF NOT EXISTS idx_pages_state_updated
         ON pages (state, updated_at DESC, page_id DESC)`,
-      `CREATE INDEX IF NOT EXISTS idx_pages_owner
+    `CREATE INDEX IF NOT EXISTS idx_pages_owner
         ON pages (owner, state, updated_at DESC, page_id DESC)`,
-      `CREATE INDEX IF NOT EXISTS idx_pages_trashed
+    `CREATE INDEX IF NOT EXISTS idx_pages_trashed
         ON pages (state, trashed_at DESC, page_id DESC) WHERE state = 'trashed'`,
-      `CREATE INDEX IF NOT EXISTS idx_operations_state_updated
+    `CREATE INDEX IF NOT EXISTS idx_operations_state_updated
         ON operations (state, updated_at)`,
-      // Mutual exclusivity between `pages.page_id` and `projects.document_id`.
-      `CREATE TRIGGER IF NOT EXISTS trg_pages_no_project_doc_insert
+    // Mutual exclusivity between `pages.page_id` and `projects.document_id`.
+    `CREATE TRIGGER IF NOT EXISTS trg_pages_no_project_doc_insert
         BEFORE INSERT ON pages
         WHEN EXISTS (SELECT 1 FROM projects WHERE document_id = NEW.page_id)
         BEGIN
           SELECT RAISE(ABORT, 'page_id collides with projects.document_id');
         END`,
-      `CREATE TRIGGER IF NOT EXISTS trg_pages_no_project_doc_update
+    `CREATE TRIGGER IF NOT EXISTS trg_pages_no_project_doc_update
         BEFORE UPDATE OF page_id ON pages
         WHEN EXISTS (SELECT 1 FROM projects WHERE document_id = NEW.page_id)
         BEGIN
           SELECT RAISE(ABORT, 'page_id collides with projects.document_id');
         END`,
-      `CREATE TRIGGER IF NOT EXISTS trg_projects_no_page_id_insert
+    `CREATE TRIGGER IF NOT EXISTS trg_projects_no_page_id_insert
         BEFORE INSERT ON projects
         WHEN EXISTS (SELECT 1 FROM pages WHERE page_id = NEW.document_id)
         BEGIN
           SELECT RAISE(ABORT, 'document_id collides with pages.page_id');
         END`,
-      `CREATE TRIGGER IF NOT EXISTS trg_projects_no_page_id_update
+    `CREATE TRIGGER IF NOT EXISTS trg_projects_no_page_id_update
         BEFORE UPDATE OF document_id ON projects
         WHEN EXISTS (SELECT 1 FROM pages WHERE page_id = NEW.document_id)
         BEGIN
           SELECT RAISE(ABORT, 'document_id collides with pages.page_id');
         END`,
-      // Empty-project guard: a Project cannot transition to `deleted` while
-      // any Page row (pending, active, or trashed) still references it.
-      `CREATE TRIGGER IF NOT EXISTS trg_projects_no_delete_nonempty
+    // Empty-project guard: a Project cannot transition to `deleted` while
+    // any Page row (pending, active, or trashed) still references it.
+    `CREATE TRIGGER IF NOT EXISTS trg_projects_no_delete_nonempty
         BEFORE UPDATE OF state ON projects
         WHEN NEW.state = 'deleted'
           AND EXISTS (SELECT 1 FROM pages WHERE project_id = NEW.project_id)
         BEGIN
           SELECT RAISE(ABORT, 'cannot mark non-empty project as deleted');
         END`,
-      // Quota triggers on `projects`: pending/active/deleting hold a Project
-      // content document (1 active slot); `deleted` or removed holds 0.
-      `CREATE TRIGGER IF NOT EXISTS trg_quota_projects_insert
+    // Quota triggers on `projects`: pending/active/deleting hold a Project
+    // content document (1 active slot); `deleted` or removed holds 0.
+    `CREATE TRIGGER IF NOT EXISTS trg_quota_projects_insert
         AFTER INSERT ON projects
         WHEN NEW.state != 'deleted'
         BEGIN
@@ -252,7 +253,7 @@ export const ORG_CATALOG_MIGRATIONS: readonly ObjectSchemaMigration[] = Object.f
                 count_seq = count_seq + 1
           WHERE id = 1;
         END`,
-      `CREATE TRIGGER IF NOT EXISTS trg_quota_projects_update
+    `CREATE TRIGGER IF NOT EXISTS trg_quota_projects_update
         AFTER UPDATE OF state ON projects
         WHEN (OLD.state != 'deleted') != (NEW.state != 'deleted')
         BEGIN
@@ -261,7 +262,7 @@ export const ORG_CATALOG_MIGRATIONS: readonly ObjectSchemaMigration[] = Object.f
                 count_seq = count_seq + 1
           WHERE id = 1;
         END`,
-      `CREATE TRIGGER IF NOT EXISTS trg_quota_projects_delete
+    `CREATE TRIGGER IF NOT EXISTS trg_quota_projects_delete
         AFTER DELETE ON projects
         WHEN OLD.state != 'deleted'
         BEGIN
@@ -270,9 +271,9 @@ export const ORG_CATALOG_MIGRATIONS: readonly ObjectSchemaMigration[] = Object.f
                 count_seq = count_seq + 1
           WHERE id = 1;
         END`,
-      // Quota triggers on `pages`: pending/active count toward `active_count`;
-      // `trashed` counts toward `trash_count`.
-      `CREATE TRIGGER IF NOT EXISTS trg_quota_pages_insert
+    // Quota triggers on `pages`: pending/active count toward `active_count`;
+    // `trashed` counts toward `trash_count`.
+    `CREATE TRIGGER IF NOT EXISTS trg_quota_pages_insert
         AFTER INSERT ON pages
         BEGIN
           UPDATE quota_state
@@ -281,7 +282,7 @@ export const ORG_CATALOG_MIGRATIONS: readonly ObjectSchemaMigration[] = Object.f
                 count_seq = count_seq + 1
           WHERE id = 1;
         END`,
-      `CREATE TRIGGER IF NOT EXISTS trg_quota_pages_update
+    `CREATE TRIGGER IF NOT EXISTS trg_quota_pages_update
         AFTER UPDATE OF state ON pages
         WHEN (OLD.state = 'trashed') != (NEW.state = 'trashed')
         BEGIN
@@ -291,7 +292,7 @@ export const ORG_CATALOG_MIGRATIONS: readonly ObjectSchemaMigration[] = Object.f
                 count_seq = count_seq + 1
           WHERE id = 1;
         END`,
-      `CREATE TRIGGER IF NOT EXISTS trg_quota_pages_delete
+    `CREATE TRIGGER IF NOT EXISTS trg_quota_pages_delete
         AFTER DELETE ON pages
         BEGIN
           UPDATE quota_state
@@ -300,8 +301,11 @@ export const ORG_CATALOG_MIGRATIONS: readonly ObjectSchemaMigration[] = Object.f
                 count_seq = count_seq + 1
           WHERE id = 1;
         END`,
-    ]),
-  }),
+  ]),
+});
+
+export const ORG_CATALOG_MIGRATIONS: readonly ObjectSchemaMigration[] = Object.freeze([
+  ORG_CATALOG_FOUNDATION,
   Object.freeze({
     version: 2,
     name: "org_catalog_project_deletion_and_secrets",
@@ -333,6 +337,58 @@ export const ORG_CATALOG_MIGRATIONS: readonly ObjectSchemaMigration[] = Object.f
         name TEXT PRIMARY KEY,
         value BLOB NOT NULL
       )`,
+    ]),
+  }),
+  Object.freeze({
+    version: 3,
+    name: "org_catalog_trash_parent",
+    statements: Object.freeze([
+      // Rebuild in one transaction: SQLite cannot alter a table CHECK or FK.
+      // The replacement references itself, not the old table, during the copy.
+      "PRAGMA defer_foreign_keys = ON",
+      "DROP TRIGGER IF EXISTS trg_projects_no_page_id_insert",
+      "DROP TRIGGER IF EXISTS trg_projects_no_page_id_update",
+      "DROP TRIGGER IF EXISTS trg_projects_no_delete_nonempty",
+      `CREATE TABLE pages_v3 (
+        page_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(project_id),
+        parent_id TEXT,
+        position TEXT NOT NULL,
+        title TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        agent_id TEXT,
+        state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'active', 'trashed')),
+        lifecycle_revision INTEGER NOT NULL DEFAULT 0 CHECK (lifecycle_revision >= 0),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        content_updated_at TEXT,
+        trashed_at TEXT,
+        trash_receipt_json TEXT,
+        UNIQUE (project_id, page_id),
+        FOREIGN KEY (project_id, parent_id) REFERENCES pages_v3(project_id, page_id),
+        FOREIGN KEY (parent_id) REFERENCES pages_v3(page_id) ON DELETE SET NULL,
+        CHECK (parent_id IS NULL OR parent_id != page_id),
+        CHECK ((state = 'trashed' AND trashed_at IS NOT NULL) OR (state != 'trashed' AND trashed_at IS NULL)),
+        CHECK (state = 'trashed' OR trash_receipt_json IS NULL)
+      )`,
+      `INSERT INTO pages_v3 SELECT * FROM pages`,
+      "DROP TABLE pages",
+      "ALTER TABLE pages_v3 RENAME TO pages",
+      // Restore the original indexes and triggers without running quota triggers
+      // on copied rows; quota_state remains unchanged by the migration.
+      ...ORG_CATALOG_FOUNDATION.statements.filter((statement) =>
+        /CREATE (?:INDEX IF NOT EXISTS idx_pages_|TRIGGER IF NOT EXISTS (?:trg_pages_|trg_quota_pages_|trg_projects_no_page_id_|trg_projects_no_delete_nonempty))/.test(
+          statement,
+        ),
+      ),
+      `CREATE INDEX idx_pages_parent ON pages (parent_id) WHERE parent_id IS NOT NULL`,
+      `CREATE TRIGGER trg_pages_no_delete_with_live_children
+        BEFORE DELETE ON pages
+        WHEN EXISTS (SELECT 1 FROM pages WHERE project_id = OLD.project_id
+                     AND parent_id = OLD.page_id AND state != 'trashed')
+        BEGIN
+          SELECT RAISE(ABORT, 'cannot delete page with active or pending children');
+        END`,
     ]),
   }),
 ]);
@@ -643,6 +699,344 @@ export function listProjectPageIds(storage: OrgCatalogStorage, projectId: string
     .exec<{ page_id: string }>("SELECT page_id FROM pages WHERE project_id = ?", projectId)
     .toArray()
     .map((row) => row.page_id);
+}
+
+/** Read one Page row by `page_id`, regardless of state. */
+export function readPageRow(storage: OrgCatalogStorage, pageId: string): OrgPageRow | null {
+  return firstRow<OrgPageRow>(storage, "SELECT * FROM pages WHERE page_id = ?", pageId);
+}
+
+/** Read a Project row matching a content `document_id`. */
+export function readProjectByDocumentId(
+  storage: OrgCatalogStorage,
+  documentId: string,
+): OrgProjectRow | null {
+  return firstRow<OrgProjectRow>(
+    storage,
+    "SELECT * FROM projects WHERE document_id = ?",
+    documentId,
+  );
+}
+
+/** Return true if `pageId` is a Project's content `document_id` (any state). */
+export function isProjectDocumentId(storage: OrgCatalogStorage, pageId: string): boolean {
+  return (
+    firstRow<{ found: number }>(
+      storage,
+      "SELECT 1 AS found FROM projects WHERE document_id = ? LIMIT 1",
+      pageId,
+    ) !== null
+  );
+}
+
+/** Return true if any non-trashed Page (`pending` or `active`) sits directly under `parentId`. */
+export function hasNonTrashedChildren(
+  storage: OrgCatalogStorage,
+  projectId: string,
+  parentId: string,
+): boolean {
+  return (
+    firstRow<{ found: number }>(
+      storage,
+      "SELECT 1 AS found FROM pages WHERE project_id = ? AND parent_id = ? AND state != 'trashed' LIMIT 1",
+      projectId,
+      parentId,
+    ) !== null
+  );
+}
+
+/** List active Pages in a Project, optionally scoped to a parent (`null` = top level). */
+export function listProjectActivePages(
+  storage: OrgCatalogStorage,
+  projectId: string,
+  parentId?: string | null,
+): OrgPageRow[] {
+  if (parentId === null) {
+    return storage.sql
+      .exec<OrgPageRow>(
+        "SELECT * FROM pages WHERE project_id = ? AND state = 'active' AND parent_id IS NULL",
+        projectId,
+      )
+      .toArray();
+  }
+  if (typeof parentId === "string") {
+    return storage.sql
+      .exec<OrgPageRow>(
+        "SELECT * FROM pages WHERE project_id = ? AND state = 'active' AND parent_id = ?",
+        projectId,
+        parentId,
+      )
+      .toArray();
+  }
+  return storage.sql
+    .exec<OrgPageRow>("SELECT * FROM pages WHERE project_id = ? AND state = 'active'", projectId)
+    .toArray();
+}
+
+/** List non-trashed siblings (`pending` or `active`) at `(projectId, parentId)`, ordered by `(position, page_id)`. */
+export function listProjectSiblings(
+  storage: OrgCatalogStorage,
+  projectId: string,
+  parentId: string | null,
+  excludePageId?: string,
+): OrgPageRow[] {
+  if (parentId === null) {
+    if (excludePageId) {
+      return storage.sql
+        .exec<OrgPageRow>(
+          `SELECT * FROM pages
+           WHERE project_id = ? AND state != 'trashed' AND parent_id IS NULL AND page_id != ?
+           ORDER BY position ASC, page_id ASC`,
+          projectId,
+          excludePageId,
+        )
+        .toArray();
+    }
+    return storage.sql
+      .exec<OrgPageRow>(
+        `SELECT * FROM pages
+         WHERE project_id = ? AND state != 'trashed' AND parent_id IS NULL
+         ORDER BY position ASC, page_id ASC`,
+        projectId,
+      )
+      .toArray();
+  }
+  if (excludePageId) {
+    return storage.sql
+      .exec<OrgPageRow>(
+        `SELECT * FROM pages
+         WHERE project_id = ? AND state != 'trashed' AND parent_id = ? AND page_id != ?
+         ORDER BY position ASC, page_id ASC`,
+        projectId,
+        parentId,
+        excludePageId,
+      )
+      .toArray();
+  }
+  return storage.sql
+    .exec<OrgPageRow>(
+      `SELECT * FROM pages
+       WHERE project_id = ? AND state != 'trashed' AND parent_id = ?
+       ORDER BY position ASC, page_id ASC`,
+      projectId,
+      parentId,
+    )
+    .toArray();
+}
+
+export type OrgTrashedPageJoinRow = OrgPageRow & {
+  project_title: string;
+  project_document_id: string;
+  project_owner: string;
+  project_agent_id: string | null;
+  org_namespace: string;
+  project_revision: number;
+  acl_json: string;
+  project_created_at: string;
+  project_updated_at: string;
+  project_content_updated_at: string | null;
+};
+
+/** List trashed Pages joined with their active parent Project (optionally filtered to one Project). */
+export function listTrashedPagesWithProject(
+  storage: OrgCatalogStorage,
+  projectId?: string | null,
+): OrgTrashedPageJoinRow[] {
+  const baseSql = `SELECT p.*,
+      pr.title AS project_title,
+      pr.document_id AS project_document_id,
+      pr.owner AS project_owner,
+      pr.agent_id AS project_agent_id,
+      pr.org_namespace,
+      pr.revision AS project_revision,
+      pr.acl_json,
+      pr.created_at AS project_created_at,
+      pr.updated_at AS project_updated_at,
+      pr.content_updated_at AS project_content_updated_at
+    FROM pages p
+    JOIN projects pr ON p.project_id = pr.project_id
+    WHERE p.state = 'trashed' AND pr.state = 'active'`;
+  if (projectId) {
+    return storage.sql
+      .exec<OrgTrashedPageJoinRow>(`${baseSql} AND p.project_id = ?`, projectId)
+      .toArray();
+  }
+  return storage.sql.exec<OrgTrashedPageJoinRow>(baseSql).toArray();
+}
+
+export function listActivePagesWithProject(storage: OrgCatalogStorage): OrgTrashedPageJoinRow[] {
+  return storage.sql
+    .exec<OrgTrashedPageJoinRow>(
+      `SELECT
+        p.*,
+        pr.document_id AS project_document_id,
+        pr.title AS project_title,
+        pr.owner AS project_owner,
+        pr.agent_id AS project_agent_id,
+        pr.org_namespace,
+        pr.revision AS project_revision,
+        pr.acl_json,
+        pr.created_at AS project_created_at,
+        pr.updated_at AS project_updated_at,
+        pr.content_updated_at AS project_content_updated_at
+      FROM pages p
+      JOIN projects pr ON p.project_id = pr.project_id
+      WHERE p.state = 'active' AND pr.state = 'active'`,
+    )
+    .toArray();
+}
+
+/** Collect a Page and all of its non-trashed descendants in `projectId`, with depth below root (0). */
+export function listSubtreePageIds(
+  storage: OrgCatalogStorage,
+  projectId: string,
+  rootPageId: string,
+): { page_id: string; depth: number }[] {
+  const seen = new Set<string>([rootPageId]);
+  const members: { page_id: string; depth: number }[] = [{ page_id: rootPageId, depth: 0 }];
+  let frontier: { page_id: string; depth: number }[] = [{ page_id: rootPageId, depth: 0 }];
+  while (frontier.length > 0) {
+    const next: { page_id: string; depth: number }[] = [];
+    for (const node of frontier) {
+      const children = storage.sql
+        .exec<{ page_id: string }>(
+          "SELECT page_id FROM pages WHERE project_id = ? AND parent_id = ? AND state != 'trashed'",
+          projectId,
+          node.page_id,
+        )
+        .toArray();
+      for (const child of children) {
+        if (seen.has(child.page_id)) continue;
+        seen.add(child.page_id);
+        const entry = { page_id: child.page_id, depth: node.depth + 1 };
+        members.push(entry);
+        next.push(entry);
+      }
+    }
+    frontier = next;
+  }
+  return members;
+}
+
+export type AncestorWalkResult = {
+  ancestors: string[];
+  complete: boolean;
+  cycle: boolean;
+  tooDeep: boolean;
+};
+
+/**
+ * Walk active `parent_id` pointers upward within `projectId`, returning
+ * nearest parent first (`ancestors[0]` is `startParentId`).
+ */
+export function walkActiveAncestors(
+  storage: OrgCatalogStorage,
+  projectId: string,
+  startParentId: string | null,
+  options: { maxDepth?: number; selfPageId?: string } = {},
+): AncestorWalkResult {
+  const maxDepth = options.maxDepth ?? MAX_DEPTH;
+  const ancestors: string[] = [];
+  const seen = new Set<string>();
+  if (options.selfPageId) seen.add(options.selfPageId);
+  let currentId = startParentId;
+  while (currentId !== null) {
+    if (seen.has(currentId)) {
+      return { ancestors, complete: false, cycle: true, tooDeep: false };
+    }
+    if (ancestors.length >= maxDepth) {
+      return { ancestors, complete: false, cycle: false, tooDeep: true };
+    }
+    const row = firstRow<{ page_id: string; parent_id: string | null; state: OrgPageState }>(
+      storage,
+      "SELECT page_id, parent_id, state FROM pages WHERE project_id = ? AND page_id = ?",
+      projectId,
+      currentId,
+    );
+    if (!row || row.state !== "active") {
+      return { ancestors, complete: false, cycle: false, tooDeep: false };
+    }
+    seen.add(row.page_id);
+    ancestors.push(row.page_id);
+    currentId = row.parent_id;
+  }
+  return { ancestors, complete: true, cycle: false, tooDeep: false };
+}
+
+export type OrgPageBreadcrumbsResult =
+  | { found: false }
+  | {
+      found: true;
+      state: OrgPageState | OrgProjectState;
+      project_id: string;
+      space_id: string;
+      project_title: string;
+      document_id: string;
+      owner: string;
+      content: boolean;
+      parent_id: string | null;
+      ancestors: string[];
+      complete: boolean;
+    };
+
+/** One-hop synchronous SQLite lookup for `POST /internal/page-breadcrumbs`. */
+export function lookupPageBreadcrumbs(
+  storage: OrgCatalogStorage,
+  pageId: string,
+): OrgPageBreadcrumbsResult {
+  if (!validPageId(pageId)) return { found: false };
+  const projectDoc = readProjectByDocumentId(storage, pageId);
+  if (projectDoc && projectDoc.state !== "deleted") {
+    return {
+      found: true,
+      state: projectDoc.state,
+      project_id: projectDoc.project_id,
+      space_id: projectDoc.project_id,
+      project_title: projectDoc.title,
+      document_id: projectDoc.document_id,
+      owner: projectDoc.owner,
+      content: true,
+      parent_id: null,
+      ancestors: [],
+      complete: true,
+    };
+  }
+  const page = readPageRow(storage, pageId);
+  if (!page) return { found: false };
+  const project = readProjectRow(storage, page.project_id);
+  if (!project || project.state === "deleted") return { found: false };
+  if (page.state === "trashed") {
+    return {
+      found: true,
+      state: "trashed",
+      project_id: project.project_id,
+      space_id: project.project_id,
+      project_title: project.title,
+      document_id: project.document_id,
+      owner: project.owner,
+      content: false,
+      parent_id: null,
+      ancestors: [],
+      complete: true,
+    };
+  }
+  const walk = walkActiveAncestors(storage, page.project_id, page.parent_id, {
+    maxDepth: MAX_DEPTH,
+    selfPageId: page.page_id,
+  });
+  return {
+    found: true,
+    state: page.state,
+    project_id: project.project_id,
+    space_id: project.project_id,
+    project_title: project.title,
+    document_id: project.document_id,
+    owner: project.owner,
+    content: false,
+    parent_id: page.parent_id,
+    ancestors: walk.ancestors,
+    complete: walk.complete,
+  };
 }
 
 /** Read a durable operation intent/receipt by key. */

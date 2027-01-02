@@ -3,21 +3,19 @@
  * `project_id -> org_id`.
  *
  * Ownership & durability:
- * - Written synchronously on `create_project` and tombstoned (`deleted_at`) on
- *   `delete_project`.
- * - Isolated on its own schema table (`pages_catalog_org_project_routes_schema`)
- *   so `catalog-index.ts` projection rebuilds never touch or clear it.
- * - Must NOT be cleared or wiped: there is no automated rebuild path from D1
- *   alone; durability relies on normal D1 backups/PITR.
- * - Retains the `pages_catalog_` table name solely for compatibility with PR 1
- *   on `main`.
+ * - Written synchronously on `create_project` and tombstoned on deletion.
+ * - Normative in D1. The existing `pages_catalog_org_project_routes` name is
+ *   an exception to the projection prefix, retained for compatibility. Its
+ *   separate schema table keeps catalog projection rebuilds from clearing it.
+ * - Must NOT be cleared or wiped: Cloudflare Durable Objects cannot be
+ *   enumerated, so there is no rebuild path from D1 alone; durability relies
+ *   on normal D1 backups/PITR.
  *
  * Invariants:
  * - Inserts are immutable (`ON CONFLICT(project_id) DO NOTHING`), followed by
- *   verification that `org_id` matches and `deleted_at IS NULL`.
- * - Deletions set a `deleted_at` tombstone fenced by `(project_id, org_id)`,
- *   preventing cross-org tampering and stopping stale lookups from falling
- *   back to a legacy `Space` DO after an org Project is deleted.
+ *   verification that `org_id` matches and the route is not tombstoned.
+ * - Deletions set a `deleted_at` tombstone fenced by `(project_id, org_id)`.
+ *   OrgCatalog owns the Project lifecycle and authorization.
  * - Lookups read from the nearest D1 replica and fall back to the primary on a
  *   read-after-write miss (or replica failure) so newly created Projects never
  *   misroute to legacy `Space` DOs.
@@ -104,8 +102,7 @@ function parseRouteRow(raw: Record<string, unknown> | null): OrgProjectRouteRow 
  *
  * Uses `ON CONFLICT(project_id) DO NOTHING`, then reads back from the primary
  * to verify `org_id` matches and the route has not been tombstoned. Retrying
- * the exact same active route is idempotent; conflicting `org_id` or an
- * already-tombstoned `project_id` throws a 409 `org_project_route_conflict`.
+ * the same active route is idempotent; conflicts throw 409.
  */
 export async function registerOrgProjectRoute(
   db: PagesD1Database,
@@ -139,12 +136,7 @@ export async function registerOrgProjectRoute(
   return row;
 }
 
-/**
- * Set a `deleted_at` tombstone on a `project_id -> org_id` route, fenced by
- * `(project_id, org_id)`. Repeating the tombstone preserves the first
- * `deleted_at` timestamp; a mismatched `org_id` leaves the row untouched and
- * returns `{ tombstoned: false, row: null }`.
- */
+/** Tombstone a route only for its owning org, preserving the first deletion time. */
 export async function tombstoneOrgProjectRoute(
   db: PagesD1Database,
   input: { projectId: string; orgId: string; deletedAt: string },
@@ -192,7 +184,7 @@ async function queryRoute(
 }
 
 /**
- * Look up a Project's organization route (active or tombstoned).
+ * Look up a Project's organization route. OrgCatalog checks its lifecycle.
  *
  * Queries the nearest D1 replica first when sessions are available; on a miss
  * (`null`) or replica error, falls back to the primary (`first-primary`) so a

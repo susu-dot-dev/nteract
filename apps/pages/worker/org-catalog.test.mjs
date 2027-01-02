@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { SqliteObjectStorage } from "../test/sqlite-object.mjs";
 import { sqliteD1 } from "../test/sqlite-d1.mjs";
 import { OrgCatalog, orgQuotaAccountKey, syncOrgCatalogQuotaToD1 } from "./org-catalog-host.ts";
+import { migrateObjectSchema } from "./object-sql-schema.ts";
 import {
   ORG_CATALOG_MAX_COMPLETED_OPERATIONS,
   ORG_CATALOG_MIGRATIONS,
@@ -197,6 +198,7 @@ test("OrgCatalog SQLite schema enforces foreign keys, tree integrity, mutual exc
   assert.deepEqual(schemaRows, [
     { version: 1, name: "org_catalog_foundation" },
     { version: 2, name: "org_catalog_project_deletion_and_secrets" },
+    { version: 3, name: "org_catalog_trash_parent" },
   ]);
 
   // PRAGMA foreign_keys = ON
@@ -253,7 +255,7 @@ test("OrgCatalog SQLite schema enforces foreign keys, tree integrity, mutual exc
     /FOREIGN KEY/,
   );
 
-  // Symmetric trashed_at check and trash_receipt_json check on pages
+  // Symmetric trashed_at check on pages
   assert.throws(
     () => insertPage(storage, { pageId: PAGE_1, state: "trashed", trashedAt: null }),
     /CHECK/,
@@ -264,23 +266,6 @@ test("OrgCatalog SQLite schema enforces foreign keys, tree integrity, mutual exc
     /CHECK/,
     "active page forbids trashed_at",
   );
-  assert.throws(
-    () =>
-      storage.sql.exec(
-        `INSERT INTO pages
-           (page_id, project_id, parent_id, position, title, owner, agent_id,
-            state, created_at, updated_at, trashed_at, trash_receipt_json)
-         VALUES (?, ?, NULL, 'a0', 'Intro', ?, NULL, 'active', ?, ?, NULL, '{"ok":true}')`,
-        PAGE_1,
-        PROJECT_1,
-        ALICE,
-        T0,
-        T0,
-      ),
-    /CHECK/,
-    "non-trashed page forbids trash_receipt_json",
-  );
-
   // Dedicated (project_id, parent_id) index supports FK child checks across all states
   const pageIndexes = storage.sql
     .exec("PRAGMA index_list(pages)")
@@ -321,7 +306,7 @@ test("OrgCatalog SQLite schema enforces foreign keys, tree integrity, mutual exc
   insertPage(storage, { pageId: PAGE_2, projectId: PROJECT_1, parentId: PAGE_1 });
   assert.throws(
     () => storage.sql.exec("DELETE FROM pages WHERE page_id = ?", PAGE_1),
-    /FOREIGN KEY/,
+    /active or pending children/,
   );
 
   // Non-empty project cannot be marked deleted
@@ -374,6 +359,78 @@ test("OrgCatalog SQLite schema enforces foreign keys, tree integrity, mutual exc
       ),
     /CHECK/,
   );
+});
+
+test("upgrading an existing OrgCatalog preserves its tree, quota, operations and triggers", (t) => {
+  const storage = new SqliteObjectStorage();
+  t.after(() => storage.close());
+  storage.sql.exec("PRAGMA foreign_keys = ON");
+  migrateObjectSchema(storage, {
+    table: ORG_CATALOG_SCHEMA_TABLE,
+    migrations: ORG_CATALOG_MIGRATIONS.slice(0, 2),
+    now: () => T0,
+  });
+  insertProject(storage);
+  insertPage(storage, { pageId: PAGE_1 });
+  insertPage(storage, { pageId: PAGE_2, parentId: PAGE_1 });
+  insertPage(storage, { pageId: PAGE_3, state: "trashed", trashedAt: T1 });
+  storage.sql.exec(
+    "UPDATE pages SET trash_receipt_json = ? WHERE page_id = ?",
+    '{"old":true}',
+    PAGE_3,
+  );
+  writeOperation(storage, {
+    op_key: "existing",
+    op_type: "test",
+    fingerprint: "fp",
+    state: "completed",
+    result_json: '{"ok":true}',
+    created_at: T0,
+    updated_at: T1,
+  });
+  const pages = storage.rows("SELECT * FROM pages ORDER BY page_id");
+  const quota = readQuotaState(storage);
+  const migration = ORG_CATALOG_MIGRATIONS[2];
+  assert.throws(
+    () =>
+      migrateObjectSchema(storage, {
+        table: ORG_CATALOG_SCHEMA_TABLE,
+        migrations: [
+          { ...migration, statements: [...migration.statements, "SELECT * FROM missing_table"] },
+        ],
+        now: () => T1,
+      }),
+    /missing_table/,
+  );
+  assert.deepEqual(storage.rows("SELECT * FROM pages ORDER BY page_id"), pages);
+  assert.deepEqual(readQuotaState(storage), quota);
+  ensureOrgCatalogSchema(storage, () => T2);
+  assert.deepEqual(storage.rows("SELECT * FROM pages ORDER BY page_id"), pages);
+  assert.deepEqual(readQuotaState(storage), quota);
+  assert.deepEqual(storage.rows("PRAGMA foreign_key_check"), []);
+  assert.equal(
+    storage.rows("SELECT result_json FROM operations WHERE op_key = 'existing'")[0].result_json,
+    '{"ok":true}',
+  );
+  assert.throws(
+    () => storage.sql.exec("DELETE FROM pages WHERE page_id = ?", PAGE_1),
+    /active or pending children/,
+  );
+  storage.sql.exec(
+    "UPDATE pages SET state = 'trashed', trashed_at = ? WHERE page_id = ?",
+    T1,
+    PAGE_2,
+  );
+  storage.sql.exec("DELETE FROM pages WHERE page_id = ?", PAGE_1);
+  assert.equal(
+    storage.rows("SELECT parent_id FROM pages WHERE page_id = ?", PAGE_2)[0].parent_id,
+    null,
+  );
+  assert.deepEqual(readQuotaState(storage), {
+    active_count: 1,
+    trash_count: 2,
+    count_seq: quota.count_seq + 2,
+  });
 });
 
 test("OrgCatalog SQLite triggers maintain quota_state across every project/page lifecycle and sync to D1 org_quota_accounts", async (t) => {

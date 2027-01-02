@@ -71,7 +71,16 @@ export function LibraryHome({
   onShowAll,
   listNav,
 }: LibraryHomeProps) {
-  const { recent, projects, projectTotal, projectsKnown, loose, also } = sections;
+  const {
+    recent,
+    projects,
+    projectTotal,
+    legacyProjects,
+    legacyProjectTotal,
+    projectsKnown,
+    loose,
+    also,
+  } = sections;
   const sources = { cards, shrink, backfill, busy };
   const previews = useMemo(() => homePreviewRows(sections), [sections]);
   // Restored shared rows wait for list_pages, as in the grid.
@@ -81,11 +90,35 @@ export function LibraryHome({
   );
   const recentId = useId();
   const projectsId = useId();
+  const legacyProjectsId = useId();
   const looseId = useId();
   const alsoId = useId();
   const open = { onOpen, onWarm };
   const looseCount = loose?.exact ? pageCountLabel(loose) : null;
   const showLoose = onShowAll && follow(() => onShowAll({ projectId: NO_PROJECT }));
+  const totalProjects = projectTotal + legacyProjectTotal;
+  const showProjectsSection = projectsKnown && (projectTotal > 0 || legacyProjectTotal === 0);
+  const showLegacySection = projectsKnown && legacyProjectTotal > 0;
+  const allProjectsLink = totalProjects > 0 && (
+    <a
+      className="home-link"
+      href={PROJECTS_PATH}
+      onClick={onShowProjects && follow(onShowProjects)}
+    >
+      All {totalProjects} {totalProjects === 1 ? "Project" : "Projects"}
+    </a>
+  );
+  const newProjectButton = onCreateProject && (
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      className="home-new-project bg-card"
+      onClick={onCreateProject}
+    >
+      <Plus size={15} aria-hidden="true" /> New Project
+    </Button>
+  );
   return (
     <div className="home" aria-busy={busy}>
       {recent.length > 0 && (
@@ -109,7 +142,7 @@ export function LibraryHome({
           </ul>
         </section>
       )}
-      {projectsKnown && (
+      {showProjectsSection && (
         <section aria-labelledby={projectsId}>
           <div className="home-head">
             <h2 className="home-heading" id={projectsId}>
@@ -119,26 +152,8 @@ export function LibraryHome({
               <span className="home-caption">{projectsCaption(projects.length, projectTotal)}</span>
             )}
             <span className="home-head-end">
-              {projectTotal > 0 && (
-                <a
-                  className="home-link"
-                  href={PROJECTS_PATH}
-                  onClick={onShowProjects && follow(onShowProjects)}
-                >
-                  All {projectTotal} {projectTotal === 1 ? "Project" : "Projects"}
-                </a>
-              )}
-              {onCreateProject && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  className="home-new-project bg-card"
-                  onClick={onCreateProject}
-                >
-                  <Plus size={15} aria-hidden="true" /> New Project
-                </Button>
-              )}
+              {allProjectsLink}
+              {newProjectButton}
             </span>
           </div>
           {projects.length > 0 ? (
@@ -156,6 +171,35 @@ export function LibraryHome({
           ) : (
             <p className="home-none">No Projects yet. A Project keeps related Pages together.</p>
           )}
+        </section>
+      )}
+      {showLegacySection && (
+        <section aria-labelledby={legacyProjectsId}>
+          <div className="home-head">
+            <h2 className="home-heading" id={legacyProjectsId}>
+              Legacy Projects
+            </h2>
+            <span className="home-caption">
+              {projectsCaption(legacyProjects.length, legacyProjectTotal)}
+            </span>
+            {!showProjectsSection && (
+              <span className="home-head-end">
+                {allProjectsLink}
+                {newProjectButton}
+              </span>
+            )}
+          </div>
+          <ul className="home-projects" aria-labelledby={legacyProjectsId}>
+            {legacyProjects.map((project) => (
+              <ProjectCover
+                key={project.id}
+                project={project}
+                now={now}
+                onOpenProject={onOpenProject}
+                {...sources}
+              />
+            ))}
+          </ul>
         </section>
       )}
       {loose?.main && (

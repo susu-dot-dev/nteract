@@ -8,7 +8,6 @@ import type { ResolvedSourceCopy, SourceFromRef } from "../model/sources-doc.ts"
 import { BodyTooLargeError, readBoundedText } from "./http-safety.ts";
 import type { handleFileImport } from "./import-file.ts";
 import { PROJECT_HOME_HEADER } from "./org-catalog-projects.ts";
-import { lookupOrgProjectRoute } from "./org-project-routes.ts";
 import { resolveProjectContent, type ProjectContentEnv } from "./project-content.ts";
 import { normalizeOrgId } from "./quota-rule-match.ts";
 import { validPageId } from "./registration.ts";
@@ -60,7 +59,7 @@ async function throwProjectReadFailure(response: Response): Promise<never> {
  * Project reader and gets not-found.
  *
  * Returns `{ orgId, documentId, owner }` for `OrgCatalog`-hosted Projects so
- * `resolveProjectContent` can skip the redundant D1 + `OrgCatalog` lookup,
+ * `resolveProjectContent` can skip the redundant `OrgCatalog` lookup,
  * or `null` for legacy `Space`-hosted Projects. */
 export async function requireProjectReader(
   request: Request,
@@ -70,19 +69,6 @@ export async function requireProjectReader(
 ): Promise<ResolvedOrgProject | null> {
   requireSpaceIdArgument(spaceId);
   if (env.ORG_CATALOGS) {
-    const route = env.DB ? await lookupOrgProjectRoute(env.DB, spaceId) : null;
-    if (route) {
-      if (route.deleted_at !== null) throw spaceNotFound();
-      const orgResponse = await env.ORG_CATALOGS.getByName(route.org_id).fetch(
-        forwarded(request, "/internal/catalog", {
-          org_id: route.org_id,
-          operation: "get_space",
-          arguments: { space_id: spaceId },
-        }),
-      );
-      if (orgResponse.ok) return readResolvedOrgProject(orgResponse, route.org_id);
-      return await throwProjectReadFailure(orgResponse);
-    }
     const hintOrgId = normalizeOrgId(orgId);
     if (hintOrgId) {
       const orgResponse = await env.ORG_CATALOGS.getByName(hintOrgId).fetch(
@@ -92,7 +78,7 @@ export async function requireProjectReader(
           arguments: { space_id: spaceId },
         }),
       );
-      if (orgResponse.headers.get(PROJECT_HOME_HEADER) === "hit") {
+      if (orgResponse.status !== 404 || orgResponse.headers.get(PROJECT_HOME_HEADER) !== "miss") {
         if (orgResponse.ok) return readResolvedOrgProject(orgResponse, hintOrgId);
         return await throwProjectReadFailure(orgResponse);
       }
@@ -228,6 +214,7 @@ export async function authorizeAssetSource(
   env: ProjectContentEnv & OriginEnv,
   source: AssetCopySource,
   signal: AbortSignal,
+  orgId: string | null = null,
 ) {
   const unreadable = (status: number): never => {
     if (status < 500) throw sourceNotReadable();
@@ -236,8 +223,13 @@ export async function authorizeAssetSource(
   let pageId: string;
   if (source.project_id !== undefined) {
     try {
-      await requireProjectReader(request, env, source.project_id);
-      const target = await resolveProjectContent(env, { project_id: source.project_id }, signal);
+      const resolvedOrgProject = await requireProjectReader(request, env, source.project_id, {
+        orgId,
+      });
+      const target = await resolveProjectContent(env, { project_id: source.project_id }, signal, {
+        orgId,
+        resolvedOrgProject,
+      });
       pageId = requirePageIdArgument(target.page_id);
     } catch (error) {
       return unreadable(isMap(error) && typeof error.status === "number" ? error.status : 500);
@@ -265,6 +257,7 @@ export async function readUpstreamSources(
   container: UpstreamContainer,
   items: Array<{ targetId: string; ref: SourceFromRef }>,
   signal: AbortSignal,
+  orgId: string | null = null,
 ): Promise<Array<{ targetId: string; upstreamPageId: string; resolved: ResolvedSourceCopy }>> {
   const unreadable = (status: number): never => {
     if (status < 500) throw upstreamSourceNotReadable();
@@ -274,8 +267,18 @@ export async function readUpstreamSources(
   const from = (container.project_id ?? container.page_id) as string;
   if (container.project_id !== undefined) {
     try {
-      await requireProjectReader(request, env, container.project_id);
-      const target = await resolveProjectContent(env, { project_id: container.project_id }, signal);
+      const resolvedOrgProject = await requireProjectReader(request, env, container.project_id, {
+        orgId,
+      });
+      const target = await resolveProjectContent(
+        env,
+        { project_id: container.project_id },
+        signal,
+        {
+          orgId,
+          resolvedOrgProject,
+        },
+      );
       upstreamPageId = requirePageIdArgument(target.page_id);
     } catch (error) {
       return unreadable(isMap(error) && typeof error.status === "number" ? error.status : 500);

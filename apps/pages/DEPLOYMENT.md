@@ -31,6 +31,7 @@ state, find out which kind it is.
 | Projection, in D1 | `pages_catalog_pages`, `pages_catalog_access`, `pages_catalog_spaces`, `pages_catalog_accounts` | A copy of the Durable Object state above, written from it for listing and search | Rebuild: reconciliation regenerates the rows from the Durable Objects. Never edit by hand |
 | Projection, in D1 | `pages_catalog_page_blocks` | How each Page document is split into storage blocks: counts only (blocks, top-level nodes per block, blank blocks), written by its Page host. Needs `PAGES_CATALOG_INDEX`; nothing writes it with `PAGES_BLOCK_STATS=false` | Rebuild: clear it and the hourly backfill asks each active Page host again, at most 24 per hour |
 | Normative, in D1 only | `page_tags` | Every Page's tags | Backup only. Nothing can rebuild it |
+| Normative, in D1 only | `pages_catalog_org_project_routes` (versioned in `pages_catalog_org_project_routes_schema`) | Organization routes for org-hosted Projects, including creation and deletion timestamps | Backup only. Do not clear during catalog projection rebuilds |
 | Projection, in a Catalog object's SQLite | `search_sections`, `search_fts`, `search_backfill`, `search_epoch` | Each account's full-text index of the Pages it reads, the backfill's backoff, and the search label the index was last brought current under. Written while search is on, the default; nothing writes them with `PAGES_SEARCH_INDEX=false` | Rebuild: clear the text and the Page hosts push it again. Clearing `search_epoch` asks every host again |
 | Normative, in a Durable Object | `search_pages` rows in a Catalog object's SQLite; `host/search-push` in a Page host | The revisions and tombstones each index fences on, and each Page host's push revision and record of who holds its text. Written while search is on, the default | Backup only. A Page host re-sends a removal only while its record names the reader, and an index refuses a lower revision |
 | Projection, in a Catalog object's SQLite | `comment_inbox_threads` | Each account's comment inbox rows, one per thread, built from each Page's comments document. Written while the inbox is on, the default | Rebuild: a Page host pushes its rows again on its next comment change. Arrival order follows the rebuild |
@@ -46,9 +47,11 @@ state, find out which kind it is.
 For the first two rows the Durable Object is the source of truth and D1 is kept
 in sync with it as a projection; D1 chooses listing candidates and never grants
 access ([Catalog index](REFERENCE.md#catalog-index)). The `pages_catalog_`
-prefix means projection: those tables share one migration chain, and the
-reconcile, repair and cooling code may clear them because the Durable Objects
-can regenerate their rows.
+prefix normally means projection: those tables share one migration chain, and
+the reconcile, repair and cooling code may clear them because the Durable
+Objects can regenerate their rows. `pages_catalog_org_project_routes` is an
+exception: its existing name is retained for compatibility, it has its own
+migration chain, and its normative rows must not be cleared or rebuilt.
 
 `page_tags` is the opposite case, by design. Tags have no real-time component
 and do not live in the document; they need only REST-style writes and cross-Page

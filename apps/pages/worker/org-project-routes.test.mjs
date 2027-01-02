@@ -17,15 +17,19 @@ const T0 = "2026-05-01T10:00:00.000Z";
 const T1 = "2026-05-01T11:00:00.000Z";
 const T2 = "2026-05-01T12:00:00.000Z";
 
-test("pages_catalog_org_project_routes enforces immutable registration, org-fenced tombstones, and strict validation", async (t) => {
+test("one route table enforces immutable registration and org-fenced tombstones", async (t) => {
   const db = sqliteD1(t, "org-routes-").open();
   await migrateOrgProjectRoutes(db);
   await migrateOrgProjectRoutes(db);
   assert.deepEqual(db.rows(`SELECT version, name FROM ${ORG_PROJECT_ROUTES_SCHEMA_TABLE}`), [
     { version: 1, name: ORG_PROJECT_ROUTES_MIGRATIONS[0].name },
   ]);
+  assert.deepEqual(
+    db.rows("PRAGMA table_info(pages_catalog_org_project_routes)").map((row) => row.name),
+    ["project_id", "org_id", "created_at", "deleted_at"],
+  );
+  assert.deepEqual(db.rows("SELECT name FROM sqlite_master WHERE name = 'org_project_routes'"), []);
 
-  // Strict validation on projectId, orgId, and ISO timestamps
   await assert.rejects(
     () => registerOrgProjectRoute(db, { projectId: "not-a-project", orgId: ORG_A, createdAt: T0 }),
     /projectId/,
@@ -39,14 +43,12 @@ test("pages_catalog_org_project_routes enforces immutable registration, org-fenc
       registerOrgProjectRoute(db, { projectId: PROJECT_1, orgId: ORG_A, createdAt: "2026-05-01" }),
     /createdAt/,
   );
-
   await assert.rejects(
     () =>
       registerOrgProjectRoute(db, { projectId: PROJECT_1, orgId: `  ${ORG_A}  `, createdAt: T0 }),
     /orgId/,
   );
 
-  // First registration succeeds; identical retry is idempotent and preserves created_at
   const first = await registerOrgProjectRoute(db, {
     projectId: PROJECT_1,
     orgId: ORG_A,
@@ -58,30 +60,19 @@ test("pages_catalog_org_project_routes enforces immutable registration, org-fenc
     created_at: T0,
     deleted_at: null,
   });
-  const retry = await registerOrgProjectRoute(db, {
-    projectId: PROJECT_1,
-    orgId: ORG_A,
-    createdAt: T1,
-  });
-  assert.deepEqual(retry, first);
-
-  // Conflicting org_id is rejected with 409 and never overwrites the existing route
+  assert.deepEqual(
+    await registerOrgProjectRoute(db, { projectId: PROJECT_1, orgId: ORG_A, createdAt: T1 }),
+    first,
+  );
   await assert.rejects(
     () => registerOrgProjectRoute(db, { projectId: PROJECT_1, orgId: ORG_B, createdAt: T1 }),
     (err) => err?.status === 409 && err?.code === "org_project_route_conflict",
   );
-  assert.equal((await lookupOrgProjectRoute(db, PROJECT_1))?.org_id, ORG_A);
-
-  // Tombstone with wrong org_id leaves row untouched
-  const wrongOrg = await tombstoneOrgProjectRoute(db, {
-    projectId: PROJECT_1,
-    orgId: ORG_B,
-    deletedAt: T1,
-  });
-  assert.deepEqual(wrongOrg, { tombstoned: false, row: null });
+  assert.deepEqual(
+    await tombstoneOrgProjectRoute(db, { projectId: PROJECT_1, orgId: ORG_B, deletedAt: T1 }),
+    { tombstoned: false, row: null },
+  );
   assert.equal((await lookupOrgProjectRoute(db, PROJECT_1))?.deleted_at, null);
-
-  // Tombstone with matching org_id records deleted_at and is idempotent
   const tombed = await tombstoneOrgProjectRoute(db, {
     projectId: PROJECT_1,
     orgId: ORG_A,
@@ -89,31 +80,25 @@ test("pages_catalog_org_project_routes enforces immutable registration, org-fenc
   });
   assert.equal(tombed.tombstoned, true);
   assert.equal(tombed.row?.deleted_at, T1);
-  const tombedAgain = await tombstoneOrgProjectRoute(db, {
+  const retry = await tombstoneOrgProjectRoute(db, {
     projectId: PROJECT_1,
     orgId: ORG_A,
     deletedAt: T2,
   });
-  assert.equal(tombedAgain.tombstoned, true);
-  assert.equal(tombedAgain.row?.deleted_at, T1, "preserves first tombstone timestamp");
-
-  // Re-registering a tombstoned project_id (even for the same org) is rejected with 409
+  assert.equal(retry.tombstoned, true);
+  assert.equal(retry.row?.deleted_at, T1);
   await assert.rejects(
     () => registerOrgProjectRoute(db, { projectId: PROJECT_1, orgId: ORG_A, createdAt: T2 }),
     (err) => err?.status === 409 && err?.code === "org_project_route_conflict",
   );
 });
 
-test("lookupOrgProjectRoute falls back to primary on read-after-write replica miss or replica error", async (t) => {
+test("lookup falls back to primary on replica miss or error", async (t) => {
   const primaryDb = sqliteD1(t, "org-routes-primary-").open();
   const laggingReplica = sqliteD1(t, "org-routes-replica-").open();
   await migrateOrgProjectRoutes(primaryDb);
   await migrateOrgProjectRoutes(laggingReplica);
-  await registerOrgProjectRoute(primaryDb, {
-    projectId: PROJECT_1,
-    orgId: ORG_A,
-    createdAt: T0,
-  });
+  await registerOrgProjectRoute(primaryDb, { projectId: PROJECT_1, orgId: ORG_A, createdAt: T0 });
 
   const sessionModes = [];
   const replicatedDb = {
@@ -124,10 +109,7 @@ test("lookupOrgProjectRoute falls back to primary on read-after-write replica mi
       return mode === "first-unconstrained" ? laggingReplica : primaryDb;
     },
   };
-
-  // Replica lacks the newly inserted row -> falls back to first-primary and finds it
-  const found = await lookupOrgProjectRoute(replicatedDb, PROJECT_1);
-  assert.deepEqual(found, {
+  assert.deepEqual(await lookupOrgProjectRoute(replicatedDb, PROJECT_1), {
     project_id: PROJECT_1,
     org_id: ORG_A,
     created_at: T0,
@@ -136,7 +118,6 @@ test("lookupOrgProjectRoute falls back to primary on read-after-write replica mi
   assert.equal(sessionModes.at(-2), "first-unconstrained");
   assert.equal(sessionModes.at(-1), "first-primary");
 
-  // Replica throwing also falls back cleanly to first-primary
   sessionModes.length = 0;
   const brokenReplicaDb = {
     prepare: (...args) => primaryDb.prepare(...args),
@@ -153,8 +134,7 @@ test("lookupOrgProjectRoute falls back to primary on read-after-write replica mi
       return primaryDb;
     },
   };
-  const recovered = await lookupOrgProjectRoute(brokenReplicaDb, PROJECT_1);
-  assert.equal(recovered?.org_id, ORG_A);
+  assert.equal((await lookupOrgProjectRoute(brokenReplicaDb, PROJECT_1))?.org_id, ORG_A);
   assert.equal(sessionModes.at(-2), "first-unconstrained");
   assert.equal(sessionModes.at(-1), "first-primary");
 });

@@ -3,7 +3,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { runTable } from "../shared/machine-test.ts";
-import { ProjectList, REJECT, projectListMachine } from "./project-list.ts";
+import { ProjectList, REJECT, partitionProjects, projectListMachine } from "./project-list.ts";
 
 const idle = { name: "idle" };
 const loading = (principal = "alice", key = "k1") => ({ name: "loading", principal, key });
@@ -263,54 +263,138 @@ function harness() {
   return { list, calls, others, shown: () => list.store.snapshot() };
 }
 
-test("screens asking at once share one list_projects request", async () => {
+function resolvePair(
+  calls,
+  start,
+  orgAnswer,
+  legacyAnswer = { projects: [], next_cursor: null, principal: orgAnswer?.principal },
+) {
+  calls[start].resolve(orgAnswer);
+  calls[start + 1].resolve(legacyAnswer);
+}
+function rejectPair(calls, start, error) {
+  calls[start].reject(error);
+  calls[start + 1].reject(error);
+}
+
+test("screens asking at once share one dual list_projects pair", async () => {
   const { list, calls, shown } = harness();
   const filter = list.request("alice");
   const projectsView = list.request("alice");
-  assert.equal(calls.length, 1);
-  assert.deepEqual(calls[0].args, { limit: 100 });
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0].args, { limit: 100, legacy: false });
+  assert.deepEqual(calls[1].args, { limit: 100, legacy: true });
   assert.equal(filter, projectsView, "both wait on the same answer");
   assert.equal(shown().status, "loading");
-  calls[0].resolve({ projects: [{ project_id: "p1" }], next_cursor: null, principal: "alice" });
-  assert.deepEqual((await filter).projects, [{ project_id: "p1" }]);
+  resolvePair(
+    calls,
+    0,
+    { projects: [{ project_id: "org_1", legacy: false }], next_cursor: null, principal: "alice" },
+    { projects: [{ project_id: "leg_1", legacy: true }], next_cursor: null, principal: "alice" },
+  );
+  assert.deepEqual((await filter).projects, [
+    { project_id: "org_1", legacy: false },
+    { project_id: "leg_1", legacy: true },
+  ]);
   await settle();
   assert.deepEqual(shown(), {
     principal: "alice",
-    projects: [{ project_id: "p1" }],
+    projects: [
+      { project_id: "org_1", legacy: false },
+      { project_id: "leg_1", legacy: true },
+    ],
+    orgProjects: [{ project_id: "org_1", legacy: false }],
+    legacyProjects: [{ project_id: "leg_1", legacy: true }],
     status: "ready",
   });
+  assert.equal(list.isOrgProject("org_1"), true);
+  assert.equal(list.isOrgProject("leg_1"), false);
+  assert.equal(list.isLegacyProject("leg_1"), true);
   // A later visit asks again; the Projects stay while it does.
   list.request("alice");
-  assert.equal(calls.length, 2);
-  assert.equal(shown().projects.length, 1);
+  assert.equal(calls.length, 4);
+  assert.equal(shown().projects.length, 2);
+});
+
+test("partitionProjects deduplicates untagged mock responses and keeps explicit tags", () => {
+  const sameUntagged = partitionProjects(
+    [{ project_id: "p1", title: "Alpha" }],
+    [{ project_id: "p1", title: "Alpha" }],
+  );
+  assert.deepEqual(sameUntagged, {
+    projects: [{ project_id: "p1", title: "Alpha" }],
+    orgProjects: [{ project_id: "p1", title: "Alpha" }],
+    legacyProjects: [],
+  });
+  const tagged = partitionProjects(
+    [
+      { project_id: "org_1", legacy: false },
+      { project_id: "stray_leg", legacy: true },
+    ],
+    [
+      { project_id: "leg_1", legacy: true },
+      { project_id: "stray_org", legacy: false },
+      { project_id: "untagged_leg" },
+    ],
+  );
+  assert.deepEqual(
+    tagged.orgProjects.map((p) => [p.project_id, p.legacy]),
+    [
+      ["org_1", false],
+      ["stray_org", false],
+    ],
+  );
+  assert.deepEqual(
+    tagged.legacyProjects.map((p) => [p.project_id, p.legacy]),
+    [
+      ["leg_1", true],
+      ["untagged_leg", true],
+      ["stray_leg", true],
+    ],
+  );
+});
+
+test("requestPart shares the same in-flight dual pair between org and legacy halves", async () => {
+  const { list, calls } = harness();
+  const orgP = list.requestPart("alice", false);
+  const legacyP = list.requestPart("alice", true);
+  assert.equal(calls.length, 2, "only one pair fired");
+  resolvePair(
+    calls,
+    0,
+    { projects: [{ project_id: "org_1", legacy: false }], principal: "alice" },
+    { projects: [{ project_id: "leg_1", legacy: true }], principal: "alice" },
+  );
+  assert.deepEqual((await orgP).projects, [{ project_id: "org_1", legacy: false }]);
+  assert.deepEqual((await legacyP).projects, [{ project_id: "leg_1", legacy: true }]);
 });
 
 test("a fresh request supersedes the one in flight, whose answer never shows", async () => {
   const { list, calls, shown } = harness();
   list.request("alice");
   const fresh = list.request("alice", { fresh: true });
-  assert.equal(calls.length, 2);
-  calls[1].resolve({ projects: [{ project_id: "new" }], principal: "alice" });
+  assert.equal(calls.length, 4);
+  resolvePair(calls, 2, { projects: [{ project_id: "new", legacy: false }], principal: "alice" });
   await fresh;
   await settle();
-  calls[0].resolve({ projects: [{ project_id: "old" }], principal: "alice" });
+  resolvePair(calls, 0, { projects: [{ project_id: "old", legacy: false }], principal: "alice" });
   await settle();
-  assert.deepEqual(shown().projects, [{ project_id: "new" }]);
+  assert.deepEqual(shown().projects, [{ project_id: "new", legacy: false }]);
 });
 
 test("another account's Projects never show for this one", async () => {
   const { list, calls, shown } = harness();
   list.request("alice");
-  calls[0].resolve({ projects: [{ project_id: "hers" }], principal: "alice" });
+  resolvePair(calls, 0, { projects: [{ project_id: "hers", legacy: false }], principal: "alice" });
   await settle();
   list.request("bob");
   assert.deepEqual(
     shown(),
-    { principal: null, projects: [], status: "loading" },
+    { principal: null, projects: [], orgProjects: [], legacyProjects: [], status: "loading" },
     "cleared at once",
   );
   list.reset();
-  calls[1].resolve({ projects: [{ project_id: "his" }], principal: "bob" });
+  resolvePair(calls, 2, { projects: [{ project_id: "his", legacy: false }], principal: "bob" });
   await settle();
   assert.equal(shown().status, "idle", "a reply after sign-out shows nothing");
   assert.equal(list.state.name, "idle");
@@ -319,20 +403,27 @@ test("another account's Projects never show for this one", async () => {
 test("a failed refresh keeps what was listed; a failed first request can be retried", async () => {
   const { list, calls, shown } = harness();
   const first = list.request("alice");
-  calls[0].reject(new TypeError("Failed to fetch"));
+  rejectPair(calls, 0, new TypeError("Failed to fetch"));
   await assert.rejects(first, TypeError);
   await settle();
   assert.equal(list.state.name, "failed");
-  assert.deepEqual(shown(), { principal: "alice", projects: [], status: "failed" });
+  assert.deepEqual(shown(), {
+    principal: "alice",
+    projects: [],
+    orgProjects: [],
+    legacyProjects: [],
+    status: "failed",
+  });
   list.request("alice");
   assert.equal(shown().status, "loading", "the retry is");
-  calls[1].resolve({ projects: [{ project_id: "p1" }], principal: "alice" });
+  resolvePair(calls, 2, { projects: [{ project_id: "p1", legacy: false }], principal: "alice" });
   await settle();
   const again = list.request("alice");
-  calls[2].reject(new TypeError("Failed to fetch"));
+  calls[4].reject(new TypeError("Failed to fetch"));
+  calls[5].resolve({ projects: [], principal: "alice" });
   await assert.rejects(again, TypeError);
   await settle();
-  assert.deepEqual(shown().projects, [{ project_id: "p1" }]);
+  assert.deepEqual(shown().projects, [{ project_id: "p1", legacy: false }]);
   assert.equal(list.state.name, "ready");
   await assert.rejects(list.request(null), /Sign in/);
 });
@@ -341,99 +432,127 @@ test("an answer for another account never shows as this one's Projects", async (
   const { list, calls, shown } = harness();
   list.request("alice");
   // Another window signed in as Bob, and the cookie followed.
-  calls[0].resolve({ projects: [{ project_id: "his" }], principal: "bob" });
+  resolvePair(calls, 0, { projects: [{ project_id: "his" }], principal: "bob" });
   await settle();
-  assert.deepEqual(shown(), { principal: "alice", projects: [], status: "failed" });
+  assert.deepEqual(shown(), {
+    principal: "alice",
+    projects: [],
+    orgProjects: [],
+    legacyProjects: [],
+    status: "failed",
+  });
   assert.equal(list.state.name, "failed");
   // An answer that names no account (an older API) shows, as the library
   // listing shows one; it isn't kept past the next request.
   list.request("alice");
-  calls[1].resolve({ projects: [{ project_id: "anon" }] });
+  resolvePair(calls, 2, { projects: [{ project_id: "anon" }] }, { projects: [] });
   await settle();
   assert.deepEqual(shown(), {
     principal: "alice",
-    projects: [{ project_id: "anon" }],
+    projects: [{ project_id: "anon", legacy: false }],
+    orgProjects: [{ project_id: "anon", legacy: false }],
+    legacyProjects: [],
     status: "ready",
   });
   list.request("alice");
-  calls[2].resolve({ projects: [{ project_id: "hers" }], principal: "alice" });
+  resolvePair(calls, 4, { projects: [{ project_id: "hers", legacy: false }], principal: "alice" });
   await settle();
   assert.deepEqual(shown(), {
     principal: "alice",
-    projects: [{ project_id: "hers" }],
+    projects: [{ project_id: "hers", legacy: false }],
+    orgProjects: [{ project_id: "hers", legacy: false }],
+    legacyProjects: [],
     status: "ready",
   });
   // A failed refresh drops Projects only an unverified answer listed.
   list.request("alice");
-  calls[3].resolve({ projects: [{ project_id: "anon" }] });
+  resolvePair(calls, 6, { projects: [{ project_id: "anon" }] }, { projects: [] });
   await settle();
-  assert.deepEqual(shown().projects, [{ project_id: "anon" }]);
-  list.request("alice");
-  calls[4].reject(new TypeError("Failed to fetch"));
+  assert.deepEqual(shown().projects, [{ project_id: "anon", legacy: false }]);
+  const failedRefresh = list.request("alice");
+  rejectPair(calls, 8, new TypeError("Failed to fetch"));
+  await assert.rejects(failedRefresh, TypeError);
   await settle();
-  assert.deepEqual(shown(), { principal: "alice", projects: [], status: "failed" });
+  assert.deepEqual(shown(), {
+    principal: "alice",
+    projects: [],
+    orgProjects: [],
+    legacyProjects: [],
+    status: "failed",
+  });
   list.request("alice");
-  calls[5].resolve({ projects: [{ project_id: "hers" }], principal: "alice" });
+  resolvePair(calls, 10, { projects: [{ project_id: "hers", legacy: false }], principal: "alice" });
   await settle();
   // A refresh answered for Bob keeps what Alice was shown.
   list.request("alice");
-  calls[6].resolve({ projects: [{ project_id: "his" }], principal: "bob" });
+  resolvePair(
+    calls,
+    12,
+    { projects: [], principal: "alice" },
+    { projects: [{ project_id: "his", legacy: true }], principal: "bob" },
+  );
   await settle();
-  assert.deepEqual(shown().projects, [{ project_id: "hers" }]);
+  assert.deepEqual(shown().projects, [{ project_id: "hers", legacy: false }]);
 });
 
 test("an answer for another account asks the shell who is signed in, once per request", async () => {
   const { list, calls, others } = harness();
   list.request("alice");
-  calls[0].resolve({ projects: [{ project_id: "his" }], principal: "bob" });
+  resolvePair(calls, 0, { projects: [{ project_id: "his" }], principal: "bob" });
   await settle();
   assert.equal(others.length, 1, "the shell rechecks the session");
   // A superseded request answered for Bob says nothing: the current one
   // decides.
   list.request("alice");
   list.request("alice", { fresh: true });
-  calls[1].resolve({ projects: [], principal: "bob" });
+  resolvePair(calls, 2, { projects: [], principal: "bob" });
   await settle();
   assert.equal(others.length, 1);
-  calls[2].resolve({ projects: [], principal: "bob" });
+  resolvePair(calls, 4, { projects: [], principal: "bob" });
   await settle();
   assert.equal(others.length, 2);
   // Nor does a reply that lands after the account's Projects were reset.
   list.request("alice");
   list.reset();
-  calls[3].resolve({ projects: [], principal: "bob" });
+  resolvePair(calls, 6, { projects: [], principal: "bob" });
   await settle();
   assert.equal(others.length, 2);
   // This account's answers, and ones that name no account, never ask.
   list.request("alice");
-  calls[4].resolve({ projects: [], principal: "alice" });
+  resolvePair(calls, 8, { projects: [], principal: "alice" });
   await settle();
   list.request("alice");
-  calls[5].resolve({ projects: [] });
+  resolvePair(calls, 10, { projects: [] }, { projects: [] });
   await settle();
   assert.equal(others.length, 2);
 });
 
-test("retitle patches a remembered Project in place and leaves idle or unrelated entries alone", async () => {
+test("retitle patches a remembered Project in place across org, legacy and combined lists", async () => {
   const { list, calls, shown } = harness();
   // Before any answer has landed, retitle is a no-op.
   assert.equal(list.retitle("prj_1", "Renamed"), false);
   assert.equal(shown().status, "idle");
 
   list.request("alice");
-  calls[0].resolve({
-    projects: [
-      { project_id: "prj_1", title: "Launch" },
-      { project_id: "prj_2", title: "Notes" },
-    ],
-    principal: "alice",
-  });
+  resolvePair(
+    calls,
+    0,
+    { projects: [{ project_id: "prj_1", title: "Launch", legacy: false }], principal: "alice" },
+    { projects: [{ project_id: "prj_2", title: "Notes", legacy: true }], principal: "alice" },
+  );
   await settle();
 
   assert.equal(list.retitle("prj_1", "Launch v2"), true);
+  assert.equal(list.retitle("prj_2", "Notes v2"), true);
+  assert.deepEqual(shown().orgProjects, [
+    { project_id: "prj_1", title: "Launch v2", legacy: false },
+  ]);
+  assert.deepEqual(shown().legacyProjects, [
+    { project_id: "prj_2", title: "Notes v2", legacy: true },
+  ]);
   assert.deepEqual(shown().projects, [
-    { project_id: "prj_1", title: "Launch v2" },
-    { project_id: "prj_2", title: "Notes" },
+    { project_id: "prj_1", title: "Launch v2", legacy: false },
+    { project_id: "prj_2", title: "Notes v2", legacy: true },
   ]);
 
   const same = shown();

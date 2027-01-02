@@ -58,6 +58,7 @@ export async function resolveProjectContent(
   signal: AbortSignal,
   options: {
     orgId?: string | null;
+    publicRoute?: boolean;
     resolvedOrgProject?: { orgId: string; documentId: string; owner?: string | null } | null;
   } = {},
 ): Promise<Record<string, unknown>> {
@@ -101,7 +102,7 @@ export async function resolveProjectContent(
     );
 
   // When `requireProjectReader` already resolved the OrgCatalog Project, skip
-  // the redundant D1 route + OrgCatalog lookup and verify content-target directly.
+  // the redundant OrgCatalog lookup and verify content-target directly.
   const preResolved = options.resolvedOrgProject;
   if (preResolved && normalizeOrgId(preResolved.orgId) && validPageId(preResolved.documentId)) {
     await read(env.PAGES, preResolved.documentId, "/internal/content-target", {
@@ -113,28 +114,14 @@ export async function resolveProjectContent(
     return replaceSelector(preResolved.documentId);
   }
 
-  // Org-hosted Projects resolve in 2 DO hops via D1 route -> OrgCatalog -> Page DO.
+  // Only anonymous published previews need the D1 directory. Authenticated
+  // callers supply the verified organization from their identity instead.
   if (env.ORG_CATALOGS) {
-    const route = env.DB
-      ? await untilAborted(lookupOrgProjectRoute(env.DB, projectId), signal)
-      : null;
-    if (route) {
-      if (route.deleted_at !== null) {
-        throw new HttpError(404, "Project content unavailable", "project_not_found");
-      }
-      const mapping = await read(env.ORG_CATALOGS, route.org_id, "/internal/project-content", {
-        org_id: route.org_id,
-        project_id: projectId,
-      });
-      if (typeof mapping.owner !== "string" || !mapping.owner || !validPageId(mapping.document_id))
-        throw new HttpError(404, "Project content unavailable", "project_not_found");
-      await read(env.PAGES, mapping.document_id, "/internal/content-target", {
-        page_id: mapping.document_id,
-        owner: mapping.owner,
-      });
-      return replaceSelector(mapping.document_id);
-    }
-    const hintOrgId = normalizeOrgId(options.orgId);
+    const route =
+      options.publicRoute && env.DB
+        ? await untilAborted(lookupOrgProjectRoute(env.DB, projectId), signal)
+        : null;
+    const hintOrgId = route?.org_id ?? normalizeOrgId(options.orgId);
     if (hintOrgId) {
       const response = await untilAborted(
         env.ORG_CATALOGS.getByName(hintOrgId).fetch(
@@ -146,7 +133,11 @@ export async function resolveProjectContent(
         ),
         signal,
       );
-      if (response.headers.get(PROJECT_HOME_HEADER) === "hit") {
+      if (
+        route ||
+        response.status !== 404 ||
+        response.headers.get(PROJECT_HOME_HEADER) !== "miss"
+      ) {
         if (!response.ok) {
           await response.body?.cancel();
           throw new HttpError(

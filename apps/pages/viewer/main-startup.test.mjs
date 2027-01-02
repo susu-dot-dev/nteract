@@ -1015,13 +1015,13 @@ const click = (element) =>
     );
   });
 
-test("a cold library visit lists once and asks list_projects once, at / and /pages", async () => {
+test("a cold library visit lists once and asks list_projects once per catalog, at / and /pages", async () => {
   for (const base of ["/", "/pages"]) {
     history.replaceState(null, "", base);
     const app = await boot(signedIn, gatedCatalog({}));
     await settle();
     assert.deepEqual(rows(), ["Roadmap"], base);
-    assert.deepEqual(listings(app.requests), { list_pages: 1, list_projects: 1 }, base);
+    assert.deepEqual(listings(app.requests), { list_pages: 1, list_projects: 2 }, base);
   }
   history.replaceState(null, "", "/projects");
   const projects = await boot(signedIn, catalog);
@@ -1029,8 +1029,8 @@ test("a cold library visit lists once and asks list_projects once, at / and /pag
   assert.deepEqual(
     listings(projects.requests),
     // One list_pages orders the covers; no Project here has a cover to fill.
-    { list_pages: 1, list_projects: 1 },
-    "/projects and the shell share one list_projects",
+    { list_pages: 1, list_projects: 2 },
+    "/projects and the shell share one dual list_projects pair",
   );
   history.replaceState(null, "", "/");
 });
@@ -1112,7 +1112,7 @@ test("Back from a Page paints the library from memory and lists it once", async 
   release();
   await settle();
   assert.deepEqual(rows(), ["Roadmap"]);
-  assert.deepEqual(listings(app.requests, from), { list_pages: 1, list_projects: 1 });
+  assert.deepEqual(listings(app.requests, from), { list_pages: 1, list_projects: 2 });
   history.replaceState(null, "", "/");
 });
 
@@ -2568,6 +2568,71 @@ test("inherited org_admin keeps Move to… hidden while showing Move to Trash on
   assert.ok(await until(() => pageAction("Delete Project…")));
 });
 
+test("org-hosted Page shows Move to… for human org_admin even when access.source is project", async (t) => {
+  cleanUp(t);
+  globalThis.__editor = editorSurface;
+  history.replaceState(null, "", `/p/${ROADMAP}`);
+  const emptyPresence = () => ({
+    peers: new Map(),
+    agentPresence: new Map(),
+    agentProgress: new Map(),
+    threadActivity: new Map(),
+    commentTypingPeers: new Map(),
+    attestedChanges: new Map(),
+    actorProfiles: new Map(),
+    changeIdentities: new Map(),
+    watchPresence: () => () => {},
+  });
+  globalThis.__openPage = async (id) => ({
+    ...fakeSession(id, "one", "Org Page"),
+    ...emptyPresence(),
+    canDelete: true,
+    canWrite: true,
+    access: {
+      role: "owner",
+      source: "project",
+      orgHosted: true,
+      canRead: true,
+      canWrite: true,
+      canDelete: true,
+      canMove: true,
+    },
+  });
+  await boot(signedIn, {
+    ...catalog,
+    list_projects: ({ legacy } = {}) => ({
+      projects: legacy
+        ? []
+        : [
+            {
+              project_id: PROJECT,
+              document_id: PLAN,
+              title: "Org Project",
+              role: "org_admin",
+              legacy: false,
+              can_create_pages: true,
+              can_manage_access: true,
+              can_delete: true,
+            },
+          ],
+      principal: signedIn.principal,
+    }),
+    read_page: () => ({
+      page_id: ROADMAP,
+      project_id: PROJECT,
+      kind: "page",
+      breadcrumbs: [{ kind: "project", project_id: PROJECT, title: "Org Project" }],
+    }),
+  });
+  assert.ok(await until(() => pageAction("Copy link")));
+  assert.equal(
+    !!pageAction("Move to…"),
+    true,
+    "org-hosted Page shows Move to… when canDelete and canMove !== false even with source: project",
+  );
+  assert.equal(!!pageAction("Move to Trash"), true);
+});
+
 test("a Project tree keeps its rows when a return goes unanswered and drops them for another account", async (t) => {
   cleanUp(t);
   globalThis.__openPage = async (id) => fakeSession(id, "one", "Launch");
@@ -2763,9 +2828,9 @@ test("a tool call refused as signed out forgets the rows, checks the session and
   history.back();
   await settle();
   assert.equal(sessionRequests(app), checks + 1, "the session is asked again");
-  // Back asks for the Projects once; the same account answering the session
-  // check asks again, since the 401 forgot them.
-  assert.equal(toolCalls(app, "list_projects"), projects + 2);
+  // Back asks for the Projects once (one dual pair); the same account answering
+  // the session check asks again, since the 401 forgot them.
+  assert.equal(toolCalls(app, "list_projects"), projects + 4);
   assert.ok(document.querySelector(".library-view"));
   gate.refuse = false;
   await leaveForPage(PLAN);
@@ -3330,7 +3395,11 @@ test("a list_projects answer for another account checks the session, and stops a
   const sessions = sessionRequests(app);
   const projects = toolCalls(app, "list_projects");
   assert.equal(sessions, 2 + RECOVERY_RERUNS, "the first check, then one recovery and its reruns");
-  assert.equal(projects, 2 + RECOVERY_RERUNS, "the library's ask, then one per check");
+  assert.equal(
+    projects,
+    2 * (2 + RECOVERY_RERUNS),
+    "the library's dual ask, then one pair per check",
+  );
   for (let i = 0; i < 4; i++) await settle();
   assert.equal(sessionRequests(app), sessions, "and then it stops");
   assert.equal(toolCalls(app, "list_projects"), projects);
@@ -3492,7 +3561,7 @@ test("a 401 with the switcher picker open stops, says why while signed in, and c
     // refused too, which reruns it up to the cap and then stops.
     assert.ok(made.list_pages <= 2, `${label}: ${made.list_pages} list_pages`);
     assert.ok(
-      made.list_projects <= 1 + RECOVERY_RERUNS,
+      made.list_projects <= 2 * (1 + RECOVERY_RERUNS),
       `${label}: ${made.list_projects} list_projects`,
     );
     if (signsOut) {
@@ -3640,13 +3709,13 @@ test("a 401 during recovery still ends with the account's Projects shown", async
   await settle();
   await leaveForPage(PLAN);
   server.refusePages = true;
-  // Back's own list_projects and recovery's first one are refused.
-  server.projectRefusals = 2;
+  // Back's own dual list_projects pair and recovery's first pair are refused.
+  server.projectRefusals = 4;
   const projects = toolCalls(app, "list_projects");
   history.back();
   await settle();
   await settle();
-  assert.equal(toolCalls(app, "list_projects"), projects + 3, "Back, recovery, and its rerun");
+  assert.equal(toolCalls(app, "list_projects"), projects + 6, "Back, recovery, and its rerun");
   const matched = () =>
     [...document.querySelectorAll(".library-matching-project-link")].map(
       (link) => link.textContent,
@@ -4027,8 +4096,8 @@ test("Back from a regular Page requests list_projects immediately without waitin
   assert.equal(location.pathname, "/");
   assert.equal(
     listProjectCalls - beforeBack,
-    1,
-    "list_projects fires immediately on Back from a regular Page even while close() is pending",
+    2,
+    "dual list_projects pair fires immediately on Back from a regular Page even while close() is pending",
   );
   finishClose?.();
   await settle();
@@ -4087,7 +4156,7 @@ test("Library tab return and stale project_not_found filter refresh list_project
   await act(() => window.dispatchEvent(new window.Event("focus")));
   await settle();
   assert.equal(missingProjectPageCalls, 1, "tab return does not repeat 404 list_pages");
-  assert.equal(toolCalls(app, "list_projects"), projectsBeforeReturn + 1);
+  assert.equal(toolCalls(app, "list_projects"), projectsBeforeReturn + 2);
 
   // Access can also be granted again after a Project was hidden from this account.
   deleted = false;
@@ -4404,7 +4473,7 @@ test("the same account signing back in asks for its Projects again", async (t) =
   await sessionCheck();
   await settle();
   assert.ok(document.querySelector(".library-view"));
-  assert.equal(toolCalls(app, "list_projects"), projects + 1);
+  assert.equal(toolCalls(app, "list_projects"), projects + 2);
   assert.equal(waitingOnProjects(), false, "the skeleton gives way to the answer");
 });
 
@@ -4436,7 +4505,7 @@ test("a refusal whose session check goes unanswered offers the Projects again", 
   refuse = false;
   await click([...document.querySelectorAll("button")].find((b) => b.textContent === "Try again"));
   await settle();
-  assert.equal(toolCalls(app, "list_projects"), projects + 1);
+  assert.equal(toolCalls(app, "list_projects"), projects + 2);
   assert.equal(failed(), false);
   assert.equal(waitingOnProjects(), false);
 });
@@ -4494,7 +4563,7 @@ test("an account change found by a recovery under an open Page leaves the new ac
   assert.ok(markup(".library-view"), "All Pages shows");
   assert.equal(projectsFailed(), false, "no failure for Projects nobody asked for");
   assert.equal(waitingOnProjects(), false);
-  assert.equal(toolCalls(app, "list_projects"), projects + 1, "the recovery asks for Bob");
+  assert.equal(toolCalls(app, "list_projects"), projects + 2, "the recovery asks for Bob");
 });
 
 test("Projects that keep naming someone else after an account change stop at the cap", async (t) => {
@@ -4507,8 +4576,8 @@ test("Projects that keep naming someone else after an account change stop at the
   who.current = "bob";
   await returnToTab();
   const asked = toolCalls(app, "list_projects");
-  // Bob's first screen asks, then each check does.
-  assert.ok(asked - projects <= 2 + RECOVERY_RERUNS, `${asked - projects} asks`);
+  // Bob's first screen asks, then each check does (one dual pair each).
+  assert.ok(asked - projects <= 2 * (2 + RECOVERY_RERUNS), `${asked - projects} asks`);
   for (let i = 0; i < 4; i++) await settle();
   assert.equal(toolCalls(app, "list_projects"), asked, "and then it stops");
   assert.equal(projectsFailed(), true, "Try again is what is left");

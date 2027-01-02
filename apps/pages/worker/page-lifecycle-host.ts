@@ -176,8 +176,56 @@ export function lifecycleCurrent(host: PageLifecycleHost) {
   };
 }
 
-function lifecycleResponse(host: PageLifecycleHost, receipt: unknown) {
-  return json({ receipt, current: lifecycleCurrent(host) });
+/** Look up a durable lifecycle receipt from the bounded journal or, for a
+ * completed purge whose journal entry was pruned, from `metadata.deletion`.
+ * Shared by `/internal/lifecycle-owner`, `/internal/lifecycle-receipt`, and
+ * `handleLifecycle` (`replayingDeleted`) so all three agree on purge replays.
+ */
+export async function readLifecycleReceiptOrDeletion(
+  host: Pick<PageLifecycleHost, "ctx" | "metadata">,
+  args: {
+    key: string;
+    operation?: string;
+    fingerprint?: string;
+  },
+): Promise<{ entry: LifecycleJournalEntry; recorded?: LifecycleJournalEntry } | null> {
+  const recorded = await host.ctx.storage.get<LifecycleJournalEntry>(lifecycleReceiptKey(args.key));
+  if (
+    recorded &&
+    (args.operation === undefined || recorded.operation === args.operation) &&
+    (args.fingerprint === undefined || recorded.fingerprint === args.fingerprint)
+  ) {
+    return { entry: recorded, recorded };
+  }
+  const deletion = host.metadata?.deletion;
+  if (
+    (args.operation === undefined || args.operation === "purge_page") &&
+    typeof deletion === "object" &&
+    deletion !== null &&
+    deletion.key === args.key &&
+    typeof deletion.fingerprint === "string" &&
+    deletion.receipt?.purged === true &&
+    (args.fingerprint === undefined || deletion.fingerprint === args.fingerprint)
+  ) {
+    return {
+      entry: {
+        operation: "purge_page",
+        fingerprint: deletion.fingerprint,
+        revision: host.metadata?.lifecycleRevision ?? 0,
+        receipt: deletion.receipt,
+        at: 0,
+      },
+    };
+  }
+  return null;
+}
+
+function lifecycleResponse(host: PageLifecycleHost, receipt: unknown, recordRevision?: number) {
+  return json({
+    receipt,
+    current: lifecycleCurrent(host),
+    ...(recordRevision !== undefined && { record_revision: recordRevision }),
+  });
 }
 
 /** Interpret an owner Catalog's trash, restore or purge request. run() has
@@ -198,7 +246,7 @@ export async function lifecycle(
   const hasActor = "actor" in identity && Boolean(identity.actor?.id);
   const directOrPolicyOwner = directOwner || agentAllowsLifecycle(enforced, identity, action);
   let args: Record<string, unknown> | undefined;
-  let prechecked: { key: string; digest: string; recorded: LifecycleJournalEntry } | undefined;
+  let prechecked: { key: string; digest: string; recorded?: LifecycleJournalEntry } | undefined;
   let replayingDeleted = false;
   if (!directOrPolicyOwner && route === "purge" && pageState(host.metadata) === "deleted") {
     const candidate = await pageArguments(request);
@@ -208,17 +256,21 @@ export async function lifecycle(
       candidate.nonce.length > 0
     ) {
       const candidateKey = await operationKey(candidate, identity, "lifecycle");
-      const recorded = await host.ctx.storage.get<LifecycleJournalEntry>(
-        lifecycleReceiptKey(candidateKey),
-      );
-      if (recorded) {
-        const { expected_revision: _expected, replay_only: _replay, ...requested } = candidate;
-        const candidateDigest = await fingerprint(LIFECYCLE_OPERATIONS[route], requested, identity);
-        if (recorded.fingerprint === candidateDigest) {
-          args = candidate;
-          prechecked = { key: candidateKey, digest: candidateDigest, recorded };
-          replayingDeleted = true;
-        }
+      const { expected_revision: _expected, replay_only: _replay, ...requested } = candidate;
+      const candidateDigest = await fingerprint(LIFECYCLE_OPERATIONS[route], requested, identity);
+      const matched = await readLifecycleReceiptOrDeletion(host, {
+        key: candidateKey,
+        operation: LIFECYCLE_OPERATIONS[route],
+        fingerprint: candidateDigest,
+      });
+      if (matched) {
+        args = candidate;
+        prechecked = {
+          key: candidateKey,
+          digest: candidateDigest,
+          ...(matched.recorded && { recorded: matched.recorded }),
+        };
+        replayingDeleted = true;
       }
     }
   }
@@ -763,6 +815,21 @@ export async function settleLifecycle(host: PageLifecycleHost) {
   await applyLifecycle(host, effects);
 }
 
+/** Complete only barriers belonging to an already recorded purge. */
+export async function settleRecordedPurge(
+  host: PageLifecycleHost,
+  recorded: LifecycleJournalEntry,
+) {
+  if (lifecycleState(host).name !== "deleting") return;
+  const result = pageLifecycle.step(lifecycleState(host), {
+    type: "purgeConfirm",
+    actor: "owner",
+    key: "recorded",
+    recorded: summarizeReceipt(recorded.receipt),
+  });
+  await applyLifecycle(host, result.effects);
+}
+
 /** The HTTP reply a page-lifecycle response describes. */
 export async function lifecycleReply(
   host: PageLifecycleHost,
@@ -785,7 +852,7 @@ export async function lifecycleReply(
   }
   switch (response.reply) {
     case "receipt":
-      return lifecycleResponse(host, context.receipt);
+      return lifecycleResponse(host, context.receipt, host.metadata?.lifecycleRevision ?? 0);
     case "recorded": {
       const recorded = loadedPageValue(context.recorded, "recorded receipt");
       if (
@@ -795,10 +862,10 @@ export async function lifecycleReply(
         recorded.revision === (host.metadata.lifecycleRevision ?? 0)
       )
         await host.retireCatalogIndex(host.metadata);
-      return lifecycleResponse(host, recorded.receipt);
+      return lifecycleResponse(host, recorded.receipt, recorded.revision);
     }
     case "deletion":
-      return lifecycleResponse(host, deletionReceipt(host));
+      return lifecycleResponse(host, deletionReceipt(host), host.metadata?.lifecycleRevision ?? 0);
     case "superseded":
       return supersededResponse(host);
     case "preview": {

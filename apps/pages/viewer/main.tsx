@@ -2055,6 +2055,10 @@ function App() {
       currentProject: where.project_id
         ? { project_id: where.project_id, title: projectCrumb?.title }
         : null,
+      orgHosted: Boolean(
+        moving.access?.orgHosted ||
+        (where.project_id && projectList.isOrgProject(where.project_id)),
+      ),
     });
   }
   /** A move landed: the Page list, Projects and breadcrumbs follow it. */
@@ -2313,9 +2317,15 @@ function App() {
   // `canDelete` (owners, non-owner Page creators in editable Projects, and
   // human org_admin on org-shared Projects). Inherited org_admin access
   // (`source === "project"`) still keeps "Delete Project…" enabled below.
+  const isOrgHostedPage = Boolean(
+    session?.access?.orgHosted ||
+    (placement?.project_id && projectList.isOrgProject(placement.project_id)),
+  );
   const canTrashPage = Boolean(session?.canDelete);
   const canMovePage = Boolean(
-    session?.canDelete && session.access?.source !== "project" && session.access?.canMove !== false,
+    session?.canDelete &&
+    session.access?.canMove !== false &&
+    (isOrgHostedPage || session.access?.source !== "project"),
   );
   const addsToProject =
     !!placement?.project_id &&
@@ -3054,7 +3064,8 @@ function App() {
                   menuAccount?.defaultProjectVisibility ??
                   (menuAccount?.organizations?.length ? "private" : undefined)
                 }
-                requestProjects={() => projectList.request(index.principal)}
+                requestOrgProjects={() => projectList.requestPart(index.principal, false)}
+                requestLegacyProjects={() => projectList.requestPart(index.principal, true)}
                 onNavigate={navigateIndex}
                 onOpenProject={(id) => openProject(id)}
                 onProjectCreated={projectCreated}

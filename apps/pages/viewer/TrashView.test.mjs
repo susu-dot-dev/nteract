@@ -808,3 +808,122 @@ test("Empty Trash skips pages restored elsewhere without archiving and reports a
     await act(() => root.unmount());
   }
 });
+
+test("Trash gates Delete permanently and Empty Trash on can_purge and never purges non-purgeable org rows", async () => {
+  const identity = { principal: crypto.randomUUID() };
+  const ownTrashed = crypto.randomUUID();
+  const teammateTrashed = crypto.randomUUID();
+  const purgeCalls = [];
+  let trashed = [
+    {
+      page_id: ownTrashed,
+      title: "My trashed org Page",
+      trashed_at: "2026-12-01T00:00:00.000Z",
+      can_restore: true,
+      can_purge: true,
+      project_title: "Eng",
+    },
+    {
+      page_id: teammateTrashed,
+      title: "Teammate trashed org Page",
+      trashed_at: "2026-12-02T00:00:00.000Z",
+      can_restore: true,
+      can_purge: false,
+      project_title: "Eng",
+    },
+  ];
+  const tool = async (name, args = {}) => {
+    if (name === "list_pages") return { pages: trashed, next_cursor: null };
+    if (name === "purge_page") {
+      purgeCalls.push([args.action, args.page_id]);
+      if (args.action === "preview") {
+        return { page_id: args.page_id, preview_token: `tok-${args.page_id}` };
+      }
+      if (args.action === "confirm") {
+        trashed = trashed.filter((p) => p.page_id !== args.page_id);
+        return { deleted: true, purged: true };
+      }
+    }
+    throw Error(`unexpected ${name}:${args.action}`);
+  };
+
+  const host = document.createElement("div");
+  document.body.replaceChildren(host);
+  const root = createRoot(host);
+  await act(() =>
+    root.render(
+      createElement(TrashView, {
+        tool,
+        principal: identity.principal,
+        identity,
+        onOpen: () => {},
+        onRestored: () => {},
+        onPurged: () => {},
+        onHome: () => {},
+      }),
+    ),
+  );
+  await settle();
+  const rows = [...host.querySelectorAll(".trash-row")];
+  assert.deepEqual(
+    rows.map((row) => [...row.querySelectorAll("button")].map((b) => b.textContent.trim())),
+    [["Restore", "Delete permanently"], ["Restore"]],
+    "non-purgeable teammate row hides Delete permanently while keeping Restore",
+  );
+  assert.match(rows[0].querySelector(".trash-row-meta").textContent, /Eng/);
+
+  await click(button(host, "Empty Trash"));
+  await settle();
+  const dialog = document.querySelector('.empty-trash-confirmation[role="alertdialog"]');
+  assert.match(dialog.textContent ?? "", /Permanently delete 1 Page in Trash\?/);
+  await click(button(document, "Empty Trash", dialog));
+  for (let i = 0; i < 60 && host.querySelectorAll(".trash-row").length !== 1; i++) await settle();
+  for (let i = 0; i < 5; i++) await settle();
+
+  assert.deepEqual(purgeCalls, [
+    ["preview", ownTrashed],
+    ["confirm", ownTrashed],
+  ]);
+  assert.equal(
+    button(host, "Empty Trash"),
+    undefined,
+    "Empty Trash hides when only non-purgeable rows remain",
+  );
+  await act(() => root.unmount());
+});
+
+test("Trash hides Empty Trash when all rows have can_purge: false and hides Restore when can_restore: false", async () => {
+  const identity = { principal: crypto.randomUUID() };
+  const host = document.createElement("div");
+  document.body.replaceChildren(host);
+  const root = createRoot(host);
+  await act(() =>
+    root.render(
+      createElement(TrashView, {
+        tool: async () => ({
+          pages: [
+            {
+              page_id: crypto.randomUUID(),
+              title: "Read-only trashed",
+              trashed_at: "2026-12-01T00:00:00.000Z",
+              can_restore: false,
+              can_purge: false,
+            },
+          ],
+          next_cursor: null,
+        }),
+        principal: identity.principal,
+        identity,
+        onOpen: () => {},
+        onRestored: () => {},
+        onPurged: () => {},
+        onHome: () => {},
+      }),
+    ),
+  );
+  await settle();
+  assert.equal(button(host, "Empty Trash"), undefined);
+  assert.equal(button(host, "Restore"), undefined);
+  assert.equal(button(host, "Delete permanently"), undefined);
+  await act(() => root.unmount());
+});

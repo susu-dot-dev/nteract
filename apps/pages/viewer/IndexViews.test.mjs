@@ -4971,6 +4971,113 @@ test("ProjectsIndex omits the count note while paginated, loading more, or stall
   await unmount();
 });
 
+test("ProjectsIndex splits Projects and Legacy Projects and hides Legacy Projects when empty", async () => {
+  const orgId = `prj_${crypto.randomUUID()}`;
+  const legacyId = `prj_${crypto.randomUUID()}`;
+  const makeTool = (orgItems, legacyItems) => async (name, args) => {
+    if (name === "list_projects") {
+      return {
+        projects: args?.legacy ? legacyItems : orgItems,
+        next_cursor: null,
+        principal: "user:alice",
+      };
+    }
+    if (name === "list_pages") return { pages: [], next_cursor: null };
+    return {};
+  };
+
+  // Both present: shows both sections.
+  const both = await mount(
+    createElement(ProjectsIndex, {
+      principal: "user:alice",
+      tool: makeTool(
+        [
+          {
+            project_id: orgId,
+            title: "Org Beta",
+            legacy: false,
+            updated_at: "2026-03-02T00:00:00Z",
+          },
+        ],
+        [
+          {
+            project_id: legacyId,
+            title: "Old Alpha",
+            legacy: true,
+            updated_at: "2026-03-01T00:00:00Z",
+          },
+        ],
+      ),
+      onNavigate: () => {},
+      onOpenProject: () => {},
+      onError: () => {},
+      onRetry: (retry) => retry(),
+    }),
+  );
+  await settle();
+  assert.deepEqual(
+    [...both.host.querySelectorAll("h2.home-heading")].map((h) => h.textContent),
+    ["Projects", "Legacy Projects"],
+  );
+  assert.equal(both.host.querySelector("h1 .library-list-note")?.textContent, "2 Projects");
+  await both.unmount();
+
+  // Only org Projects: hides Legacy Projects.
+  const orgOnly = await mount(
+    createElement(ProjectsIndex, {
+      principal: "user:alice",
+      tool: makeTool(
+        [
+          {
+            project_id: orgId,
+            title: "Org Beta",
+            legacy: false,
+            updated_at: "2026-03-02T00:00:00Z",
+          },
+        ],
+        [],
+      ),
+      onNavigate: () => {},
+      onOpenProject: () => {},
+      onError: () => {},
+      onRetry: (retry) => retry(),
+    }),
+  );
+  await settle();
+  assert.equal(orgOnly.host.querySelectorAll("h2.home-heading").length, 0);
+  assert.doesNotMatch(orgOnly.host.textContent ?? "", /Legacy Projects/);
+  await orgOnly.unmount();
+
+  // Only legacy Projects (e.g. PAGES_ORG_PROJECTS off): renders Legacy Projects cleanly.
+  const legacyOnly = await mount(
+    createElement(ProjectsIndex, {
+      principal: "user:alice",
+      tool: makeTool(
+        [],
+        [
+          {
+            project_id: legacyId,
+            title: "Old Alpha",
+            legacy: true,
+            updated_at: "2026-03-01T00:00:00Z",
+          },
+        ],
+      ),
+      onNavigate: () => {},
+      onOpenProject: () => {},
+      onError: () => {},
+      onRetry: (retry) => retry(),
+    }),
+  );
+  await settle();
+  assert.deepEqual(
+    [...legacyOnly.host.querySelectorAll("h2.home-heading")].map((h) => h.textContent),
+    ["Legacy Projects"],
+  );
+  assert.equal(legacyOnly.host.querySelector("h1 .library-list-note")?.textContent, "1 Project");
+  await legacyOnly.unmount();
+});
+
 test("Trash, mobile save status, and phone Project cover stylesheets keep their layout contracts", async () => {
   const { readFileSync } = await import("node:fs");
   const styleCss = readFileSync(new URL("./style.css", import.meta.url), "utf8");

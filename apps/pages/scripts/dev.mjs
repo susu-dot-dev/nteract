@@ -79,6 +79,7 @@ for (const key of [
   // `false` turns it off.
   "PAGES_SEARCH_INDEX",
   "PAGES_ACCOUNT_LINKS",
+  "PAGES_ORG_PROJECTS",
   "PAGES_AUTHSU_URL",
   "PAGES_AUTHSU_CLIENT_SECRET",
   "PAGES_AUTHSU_ADMIN_API_KEY",

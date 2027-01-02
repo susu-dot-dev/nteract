@@ -944,3 +944,56 @@ test("a rejected save keeps the Project sharing UI visible with an alert instead
   );
   assert.doesNotMatch(document.body.textContent, /Reload members/);
 });
+
+test("ProjectSharing hides visibility Change? toggle when can_make_private is false on an org-shared Project", async (t) => {
+  const dom = new JSDOM("<div id='root'></div>", { url: "http://localhost" });
+  const saved = new Map();
+  for (const [key, value] of Object.entries({
+    window: dom.window,
+    document: dom.window.document,
+    location: dom.window.location,
+    navigator: { clipboard: { writeText: async () => {} } },
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })) {
+    saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+  }
+  const root = createRoot(document.getElementById("root"));
+  t.after(async () => {
+    await act(async () => root.unmount());
+    dom.window.close();
+    for (const [key, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+  });
+  const tool = async () => ({
+    revision: 1,
+    individualSharing: false,
+    can_make_private: false,
+    organizationOptions: [{ id: "org-acme", name: "Acme" }],
+    organizationProof: { "org-acme": "verified" },
+    organizationAccess: { id: "org-acme", name: "Acme", role: "editor" },
+    agentPolicyPreset: "own_pages",
+    members: {},
+    invites: [],
+  });
+  await act(async () => {
+    root.render(
+      createElement(ProjectSharing, {
+        project: { project_id: "prj_3b160b47-6df1-4983-81eb-489ca5a26812", role: "owner" },
+        tool,
+        session: { identity: { principal: "owner", displayName: "Owner" } },
+        open: true,
+        onOpenChange() {},
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+  const visibility = document.querySelector(".project-visibility");
+  assert.match(visibility?.textContent ?? "", /This project is shared with Acme\./);
+  assert.equal(visibility?.querySelector(".project-visibility-change")?.textContent ?? null, null);
+  assert.equal(Boolean(document.querySelector(".project-visibility-editor")), false);
+  // People role dropdown is still editable even though visibility cannot be made private.
+  assert.ok(document.querySelector(".page-organization-role"));
+});

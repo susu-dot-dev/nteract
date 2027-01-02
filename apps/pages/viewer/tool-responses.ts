@@ -6,7 +6,11 @@ type Project = Omit<Space, "space_id"> & { project_id: Space["space_id"] } & Rec
     unknown
   >;
 type CatalogEntry = import("../worker/catalog.ts").CatalogEntry;
-type PageRow = Pick<CatalogEntry, "page_id" | "title"> & Record<string, unknown>;
+type PageRow = Pick<CatalogEntry, "page_id" | "title"> & {
+  can_restore?: boolean;
+  can_purge?: boolean;
+  project_title?: string | null;
+} & Record<string, unknown>;
 type ProjectAcl = ReturnType<typeof import("../worker/spaces.ts").publicProjectAccess>;
 type ProjectSharing = Awaited<
   ReturnType<typeof import("../worker/sharing.ts").organizationSharing>
@@ -41,6 +45,7 @@ export type ToolResponses = {
       can_create_pages?: boolean;
       can_manage_access?: boolean;
       can_delete?: boolean;
+      legacy?: boolean;
     })[];
     principal?: string;
     [key: string]: unknown;

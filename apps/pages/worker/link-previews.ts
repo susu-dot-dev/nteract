@@ -71,7 +71,7 @@
 import { HttpError, authenticate, errorResponse } from "./auth.ts";
 import { catalogIndexTimeouts, withTimeout } from "./catalog-index.ts";
 import { PROJECT_HOME_HEADER } from "./org-catalog-projects.ts";
-import { lookupOrgProjectRoute } from "./org-project-routes.ts";
+import { primaryOrgId } from "./org-quota.ts";
 import { normalizeOrgId } from "./quota-rule-match.ts";
 import { validPageId } from "./registration.ts";
 import { validSpaceId } from "./spaces.ts";
@@ -345,20 +345,7 @@ export async function checkProjectPreview(
 ): Promise<ProjectPreviewTarget | null> {
   if (!validSpaceId(projectId)) return null;
   if (env.ORG_CATALOGS) {
-    let route: { org_id: string; deleted_at: string | null } | null = null;
-    if (env.DB) {
-      try {
-        route = await withTimeout(
-          lookupOrgProjectRoute(env.DB, projectId),
-          linkPreviewBounds.hostMs,
-        );
-      } catch (error) {
-        logFailure(error, "project-link-preview-route");
-        return null;
-      }
-    }
-    if (route?.deleted_at !== null && route !== null) return null;
-    const targetOrgId = route?.org_id ?? normalizeOrgId(orgId);
+    const targetOrgId = normalizeOrgId(orgId);
     if (targetOrgId) {
       let response: Response;
       try {
@@ -376,7 +363,7 @@ export async function checkProjectPreview(
         logFailure(error, "project-link-preview");
         return null;
       }
-      if (response.headers.get(PROJECT_HOME_HEADER) === "hit") {
+      if (response.status !== 404 || response.headers.get(PROJECT_HOME_HEADER) !== "miss") {
         if (!response.ok) {
           await response.body?.cancel();
           return null;
@@ -390,7 +377,6 @@ export async function checkProjectPreview(
         }
       }
       await response.body?.cancel();
-      if (route) return null;
     }
   }
   const project = await askHost(
@@ -495,14 +481,16 @@ export async function handleLinkPreview(
   // the account, and no session lookup runs for another site.
   if (foreignFetch(request))
     return uncached(Response.json({ error: "Use this Pages origin" }, { status: 403 }));
+  let orgId: string | null;
   try {
     // A missing credential is a 401 whatever the ID; an MCP OAuth token and
     // an upload capability are refused here as on every route but their own.
-    await authenticate(request, env);
+    orgId = primaryOrgId(await authenticate(request, env));
   } catch (error) {
     return uncached(errorResponse(error, "link-preview"));
   }
-  const target = await kind.check(request, env, kind.id(route), { logFailure });
+  const options = { logFailure, orgId };
+  const target = await kind.check(request, env, kind.id(route), options);
   if (!target) return unavailable(kind.refusal);
   if (route.file === "meta") return answer(request, kind.meta(target));
   return answer(request, await kind.card(env, target, logFailure));

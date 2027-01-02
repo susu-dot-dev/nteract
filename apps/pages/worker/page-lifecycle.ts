@@ -449,6 +449,7 @@ const refused = (status: number, error: string, code?: string): ErrorLifecycleRe
   ...(code && { code }),
   beforeChange: true,
 });
+const HIDDEN_TRASHED = refused(404, "Page not found", "page_not_found");
 const NOT_OWNER = refused(403, "Document access denied");
 const KEY_CONFLICT = refused(409, "This nonce was used for a different request", "nonce_conflict");
 const HEADS_INVALID = refused(
@@ -650,7 +651,7 @@ function admit(state: PageLifecycleState, event: LifecycleRequestEvent): Lifecyc
     return reject(state, "page_not_found", { response: NOT_FOUND });
   // Only the owner and current members learn that a trashed Page exists.
   if (state.name === "trashed" && event.actor === "stranger")
-    return reject(state, "page_not_found", { response: NOT_FOUND });
+    return reject(state, "page_not_found", { response: HIDDEN_TRASHED });
   if (event.actor !== "owner") return reject(state, "not_owner", { response: NOT_OWNER });
   if ("key" in event && event.key === "conflict")
     return reject(state, "nonce_conflict", { response: KEY_CONFLICT });

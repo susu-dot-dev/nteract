@@ -8,7 +8,14 @@ export type ToolCaller = typeof import("./request.ts").tool;
 export type WriteAttempt = { nonce: string };
 export type AttemptError = Error & { attempt?: WriteAttempt };
 export type MoveForm = { target?: string | null; parent_id?: string | null };
-export type ProjectSummaryLike = { project_id: string; title?: string | null };
+export type ProjectSummaryLike = {
+  project_id: string;
+  title?: string | null;
+  legacy?: boolean;
+  visibility?: string;
+  role?: string;
+  can_create_pages?: boolean;
+};
 export type MoveDestination = { target: string | null; title: string };
 export type PageChoiceInput = {
   page_id: string;
@@ -107,23 +114,44 @@ export async function movePage(
 }
 
 /**
- * Destinations for the picker: Your items, then each Project this account
- * owns. list_projects lists only owned Projects in this build. `current`
- * (`{ project_id, title }`), the Page's own Project, is added when the list
- * doesn't have it yet, so the picker never shows Your items while the form
- * holds a Project ID.
+ * Destinations for the picker, respecting Boundary A between OrgCatalog and
+ * legacy Projects:
+ * - Org-hosted Pages (`orgHosted: true`) stay inside OrgCatalog: omit "Your
+ *   items" and all legacy Projects, keeping eligible `legacy === false`
+ *   Projects (plus `current` so same-Project reparenting always works).
+ * - Legacy / Your items Pages (`orgHosted: false`) list "Your items" first,
+ *   then legacy owned Projects (`legacy !== false`, excluding `legacy: false`
+ *   OrgCatalog Projects).
  */
 export function moveDestinations(
   projects: readonly ProjectSummaryLike[],
   current: ProjectSummaryLike | null = null,
+  { orgHosted = false }: { orgHosted?: boolean } = {},
 ): MoveDestination[] {
-  const listed: MoveDestination[] = projects.map((project) => ({
+  const eligible = projects.filter((project) => {
+    if (current?.project_id && project.project_id === current.project_id) return true;
+    if (orgHosted) {
+      if (project.legacy !== false) return false;
+      if (current?.visibility === "organization" && project.visibility === "private") return false;
+      if (project.can_create_pages === false) return false;
+      return (
+        project.can_create_pages === true ||
+        project.role === "owner" ||
+        project.role === "org_admin" ||
+        project.role === "editor" ||
+        (project.can_create_pages === undefined && project.role === undefined)
+      );
+    }
+    if (project.legacy === false) return false;
+    return project.role === undefined || project.role === "owner";
+  });
+  const listed: MoveDestination[] = eligible.map((project) => ({
     target: project.project_id,
     title: project.title || "Untitled",
   }));
   if (current?.project_id && !listed.some((row) => row.target === current.project_id))
     listed.unshift({ target: current.project_id, title: current.title || "This Project" });
-  return [{ target: null, title: "Your items" }, ...listed];
+  return orgHosted ? listed : [{ target: null, title: "Your items" }, ...listed];
 }
 
 /**

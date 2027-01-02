@@ -87,6 +87,7 @@ export type PageGrant = {
 };
 export type PageAccessProjection = PageGrant & {
   source?: "organization" | "domain" | "project";
+  orgHosted?: boolean;
   canRead: boolean;
   canWrite: boolean;
   canComment: boolean;
@@ -342,12 +343,14 @@ export function pageAccess(
     };
     if (rank[agentCap.role] < rank[role]) role = agentCap.role;
   }
+  const isOrgHosted = normalizeOrgId(metadata?.orgId) !== null;
   if (pageState(metadata) === "trashed") {
     // Only someone who may restore a trashed Page sees it, read-only. Members
     // keep their grant generation for restore, but have no current role.
     return {
       ...grant,
       role,
+      ...(isOrgHosted ? { orgHosted: true } : {}),
       canRead: can("read"),
       canWrite: can("edit"),
       canComment: can("comment"),
@@ -361,6 +364,7 @@ export function pageAccess(
   return {
     ...grant,
     role,
+    ...(isOrgHosted ? { orgHosted: true } : {}),
     // Company view and organization grants never create a durable principal
     // membership.
     ...(decision.basis.via === "organization" && {

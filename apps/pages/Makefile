@@ -24,6 +24,9 @@ AUTHSU_PORT   := 8787
 FRONTEND_PORT := 3000
 AUTHSU_URL    := http://localhost:$(AUTHSU_PORT)
 
+# Enable org-hosted Projects locally; override with false or an org-ID list.
+PAGES_ORG_PROJECTS ?= true
+
 # Pages checks an MCP client's bearer token by asking authsu to introspect it,
 # authenticating as the app client with authsu's APP_CLIENT_SECRET. Without it
 # Pages answers 503 "Susu sign-in is unavailable" after the OAuth flow returns.
@@ -95,9 +98,9 @@ build-if-stale:
 	else echo "dist/ is current"; fi
 
 .PHONY: dev
-dev: check-authsu-secret check-services build-if-stale ## Run Pages on :9894, signing in with the local authsu (:8787) and frontend (:3000). Needs authsu's APP_CLIENT_SECRET
+dev: check-authsu-secret check-services build-if-stale ## Run Pages on :9894 with local authsu and OrgCatalog (override PAGES_ORG_PROJECTS to change it)
 	@$(read_authsu_secret); \
-	PAGES_AUTHSU_URL=$(AUTHSU_URL) exec pnpm run dev
+	PAGES_ORG_PROJECTS="$(PAGES_ORG_PROJECTS)" PAGES_AUTHSU_URL=$(AUTHSU_URL) exec pnpm run dev
 
 .PHONY: authsu_backfill
 authsu_backfill: ## Trigger the authsu profile backfill against the local Pages server on :9894

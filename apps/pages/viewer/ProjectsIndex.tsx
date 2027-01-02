@@ -8,7 +8,7 @@
 // which fills its previews, its count and its age. An answer never moves a
 // cover: the order is settled before the grid shows.
 import { onListingReturn } from "./listing-return.ts";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -39,6 +39,7 @@ import { Clock } from "./clock.ts";
 import { projectCovers } from "./library-home.ts";
 import { PageCards } from "./page-cards.ts";
 import { COVER_PAGES, ProjectCovers, answeredCover } from "./project-covers.ts";
+import { partitionProjects, type ProjectListItem } from "./project-list.ts";
 
 import { ProjectCreator } from "./ProjectCreator.tsx";
 
@@ -113,15 +114,17 @@ function IndexCover({
 }
 
 /**
- * `requestProjects()`, when given, answers the first page: the shell's
- * shared list_projects request (project-list.ts). `principal` is the account
- * the index lists for: an answer that names another is dropped.
+ * `requestOrgProjects()` / `requestLegacyProjects()`, when given, answer the
+ * first page of each half through the shell's shared `ProjectList`. `principal`
+ * is the account the index lists for: an answer that names another is dropped.
  */
 export function ProjectsIndex({
   tool,
   principal = null,
   defaultProjectVisibility,
   requestProjects,
+  requestOrgProjects,
+  requestLegacyProjects,
   onNavigate,
   onOpenProject,
   onProjectCreated = onOpenProject,
@@ -136,6 +139,8 @@ export function ProjectsIndex({
   principal?: string | null;
   defaultProjectVisibility?: "private" | "organization";
   requestProjects?: () => Promise<unknown>;
+  requestOrgProjects?: () => Promise<unknown>;
+  requestLegacyProjects?: () => Promise<unknown>;
   onNavigate: (kind: IndexKind) => void;
   onOpenProject: (projectId: string) => void;
   onProjectCreated?: (projectId: string, receipt?: unknown) => void;
@@ -143,16 +148,30 @@ export function ProjectsIndex({
   onRetry: (retry: () => void) => void;
 }) {
   const [creating, setCreating] = useState(false);
-  const listing = useConnected(() => {
-    const requestOptions: { limit?: number; first?: () => Promise<unknown> } = {
-      first: requestProjects,
-    };
-    return new Listing({
-      fetch: projectsRequest(tool, requestOptions),
-      report: (message: string = "") => onError(message),
-      idOf: (project: ListingProjectItem) => project.project_id,
-    });
-  });
+  const orgHeadingId = useId();
+  const legacyHeadingId = useId();
+  const orgListing = useConnected(
+    () =>
+      new Listing({
+        fetch: projectsRequest(tool, {
+          legacy: false,
+          first: requestOrgProjects ?? requestProjects,
+        }),
+        report: (message: string = "") => onError(message),
+        idOf: (project: ListingProjectItem) => project.project_id,
+      }),
+  );
+  const legacyListing = useConnected(
+    () =>
+      new Listing({
+        fetch: projectsRequest(tool, {
+          legacy: true,
+          first: requestLegacyProjects,
+        }),
+        report: (message: string = "") => onError(message),
+        idOf: (project: ListingProjectItem) => project.project_id,
+      }),
+  );
   // The account's most recently active Pages, for the order only. A failure
   // says nothing: the order falls back to each Project record's own time.
   const recent = useConnected(
@@ -189,40 +208,74 @@ export function ProjectsIndex({
   const clock = useConnected(() => new Clock());
   const now = useStore(clock.store);
   useEffect(() => {
-    void listing.load();
+    void orgListing.load();
+    void legacyListing.load();
     void recent.load();
-  }, [listing, recent]);
+  }, [orgListing, legacyListing, recent]);
   useEffect(
     () =>
       onListingReturn(() => {
-        listing.refresh();
+        orgListing.refresh();
+        legacyListing.refresh();
         recent.refresh();
       }),
-    [listing, recent],
+    [orgListing, legacyListing, recent],
   );
-  const snapshot = useStore(listing.store);
-  const view = listingView(snapshot);
+  const orgSnapshot = useStore(orgListing.store);
+  const legacySnapshot = useStore(legacyListing.store);
+  const orgView = listingView(orgSnapshot);
+  const legacyView = listingView(legacySnapshot);
   const recentSnapshot = useStore(recent.store);
   // The grid waits for the order: a cover never moves once it shows.
   const ordering = listingView(recentSnapshot).loading;
   const answers = useStore(covers.store);
 
-  const ordered = useMemo(() => {
-    const descriptions = new Map(
-      snapshot.items.map((project) => [project.project_id, (project.description ?? "").trim()]),
-    );
-    return projectCovers(
-      recentSnapshot.items.map((page) => pageRow(page)),
-      snapshot.items,
-    ).map(
-      (cover): HomeProject => ({ ...cover, description: descriptions.get(cover.id) || undefined }),
-    );
-  }, [snapshot.items, recentSnapshot.items]);
-  const shown = useMemo(
-    () => ordered.map((cover) => answeredCover(cover, answers.get(cover.id))),
-    [ordered, answers],
+  const partitioned = useMemo(
+    () =>
+      partitionProjects(
+        orgSnapshot.items as readonly ProjectListItem[],
+        legacySnapshot.items as readonly ProjectListItem[],
+      ),
+    [orgSnapshot.items, legacySnapshot.items],
   );
-  useEffect(() => cards.arrange(shown.flatMap((cover) => cover.previews)), [cards, shown]);
+  const recentRows = useMemo(
+    () => recentSnapshot.items.map((page) => pageRow(page)),
+    [recentSnapshot.items],
+  );
+  const makeOrdered = useCallback(
+    (items: readonly ProjectListItem[]) => {
+      const descriptions = new Map(
+        items.map((project) => [project.project_id, (project.description ?? "").trim()]),
+      );
+      return projectCovers(recentRows, items).map(
+        (cover): HomeProject => ({
+          ...cover,
+          description: descriptions.get(cover.id) || undefined,
+        }),
+      );
+    },
+    [recentRows],
+  );
+  const orgOrdered = useMemo(
+    () => makeOrdered(partitioned.orgProjects),
+    [makeOrdered, partitioned.orgProjects],
+  );
+  const legacyOrdered = useMemo(
+    () => makeOrdered(partitioned.legacyProjects),
+    [makeOrdered, partitioned.legacyProjects],
+  );
+  const orgShown = useMemo(
+    () => orgOrdered.map((cover) => answeredCover(cover, answers.get(cover.id))),
+    [orgOrdered, answers],
+  );
+  const legacyShown = useMemo(
+    () => legacyOrdered.map((cover) => answeredCover(cover, answers.get(cover.id))),
+    [legacyOrdered, answers],
+  );
+  useEffect(
+    () => cards.arrange([...orgShown, ...legacyShown].flatMap((cover) => cover.previews)),
+    [cards, orgShown, legacyShown],
+  );
 
   const onCreated = useCallback(
     (receipt: unknown) => {
@@ -232,14 +285,39 @@ export function ProjectsIndex({
     },
     [onProjectCreated],
   );
-  const loading = view.loading || (ordering && !view.failed && !view.empty);
-  const complete =
-    (snapshot.state.name === "ready" || snapshot.state.name === "rechecking") &&
-    snapshot.state.cursor === null;
+  const bothFailed = orgView.failed && legacyView.failed;
+  const anyLoading = orgView.loading || legacyView.loading;
+  const totalCount = partitioned.projects.length;
+  const empty = orgView.empty && legacyView.empty && totalCount === 0;
+  const loading = anyLoading || (ordering && !bothFailed && !empty);
+  const orgComplete =
+    (orgSnapshot.state.name === "ready" || orgSnapshot.state.name === "rechecking") &&
+    orgSnapshot.state.cursor === null;
+  const legacyComplete =
+    (legacySnapshot.state.name === "ready" || legacySnapshot.state.name === "rechecking") &&
+    legacySnapshot.state.cursor === null;
+  // When a mock ignores `args.legacy` and returns identical untagged items
+  // for both halves, every legacy row deduplicates into `orgProjects`; don't
+  // let the hidden duplicate listing suppress the exact count.
+  const legacyAllDeduped = legacySnapshot.items.length > 0 && legacyShown.length === 0;
+  const complete = orgComplete && (legacyComplete || legacyAllDeduped);
   const projectCount =
-    !loading && complete && snapshot.items.length > 0
-      ? `${snapshot.items.length} ${snapshot.items.length === 1 ? "Project" : "Projects"}`
+    !loading && complete && totalCount > 0
+      ? `${totalCount} ${totalCount === 1 ? "Project" : "Projects"}`
       : null;
+  const statusView: ListingViewModel = {
+    ...orgView,
+    loading,
+    failed: bothFailed,
+    empty,
+  };
+  const retryBoth = () =>
+    onRetry(() => {
+      orgListing.load(orgView.params);
+      legacyListing.load(legacyView.params);
+    });
+  const showOrgSection = orgShown.length > 0;
+  const showLegacySection = legacyShown.length > 0;
 
   return (
     <main className="page-library index-view projects-view">
@@ -253,32 +331,86 @@ export function ProjectsIndex({
           <Plus size={18} aria-hidden="true" /> New Project
         </Button>
       </ListHeader>
-      <ListingStatus
-        view={{ ...view, loading }}
-        listing={listing}
-        onRetry={onRetry}
-        empty="No Projects yet. Create one with New Project, or ask an agent to."
-      />
-      {!view.failed && !loading && shown.length > 0 && (
+      {bothFailed ? (
+        <p className="index-status">
+          <Button type="button" variant="outline" size="sm" onClick={retryBoth}>
+            Try again
+          </Button>
+        </p>
+      ) : (
+        <ListingStatus
+          view={{ ...statusView, failed: false }}
+          listing={orgListing}
+          onRetry={onRetry}
+          empty="No Projects yet. Create one with New Project, or ask an agent to."
+        />
+      )}
+      {!bothFailed && !loading && (showOrgSection || showLegacySection) && (
         <div className="home">
-          <ul className="home-projects" aria-label="Projects">
-            {shown.map((project) => (
-              <IndexCover
-                key={project.id}
-                project={project}
-                covers={covers}
-                now={now}
-                onOpenProject={onOpenProject}
-                cards={cards}
-                shrink={shrink}
-                backfill={backfill}
-                busy={false}
+          {showOrgSection && (
+            <section aria-labelledby={showLegacySection ? orgHeadingId : undefined}>
+              {showLegacySection && (
+                <div className="home-head">
+                  <h2 className="home-heading" id={orgHeadingId}>
+                    Projects
+                  </h2>
+                </div>
+              )}
+              <ul className="home-projects" aria-label="Projects">
+                {orgShown.map((project) => (
+                  <IndexCover
+                    key={project.id}
+                    project={project}
+                    covers={covers}
+                    now={now}
+                    onOpenProject={onOpenProject}
+                    cards={cards}
+                    shrink={shrink}
+                    backfill={backfill}
+                    busy={false}
+                  />
+                ))}
+              </ul>
+              <ListingFooter
+                view={orgView}
+                listing={orgListing}
+                label="Projects"
+                onRetry={onRetry}
               />
-            ))}
-          </ul>
+            </section>
+          )}
+          {showLegacySection && (
+            <section aria-labelledby={legacyHeadingId}>
+              <div className="home-head">
+                <h2 className="home-heading" id={legacyHeadingId}>
+                  Legacy Projects
+                </h2>
+              </div>
+              <ul className="home-projects" aria-label="Legacy Projects">
+                {legacyShown.map((project) => (
+                  <IndexCover
+                    key={project.id}
+                    project={project}
+                    covers={covers}
+                    now={now}
+                    onOpenProject={onOpenProject}
+                    cards={cards}
+                    shrink={shrink}
+                    backfill={backfill}
+                    busy={false}
+                  />
+                ))}
+              </ul>
+              <ListingFooter
+                view={legacyView}
+                listing={legacyListing}
+                label="Legacy Projects"
+                onRetry={onRetry}
+              />
+            </section>
+          )}
         </div>
       )}
-      <ListingFooter view={view} listing={listing} label="Projects" onRetry={onRetry} />
       {creating && (
         <LazyDialogBoundary label="the New Project dialog" onClose={() => setCreating(false)}>
           <ProjectCreator

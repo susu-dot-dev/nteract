@@ -25,6 +25,7 @@ import { Store } from "./store.ts";
 import { matchingPages } from "./page-list.ts";
 import {
   LIBRARY_DEFAULTS,
+  NO_PROJECT,
   libraryRequest,
   normalizePagesQuery,
   pageLinkPath,
@@ -544,6 +545,7 @@ export const pagesRequest =
       ...(access ? { access } : {}),
       ...(sort !== LIBRARY_DEFAULTS.sort ? { sort } : {}),
       ...(projectId ? { project_id: projectId } : {}),
+      ...(projectId === NO_PROJECT ? { legacy: true } : {}),
       ...(cursor ? { cursor } : {}),
     };
     const list = (arguments_: Record<string, unknown>) =>
@@ -590,14 +592,19 @@ export const projectsRequest =
     call: ListingToolCall,
     {
       limit = PROJECTS_PER_REQUEST,
+      legacy,
       first,
-    }: { limit?: number; first?: () => Promise<unknown> } = {},
+    }: { limit?: number; legacy?: boolean; first?: () => Promise<unknown> } = {},
   ) =>
   async ({ cursor }: { cursor?: string | null }) => {
     const result = (
       !cursor && first
         ? await first()
-        : await call("list_projects", { limit, ...(cursor ? { cursor } : {}) })
+        : await call("list_projects", {
+            limit,
+            ...(typeof legacy === "boolean" ? { legacy } : {}),
+            ...(cursor ? { cursor } : {}),
+          })
     ) as ListingToolResult;
     return {
       items: result.projects ?? [],

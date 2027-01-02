@@ -8,6 +8,7 @@ export const EMPTY_TRASH_CONCURRENCY = 4;
 export type EmptyTrashPage = {
   page_id: string;
   title: string;
+  can_purge?: boolean;
 };
 
 export type EmptyTrashFailure = {
@@ -65,7 +66,7 @@ export type EmptyTrashEffect =
   | { type: "dismiss" };
 
 export function initialEmptyTrash(pages: readonly EmptyTrashPage[]): EmptyTrashState {
-  return { name: "confirming", pages };
+  return { name: "confirming", pages: pages.filter((page) => page.can_purge !== false) };
 }
 
 export function openingEffects(_state: EmptyTrashState): EmptyTrashEffect[] {

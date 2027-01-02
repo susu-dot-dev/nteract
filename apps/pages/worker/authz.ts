@@ -213,6 +213,19 @@ const NON_OWNER_CREATOR_CAPABILITIES: readonly Capability[] = Object.freeze([
   "purge",
 ]);
 
+// Org-hosted Page owners in editable org-shared Projects may move their own
+// Pages within `OrgCatalog` (`move_within`), never out to personal storage.
+const ORG_PAGE_OWNER_CAPABILITIES: readonly Capability[] = Object.freeze([
+  "read",
+  "comment",
+  "edit",
+  "share",
+  "trash",
+  "restore",
+  "purge",
+  "move_within",
+]);
+
 const PROJECT_CAPABILITIES: readonly Capability[] = [
   "read",
   "edit",
@@ -569,7 +582,15 @@ function effectivePagePaths(
         (path.relation === "editor" ||
           (path.projectVia === "organization" && container.people_default_role === "contractor")),
     );
-    if (creatorCanEditOwn) return { paths, creatorCapabilities: NON_OWNER_CREATOR_CAPABILITIES };
+    if (creatorCanEditOwn)
+      return {
+        paths: isOrgHosted
+          ? paths.filter((path) => !(path.via === "project" && path.relation === "owner"))
+          : paths,
+        creatorCapabilities: isOrgHosted
+          ? ORG_PAGE_OWNER_CAPABILITIES
+          : NON_OWNER_CREATOR_CAPABILITIES,
+      };
   }
   // On private Projects, the Project owner keeps full authority over Pages in
   // the Project. On org-shared Projects, the Project creator is neutral on

@@ -399,6 +399,64 @@ test("shared OrgCatalog Projects keep creator Project-level rights while staying
     "none",
   );
 
+  // Org-hosted Page owners in editable org-shared Projects get move_within (not move_out)
+  // and orgHosted: true; legacy Pages omit orgHosted; non-owner teammates do NOT get move_within.
+  const editorSnapshot = makeOrgProjectSnapshot({ role: "editor", peopleDefaultRole: "editor" });
+  const legacyActive = pageAccess(
+    { pageId: PAGE_1, owner: ALICE, acl: { revision: 0, members: {} } },
+    makeIdentity(ALICE),
+    { now: NOW },
+  );
+  assert.equal("orgHosted" in legacyActive, false);
+  const ownerEditable = pageAccess(
+    {
+      pageId: PAGE_1,
+      owner: ALICE,
+      orgId: ORG_ID,
+      acl: { revision: 0, members: {} },
+      projectAccess: editorSnapshot,
+    },
+    makeIdentity(ALICE),
+    { now: NOW },
+  );
+  assert.equal(ownerEditable.orgHosted, true);
+  assert.equal(ownerEditable.canMove, undefined, "org-hosted Page owner can move within org");
+  const ownerCaps = decide(
+    principalOf(makeIdentity(ALICE)),
+    [],
+    pageObject(
+      {
+        pageId: PAGE_1,
+        owner: ALICE,
+        orgId: ORG_ID,
+        acl: { revision: 0, members: {} },
+        projectAccess: editorSnapshot,
+      },
+      ALICE,
+    ),
+    NOW,
+  ).capabilities;
+  assert.equal(ownerCaps.includes("move_within"), true);
+  assert.equal(ownerCaps.includes("move_out"), false);
+
+  const teammateCaps = decide(
+    principalOf(makeIdentity(BOB)),
+    [],
+    pageObject(
+      {
+        pageId: PAGE_1,
+        owner: ALICE,
+        orgId: ORG_ID,
+        acl: { revision: 0, members: {} },
+        projectAccess: editorSnapshot,
+      },
+      BOB,
+    ),
+    NOW,
+  ).capabilities;
+  assert.equal(teammateCaps.includes("move_within"), false);
+  assert.equal(teammateCaps.includes("move_out"), false);
+
   // Top-level agentId flows through pageObject into creator_agent_id (legacy creator fallback still works)
   assert.equal(
     pageObject({ pageId: PAGE_1, owner: ALICE, orgId: ORG_ID, agentId: AGENT_ID }, ALICE)
@@ -435,6 +493,7 @@ test("org-wide Trash ACL grants read+restore strictly to org-grant callers on or
 
   // Page owner still in org -> read + restore + purge
   const aliceTrash = pageAccess(page, makeIdentity(ALICE), { now: NOW });
+  assert.equal(aliceTrash.orgHosted, true);
   assert.equal(aliceTrash.canRead, true);
   assert.equal(aliceTrash.canRestore, true);
   assert.equal(aliceTrash.canPurge, true);
@@ -804,6 +863,23 @@ test("Page DO + OrgCatalog integration: creation pinning, finished replay live a
     undefined,
     "org-hosted Page must not export legacy parentListing",
   );
+  assert.equal(catalogBody.org_id, ORG_ID, "/internal/catalog exposes org_id for org-hosted Pages");
+
+  // /internal/lifecycle-owner exposes org_id for org-hosted Pages
+  const lifecycleOwnerRes = await page.fetch(
+    new Request("https://pages.internal/internal/lifecycle-owner", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${aliceAgentToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ page_id: PAGE_1, action: "trash" }),
+    }),
+  );
+  assert.equal(lifecycleOwnerRes.status, 200);
+  const lifecycleOwnerBody = await lifecycleOwnerRes.json();
+  assert.equal(lifecycleOwnerBody.owner, ALICE);
+  assert.equal(lifecycleOwnerBody.org_id, ORG_ID);
 
   // Org-wide Trash lifecycle through real Page DO + OrgCatalog DO:
   // Trash Alice's org-hosted Page, then verify Bob (non-owner org member with edit agent)
