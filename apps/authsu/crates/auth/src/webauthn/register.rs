@@ -258,9 +258,12 @@ fn canonical_transports(transports: &[String]) -> Result<Vec<String>, WebAuthnEr
     if transports.is_empty() {
         return Ok(Vec::new());
     }
-    let mut out = transports.to_vec();
-    out.sort();
-    out.dedup();
+    let mut out: Vec<String> = Vec::with_capacity(transports.len());
+    for transport in transports {
+        if let Err(idx) = out.binary_search(transport) {
+            out.insert(idx, transport.clone());
+        }
+    }
     Ok(out)
 }
 

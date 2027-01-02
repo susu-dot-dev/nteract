@@ -1,7 +1,5 @@
 //! Caller observation sanitization matching `internal/input/client.go`.
 
-use std::collections::BTreeMap;
-
 /// Maximum byte length of `audit_events.ip`.
 pub const MAX_CLIENT_IP_BYTES: usize = 64;
 
@@ -31,7 +29,7 @@ pub struct ClientFacts<'a> {
     /// Two-letter country code from Cloudflare edge metadata.
     pub country: &'a str,
     /// Additional edge facts.
-    pub detail: Option<&'a BTreeMap<String, String>>,
+    pub detail: Option<&'a [(&'a str, &'a str)]>,
 }
 
 /// Sanitized caller observations ready to store in `audit_events`.
@@ -118,24 +116,33 @@ fn keep_capped(s: &str, limit: usize) -> String {
     s[..cut].to_owned()
 }
 
-fn detail_json(detail: Option<&BTreeMap<String, String>>) -> String {
+fn detail_json(detail: Option<&[(&str, &str)]>) -> String {
     let Some(detail) = detail else {
         return String::new();
     };
-    let kept: BTreeMap<&str, &str> = detail
-        .iter()
-        .filter(|(k, v)| {
-            k.len() <= MAX_CLIENT_RAY_BYTES
-                && printable(k)
-                && v.len() <= MAX_CLIENT_RAY_BYTES
-                && printable(v)
-        })
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
+    let mut kept: Vec<(&str, &str)> = Vec::new();
+    for &(k, v) in detail {
+        if k.len() <= MAX_CLIENT_RAY_BYTES
+            && printable(k)
+            && v.len() <= MAX_CLIENT_RAY_BYTES
+            && printable(v)
+        {
+            match kept.binary_search_by(|(existing, _)| (*existing).cmp(k)) {
+                Ok(idx) => kept[idx].1 = v,
+                Err(idx) => kept.insert(idx, (k, v)),
+            }
+        }
+    }
     if kept.is_empty() {
         return String::new();
     }
-    let Ok(encoded) = serde_json::to_string(&kept) else {
+    struct SortedObject<'a>(&'a [(&'a str, &'a str)]);
+    impl serde::Serialize for SortedObject<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.collect_map(self.0.iter().copied())
+        }
+    }
+    let Ok(encoded) = serde_json::to_string(&SortedObject(&kept)) else {
         return String::new();
     };
     if encoded.len() > MAX_CLIENT_DETAIL_BYTES {
@@ -165,5 +172,24 @@ mod tests {
         assert_eq!(client.ray(), "");
         assert_eq!(client.country(), "");
         assert_eq!(client.detail(), "");
+    }
+
+    #[test]
+    fn detail_json_sorts_deduplicates_last_wins_and_filters() {
+        let detail = [
+            ("zeta", "1"),
+            ("bad\nkey", "ok"),
+            ("alpha", "old"),
+            ("alpha", "new"),
+            ("esc", "a\"b"),
+        ];
+        let client = Client::parse(ClientFacts {
+            detail: Some(&detail),
+            ..ClientFacts::default()
+        });
+        assert_eq!(
+            client.detail(),
+            r#"{"alpha":"new","esc":"a\"b","zeta":"1"}"#
+        );
     }
 }

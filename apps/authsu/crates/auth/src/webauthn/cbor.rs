@@ -8,8 +8,6 @@
 //! - Minimal-length integer and length encodings (verified via `cbor4ii::core::enc`).
 //! - Nesting depth `<= 4` and collection length `<= 16`.
 
-use std::collections::HashSet;
-
 use cbor4ii::core::dec::{self, Decode, Read};
 use cbor4ii::core::enc::{self, Encode};
 use cbor4ii::core::utils::BufWriter;
@@ -228,8 +226,8 @@ fn decode_inner<'a>(cursor: &mut SliceCursor<'a>) -> Result<CtapValue<'a>, &'sta
                 return Err("CBOR map has too many pairs");
             }
             let mut entries = Vec::with_capacity(len);
-            let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(len);
-            let mut prev_key: Option<Vec<u8>> = None;
+            let mut seen: Vec<&'a [u8]> = Vec::with_capacity(len);
+            let mut prev_key: Option<&'a [u8]> = None;
             for _ in 0..len {
                 let k_start = cursor.pos();
                 let key = match decode_inner(cursor) {
@@ -239,7 +237,7 @@ fn decode_inner<'a>(cursor: &mut SliceCursor<'a>) -> Result<CtapValue<'a>, &'sta
                         return Err(e);
                     }
                 };
-                let k_raw = cursor.slice_from(k_start).to_vec();
+                let k_raw = cursor.slice_from(k_start);
                 let k_canon = match encode_value(&key) {
                     Ok(c) => c,
                     Err(e) => {
@@ -251,18 +249,19 @@ fn decode_inner<'a>(cursor: &mut SliceCursor<'a>) -> Result<CtapValue<'a>, &'sta
                     cursor.step_out();
                     return Err("not in CTAP2 canonical CBOR form");
                 }
-                if !seen.insert(k_canon.clone()) {
+                if seen.contains(&k_raw) {
                     cursor.step_out();
                     return Err("duplicate CBOR map key");
                 }
-                if let Some(prev) = &prev_key {
+                seen.push(k_raw);
+                if let Some(prev) = prev_key {
                     // CTAP2 canonical key order: shorter byte length first, then lexicographical.
-                    if (prev.len(), prev.as_slice()) >= (k_canon.len(), k_canon.as_slice()) {
+                    if (prev.len(), prev) >= (k_raw.len(), k_raw) {
                         cursor.step_out();
                         return Err("not in CTAP2 canonical CBOR form");
                     }
                 }
-                prev_key = Some(k_canon);
+                prev_key = Some(k_raw);
 
                 let val = match decode_inner(cursor) {
                     Ok(v) => v,

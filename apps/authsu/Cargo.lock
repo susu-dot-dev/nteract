@@ -68,6 +68,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "hmac 0.13.0",
+ "serde",
  "serde_json",
  "sha2 0.11.3",
  "thiserror",
@@ -96,7 +97,6 @@ version = "0.1.0"
 dependencies = [
  "authsu-app",
  "js-sys",
- "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-futures",
 ]

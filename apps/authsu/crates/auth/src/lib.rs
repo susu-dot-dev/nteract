@@ -8,7 +8,6 @@ pub mod challenge;
 pub mod crypto;
 pub mod webauthn;
 
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -183,13 +182,14 @@ pub enum RouteTableError {
 }
 
 struct PathGroup<H> {
+    path: &'static str,
     allowed_methods: Vec<&'static str>,
-    routes: BTreeMap<Method, RouteSpec<H>>,
+    routes: Vec<RouteSpec<H>>,
 }
 
 /// Validated, immutable routing table grouped by exact path.
 pub struct RouteTable<H> {
-    paths: BTreeMap<&'static str, PathGroup<H>>,
+    paths: Vec<PathGroup<H>>,
 }
 
 impl<H> Default for RouteTable<H> {
@@ -202,33 +202,44 @@ impl<H> RouteTable<H> {
     /// Construct an empty routing table.
     #[must_use]
     pub const fn empty() -> Self {
-        Self {
-            paths: BTreeMap::new(),
-        }
+        Self { paths: Vec::new() }
     }
 }
 
 impl<H: Copy> RouteTable<H> {
     /// Validate and index `specs` by path and method.
     pub fn new(specs: impl IntoIterator<Item = RouteSpec<H>>) -> Result<Self, RouteTableError> {
-        let mut paths: BTreeMap<&'static str, PathGroup<H>> = BTreeMap::new();
+        let mut paths: Vec<PathGroup<H>> = Vec::new();
 
         for spec in specs {
             validate_spec(&spec)?;
-            let group = paths.entry(spec.path).or_insert_with(|| PathGroup {
-                allowed_methods: Vec::new(),
-                routes: BTreeMap::new(),
-            });
-            if group.routes.insert(spec.method, spec).is_some() {
+            let group_idx = if let Some(pos) = paths.iter().position(|g| g.path == spec.path) {
+                pos
+            } else {
+                paths.push(PathGroup {
+                    path: spec.path,
+                    allowed_methods: Vec::new(),
+                    routes: Vec::new(),
+                });
+                paths.len() - 1
+            };
+            let group = &mut paths[group_idx];
+            if group.routes.iter().any(|r| r.method == spec.method) {
                 return Err(RouteTableError::DuplicateRoute {
                     method: spec.method,
                     path: spec.path,
                 });
             }
+            let insert_at = group
+                .routes
+                .iter()
+                .position(|r| r.method > spec.method)
+                .unwrap_or(group.routes.len());
+            group.routes.insert(insert_at, spec);
         }
 
-        for group in paths.values_mut() {
-            group.allowed_methods = group.routes.keys().map(|m| m.as_str()).collect();
+        for group in &mut paths {
+            group.allowed_methods = group.routes.iter().map(|r| r.method.as_str()).collect();
         }
 
         Ok(Self { paths })
@@ -237,19 +248,19 @@ impl<H: Copy> RouteTable<H> {
     /// Match a request, enforce route prechecks and credentials, and return
     /// the matched [`RouteSpec`] or an [`ApiError`].
     pub fn resolve(&self, ctx: &RequestContext<'_>) -> Result<&RouteSpec<H>, ApiError> {
-        // Bound path length before map lookup.
+        // Bound path length before table lookup.
         if ctx.req.path.len() > authsu_http::MAX_PATH_BYTES {
             return Err(authsu_http::not_found_error());
         }
 
-        let Some(group) = self.paths.get(ctx.req.path.as_str()) else {
+        let Some(group) = self.paths.iter().find(|g| g.path == ctx.req.path.as_str()) else {
             return Err(authsu_http::not_found_error());
         };
 
         let Some(spec) = ctx
             .req
             .parsed_method()
-            .and_then(|method| group.routes.get(&method))
+            .and_then(|method| group.routes.iter().find(|r| r.method == method))
         else {
             return Err(authsu_http::method_not_allowed_error(
                 &group.allowed_methods,
@@ -371,6 +382,17 @@ mod tests {
                 method: Method::Get,
                 path: "/a",
             })
+        );
+
+        let table = RouteTable::new([
+            spec(Method::Post, "/a", Media::Json),
+            spec(Method::Delete, "/a", Media::Json),
+            spec(Method::Get, "/a", Media::Json),
+        ]);
+        assert!(table.is_ok());
+        assert_eq!(
+            table.map(|t| t.paths[0].allowed_methods.clone()),
+            Ok(vec!["DELETE", "GET", "POST"])
         );
     }
 

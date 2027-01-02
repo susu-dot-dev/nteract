@@ -4,7 +4,8 @@ use authsu_auth::challenge;
 use authsu_auth::webauthn::{self, MAX_TRANSPORTS};
 use authsu_auth::{map_clock_error, map_store_error, Credential, RequestContext, RouteSpec};
 use authsu_http::strict::{
-    decode_body, null_as_empty_string, null_as_empty_vec, null_as_zero_i64, FieldRule, Schema, ANY,
+    decode_body, null_as_empty_string, null_as_empty_vec, null_as_zero_i64, FieldRule, Schema,
+    ValidatedDiscard, ANY,
 };
 use authsu_http::{ApiError, BodyLimit, ErrorFormat, ErrorKind, Media, Method, Response};
 use authsu_input::{default_picture_of, Client, ClientFacts};
@@ -153,7 +154,40 @@ struct CredentialBody {
     )]
     _authenticator_attachment: String,
     #[serde(rename = "clientExtensionResults", default)]
-    client_extension_results: Option<serde_json::Map<String, serde_json::Value>>,
+    client_extension_results: Option<ExtensionResults>,
+}
+
+#[derive(Default)]
+struct ExtensionResults {
+    non_empty: bool,
+}
+
+impl<'de> Deserialize<'de> for ExtensionResults {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ExtensionResults;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut non_empty = false;
+                while map.next_key::<ValidatedDiscard>()?.is_some() {
+                    non_empty = true;
+                    map.next_value::<ValidatedDiscard>()?;
+                }
+                Ok(ExtensionResults { non_empty })
+            }
+        }
+
+        d.deserialize_map(Visitor)
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -230,7 +264,7 @@ fn check_envelope(cred: &CredentialBody) -> Result<(), ApiError> {
     if cred
         .client_extension_results
         .as_ref()
-        .is_some_and(|m| !m.is_empty())
+        .is_some_and(|m| m.non_empty)
     {
         return Err(invalid_credential(
             "client extension results for extensions that were not requested",
@@ -367,4 +401,57 @@ pub async fn handle_finish_with_notify(
     }
 
     Response::json(201, &FinishResponse { user_id, role })
+}
+
+#[cfg(test)]
+mod tests {
+    use authsu_http::strict::decode_body;
+
+    use super::{check_envelope, CredentialBody, ExtensionResults, FinishBody, FINISH_SCHEMA};
+
+    #[test]
+    fn extension_results_gate_and_validation() -> Result<(), Box<dyn std::error::Error>> {
+        let valid_cases: &[&[u8]] = &[
+            br#"{"credential":{"type":"public-key"}}"#,
+            br#"{"credential":{"type":"public-key","clientExtensionResults":null}}"#,
+            br#"{"credential":{"type":"public-key","clientExtensionResults":{}}}"#,
+        ];
+        for raw in valid_cases {
+            let parsed: FinishBody = decode_body(raw, &FINISH_SCHEMA)?;
+            assert!(check_envelope(&parsed.credential).is_ok());
+        }
+
+        // Non-empty object passes JSON decoding and is rejected by check_envelope.
+        let non_empty: FinishBody = decode_body(
+            br#"{"credential":{"type":"public-key","clientExtensionResults":{"x":true}}}"#,
+            &FINISH_SCHEMA,
+        )?;
+        assert!(check_envelope(&non_empty.credential).is_err());
+
+        // Non-objects and out-of-range numbers inside clientExtensionResults fail decoding.
+        for bad in [
+            br#"{"credential":{"type":"public-key","clientExtensionResults":[]}}"#.as_slice(),
+            br#"{"credential":{"type":"public-key","clientExtensionResults":"x"}}"#.as_slice(),
+            br#"{"credential":{"type":"public-key","clientExtensionResults":123}}"#.as_slice(),
+            br#"{"credential":{"type":"public-key","clientExtensionResults":{"e":1e999}}}"#
+                .as_slice(),
+        ] {
+            assert_eq!(
+                decode_body::<FinishBody>(bad, &FINISH_SCHEMA)
+                    .map(|_| ())
+                    .map_err(|e| e.code),
+                Err("invalid_field_type"),
+                "expected invalid_field_type for {}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+
+        let empty_cred = CredentialBody {
+            cred_type: "public-key".to_owned(),
+            client_extension_results: Some(ExtensionResults { non_empty: false }),
+            ..CredentialBody::default()
+        };
+        assert!(check_envelope(&empty_cred).is_ok());
+        Ok(())
+    }
 }

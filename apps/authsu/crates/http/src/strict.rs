@@ -514,6 +514,70 @@ pub fn null_as_empty_vec<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<S
     Ok(opt.unwrap_or_default())
 }
 
+/// Deserialize and discard any JSON value while still validating strings
+/// (including lone surrogates), number ranges (such as `1e999`), and recursion
+/// depth — unlike `serde::de::IgnoredAny`, which skips those checks in
+/// `serde_json`.
+pub struct ValidatedDiscard;
+
+impl<'de> serde::Deserialize<'de> for ValidatedDiscard {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ValidatedDiscard;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON value")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(ValidatedDiscard)
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ValidatedDiscard)
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ValidatedDiscard)
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ValidatedDiscard)
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ValidatedDiscard)
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ValidatedDiscard)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<ValidatedDiscard>()?.is_some() {}
+                Ok(ValidatedDiscard)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map.next_key::<ValidatedDiscard>()?.is_some() {
+                    map.next_value::<ValidatedDiscard>()?;
+                }
+                Ok(ValidatedDiscard)
+            }
+        }
+
+        d.deserialize_any(Visitor)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
